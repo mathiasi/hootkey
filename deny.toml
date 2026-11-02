@@ -1,0 +1,35 @@
+[graph]
+all-features = true
+
+[advisories]
+# Unmaintained crates are reported; vulnerabilities always fail.
+unmaintained = "workspace"
+
+[licenses]
+# Permissive only, so the CLA's relicensing option stays open. Anything else
+# needs a DECISIONS.md entry and a per-crate `exceptions` line.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "CC0-1.0",
+    "Unicode-3.0",
+    "BSL-1.0",
+]
+confidence-threshold = 0.9
+# Our own GPL crates are publish = false, so they are skipped.
+private = { ignore = true }
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

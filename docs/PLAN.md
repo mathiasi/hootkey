@@ -1,6 +1,13 @@
 # M0 plan: scaffold and spikes
 
-Status: draft for review, 2026-11-02. Nothing below is built yet.
+Status: approved 2026-11-02.
+- **Built:** the workspace, traits, mocks, engine smoke test and CI config.
+- **Waiting on open questions:** the spikes (Microsoft's licence for Windows builds) and the CLA (a GitHub repo).
+
+Changes made while building, compared with the signatures below:
+- `OverlayRenderer` has no `presented()` method. Backends take a `Sender<Presented>` in their constructors instead.
+- `Hint` holds a `hootkey_core::Label` rather than an `ArrayVec`, which saves a dependency.
+- M0's engine runs the invoke path synchronously against the traits. The UI-thread command channel arrives in M1.
 
 M0 ends when CI is green on Windows, macOS and Linux, Spikes A and B have numbers and a written decision in `docs/DECISIONS.md`, and the CLA check runs on pull requests.
 
