@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The invoke path: hotkey → accessibility snapshot → labels → overlay →
+//! typed keys → click.
+//!
+//! M0 runs it synchronously against the traits to prove they fit together.
+//! M1 moves the overlay behind a command channel to its UI thread, and M2
+//! merges in vision results.
+
+use std::fmt;
+use std::time::Duration;
+
+use hootkey_a11y::AccessibilityProvider;
+use hootkey_core::labels::{self, LabelError};
+use hootkey_core::{
+    Element, GlobalPoint, HOME_ROW, Label, Monitor, MonitorId, PhysicalKey, Timestamp,
+};
+use hootkey_gaze::GazeSource;
+use hootkey_input::{HookEvent, InputError, InputInjector, KeyboardGrab, MouseButton};
+use hootkey_overlay::{Hint, OverlayError, OverlayRenderer};
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub alphabet: Vec<PhysicalKey>,
+    /// How long the hotkey path waits for an in-flight accessibility refresh.
+    pub snapshot_budget: Duration,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            alphabet: HOME_ROW.to_vec(),
+            snapshot_budget: Duration::from_millis(5),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum EngineError {
+    #[error("no monitors")]
+    NoMonitors,
+    #[error("element on unknown monitor {0:?}")]
+    UnknownMonitor(MonitorId),
+    #[error(transparent)]
+    Labels(#[from] LabelError),
+    #[error(transparent)]
+    Overlay(#[from] OverlayError),
+    #[error(transparent)]
+    Input(#[from] InputError),
+}
+
+/// What one hook event led to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Outcome {
+    Ignored,
+    NothingToHint,
+    Shown {
+        hints: usize,
+        target: MonitorId,
+    },
+    Narrowed {
+        remaining: usize,
+    },
+    /// The key matched no label; it is dropped and the hints stay up.
+    NoMatch,
+    Clicked {
+        at: GlobalPoint,
+    },
+    Cancelled,
+}
+
+enum State {
+    Idle,
+    Showing {
+        targets: Vec<(Label, Element)>,
+        typed: Vec<PhysicalKey>,
+    },
+}
+
+pub struct Engine<A, I, O, K, G> {
+    config: Config,
+    monitors: Vec<Monitor>,
+    a11y: A,
+    injector: I,
+    overlay: O,
+    keyboard: K,
+    gaze: G,
+    state: State,
+}
+
+impl<A, I, O, K, G> Engine<A, I, O, K, G>
+where
+    A: AccessibilityProvider,
+    I: InputInjector,
+    O: OverlayRenderer,
+    K: KeyboardGrab,
+    G: GazeSource,
+{
+    /// `keyboard` must already be started; the engine only releases the grab.
+    pub fn new(
+        config: Config,
+        monitors: Vec<Monitor>,
+        a11y: A,
+        injector: I,
+        mut overlay: O,
+        keyboard: K,
+        gaze: G,
+    ) -> Result<Self, EngineError> {
+        if monitors.is_empty() {
+            return Err(EngineError::NoMonitors);
+        }
+        overlay.prepare(&monitors)?;
+        Ok(Self {
+            config,
+            monitors,
+            a11y,
+            injector,
+            overlay,
+            keyboard,
+            gaze,
+            state: State::Idle,
+        })
+    }
+
+    pub fn handle(&mut self, event: HookEvent) -> Result<Outcome, EngineError> {
+        let result = match event {
+            HookEvent::Hotkey { at } => self.invoke(at),
+            HookEvent::Key(k) if k.down => self.key(k.key),
+            HookEvent::Key(_) => Ok(Outcome::Ignored),
+        };
+        // A failed invoke must never leave the keyboard swallowing keys.
+        if result.is_err() {
+            self.finish();
+        }
+        result
+    }
+
+    fn invoke(&mut self, at: Timestamp) -> Result<Outcome, EngineError> {
+        // The hotkey while hints are up toggles them off.
+        if matches!(self.state, State::Showing { .. }) {
+            self.finish();
+            return Ok(Outcome::Cancelled);
+        }
+
+        let target = self.target_monitor()?;
+        let deadline = at.saturating_add(self.config.snapshot_budget);
+
+        // The target monitor goes first, so its elements get the first labels
+        // (in M1, the shortest ones).
+        let mut order: Vec<MonitorId> = self.monitors.iter().map(|m| m.id).collect();
+        order.sort_by_key(|&id| id != target);
+
+        let mut elements = Vec::new();
+        for &id in &order {
+            let snapshot = self.a11y.snapshot(id, deadline);
+            elements.extend(
+                snapshot
+                    .elements
+                    .iter()
+                    .filter(|e| e.monitor == id)
+                    .copied(),
+            );
+        }
+        if elements.is_empty() {
+            self.finish();
+            return Ok(Outcome::NothingToHint);
+        }
+
+        let labels = labels::assign(elements.len(), &self.config.alphabet)?;
+        let targets: Vec<(Label, Element)> = labels.into_iter().zip(elements).collect();
+        for &id in &order {
+            let hints: Vec<Hint> = targets
+                .iter()
+                .filter(|(_, e)| e.monitor == id)
+                .map(|&(label, e)| Hint {
+                    label,
+                    anchor: e.click_point,
+                    target: e.bounds,
+                })
+                .collect();
+            if !hints.is_empty() {
+                self.overlay.show(id, &hints)?;
+            }
+        }
+
+        let hints = targets.len();
+        self.state = State::Showing {
+            targets,
+            typed: Vec::new(),
+        };
+        let elapsed_us =
+            u64::try_from(Timestamp::now().duration_since(at).as_micros()).unwrap_or(u64::MAX);
+        tracing::debug!(hints, monitor = target.0, elapsed_us, "hints shown");
+        Ok(Outcome::Shown { hints, target })
+    }
+
+    /// Gaze estimate, else the monitor under the cursor, else the primary.
+    fn target_monitor(&self) -> Result<MonitorId, EngineError> {
+        let known = |id: MonitorId| self.monitors.iter().any(|m| m.id == id);
+        if let Some(gaze) = self.gaze.current().filter(|g| known(g.monitor)) {
+            return Ok(gaze.monitor);
+        }
+        if let Ok(cursor) = self.injector.cursor()
+            && let Some(m) = self.monitors.iter().find(|m| m.to_local(cursor).is_some())
+        {
+            return Ok(m.id);
+        }
+        self.monitors
+            .iter()
+            .find(|m| m.primary)
+            .or(self.monitors.first())
+            .map(|m| m.id)
+            .ok_or(EngineError::NoMonitors)
+    }
+
+    fn key(&mut self, key: PhysicalKey) -> Result<Outcome, EngineError> {
+        let State::Showing { targets, typed } = &mut self.state else {
+            return Ok(Outcome::Ignored);
+        };
+
+        match key {
+            PhysicalKey::Escape => {
+                self.finish();
+                return Ok(Outcome::Cancelled);
+            }
+            PhysicalKey::Backspace => {
+                typed.pop();
+            }
+            _ => {
+                typed.push(key);
+                let mut matching = targets.iter().filter(|(label, _)| label.starts_with(typed));
+                let Some(&(label, element)) = matching.next() else {
+                    typed.pop();
+                    return Ok(Outcome::NoMatch);
+                };
+                if matching.next().is_none() && label.keys().len() == typed.len() {
+                    return self.click(element);
+                }
+            }
+        }
+
+        let remaining = targets
+            .iter()
+            .filter(|(label, _)| label.starts_with(typed))
+            .count();
+        self.overlay.filter(typed)?;
+        Ok(Outcome::Narrowed { remaining })
+    }
+
+    fn click(&mut self, element: Element) -> Result<Outcome, EngineError> {
+        // Hide first so the target app sees its own window, not ours.
+        self.finish();
+        let monitor = self
+            .monitors
+            .iter()
+            .find(|m| m.id == element.monitor)
+            .ok_or(EngineError::UnknownMonitor(element.monitor))?;
+        let at = monitor.to_global(element.click_point);
+        self.injector.move_to(at)?;
+        self.injector.click(MouseButton::Left, 1)?;
+        Ok(Outcome::Clicked { at })
+    }
+
+    fn finish(&mut self) {
+        self.overlay.hide_all();
+        self.keyboard.set_grabbed(false);
+        self.state = State::Idle;
+    }
+}
+
+impl<A, I, O, K, G> fmt::Debug for Engine<A, I, O, K, G> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Engine")
+            .field("config", &self.config)
+            .field("monitors", &self.monitors)
+            .field("showing", &matches!(self.state, State::Showing { .. }))
+            .finish_non_exhaustive()
+    }
+}
