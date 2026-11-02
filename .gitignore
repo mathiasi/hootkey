@@ -1,0 +1,18 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Tauri frontend
+node_modules/
+dist/
+
+# Python (training/)
+__pycache__/
+*.py[cod]
+.venv/
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
