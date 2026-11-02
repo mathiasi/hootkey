@@ -1,0 +1,32 @@
+{
+    "name": "Hootkey",
+    "build": { "dockerfile": "Dockerfile" },
+    "remoteUser": "vscode",
+
+    // Build output and the MSVC CRT/SDK cache live in named volumes: bind mounts
+    // from a Windows drive are slow for cargo. scripts/win-build.sh copies the
+    // Windows binaries back to out/windows/ so they can be run on the host.
+    "mounts": [
+        "source=hootkey-target,target=/home/vscode/target,type=volume",
+        "source=hootkey-xwin-cache,target=/home/vscode/xwin-cache,type=volume"
+    ],
+    "containerEnv": {
+        "CARGO_TARGET_DIR": "/home/vscode/target",
+        "XWIN_CACHE_DIR": "/home/vscode/xwin-cache"
+    },
+    // Files bind-mounted from Windows show up with a different owner, which git
+    // treats as unsafe. System config so it doesn't touch the copied ~/.gitconfig.
+    "postCreateCommand": "sudo chown vscode:vscode /home/vscode/target /home/vscode/xwin-cache && sudo git config --system --add safe.directory ${containerWorkspaceFolder}",
+
+    "customizations": {
+        "vscode": {
+            "extensions": [
+                "rust-lang.rust-analyzer",
+                "tamasfe.even-better-toml"
+            ],
+            "settings": {
+                "rust-analyzer.check.command": "clippy"
+            }
+        }
+    }
+}

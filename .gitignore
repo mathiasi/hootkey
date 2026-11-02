@@ -2,6 +2,10 @@
 /target/
 **/*.rs.bk
 
+# Windows binaries copied out of the devcontainer, and spike logs
+/out/
+/spikes/*/logs/
+
 # Tauri frontend
 node_modules/
 dist/
