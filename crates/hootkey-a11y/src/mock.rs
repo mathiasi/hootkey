@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Serves elements set by the test.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use hootkey_core::{Element, MonitorId, Timestamp};
+
+use crate::{A11yEvent, A11ySnapshot, AccessibilityProvider};
+
+#[derive(Debug, Default)]
+pub struct MockA11y {
+    snapshots: Mutex<HashMap<MonitorId, Arc<A11ySnapshot>>>,
+    subscribers: Mutex<Vec<Sender<A11yEvent>>>,
+    invalidations: AtomicUsize,
+}
+
+// A panicking test thread must not hide the mock's state from other asserts.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl MockA11y {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Replaces `monitor`'s snapshot and bumps its generation.
+    pub fn set_elements(&self, monitor: MonitorId, elements: Vec<Element>) {
+        let mut snapshots = lock(&self.snapshots);
+        let generation = snapshots.get(&monitor).map_or(1, |s| s.generation + 1);
+        let snapshot = A11ySnapshot {
+            taken_at: Timestamp::now(),
+            generation,
+            elements,
+            complete: true,
+        };
+        snapshots.insert(monitor, Arc::new(snapshot));
+    }
+
+    pub fn emit(&self, event: A11yEvent) {
+        lock(&self.subscribers).retain(|tx| tx.send(event).is_ok());
+    }
+
+    pub fn invalidations(&self) -> usize {
+        self.invalidations.load(Ordering::Relaxed)
+    }
+}
+
+impl AccessibilityProvider for MockA11y {
+    fn snapshot(&self, monitor: MonitorId, _deadline: Timestamp) -> Arc<A11ySnapshot> {
+        lock(&self.snapshots)
+            .get(&monitor)
+            .cloned()
+            .unwrap_or_else(|| {
+                Arc::new(A11ySnapshot {
+                    complete: true,
+                    ..A11ySnapshot::default()
+                })
+            })
+    }
+
+    fn invalidate(&self, _monitor: Option<MonitorId>) {
+        self.invalidations.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn subscribe(&self) -> Receiver<A11yEvent> {
+        let (tx, rx) = channel();
+        lock(&self.subscribers).push(tx);
+        rx
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hootkey_core::{Point, Rect, Role, Source};
+
+    use super::*;
+
+    fn button(monitor: MonitorId) -> Element {
+        Element {
+            monitor,
+            bounds: Rect::new(0, 0, 10, 10),
+            click_point: Point::new(5, 5),
+            source: Source::Accessibility,
+            confidence: 1.0,
+            role: Role::Button,
+        }
+    }
+
+    #[test]
+    fn unknown_monitor_has_an_empty_complete_snapshot() {
+        let snapshot = MockA11y::new().snapshot(MonitorId(1), Timestamp::now());
+        assert!(snapshot.elements.is_empty() && snapshot.complete);
+    }
+
+    #[test]
+    fn set_elements_bumps_generation() {
+        let a11y = MockA11y::new();
+        a11y.set_elements(MonitorId(1), vec![button(MonitorId(1))]);
+        a11y.set_elements(MonitorId(1), vec![]);
+        assert_eq!(a11y.snapshot(MonitorId(1), Timestamp::now()).generation, 2);
+    }
+
+    #[test]
+    fn subscribers_receive_events() {
+        let a11y = MockA11y::new();
+        let rx = a11y.subscribe();
+        a11y.emit(A11yEvent::FocusChanged);
+        assert_eq!(rx.try_recv(), Ok(A11yEvent::FocusChanged));
+    }
+}

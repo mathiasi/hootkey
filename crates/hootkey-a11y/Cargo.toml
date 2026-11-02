@@ -1,0 +1,17 @@
+[package]
+name = "hootkey-a11y"
+description = "Cached, event-driven snapshots of clickable elements from the OS accessibility tree."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+mock = []
+
+[dependencies]
+hootkey-core.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "hootkey-bench"
+description = "Offline detector benchmark over a screenshot corpus (detectors and fixtures arrive in M2)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
