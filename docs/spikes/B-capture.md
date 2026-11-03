@@ -16,6 +16,32 @@ Status: Desktop Duplication works on all three monitors, across both GPUs. The s
 - **Capture is cheap.** It used under 1.3% of one core per monitor, and handling a frame (reading the rects and releasing it) took under 160 µs at p95.
 - **Pointer-only** is the share of all updates that were only mouse movement. **Capture CPU** is the capture thread's CPU time as a share of wall time, so 100% would be one full core.
 
+## Idle, 2 minutes, 2026-11-03
+
+No mouse or keyboard input for the whole run.
+
+| Monitor | GPU | Frames/s | Pointer-only | Dirty area p50 | Dirty area p95 | Move rects/s | Handle p95 | Capture CPU | Access lost |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `DISPLAY5` (2560x1440, primary) | NVIDIA RTX A2000 | 61.7 | 0% | 28.98% | 28.98% | 0.0 | 190 µs | 0.95% | 0 |
+| `DISPLAY6` (2560x1440, left) | NVIDIA RTX A2000 | 1.5 | 3% | 0.01% | 0.28% | 0.0 | 164 µs | 0.34% | 0 |
+| `DISPLAY1` (2560x1600, laptop) | Intel Iris Xe | 3.4 | 20% | 0.00% | 0.06% | 0.0 | 142 µs | 0.18% | 0 |
+
+**An idle desktop is not still.**
+
+- **Primary:** one window kept animating at the full refresh rate. The rect (17, 39)–(991, 1136), 974×1097 px, was dirty in 4,474 frames, along with a 293×8 px strip inside it. That is about 29% of the primary, redrawn ~60 times a second for the whole run. It was most likely an app showing a progress animation; the recorder ran while Claude Code was waiting on it.
+- **Laptop panel:** a 3×29 px rect at (710, 1383) changed 225 times in 120 s, about every 0.53 s. That matches a blinking text caret.
+- **Left monitor:** an 18×18 px rect near the bottom edge changed 65 times, probably an animated tray or taskbar icon.
+- **Cost with nothing happening:** capture took 0.18–0.34% of a core on the two quiet monitors. That is the 100 ms acquire timeout waking up, plus the caret and icon. The brief's target is near zero.
+
+**What this changes in the brief.** The background loop says to "re-detect the dirty tiles once the screen has been still for about 150 ms". On this machine, at idle, the primary would never be still, so its tiles would never be re-detected.
+
+- **Stillness has to be tracked per tile, not per screen.** The tiles under the animating window get marked hot and are skipped (detected only on demand). Every other tile on that monitor goes still after 150 ms as usual.
+- **Tiny repeating rects need a floor.** Without one, a blinking caret re-triggers detection of its tile every half second. Two options:
+  - ignore dirty rects below a few hundred pixels for re-detection, or
+  - rate-limit each tile, for example to at most one re-detection per second.
+
+  This is to tune in M2 with `hootkey-bench`.
+
 ## Mixed use, 2 minutes, 2026-11-02
 
 This run was labelled `idle`, but the machine was in normal use during it, so it is a sample of mixed use rather than idle.
