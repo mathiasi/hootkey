@@ -2,14 +2,16 @@
 
 Status: approved 2026-11-02.
 - **Built:** the workspace, traits, mocks, engine smoke test and CI config.
-- **Waiting on open questions:** the spikes (Microsoft's licence for Windows builds) and the CLA (a GitHub repo).
+- **Done:** Spikes A and B, with decisions D-007 to D-012.
+- **Open questions answered** on 2026-11-10 (see the end of this plan).
+- **Still to do:** create the GitHub repository, add the CLA text and `CONTRIBUTING.md`, and get CI green there.
 
 Changes made while building, compared with the signatures below:
 - `OverlayRenderer` has no `presented()` method. Backends take a `Sender<Presented>` in their constructors instead.
 - `Hint` holds a `hootkey_core::Label` rather than an `ArrayVec`, which saves a dependency.
 - M0's engine runs the invoke path synchronously against the traits. The UI-thread command channel arrives in M1.
 
-M0 ends when CI is green on Windows, macOS and Linux, Spikes A and B have numbers and a written decision in `docs/DECISIONS.md`, and the CLA check runs on pull requests.
+M0 ends when CI is green on Windows, macOS and Linux, Spikes A and B have numbers and a written decision in `docs/DECISIONS.md`, and the CLA check runs on pull requests. The repository starts private, so if hosted CLA Assistant can't serve a private repository, the CLA check is switched on before the repository goes public instead (open question 3).
 
 ## Primary machine (measured 2026-11-02)
 
@@ -132,6 +134,11 @@ Two changes from the brief, for your approval:
 
 - **New crate `hootkey-overlay`.** The engine has to depend on `OverlayRenderer`, so the trait cannot live in `app/`. If Spike A picks a native renderer, its backends go here too.
 - **`app/` (Tauri) is not created in M0.** Nothing in M0 needs it, and leaving it out keeps the WebKitGTK system packages out of Linux CI. Spike A's Tauri variant lives in `spikes/`. The app arrives in M1.
+- **From M1, two processes** (open question 4):
+  - a native core binary that owns the tray icon, hotkey, overlay and engine
+  - `app/`, the Tauri settings and calibration process, which the tray starts on demand
+
+  They talk over a named pipe. In M1 the pipe carries only "settings changed"; M4 adds a stream of gaze samples for calibration. The new crates are planned at the start of M1.
 
 Lints, set once in `[workspace.lints]` and enforced by `clippy -D warnings`:
 
@@ -414,13 +421,12 @@ Mocks sit behind a `mock` cargo feature in each crate, enabled from dev-dependen
   ```
 
   MPL-2.0 and other weak copyleft licences are left out on purpose. A dependency that needs one gets a `DECISIONS.md` entry and a per-crate `exceptions` line.
-- **CLA tool: [CLA Assistant](https://github.com/cla-assistant/cla-assistant)**, run by SAP. It is maintained; the latest release is v2.13.2, from 2026-10-13. It stores signatures in its own hosted database in the EU.
+- **CLA tool: [CLA Assistant](https://github.com/cla-assistant/cla-assistant)**, hosted, run by SAP (agreed 2026-11-10). It is maintained; the latest release is v2.13.2, from 2026-10-13. It stores signatures in its own hosted database in the EU.
   - The GitHub Action alternative, CLA Assistant Lite, was archived on 2026-03-23.
-  - Running CLA Assistant needs a GitHub repository, which we don't have yet (see open questions).
-- **CLA text:** proposed is the [Harmony](https://www.harmonyagreements.org/guide.html) individual agreement, "Option Five". It allows relicensing under any licence, with a promise that each contribution stays available under the licence it was contributed under.
-  - The Apache ICLA is the alternative. I could not fetch its official text to check the relicensing grant.
-  - Who receives the rights is your call.
-  - This is a plan, not legal advice.
+  - Running CLA Assistant needs the GitHub repository. Whether it serves a private repository is checked when setting it up.
+- **CLA text:** the [Harmony](https://www.harmonyagreements.org/guide.html) individual agreement, "Option Five" (agreed 2026-11-10), with you personally receiving the rights. It allows relicensing under any licence, with a promise that each contribution stays available under the licence it was contributed under.
+  - The Apache ICLA was the alternative.
+  - This is a plan, not legal advice. A lawyer should look at the text once, before the repository goes public or anything is sold.
 
 ## Spike A: overlay show-to-first-paint
 
@@ -568,7 +574,7 @@ Ranked by how much each one changes later milestones.
      - Its unused SCRFD file is InsightFace, which is non-commercial.
    - Its "head pose" is a hand-tuned landmark heuristic with an EMA, not PnP.
    - `hootkey-gaze` will be written clean-room, and M4 needs its own model search.
-   - The brief's rule that every model *and dataset* be permissive may rule out nearly every face detector, since most are trained on WIDER FACE. I need your call before M4 (open question 5).
+   - The brief's rule that every model *and dataset* be permissive may rule out nearly every face detector, since most are trained on WIDER FACE. Open question 5 settles this: permissive weights are enough for the free edition.
 2. **DirectML is in sustained engineering.** [Microsoft Learn](https://learn.microsoft.com/en-us/windows/ai/directml/dml) says new work has moved to Windows ML, which lists DirectML as "legacy".
    - For NVIDIA first, ort ships a Windows build with both TensorRT for RTX and DirectML. The fallback order would be: TensorRT for RTX first (about 200 MB, builds engines in seconds, needs Ampere or newer, and the RTX A2000 is Ampere), then DirectML for AMD and Intel, then CPU.
    - The CUDA and TensorRT execution providers are out: cuDNN alone is a 436 MB download.
@@ -591,14 +597,35 @@ Ranked by how much each one changes later milestones.
 
 ## Open questions for you
 
+All answered. Questions 2–5 were answered on 2026-11-10.
+
 1. **Container build and Microsoft licence.**
    - May I start Docker Desktop and build the devcontainer once, to check the Dockerfile works? The image download is large.
    - May I then run the first `cargo xwin` build? It accepts [Microsoft's licence](https://go.microsoft.com/fwlink/?LinkId=2086102) for the MSVC runtime and Windows SDK, which you already use through Visual Studio 2026 Professional.
+   - **Answer:** yes to both; the licence was accepted on 2026-11-02.
 2. **GitHub repository.** Which owner and name, and is it public from M0? CI and the CLA check both need it. The brief also says to check that "hootkey" is still free on GitHub and crates.io first.
+   - **Answer:** `mathiasi/hootkey`, private to start with. The name is checked on crates.io before the repository is created.
 3. **CLA.**
    - Who receives the rights: you personally, or a company?
    - Is Harmony Option Five acceptable?
    - Is CLA Assistant's hosted signature store (run by SAP, in the EU) acceptable?
+   - **Answer:**
+     - The rights go to you personally.
+     - The text is Harmony Option Five. It allows any outbound licence, which covers the paid or App Store relicensing the brief mentions.
+     - The tool is hosted CLA Assistant. It stores GitHub usernames and signature dates.
+     - The CLA text and `CONTRIBUTING.md` go in now. The check is switched on in M0 if CLA Assistant serves a private repository, and otherwise before the repository goes public. You don't sign your own CLA.
 4. **Two processes.** Should we plan, from M1, for a small native core process plus a separate Tauri settings/calibration process, as Neverclick does? Only the core would need `uiAccess`, signing and Program Files. The webview would stay off the hot path entirely, and the core would own the tray icon.
+   - **Answer:** yes, from M1 (see Workspace layout). The reasons:
+     - Spike A put the overlay in the native core (D-011), so the webview has no job on the hot path.
+     - The always-running core stays near 100 MB instead of carrying WebView2's ~480 MB and ten processes (Spike A idle cost).
+     - A webview crash can't take the hotkey down.
+
+     The costs are a small named-pipe protocol, two binaries to build and install, and a tray icon written outside Tauri.
 5. **Gaze model licences.** If no face detector exists whose training data is also permissively licensed, is permissively licensed *weights* enough? This decides whether M4 is feasible as written.
+   - **Answer:** yes, for the free GPL edition, so M4 stays feasible as written. The conditions:
+     - `MODELS.md` records each model's training datasets and their terms, as well as the weights' licence.
+     - Before any paid or App Store edition, the model is replaced or a lawyer is asked. It is legally unsettled whether weights inherit their training data's non-commercial terms, and the risk sits with commercial use.
+     - On macOS, M4 first checks whether Apple's Vision framework (face landmarks and head pose) can stand in for shipped models. If it can, an App Store build ships no face model at all.
+     - On Windows, the built-in face detector gives only face boxes, so a landmark model is still needed.
 6. **Your time for the spikes.** About 20 minutes at the machine for Spike A (mostly automated, plus the menu checks) and about 45 minutes for Spike B (scripted scenarios, then 30 minutes of normal use). I'll give exact commands when each one is built.
+   - **Answer:** the spikes were run by the agent, with you hands-off for each run. You confirm each hands-off run first.
