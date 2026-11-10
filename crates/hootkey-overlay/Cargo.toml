@@ -1,0 +1,18 @@
+[package]
+name = "hootkey-overlay"
+description = "Pre-created, click-through, never-focused hint overlays, one per monitor."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+mock = []
+
+[dependencies]
+hootkey-core.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

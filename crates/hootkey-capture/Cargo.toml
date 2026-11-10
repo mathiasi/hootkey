@@ -1,0 +1,21 @@
+[package]
+name = "hootkey-capture"
+description = "Screen capture with dirty and move rects, one stream per monitor."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+mock = []
+
+[dependencies]
+hootkey-core.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common"] }
+
+[lints]
+workspace = true

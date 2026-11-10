@@ -1,0 +1,26 @@
+[package]
+name = "hootkey-engine"
+description = "Orchestration: the invoke path from hotkey to click."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+hootkey-a11y.workspace = true
+hootkey-core.workspace = true
+hootkey-gaze.workspace = true
+hootkey-input.workspace = true
+hootkey-overlay.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+hootkey-a11y = { workspace = true, features = ["mock"] }
+hootkey-gaze = { workspace = true, features = ["mock"] }
+hootkey-input = { workspace = true, features = ["mock"] }
+hootkey-overlay = { workspace = true, features = ["mock"] }
+
+[lints]
+workspace = true

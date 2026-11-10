@@ -1,0 +1,17 @@
+[package]
+name = "hootkey-gaze"
+description = "Which monitor the user is facing, from webcam head pose."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+mock = []
+
+[dependencies]
+hootkey-core.workspace = true
+
+[lints]
+workspace = true
