@@ -1,6 +1,6 @@
 # M1 plan: accessibility-only hints on Windows
 
-Status: **draft, 2026-11-10.** Its open questions were answered the same day (see the end). Work starts with Spike C once you say go. Nothing in it is built yet. M0's plan, done and signed off on 2026-11-10, is in [plans/M0.md](plans/M0.md). Its core types, threads and pinned versions still hold unless this plan says otherwise.
+Status: **approved 2026-11-10**, with the answers to its open questions at the end. Work has started with Spike C. M0's plan, done and signed off on 2026-11-10, is in [plans/M0.md](plans/M0.md). Its core types, threads and pinned versions still hold unless this plan says otherwise.
 
 ## Goal
 
