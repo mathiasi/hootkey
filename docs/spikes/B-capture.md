@@ -1,8 +1,40 @@
 # Spike B: capture with dirty rects
 
-Status: the driven scenarios are done. Desktop Duplication works on all three monitors, across both GPUs, at under 1.1% of a core per monitor. It never produced a move rect. Still open:
-- the recovery checks (lock, UAC, scale change), which need you
-- `--readback` and `--cross-adapter`, which are not built yet
+Status: Desktop Duplication works on all three monitors, across both GPUs, at under 1.1% of a core per monitor. It never produced a move rect. Reading pixels back costs a fixed 0.5–2 ms per read on real desktop frames. The only thing still open is the recovery check (lock, UAC, scale change), which needs you.
+
+## Readback and cross-GPU cost, 2026-11-10
+
+### Synthetic transfers (`bench`)
+
+A pattern-filled texture, copied to staging, mapped, and every byte read. 200 iterations after 5 warm-up.
+
+| Path | 384×384 tile (p50 / p95) | 2560×1440 frame (p50 / p95) | 2560×1600 frame (p50 / p95) |
+| --- | --- | --- | --- |
+| NVIDIA → CPU | 0.07 / 0.11 ms | 1.21 / 1.37 ms | 1.34 / 1.60 ms |
+| Intel → CPU | 0.24 / 0.70 ms | 1.25 / 1.45 ms | 1.44 / 1.65 ms |
+| Intel → CPU → NVIDIA | 0.57 / 0.70 ms | 4.83 / 5.83 ms | 5.23 / 6.32 ms |
+| NVIDIA → CPU → Intel | 0.22 / 0.37 ms | 3.69 / 5.38 ms | 5.66 / 7.69 ms |
+
+384×384 is a 256-logical-px tile at 150%. Both GPUs read back at about 12 GB/s once transfers are large. Going through the CPU to the other GPU costs roughly 3–4× a plain readback.
+
+### Real desktop frames (`record --readback`)
+
+Driven runs, 60 s each. Each frame's dirty rects are copied to staging with one `Map` per frame. Every 10th frame is also read in full.
+
+| Run, monitor | Dirty Mpx per frame, median | Dirty readback p50 / p95 | Full-frame readback p50 / p95 | Capture CPU | Handle p95 |
+| --- | --- | --- | --- | --- | --- |
+| scrolling, `DISPLAY6` (NVIDIA) | 2.41 | 2.10 / 6.54 ms | 2.51 / 6.19 ms | 7.21% (0.84% without readback) | 6.7 ms |
+| scrolling, `DISPLAY1` (Intel, 150%) | 2.64 | 4.57 / 8.07 ms | 3.06 / 4.49 ms | 6.37% (1.01% without) | 8.7 ms |
+| typing, `DISPLAY6` (NVIDIA) | 0.98 | 2.00 / 6.53 ms | 5.75 / 15.91 ms | 1.37% (0.13% without) | 9.7 ms |
+| background monitors in the same runs | 0.00–0.13 | 0.51–2.06 / 1.86–4.45 ms | 2.83–5.62 / 4.53–11.55 ms | 0.8–2.9% | 3.8–7.1 ms |
+
+What this shows:
+
+1. **Real frames cost 2–4× the synthetic numbers.** A full frame takes 2.5–5.8 ms at p50 and up to 16 ms at p95, against 1.2–1.4 ms in the bench. The likely causes are that `Map` waits for the GPU to finish the copy while the compositor is using the same surface, and that three monitors are reading at once.
+2. **Each read has a fixed cost of about 0.5–2 ms, whatever its size.** Monitors with almost nothing dirty (0.00–0.13 Mpx) still paid 0.5–2 ms per frame. So batch all of a frame's tiles into one `Map`, never one per tile; `read_rects` already does this.
+3. **Reading back every frame is not affordable in the background.** Scrolling at 60 fps took the capture thread from about 1% to 7% of a core, and held each frame for up to 9 ms. Readback should follow the same per-tile stillness rule as detection (D-008): read a tile once when it settles, not 60 times a second.
+4. **Holding the frame during readback stretches handle time to 4–10 ms at p95.** That is under one frame at 60 Hz, so no frames were lost. To release faster, keep a GPU-side copy of each monitor (a GPU-to-GPU copy of the dirty rects, which doesn't stall) and read from that copy on demand. That is to measure in M2.
+5. **The laptop panel needs no cross-GPU path.** With CPU inference as the default (D-006), its tiles are read back to the CPU like every other monitor's. If GPU inference wins in M5, moving a tile Intel → CPU → NVIDIA costs about 0.6 ms, so a handful of tiles at hotkey time fits the 10 ms re-detect budget. Full frames, at about 5 ms each, should never cross.
 
 ## Driven scenarios, 2026-11-10
 
@@ -112,6 +144,4 @@ What the rects show:
   .\out\windows\capture-dirty-rects.exe record --label recovery --seconds 120
   ```
 
-- **`--readback`:** copy only the dirty rects to a staging texture and map them, compared with a full-frame copy.
-- **`--cross-adapter`:** price moving a 256 px tile and a full frame from the Intel device to the NVIDIA device.
 - **The Windows.Graphics.Capture comparison** (`windows-capture` 2.0.1, dirty regions only) is now optional. Desktop Duplication already works across both GPUs, and move rects, its one extra, never appear. It is only worth building if the recovery run shows problems.

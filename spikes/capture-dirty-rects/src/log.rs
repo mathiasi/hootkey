@@ -43,8 +43,14 @@ pub enum Record {
         /// [left, top, right, bottom]
         dirty: Vec<[i32; 4]>,
         dirty_px: u64,
-        /// Acquire returned → frame released, microseconds.
+        /// Acquire returned → frame released, microseconds (includes any readback).
         handle_us: u32,
+        /// `--readback`: copy the dirty rects to the CPU and read them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        readback_us: Option<u32>,
+        /// `--readback`, every 10th frame: copy and read the whole frame.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        full_readback_us: Option<u32>,
     },
     /// Capture thread CPU time (kernel + user) since its start.
     Cpu {

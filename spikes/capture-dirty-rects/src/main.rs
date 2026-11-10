@@ -10,7 +10,11 @@ mod log;
 mod summarize;
 
 #[cfg(windows)]
+mod bench;
+#[cfg(windows)]
 mod drive;
+#[cfg(windows)]
+mod gpu;
 #[cfg(windows)]
 mod record;
 
@@ -20,15 +24,19 @@ use std::process::ExitCode;
 const USAGE: &str = "usage:
   capture-dirty-rects record [--label NAME] [--seconds N] [--out DIR]
                              [--scenario scrolling|typing|video|blank|dragging]
-                             [--monitor DISPLAYn] [--page scenario.html]
+                             [--monitor DISPLAYn] [--page scenario.html] [--readback]
+  capture-dirty-rects bench [--iterations N]
   capture-dirty-rects summarize FILE.jsonl...
 
---scenario drives the run itself (the label defaults to the scenario name).";
+--scenario drives the run itself (the label defaults to the scenario name).
+--readback copies every frame's dirty rects (and every 10th frame in full) to the CPU.
+bench times GPU -> CPU and GPU -> CPU -> other GPU transfers on synthetic textures.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("record") => record_cmd(&args[1..]),
+        Some("bench") => bench_cmd(&args[1..]),
         Some("summarize") => {
             summarize::run(&args[1..].iter().map(PathBuf::from).collect::<Vec<_>>())
         }
@@ -72,6 +80,7 @@ fn record_cmd(args: &[String]) -> Result<(), String> {
             }
             "--monitor" => opts.monitor = value()?,
             "--page" => opts.page = PathBuf::from(value()?),
+            "--readback" => opts.readback = true,
             other => return Err(format!("unknown option {other}\n{USAGE}")),
         }
     }
@@ -84,4 +93,21 @@ fn record_cmd(args: &[String]) -> Result<(), String> {
 #[cfg(not(windows))]
 fn record_cmd(_args: &[String]) -> Result<(), String> {
     Err("record needs Windows (DXGI Desktop Duplication)".to_string())
+}
+
+#[cfg(windows)]
+fn bench_cmd(args: &[String]) -> Result<(), String> {
+    let iterations = match args {
+        [] => 200,
+        [flag, n] if flag == "--iterations" => {
+            n.parse().map_err(|e| format!("--iterations: {e}"))?
+        }
+        _ => return Err(USAGE.to_string()),
+    };
+    bench::run(iterations)
+}
+
+#[cfg(not(windows))]
+fn bench_cmd(_args: &[String]) -> Result<(), String> {
+    Err("bench needs Windows (D3D11)".to_string())
 }

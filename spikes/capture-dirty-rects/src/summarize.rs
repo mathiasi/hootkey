@@ -19,6 +19,9 @@ struct PerOutput {
     cpu_ms: f64,
     access_lost: u64,
     events: Vec<String>,
+    readback_us: Vec<f64>,
+    readback_mpx: Vec<f64>,
+    full_readback_us: Vec<f64>,
 }
 
 /// Changes inside the scenario window, kept apart from everything else on
@@ -96,6 +99,8 @@ fn summarize_file(path: &PathBuf) -> Result<(), String> {
                 dirty,
                 dirty_px,
                 handle_us,
+                readback_us,
+                full_readback_us,
                 ..
             } => {
                 if let Some(w) = window.as_mut().filter(|w| w.out == out && !pointer_only) {
@@ -123,6 +128,13 @@ fn summarize_file(path: &PathBuf) -> Result<(), String> {
                 s.move_rects += moves.len() as u64;
                 s.frames_with_moves += u64::from(!moves.is_empty());
                 s.handle_us.push(f64::from(handle_us));
+                if let Some(us) = readback_us {
+                    s.readback_us.push(f64::from(us));
+                    s.readback_mpx.push(dirty_px as f64 / 1e6);
+                }
+                if let Some(us) = full_readback_us {
+                    s.full_readback_us.push(f64::from(us));
+                }
             }
             Record::Cpu { out, cpu_ms, .. } => stats.entry(out).or_default().cpu_ms = cpu_ms,
             Record::Event { out, what, .. } => {
@@ -189,6 +201,30 @@ fn summarize_file(path: &PathBuf) -> Result<(), String> {
             s.cpu_ms / (secs * 1000.0) * 100.0,
             s.access_lost,
         );
+    }
+    if stats
+        .values()
+        .any(|s| !s.readback_us.is_empty() || !s.full_readback_us.is_empty())
+    {
+        let ms = |v: Option<f64>| v.map_or("–".into(), |us| format!("{:.2} ms", us / 1000.0));
+        println!(
+            "\n| Monitor | Dirty readback p50 | p95 | Dirty Mpx per frame, median | Full-frame readback p50 | p95 |"
+        );
+        println!("| --- | --- | --- | --- | --- | --- |");
+        for o in &outputs {
+            let Some(s) = stats.get_mut(&o.name) else {
+                continue;
+            };
+            println!(
+                "| {} | {} | {} | {} | {} | {} |",
+                o.name,
+                ms(percentile(&mut s.readback_us, 0.50)),
+                ms(percentile(&mut s.readback_us, 0.95)),
+                percentile(&mut s.readback_mpx, 0.50).map_or("–".into(), |v| format!("{v:.2}")),
+                ms(percentile(&mut s.full_readback_us, 0.50)),
+                ms(percentile(&mut s.full_readback_us, 0.95)),
+            );
+        }
     }
     for o in &outputs {
         if let Some(s) = stats.get(&o.name)

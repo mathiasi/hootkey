@@ -2,6 +2,23 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-009 · 2026-11-10 · Read pixels back only when tiles settle, with one Map per frame
+
+- **Context:** the CPU detection path needs pixels from GPU-side desktop frames. Separately, the Intel-driven laptop panel's frames live on a different GPU from the NVIDIA one.
+- **Options:**
+  - read back every frame's dirty rects
+  - read back only settled or requested tiles
+  - for the laptop panel: read back to the CPU, or copy to the NVIDIA GPU
+- **Measurements** (Spike B, [B-capture.md](spikes/B-capture.md)):
+  - Readback on real desktop frames costs a fixed 0.5–2 ms per `Map`, whatever its size. A full frame takes 2.5–5.8 ms at p50.
+  - Reading back every frame while scrolling took the capture thread from about 1% to 7% of a core, and held frames for up to 9 ms.
+  - Intel → CPU → NVIDIA costs 0.57 ms per 384 px tile and about 5 ms per full frame.
+- **Decision:**
+  - Readback follows the per-tile stillness rule (D-008): a tile is read when it settles or when the hotkey needs it.
+  - All of a frame's tiles share one `Map`.
+  - The laptop panel uses the CPU path like the other monitors; no cross-GPU copies of full frames.
+  - Whether to keep a GPU-side shadow copy of each monitor, so frames can be released sooner, is to measure in M2.
+
 ## D-008 · 2026-11-10 · Track stillness per tile, and gate re-detection on content hashes
 
 - **Context:** the brief re-detects dirty tiles "once the screen has been still for about 150 ms" and treats dirty rects as the measure of change.

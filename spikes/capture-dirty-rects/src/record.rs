@@ -8,18 +8,15 @@ use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::mpsc::{Sender, channel};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use windows::Win32::Foundation::{FILETIME, HMODULE, RECT};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
-};
+use windows::Win32::Foundation::{FILETIME, RECT};
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
     DXGI_OUTDUPL_MOVE_RECT, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5,
-    IDXGIOutputDuplication,
+    IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
@@ -29,6 +26,7 @@ use windows::Win32::UI::HiDpi::{
 use windows::core::Interface;
 
 use crate::drive::{self, Scenario};
+use crate::gpu;
 use crate::log::{OutputInfo, Record};
 
 #[derive(Debug)]
@@ -40,6 +38,8 @@ pub struct Options {
     /// Which monitor a browser scenario runs on, matched against `\\.\DISPLAYn`.
     pub monitor: String,
     pub page: PathBuf,
+    /// Copy each frame's dirty rects (and every 10th frame in full) to the CPU.
+    pub readback: bool,
 }
 
 impl Default for Options {
@@ -51,6 +51,7 @@ impl Default for Options {
             scenario: None,
             monitor: "DISPLAY6".into(),
             page: PathBuf::from("spikes/capture-dirty-rects/scenarios/scenario.html"),
+            readback: false,
         }
     }
 }
@@ -167,8 +168,17 @@ pub fn run(opts: &Options) -> Result<(), String> {
         .into_iter()
         .map(|o| {
             let tx = tx.clone();
+            let readback = opts.readback;
             thread::spawn(move || {
-                capture_loop(o.adapter, o.output, &o.info.name, clock, deadline, &tx)
+                capture_loop(
+                    o.adapter,
+                    o.output,
+                    &o.info.name,
+                    clock,
+                    deadline,
+                    readback,
+                    &tx,
+                )
             })
         })
         .collect();
@@ -230,7 +240,7 @@ fn enumerate() -> windows::core::Result<Vec<Output>> {
     }
 }
 
-fn wide(s: &[u16]) -> String {
+pub(crate) fn wide(s: &[u16]) -> String {
     let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
     String::from_utf16_lossy(&s[..end])
 }
@@ -238,48 +248,86 @@ fn wide(s: &[u16]) -> String {
 struct Duplication {
     dup: IDXGIOutputDuplication,
     // Keeps the device alive for as long as the duplication.
-    _device: ID3D11Device,
+    device: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+    /// `--readback` copy target, created on the first frame.
+    staging: Option<ID3D11Texture2D>,
     api: &'static str,
 }
 
 fn open(adapter_index: u32, output_index: u32) -> windows::core::Result<Duplication> {
-    // SAFETY: DXGI/D3D11 calls with valid arguments; out-pointers live for the call.
+    // SAFETY: DXGI calls with valid arguments.
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
         let adapter: IDXGIAdapter1 = factory.EnumAdapters1(adapter_index)?;
         let output = adapter.EnumOutputs(output_index)?;
+        let (device, ctx) = gpu::create_device(&adapter)?;
 
-        let mut device = None;
-        D3D11CreateDevice(
-            &adapter,
-            D3D_DRIVER_TYPE_UNKNOWN,
-            HMODULE::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            None,
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            None,
-            None,
-        )?;
-        let device = device
-            .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_POINTER))?;
-
-        if let Ok(o5) = output.cast::<IDXGIOutput5>()
-            && let Ok(dup) = o5.DuplicateOutput1(&device, 0, &[DXGI_FORMAT_B8G8R8A8_UNORM])
-        {
-            return Ok(Duplication {
-                dup,
-                _device: device,
-                api: "DuplicateOutput1",
-            });
-        }
-        let dup = output.cast::<IDXGIOutput1>()?.DuplicateOutput(&device)?;
+        let (dup, api) = match output.cast::<IDXGIOutput5>() {
+            Ok(o5) => match o5.DuplicateOutput1(&device, 0, &[DXGI_FORMAT_B8G8R8A8_UNORM]) {
+                Ok(dup) => (dup, "DuplicateOutput1"),
+                Err(_) => (
+                    output.cast::<IDXGIOutput1>()?.DuplicateOutput(&device)?,
+                    "DuplicateOutput",
+                ),
+            },
+            Err(_) => (
+                output.cast::<IDXGIOutput1>()?.DuplicateOutput(&device)?,
+                "DuplicateOutput",
+            ),
+        };
         Ok(Duplication {
             dup,
-            _device: device,
-            api: "DuplicateOutput",
+            device,
+            ctx,
+            staging: None,
+            api,
         })
     }
+}
+
+/// Times the dirty-rect readback, and every 10th frame a full-frame one.
+/// Returns (dirty µs, full µs).
+fn readback(
+    d: &mut Duplication,
+    resource: Option<&IDXGIResource>,
+    dirty: &[RECT],
+    frame_no: u64,
+) -> (Option<u32>, Option<u32>) {
+    let Some(tex) = resource.and_then(|r| r.cast::<ID3D11Texture2D>().ok()) else {
+        return (None, None);
+    };
+    let desc = gpu::texture_desc(&tex);
+    let fits = d.staging.as_ref().is_some_and(|s| {
+        let sd = gpu::texture_desc(s);
+        sd.Width == desc.Width && sd.Height == desc.Height && sd.Format == desc.Format
+    });
+    if !fits {
+        d.staging = gpu::staging_like(&d.device, &desc).ok();
+    }
+    let Some(staging) = &d.staging else {
+        return (None, None);
+    };
+    let us = |t: Instant| t.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
+
+    let partial = (!dirty.is_empty())
+        .then(|| {
+            let t = Instant::now();
+            gpu::read_rects(&d.ctx, staging, &tex, dirty)
+                .ok()
+                .map(|_| us(t))
+        })
+        .flatten();
+    let full = frame_no
+        .is_multiple_of(10)
+        .then(|| {
+            let t = Instant::now();
+            gpu::read_full(&d.ctx, staging, &tex, desc.Width, desc.Height)
+                .ok()
+                .map(|_| us(t))
+        })
+        .flatten();
+    (partial, full)
 }
 
 fn thread_cpu_ms() -> f64 {
@@ -303,8 +351,10 @@ fn capture_loop(
     name: &str,
     clock: Clock,
     deadline: u64,
+    do_readback: bool,
     tx: &Sender<Record>,
 ) {
+    let mut frame_no = 0u64;
     let out = name.to_string();
     let event = |what: String| {
         let _ = tx.send(Record::Event {
@@ -331,7 +381,7 @@ fn capture_loop(
             next_cpu = now + 1_000_000_000;
         }
 
-        let Some(d) = &dup else {
+        let Some(d) = &mut dup else {
             match open(adapter, output) {
                 Ok(d) => {
                     match lost_at.take() {
@@ -361,6 +411,14 @@ fn capture_loop(
             Ok(()) => {
                 let t = clock.now_ns();
                 read_metadata(&d.dup, &info, &mut moves, &mut dirty);
+                let pointer_only = info.LastPresentTime == 0 && info.AccumulatedFrames == 0;
+                // The desktop image is only valid until ReleaseFrame, so read it first.
+                let (readback_us, full_readback_us) = if do_readback && !pointer_only {
+                    frame_no += 1;
+                    readback(d, resource.as_ref(), &dirty, frame_no)
+                } else {
+                    (None, None)
+                };
                 drop(resource);
                 // SAFETY: a frame is held; release it before the next acquire.
                 let _ = unsafe { d.dup.ReleaseFrame() };
@@ -377,7 +435,7 @@ fn capture_loop(
                     out: out.clone(),
                     present_qpc: info.LastPresentTime,
                     accumulated: info.AccumulatedFrames,
-                    pointer_only: info.LastPresentTime == 0 && info.AccumulatedFrames == 0,
+                    pointer_only,
                     moves: moves
                         .iter()
                         .map(|m| {
@@ -398,6 +456,8 @@ fn capture_loop(
                         .collect(),
                     dirty_px,
                     handle_us,
+                    readback_us,
+                    full_readback_us,
                 });
             }
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {}
