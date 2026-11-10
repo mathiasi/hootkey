@@ -33,10 +33,22 @@ pub struct KeyEvent {
     pub at: Timestamp,
 }
 
+/// `key` with exactly `modifiers` held. With other modifiers held too, the
+/// key passes through as usual.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hotkey {
     pub modifiers: Modifiers,
     pub key: PhysicalKey,
+}
+
+impl Hotkey {
+    /// Caps Lock alone (D-014). A hotkey with Alt makes apps such as
+    /// Notepad show their menu access keys. Shift + Caps Lock still toggles
+    /// caps lock, because the hotkey matches only with no modifier held.
+    pub const DEFAULT: Self = Self {
+        modifiers: Modifiers::NONE,
+        key: PhysicalKey::CapsLock,
+    };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

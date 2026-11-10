@@ -15,6 +15,11 @@
 //! - Reported modifiers are only those pressed during the grab. The hotkey's
 //!   own Ctrl and Alt, still held while the first label key is typed, don't
 //!   turn a click into a double click or a move.
+//! - When the hotkey's own Alt or Windows key is released, the release is
+//!   held back, and the hook sends a harmless key followed by the release.
+//!   The app then sees another key between Alt going down and up. Without
+//!   that, releasing Alt shows the app's menu access keys (Notepad did, in
+//!   M1's first manual test), and releasing Windows opens Start.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -39,22 +44,27 @@ pub struct Decision {
     /// Keep the event from every app.
     pub swallow: bool,
     pub report: Option<HookEvent>,
-    /// The hotkey included Alt or a Windows key. The hook should inject a
-    /// harmless key now, so that releasing Alt doesn't activate the
-    /// focused app's menu bar and releasing Windows doesn't open Start.
-    pub mask_modifier_release: bool,
+    /// This is the release of the hotkey's own Alt or Windows key. The hook
+    /// swallows it and injects a harmless key, then this release, so the
+    /// app doesn't treat it as "show the menu" (or "open Start").
+    pub disguise_release: bool,
 }
 
 impl Decision {
     const PASS: Self = Self {
         swallow: false,
         report: None,
-        mask_modifier_release: false,
+        disguise_release: false,
     };
     const SWALLOW: Self = Self {
         swallow: true,
         report: None,
-        mask_modifier_release: false,
+        disguise_release: false,
+    };
+    const DISGUISE: Self = Self {
+        swallow: true,
+        report: None,
+        disguise_release: true,
     };
 }
 
@@ -67,6 +77,9 @@ pub struct GrabState {
     modifiers_down: HashSet<ModifierKey>,
     /// Keys whose key-down was swallowed and whose key-up hasn't come yet.
     held: HashSet<u32>,
+    /// Alt and Windows keys that were down when the hotkey fired, whose
+    /// release still needs disguising.
+    disguise: HashSet<ModifierKey>,
 }
 
 impl GrabState {
@@ -76,6 +89,7 @@ impl GrabState {
             grabbed,
             modifiers_down: HashSet::new(),
             held: HashSet::new(),
+            disguise: HashSet::new(),
         }
     }
 
@@ -127,18 +141,35 @@ impl GrabState {
             return Decision::SWALLOW;
         }
 
+        // The release of an Alt or Windows key that was part of the hotkey.
+        if !k.down
+            && let Some(m) = modifier
+            && self.disguise.remove(&m)
+        {
+            return Decision::DISGUISE;
+        }
+
         let key = scancode::to_physical(k.scan);
-        if k.down && modifier.is_none() && key == self.hotkey.key {
-            let mods = self.all_modifiers();
-            if mods == self.hotkey.modifiers {
-                self.grabbed.store(true, Ordering::Release);
-                self.held.insert(k.scan);
-                return Decision {
-                    swallow: true,
-                    report: Some(HookEvent::Hotkey { at: k.at }),
-                    mask_modifier_release: mods.alt || mods.meta,
-                };
-            }
+        if k.down
+            && modifier.is_none()
+            && key == self.hotkey.key
+            && self.all_modifiers() == self.hotkey.modifiers
+        {
+            self.grabbed.store(true, Ordering::Release);
+            self.held.insert(k.scan);
+            // Only keys whose key-down reached the app need their release disguised.
+            let disguise: Vec<ModifierKey> = self
+                .modifiers_down
+                .iter()
+                .copied()
+                .filter(|&m| is_alt_or_meta(m) && !self.held.contains(&scancode_of(m)))
+                .collect();
+            self.disguise.extend(disguise);
+            return Decision {
+                swallow: true,
+                report: Some(HookEvent::Hotkey { at: k.at }),
+                disguise_release: false,
+            };
         }
 
         if !self.is_grabbed() {
@@ -160,9 +191,14 @@ impl GrabState {
                 modifiers: self.grab_modifiers(),
                 at: k.at,
             })),
-            mask_modifier_release: false,
+            disguise_release: false,
         }
     }
+}
+
+fn is_alt_or_meta(m: ModifierKey) -> bool {
+    use ModifierKey::*;
+    matches!(m, LeftAlt | RightAlt | LeftMeta | RightMeta)
 }
 
 fn scancode_of(m: ModifierKey) -> u32 {
@@ -258,7 +294,7 @@ mod tests {
         let d = down(&mut s, SPACE);
         assert!(d.swallow);
         assert!(matches!(d.report, Some(HookEvent::Hotkey { .. })));
-        assert!(d.mask_modifier_release, "Alt is in the hotkey");
+        assert!(!d.disguise_release);
         assert!(s.is_grabbed());
     }
 
@@ -270,9 +306,45 @@ mod tests {
         down(&mut s, SPACE);
         // Space went down while being swallowed: its key-up is swallowed too.
         assert!(up(&mut s, SPACE).swallow);
-        // Ctrl and Alt went down before the grab and reached the app.
-        assert_eq!(up(&mut s, ALT), Decision::PASS);
+        // Ctrl and Alt went down before the grab and reached the app. Ctrl's
+        // release passes; Alt's is disguised, which still releases it.
+        assert_eq!(up(&mut s, ALT), Decision::DISGUISE);
         assert_eq!(up(&mut s, CTRL), Decision::PASS);
+    }
+
+    #[test]
+    fn alt_is_disguised_once_even_after_the_grab_ends() {
+        let mut s = state();
+        down(&mut s, CTRL);
+        down(&mut s, ALT);
+        down(&mut s, SPACE);
+        s.grabbed.store(false, Ordering::Release); // e.g. Esc came first
+        assert_eq!(up(&mut s, ALT), Decision::DISGUISE);
+        // A later, unrelated Alt tap is the user's own business.
+        assert_eq!(down(&mut s, ALT), Decision::PASS);
+        assert_eq!(up(&mut s, ALT), Decision::PASS);
+    }
+
+    #[test]
+    fn altgr_release_is_disguised_too() {
+        let mut s = state();
+        down(&mut s, CTRL);
+        down(&mut s, ALT_GR);
+        down(&mut s, SPACE);
+        assert_eq!(up(&mut s, ALT_GR), Decision::DISGUISE);
+    }
+
+    #[test]
+    fn modifiers_pressed_during_the_grab_need_no_disguise() {
+        // The hotkey again while grabbed: its Ctrl and Alt were swallowed,
+        // so the app never saw them and their releases are swallowed too.
+        let mut s = state();
+        hotkey(&mut s);
+        down(&mut s, CTRL);
+        down(&mut s, ALT);
+        down(&mut s, SPACE);
+        assert_eq!(up(&mut s, ALT), Decision::SWALLOW);
+        assert_eq!(up(&mut s, CTRL), Decision::SWALLOW);
     }
 
     #[test]
@@ -380,8 +452,42 @@ mod tests {
         assert!(matches!(d.report, Some(HookEvent::Hotkey { .. })));
     }
 
+    const CAPS: u32 = 0x3A;
+
     #[test]
-    fn a_ctrl_only_hotkey_needs_no_mask() {
+    fn caps_lock_alone_grabs_and_is_swallowed_both_ways() {
+        let mut s = GrabState::new(Hotkey::DEFAULT, Arc::new(AtomicBool::new(false)));
+        let d = down(&mut s, CAPS);
+        assert!(d.swallow && matches!(d.report, Some(HookEvent::Hotkey { .. })));
+        assert!(!d.disguise_release);
+        // Swallowing the key-down keeps caps lock from toggling; the
+        // key-up is swallowed too.
+        assert_eq!(up(&mut s, CAPS), Decision::SWALLOW);
+        assert!(s.is_grabbed());
+    }
+
+    #[test]
+    fn shift_caps_lock_still_toggles_caps_lock() {
+        let mut s = GrabState::new(Hotkey::DEFAULT, Arc::new(AtomicBool::new(false)));
+        down(&mut s, SHIFT);
+        assert_eq!(down(&mut s, CAPS), Decision::PASS);
+        assert_eq!(up(&mut s, CAPS), Decision::PASS);
+        assert!(!s.is_grabbed());
+    }
+
+    #[test]
+    fn caps_lock_again_while_grabbed_is_the_hotkey() {
+        let mut s = GrabState::new(Hotkey::DEFAULT, Arc::new(AtomicBool::new(false)));
+        down(&mut s, CAPS);
+        up(&mut s, CAPS);
+        assert!(matches!(
+            down(&mut s, CAPS).report,
+            Some(HookEvent::Hotkey { .. })
+        ));
+    }
+
+    #[test]
+    fn a_ctrl_only_hotkey_needs_no_disguise() {
         let hotkey = Hotkey {
             modifiers: Modifiers {
                 ctrl: true,
@@ -391,12 +497,12 @@ mod tests {
         };
         let mut s = GrabState::new(hotkey, Arc::new(AtomicBool::new(false)));
         down(&mut s, CTRL);
-        let d = down(&mut s, 0x27);
-        assert!(d.swallow && !d.mask_modifier_release);
+        assert!(down(&mut s, 0x27).swallow);
+        assert_eq!(up(&mut s, CTRL), Decision::PASS);
     }
 
     #[test]
-    fn a_windows_key_hotkey_masks_the_release() {
+    fn a_windows_key_hotkey_disguises_its_release() {
         let hotkey = Hotkey {
             modifiers: Modifiers {
                 meta: true,
@@ -406,6 +512,8 @@ mod tests {
         };
         let mut s = GrabState::new(hotkey, Arc::new(AtomicBool::new(false)));
         down(&mut s, LEFT_WIN);
-        assert!(down(&mut s, SPACE).mask_modifier_release);
+        down(&mut s, SPACE);
+        up(&mut s, SPACE);
+        assert_eq!(up(&mut s, LEFT_WIN), Decision::DISGUISE);
     }
 }

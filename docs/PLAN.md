@@ -73,6 +73,7 @@ This is M1's main unknown, so Spike C measures it first (see Steps).
 - The hook detects the hotkey itself, from scan codes and its own modifier state, then swallows it and sets the grabbed flag. Keys typed straight after the hotkey are therefore swallowed even before the engine reacts (the M0 trait already says so).
 - While grabbed, every key event is swallowed, modifiers included. A key that went down during the grab also has its key-up swallowed after the grab ends, so no key is left stuck.
 - The callback only posts a message and returns. Windows silently removes a low-level hook that is slow too often (`LowLevelHooksTimeout`), so the hook thread does nothing else.
+- The default hotkey is Caps Lock (D-014). For a configured hotkey with Alt or the Windows key, the hook holds back that key's release, injects a harmless key, then releases it, as AutoHotkey does.
 - Over elevated windows the hook sees nothing until `uiAccess` arrives (later). The log records it.
 
 ### Overlay
@@ -159,6 +160,7 @@ All answered on 2026-11-10.
 
 1. **Default hotkey.** I suggest Ctrl+Alt+Space; it can be changed in the config. It is rarely bound, and the hook swallows it, so no app sees it. Note that on a Danish keyboard, AltGr counts as Ctrl+Alt, so AltGr+Space would trigger it too.
    - **Answer:** yes, Ctrl+Alt+Space. The Claude app uses it on your machine for now, and you'll move Claude's shortcut. Until then, the two compete for the chord.
+   - **Changed the same day (D-014):** the default is Caps Lock alone. With Alt in the hotkey, Notepad showed its menu access keys, and no injected key stopped it. Shift + Caps Lock still toggles caps lock.
 2. **Action modifiers.** Shift on the last key for right click, Ctrl for double click, and Alt for move only. Is that OK?
    - **Answer:** yes, to try. They are configurable: in the config file in M1, and in the settings UI later.
 3. **No settings UI in M1.** A config file plus the tray menu is enough for now, and the Tauri settings app arrives when there are settings worth a UI, at the latest with calibration in M4. This moves the M0 answer's "from M1" for the second process. Is that OK?

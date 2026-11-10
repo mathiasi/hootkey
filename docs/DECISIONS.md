@@ -2,6 +2,20 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-014 · 2026-11-10 · The default hotkey is Caps Lock
+
+- **Context:** M1's plan made Ctrl + Alt + Space the default hotkey. In the first manual test of the keyboard hook, pressing it in Notepad made Notepad show its menu access keys (the small letters on Fil, Rediger, ...). Notepad reacts to Alt going down and up, and the hook only swallows Space.
+- **Options:**
+  - keep Ctrl + Alt + Space, and hide Alt's release from the app the way AutoHotkey does: hold the release back, inject a harmless key, then release
+  - choose a default without Alt or the Windows key: Caps Lock alone, Ctrl + Shift + Space (VS Code's parameter hints), or Ctrl + Æ
+- **Measurements:** manual tests in Notepad, with the user watching the menu bar. The hook caught every press, 20–110 µs from the key to the channel.
+  - With the hook's harmless key sent right after the hotkey, Notepad still showed its access keys.
+  - With the release held back, the unassigned key 0xE8 injected before it, then the release: still shown.
+  - The same with F24 as the injected key: still shown.
+- **Decision:** the default hotkey is Caps Lock alone, chosen by the user, and configurable.
+  - Swallowing it keeps caps lock from toggling. Shift + Caps Lock doesn't match the hotkey, so it still toggles caps lock.
+  - The release disguise stays in the hook for anyone who configures a hotkey with Alt or the Windows key. It is AutoHotkey's fix for classic menus and the Start menu, though it didn't help in Notepad.
+
 ## D-013 · 2026-11-10 · Cached, event-driven UI Automation; ten label keys
 
 - **Context:** M1 finds elements with UI Automation alone. Spike C measured what UIA queries cost on the primary machine, with 37 windows open, and what signals that a window's elements changed.

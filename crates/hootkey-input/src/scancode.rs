@@ -67,6 +67,7 @@ const TABLE: &[(PhysicalKey, u32)] = {
         (Period, 0x34),
         (Slash, 0x35),
         (Space, 0x39),
+        (CapsLock, 0x3A),
         (F1, 0x3B),
         (F2, 0x3C),
         (F3, 0x3D),

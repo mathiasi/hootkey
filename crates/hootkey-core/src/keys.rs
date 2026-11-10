@@ -58,6 +58,7 @@ pub enum PhysicalKey {
     Enter,
     Space,
     Tab,
+    CapsLock,
     F1,
     F2,
     F3,

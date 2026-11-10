@@ -2,7 +2,7 @@
 //! Windows backends: the `WH_KEYBOARD_LL` hook around [`GrabState`], and
 //! keyboard layouts through `ToUnicodeEx`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -13,8 +13,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-    KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC_EX, MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW, SendInput,
-    ToUnicodeEx, VIRTUAL_KEY,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC_EX, MAPVK_VSC_TO_VK_EX,
+    MapVirtualKeyExW, SendInput, ToUnicodeEx, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
@@ -27,11 +27,11 @@ use crate::grab::{GrabState, RawKey};
 use crate::scancode::{self, EXTENDED};
 use crate::{HookEvent, Hotkey, InputError, KeyboardGrab, KeyboardLayout};
 
-/// Marks our own injected key, so the hook lets it pass untouched.
+/// Marks the keys we inject, so the hook lets them pass untouched.
 const MASK_MARKER: usize = 0x484B_4D4B; // "HKMK"
-/// An unassigned virtual key, injected to mask a modifier release (the same
-/// trick AutoHotkey uses).
-const MASK_VK: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
+/// The key injected before a disguised Alt or Windows release. 0xE8 is an
+/// unassigned virtual key (AutoHotkey's default); see [`WinKeyboard::set_mask_key`].
+static MASK_VK: AtomicU16 = AtomicU16::new(0xE8);
 
 type Waker = Arc<dyn Fn() + Send + Sync>;
 
@@ -76,6 +76,13 @@ impl WinKeyboard {
             waker: None,
             thread: None,
         }
+    }
+
+    /// The virtual key injected before the hotkey's own Alt or Windows key is
+    /// released, so the focused app doesn't show its menu access keys (or
+    /// Start doesn't open).
+    pub fn set_mask_key(vk: u16) {
+        MASK_VK.store(vk, Ordering::Relaxed);
     }
 
     /// `waker` runs on the hook thread after each event is sent, for example
@@ -205,30 +212,41 @@ fn handle(k: &KBDLLHOOKSTRUCT) -> bool {
         }
     }
     drop(hook);
-    if decision.mask_modifier_release {
-        mask_key();
+    if decision.disguise_release {
+        disguised_release(k);
     }
     decision.swallow
 }
 
-/// Injects a press of an unassigned key, so the focused app sees a key
-/// between Alt (or Windows) going down and up, and doesn't treat the release
-/// as "open the menu" (or "open Start").
-fn mask_key() {
-    let key = |flags| INPUT {
+/// The swallowed release `k` of an Alt or Windows key, sent again after a
+/// press of the mask key. The focused app then sees a key between Alt (or
+/// Windows) going down and up, and doesn't treat the release as "show the
+/// menu access keys" (or "open Start"). `SendInput` keeps the order, and all
+/// three run after the event being handled now.
+fn disguised_release(k: &KBDLLHOOKSTRUCT) {
+    let input = |vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
-                wVk: MASK_VK,
-                wScan: 0,
+                wVk: VIRTUAL_KEY(vk),
+                wScan: scan,
                 dwFlags: flags,
                 time: 0,
                 dwExtraInfo: MASK_MARKER,
             },
         },
     };
-    let inputs = [key(KEYBD_EVENT_FLAGS(0)), key(KEYEVENTF_KEYUP)];
-    // SAFETY: two well-formed keyboard INPUTs.
+    let mask = MASK_VK.load(Ordering::Relaxed);
+    let mut release = KEYEVENTF_KEYUP;
+    if k.flags.contains(LLKHF_EXTENDED) {
+        release |= KEYEVENTF_EXTENDEDKEY;
+    }
+    let inputs = [
+        input(mask, 0, KEYBD_EVENT_FLAGS(0)),
+        input(mask, 0, KEYEVENTF_KEYUP),
+        input(k.vkCode as u16, k.scanCode as u16, release),
+    ];
+    // SAFETY: three well-formed keyboard INPUTs.
     unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
 }
 
