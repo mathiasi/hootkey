@@ -5,9 +5,8 @@ Status, 2026-11-10:
 - When the window is actually hidden and shown, it misses the target on the two NVIDIA monitors, at 52–57 ms p95. Turning off DWM's show animation (V6) brings that to 35–39 ms, which still misses.
 - The cause is visible in the logs: on the NVIDIA monitors, about one show in five first puts the *previous* trigger's frame on screen. The new frame follows up to 90 ms later. The hidden mode is therefore out for the native overlay, and `always-visible` is the native winner.
 - **The Tauri webview overlay misses the target in every variant**, even always-visible: t2 p95 of 59–136 ms. The webview's own pipeline adds about two frames after the page has updated. By the decision rule, native wins.
-- Still to do, in order:
-  1. The remaining pass/fail checks, on the native `always-visible` overlay.
-  2. The click-accuracy check.
+- The native `always-visible` overlay passes every pass/fail check run so far: click-through, the Win32, Notepad and Edge menus, and idle cost. All three click methods hit every target on every monitor.
+- Still to do: the cold-show check, which needs 10 minutes with the machine unlocked.
 
 ## Native results, 2026-11-10
 
@@ -75,6 +74,50 @@ What it shows:
 
 By the decision rule (pass every check, and p95 ≤ 34 ms on every monitor), Tauri is out before its pass/fail checks matter. The checks below therefore run on the native `always-visible` overlay. `overlay-tauri check …` runs the same checks on Tauri if they're ever wanted. As planned, Tauri stays for tray, settings and calibration.
 
+## Pass/fail checks, 2026-11-10
+
+On the native `always-visible` overlay (`--threads per-monitor --text layouts --prewarm --order always-visible`), hands off. Commands: `overlay-latency check click-through|menus|clicks …` and `overlay-latency idle …`.
+
+**Click-through: pass.** A normal window sat under the visible hints in the middle of each monitor. `WindowFromPoint` returned the test window, not the overlay, and each `SendInput` click arrived there once.
+
+**Menus and dropdowns: pass.** Each one was opened with a real click, then the hints were shown for 250 ms and hidden:
+
+| Target | How "open" is read | Open before | Open while shown | Open after hide | Same foreground |
+| --- | --- | --- | --- | --- | --- |
+| Win32 menu bar (test window on its own thread) | `GetGUIThreadInfo`, `GUI_INMENUMODE` | yes | yes | yes | yes |
+| Notepad's WinUI menu bar ("Fil") | UI Automation, `ExpandCollapseState` | yes | yes | yes | yes |
+| Edge `<select>`, InPrivate window | UI Automation, `ExpandCollapseState` | yes | yes | yes | yes |
+
+- The first attempt opened neither Notepad's menu nor the dropdown, because of two bugs in the check.
+  - The click went to the element's screen position while another window covered it. The check now raises the target window without activating it first.
+  - The first UI Automation combo box in Edge is the address bar. The check now finds the `<select>` by its `aria-label`.
+- The check starts its own Edge with `--inprivate` and a throwaway `--user-data-dir`. Without InPrivate, the throwaway profile got signed in to an account automatically on this managed machine, and tried to sync. That profile has been deleted.
+
+**Idle cost**, over 60 s with nothing showing, process tree included:
+
+| Overlay | Processes | CPU | Working set | Private bytes |
+| --- | --- | --- | --- | --- |
+| native `always-visible` | 2 | 0.16% of one core | 100 MB | 136 MB |
+| native render then show (hidden) | 2 | 0.13% of one core | 99 MB | 132 MB |
+| Tauri 1c (for comparison) | 10 | 0.36% of one core | 478 MB | 389 MB |
+
+The two native processes are the exe and its console host.
+
+**Click accuracy: every method hits.** Each method clicked a 5 × 4 grid of 20 points per monitor, reaching into the corners. A faint topmost window on each monitor recorded where each click landed, and a hit means within 1 px, inside a 3×3 target. The process is per-monitor DPI aware (v2), as Hootkey will be.
+
+| Method | `DISPLAY5` (primary) | `DISPLAY6` (left, negative x) | `DISPLAY1` (150%) |
+| --- | --- | --- | --- |
+| enigo 0.6.1 | 20 / 20, 0 px | 20 / 20, 0 px | 20 / 20, max 1 px |
+| `SendInput` + `MOUSEEVENTF_VIRTUALDESK` | 20 / 20, 0 px | 20 / 20, 0 px | 20 / 20, 0 px |
+| `SetCursorPos` + `SendInput` | 20 / 20, 0 px | 20 / 20, 0 px | 20 / 20, 0 px |
+
+- enigo normalises absolute moves against the primary monitor only (`SM_CXSCREEN`, without `VIRTUALDESK`). Windows still places coordinates outside that range on the other monitors correctly, which is why enigo works at negative x and past the primary's right edge.
+- The rounding costs enigo 1 px on the 150% panel. The other two methods are exact.
+
+**Cold show:** not run yet. It needs `overlay-latency run … --order always-visible --triggers 2 --first-delay 600`, with the machine kept unlocked for 10 minutes. The user can keep working during the wait.
+
+Tauri's pass/fail checks were not run, because Tauri already fails the latency gate.
+
 ## What `always-visible` means for full-screen apps
 
 V6 didn't fix the tail, so `always-visible` is the native winner, and with Tauri out it is the overall winner. The decision has to cover what a permanently present, transparent, topmost, click-through window on every monitor means for full-screen games and video. It may stop them using independent flip, so it probably has to be hidden whenever a full-screen app is in front. The first show after such a hide is then a hidden-mode show, with the stale-frame risk above, unless the overlay presents an empty frame before hiding.
@@ -113,14 +156,16 @@ The faster a variant put pixels on screen, the more it was hit. `always-visible`
 
 Every run is hands off, from `D:\private\hootkey`, with the machine unlocked. Windows locks after about 5 minutes idle, and capture stops while it's locked.
 
-1. **The remaining pass/fail checks**, on the native `always-visible` overlay:
-   - an open Notepad menu and an Edge dropdown stay open while hints show
-   - a click under the overlay reaches the window beneath
-   - the first show after 10 minutes hidden
-   - idle cost
-2. **The click-accuracy check:** enigo, `SendInput` with `VIRTUALDESK`, and `SetCursorPos` + `SendInput`, on all three monitors.
-3. **The decision**, in `DECISIONS.md`. If `always-visible` wins, the decision must also cover what an always-present topmost window means for full-screen apps and games.
+1. **Cold show:** the first show after 10 minutes without a trigger, on the native `always-visible` overlay. About 10 minutes, during which the machine must stay unlocked:
+
+   ```powershell
+   .\out\windows\overlay-latency.exe run --threads per-monitor --text layouts --prewarm --order always-visible --triggers 2 --first-delay 600
+   ```
+
+   Trigger 1's t2 is the cold show.
 
 Done 2026-11-10:
 - V6: `overlay-latency run --threads per-monitor --text layouts --prewarm --order render-show --no-transitions`
 - Tauri 1a, 1b and 1c: `overlay-tauri run --show tauri|win32|always-visible`
+- Pass/fail checks and click accuracy: `overlay-latency check click-through|menus|clicks`, and `idle`
+- The decision: D-011 and D-012 in `DECISIONS.md`

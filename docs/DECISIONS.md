@@ -2,6 +2,32 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-012 · 2026-11-10 · Clicks on Windows go through enigo
+
+- **Context:** the brief assumes enigo for clicks. enigo 0.6.1 normalises absolute coordinates against the primary monitor only, without `MOUSEEVENTF_VIRTUALDESK`. The primary machine has a monitor at negative x and a 150% laptop panel.
+- **Options:** enigo; `SendInput` with `MOUSEEVENTF_VIRTUALDESK`; `SetCursorPos` followed by a `SendInput` click.
+- **Measurements** (Spike A, [A-overlay.md](spikes/A-overlay.md)): 20 points per monitor, reaching into the corners, from a per-monitor DPI aware (v2) process. All three methods hit 20 of 20 on every monitor. enigo was off by at most 1 px on the 150% panel, from rounding. The other two methods were exact.
+- **Decision:** enigo, as the brief assumes. The process must be per-monitor DPI aware (v2). If 1 px ever matters, `SetCursorPos` + `SendInput` is exact and about ten lines.
+
+## D-011 · 2026-11-10 · The Windows overlay is native DirectComposition, always visible
+
+- **Context:** Spike A asked whether a pre-created overlay can put 300 hints on screen within 2 frames of the hotkey (p95 ≤ 34 ms) on all three monitors, without taking focus.
+- **Options:**
+  - a Tauri v2 webview window per monitor, shown with Tauri's `show()` (1a), with our own `ShowWindow(SW_SHOWNOACTIVATE)` (1b), or left visible (1c)
+  - a native DirectComposition + Direct2D + DirectWrite window per monitor, shown and hidden, with or without DWM's show animation
+  - the same native window, never hidden (`always-visible`)
+- **Measurements** (Spike A, [A-overlay.md](spikes/A-overlay.md)), as t2 p95 on the two NVIDIA monitors and the Intel panel:
+  - Native `always-visible`: 22.4, 22.5 and 14.2 ms. There were zero misses and zero focus changes in 200 triggers.
+  - Native, hidden and shown: 52–57 ms on NVIDIA, and still 35–39 ms with the show animation off. On NVIDIA, about one show in five first puts the previous trigger's hints on screen.
+  - Tauri: 59–136 ms in every variant. The webview adds about two frames after the page has updated.
+  - Native `always-visible` passed click-through, and the Win32, Notepad and Edge menus stayed open. Idle cost is 0.16% of a core and a 100 MB working set.
+- **Decision:** the native overlay. Tauri stays for tray, settings and calibration. The backend goes into `hootkey-overlay` (D-004). It must:
+  - create one window per monitor, with its D3D11 device on the GPU that drives that monitor
+  - give each monitor its own render thread, use cached DirectWrite layouts, and draw one prewarm frame at startup
+  - keep the window shown, transparent and click-through, and "hide" the hints by presenting an empty frame
+  - on a monitor where a full-screen app is in front, present an empty frame and then hide the window, so the full-screen app is not composed under a topmost window. A hotkey on that monitor then renders before showing, and accepts the hidden-mode latency, about 52 ms p95 on NVIDIA. Because of the empty frame, the stale frame it may show first is blank.
+- **Not yet measured:** the first show after 10 minutes without a trigger, and whether a full-screen app actually loses independent flip under the always-visible window.
+
 ## D-010 · 2026-11-10 · Desktop Duplication is the Windows capture backend
 
 - **Context:** Spike B was to choose between DXGI Desktop Duplication and Windows.Graphics.Capture for dirty-rect capture on Windows. The primary machine has a hybrid NVIDIA + Intel laptop with three mixed-DPI monitors.
@@ -92,5 +118,4 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
 
 ## Not yet decided
 
-- Spike A: overlay renderer on Windows.
-- Click injection on Windows: enigo, or `SendInput` directly (checked in Spike A).
+- Whether D-011's always-visible overlay costs a full-screen app independent flip, which a PresentMon check would show. Until it's measured, D-011 hides the overlay behind full-screen apps.

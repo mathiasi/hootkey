@@ -44,7 +44,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, GetWindowTextW, IsWindowVisible, LWA_ALPHA, MF_POPUP, MF_STRING, MSG,
     PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SM_CXVIRTUALSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursorPos,
-    SetLayeredWindowAttributes, TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY,
+    GA_ROOT, GetAncestor, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SetLayeredWindowAttributes, SetWindowPos, TranslateMessage, WINDOW_EX_STYLE, WindowFromPoint,
+    WM_CLOSE, WM_DESTROY,
     WM_LBUTTONDOWN, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
@@ -262,7 +264,7 @@ pub fn click_through(monitors: &[Monitor], ov: &mut dyn Overlays) -> Result<bool
     for (m, t) in monitors.iter().zip(&targets) {
         let (x, y) = (m.x + m.w / 2, m.y + m.h / 2);
         // SAFETY: plain query.
-        let at = class_of(unsafe { windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(POINT { x, y }) });
+        let at = class_of(unsafe { WindowFromPoint(POINT { x, y }) });
         clear_clicks();
         click_setcursorpos(x, y);
         pump(250);
@@ -388,12 +390,19 @@ fn variant_i4(n: i32) -> VARIANT {
     }
 }
 
-/// The first descendant of `hwnd` of control type `ct`, retrying for up to
-/// `wait` (Chromium builds its accessibility tree on first request).
+fn name_of(el: &IUIAutomationElement) -> String {
+    // SAFETY: UI Automation call on a live element.
+    unsafe { el.CurrentName() }.map_or(String::new(), |b| b.to_string())
+}
+
+/// The first descendant of `hwnd` of control type `ct` (and called `name`,
+/// if given), retrying for up to `wait`: Chromium builds its accessibility
+/// tree on first request.
 fn find_element(
     ua: &IUIAutomation,
     hwnd: HWND,
     ct: UIA_CONTROLTYPE_ID,
+    name: Option<&str>,
     wait: Duration,
 ) -> Result<IUIAutomationElement, String> {
     let start = Instant::now();
@@ -404,32 +413,77 @@ fn find_element(
             .map_err(|e| format!("condition: {e}"))?;
         loop {
             if let Ok(root) = ua.ElementFromHandle(hwnd)
-                && let Ok(el) = root.FindFirst(TreeScope_Descendants, &cond)
+                && let Ok(all) = root.FindAll(TreeScope_Descendants, &cond)
             {
-                return Ok(el);
+                for i in 0..all.Length().unwrap_or(0) {
+                    if let Ok(el) = all.GetElement(i)
+                        && name.is_none_or(|n| name_of(&el) == n)
+                    {
+                        return Ok(el);
+                    }
+                }
             }
             if start.elapsed() > wait {
-                return Err(format!("no element of control type {} found", ct.0));
+                return Err(format!(
+                    "no element of control type {}{} found",
+                    ct.0,
+                    name.map_or(String::new(), |n| format!(" named \"{n}\""))
+                ));
             }
             thread::sleep(Duration::from_millis(250));
         }
     }
 }
 
+fn expand_pattern(el: &IUIAutomationElement) -> Option<IUIAutomationExpandCollapsePattern> {
+    // SAFETY: UI Automation call on a live element.
+    unsafe { el.GetCurrentPatternAs(UIA_ExpandCollapsePatternId) }.ok()
+}
+
 fn expanded(el: &IUIAutomationElement) -> bool {
-    // SAFETY: UI Automation calls on a live element.
+    // SAFETY: UI Automation call on a live pattern.
+    expand_pattern(el).is_some_and(|p| {
+        unsafe { p.CurrentExpandCollapseState() }.is_ok_and(|s| s == ExpandCollapseState_Expanded)
+    })
+}
+
+/// Puts `hwnd` on top of the normal windows without activating it, so a
+/// click on one of its elements lands on it.
+fn raise(hwnd: HWND) {
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    // SAFETY: z-order changes on a valid top-level window.
     unsafe {
-        el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
-            .and_then(|p| p.CurrentExpandCollapseState())
-            .is_ok_and(|s| s == ExpandCollapseState_Expanded)
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+        let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
     }
 }
 
-fn click_element(el: &IUIAutomationElement) -> Result<(), String> {
+/// Raises `owner`, clicks the middle of `el`, and if that didn't expand it,
+/// expands it through UI Automation. Returns how it was opened.
+fn open_element(owner: HWND, el: &IUIAutomationElement) -> Result<&'static str, String> {
+    raise(owner);
+    pump(300);
     // SAFETY: UI Automation call on a live element.
     let r = unsafe { el.CurrentBoundingRectangle() }.map_err(|e| format!("bounds: {e}"))?;
-    click_setcursorpos((r.left + r.right) / 2, (r.top + r.bottom) / 2);
-    Ok(())
+    let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+    // SAFETY: plain queries.
+    let under = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
+    if under != owner {
+        eprintln!(
+            "warning: the click point ({x}, {y}) is on a {} window, not the target",
+            class_of(under)
+        );
+    }
+    click_setcursorpos(x, y);
+    pump(800);
+    if expanded(el) {
+        return Ok("click");
+    }
+    let p = expand_pattern(el).ok_or("no expand/collapse pattern")?;
+    // SAFETY: UI Automation call on a live pattern.
+    unsafe { p.Expand() }.map_err(|e| format!("Expand: {e}"))?;
+    pump(800);
+    Ok("UIA Expand")
 }
 
 /// Visible top-level windows whose title contains `needle`.
@@ -582,14 +636,16 @@ pub fn menus(
         }
         match np {
             Some(np) => {
-                let menu = find_element(&ua, np, UIA_MenuItemControlTypeId, Duration::from_secs(5))?;
-                // SAFETY: UI Automation call on a live element.
-                let label = unsafe { menu.CurrentName() }.map_or(String::new(), |b| b.to_string());
-                click_element(&menu)?;
-                pump(700);
-                all &= menu_row(&format!("Notepad menu \"{label}\""), ov, 2, &|| {
-                    expanded(&menu)
-                })?;
+                let menu = find_element(
+                    &ua,
+                    np,
+                    UIA_MenuItemControlTypeId,
+                    None,
+                    Duration::from_secs(5),
+                )?;
+                let how = open_element(np, &menu)?;
+                let label = format!("Notepad menu \"{}\" (opened by {how})", name_of(&menu));
+                all &= menu_row(&label, ov, 2, &|| expanded(&menu))?;
                 input::press(VK_ESCAPE);
                 pump(200);
                 if launched.is_some() {
@@ -604,7 +660,7 @@ pub fn menus(
     // 3. An Edge <select> dropdown, in a separate Edge with a throwaway profile.
     match edge_exe() {
         Some(edge) => {
-            let profile = std::env::temp_dir().join("hootkey-spike-a-edge");
+            let profile = std::env::temp_dir().join("hootkey-spike-a-edge-inprivate");
             let page = std::fs::canonicalize(select_page)
                 .map_err(|e| format!("{}: {e}", select_page.display()))?;
             let url = format!(
@@ -614,12 +670,14 @@ pub fn menus(
                     .trim_start_matches(r"\\?\")
                     .replace('\\', "/")
             );
+            // InPrivate, so the throwaway profile is never signed in or synced.
             let _child = Command::new(&edge)
                 .arg(format!("--user-data-dir={}", profile.display()))
                 .args([
+                    "--inprivate",
                     "--no-first-run",
                     "--no-default-browser-check",
-                    "--new-window",
+                    "--disable-sync",
                     &url,
                 ])
                 .spawn()
@@ -627,10 +685,17 @@ pub fn menus(
             let win = wait_for_window("hootkey select check", Duration::from_secs(20))
                 .ok_or("the Edge window did not appear")?;
             pump(1500);
-            let combo = find_element(&ua, win, UIA_ComboBoxControlTypeId, Duration::from_secs(8))?;
-            click_element(&combo)?;
-            pump(700);
-            all &= menu_row("Edge `<select>`", ov, 3, &|| expanded(&combo))?;
+            let combo = find_element(
+                &ua,
+                win,
+                UIA_ComboBoxControlTypeId,
+                Some("hootkey dropdown"),
+                Duration::from_secs(8),
+            )?;
+            let how = open_element(win, &combo)?;
+            all &= menu_row(&format!("Edge `<select>` (opened by {how})"), ov, 3, &|| {
+                expanded(&combo)
+            })?;
             input::press(VK_ESCAPE);
             pump(200);
             // SAFETY: the Edge window this check opened; its profile is ours.
