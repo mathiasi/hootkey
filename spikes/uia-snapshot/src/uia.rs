@@ -10,7 +10,10 @@ use uiautomation::core::{UIAutomation, UICacheRequest, UICondition, UIElement};
 use uiautomation::types::{ElementMode, Handle, TreeScope, UIProperty};
 use uiautomation::variants::Variant;
 use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::UI::Accessibility::IUIAutomation2;
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+};
+use windows::Win32::UI::Accessibility::{CUIAutomation8, IUIAutomation, IUIAutomation2};
 use windows::core::Interface;
 
 /// A clickable element: its bounds in physical screen pixels and control type.
@@ -85,13 +88,20 @@ fn s<E: std::fmt::Display>(e: E) -> String {
 impl Query {
     /// `connection_ms` and `transaction_ms` bound how long a hung app can stall a walk.
     pub fn new(connection_ms: u32, transaction_ms: u32) -> Result<Self, String> {
-        let ua = UIAutomation::new().map_err(s)?;
-        let ua2: IUIAutomation2 = ua.as_ref().cast().map_err(s)?;
+        // `UIAutomation::new()` creates the original `CUIAutomation`, which has
+        // no `IUIAutomation2` and so no timeouts; `CUIAutomation8` has both.
+        // SAFETY: COM init for this thread, then creating the in-process client.
+        let raw: IUIAutomation = unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).map_err(s)?
+        };
+        let ua2: IUIAutomation2 = raw.cast().map_err(s)?;
         // SAFETY: setters on a live UI Automation client.
         unsafe {
             ua2.SetConnectionTimeout(connection_ms).map_err(s)?;
             ua2.SetTransactionTimeout(transaction_ms).map_err(s)?;
         }
+        let ua = UIAutomation::from(raw);
         let cache = ua.create_cache_request().map_err(s)?;
         for p in [
             UIProperty::BoundingRectangle,

@@ -64,7 +64,7 @@ This is M1's main unknown, so Spike C measures it first (see Steps).
 - **Mixed lengths, still prefix-free.** The highest-ranked elements get the shortest labels.
   - Ranking: the cursor's monitor first, then distance from the cursor. Gaze replaces the monitor part in M4.
   - The label set is built by repeatedly splitting the lowest-ranked label into one label per key, until there are enough. This replaces M0's equal-length `labels::assign`.
-- **Alphabet:** the home row first. Three monitors of apps may need more than the 512 labels that eight keys give in three keystrokes. Spike C counts real elements to decide between adding G and H to the alphabet (1,000 labels in three keys) and allowing four-key labels.
+- **Alphabet:** ten keys, the home row first and then G and H (D-013). Spike C found 640 visible elements across the three monitors, more than the 512 labels that eight keys give in three keystrokes. Ten keys give 1,000.
 - **Layout-aware:** keys are matched by scan code, so typing works the same on every layout. What each key prints is read from the foreground window's layout when the hotkey fires (`ToUnicodeEx` without touching the keyboard state), so a Danish keyboard shows Æ where QWERTY shows ;.
 - **Unit tests** (from the brief): prefix-freeness at every count, the shortest labels going to the highest ranks, ranking, and narrowing while typing.
 
@@ -131,7 +131,7 @@ Versions checked on crates.io on 2026-11-10.
 
 Each step ends in commits that compile and pass CI.
 
-1. **Spike C: what UI Automation costs**, `spikes/uia-snapshot`.
+1. **Spike C: what UI Automation costs**, `spikes/uia-snapshot`. Done on 2026-11-10; results in [spikes/C-uia.md](spikes/C-uia.md), decision D-013.
    - For every visible window: the cold walk time and five warm ones, the total and clickable element counts, and the cost of the occlusion check for a whole screen.
    - The targets are File Explorer, a heavy page in Chrome, VS Code with a project open, and the taskbar. It also measures how stale hints get after scrolling a page.
    - It sends no input, so you can keep working. It does read the accessibility trees of the windows you have open; it logs only counts and timings, never names or text.

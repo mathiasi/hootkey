@@ -2,6 +2,33 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-013 · 2026-11-10 · Cached, event-driven UI Automation; ten label keys
+
+- **Context:** M1 finds elements with UI Automation alone. Spike C measured what UIA queries cost on the primary machine, with 37 windows open, and what signals that a window's elements changed.
+- **Options:**
+  - walk windows when the hotkey fires, or keep snapshots that are walked in the background
+  - walk every window, or only the visible ones
+  - refresh on a timer, or on WinEvents
+  - eight label keys, or ten
+- **Measurements** (Spike C, [C-uia.md](spikes/C-uia.md)):
+  - One window takes 17–177 ms to walk warm, and Visual Studio and Fork (WPF) take 430–680 ms. The whole desktop takes 3.8 s warm and 6.2 s cold.
+  - 83% of the clickable elements were covered by other windows; 640 were visible.
+  - The occlusion check costs 3.3 µs per element.
+  - Chromium and Electron apps return a skeleton at the first query, and the full tree from the second.
+  - With Chrome in front, 18 of 21 changes came with WinEvents from Chrome. The events also fire often when nothing changed.
+  - Switching accessibility on cost Chrome and VS Code nothing measurable at idle.
+- **Decision:**
+  - **Never walk on the hotkey path.** The hotkey uses the newest snapshot of each window.
+  - **Background walks, on one worker thread:**
+    - It walks only windows that are at least partly visible, judged from the window rectangles in z-order. A window that becomes visible is walked then.
+    - A Chromium or Electron window is walked twice when first seen.
+    - Any WinEvent from a window, except capture start and end, schedules a walk of that window 150 ms after the last event.
+    - Each window has at most one walk in flight, and at least 500 ms between its walks.
+  - **The client** is created as `CUIAutomation8`, with a 500 ms connection timeout and a 2 s transaction timeout. A window whose walk times out keeps its old snapshot.
+  - **Occlusion is checked when the hotkey fires,** over the elements of visible windows only (about 2 ms for 640).
+  - **The default label alphabet has ten keys:** the home row, then G and H. Up to 1,000 labels fit in three keystrokes.
+- **Still open:** how File Explorer and VS Code signal changes. M1's provider logs the same data in normal use.
+
 ## D-012 · 2026-11-10 · Clicks on Windows go through enigo
 
 - **Context:** the brief assumes enigo for clicks. enigo 0.6.1 normalises absolute coordinates against the primary monitor only, without `MOUSEEVENTF_VIRTUALDESK`. The primary machine has a monitor at negative x and a 150% laptop panel.
