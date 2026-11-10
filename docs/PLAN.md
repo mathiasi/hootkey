@@ -4,7 +4,11 @@ Status: approved 2026-11-02.
 - **Built:** the workspace, traits, mocks, engine smoke test and CI config.
 - **Done:** Spikes A and B, with decisions D-007 to D-012.
 - **Open questions answered** on 2026-11-10 (see the end of this plan).
-- **Still to do:** create the GitHub repository, add the CLA text and `CONTRIBUTING.md`, and get CI green there.
+- **GitHub:** the private repository `mathiasi/hootkey` exists, and CI is green there on all three OSes.
+- **Still to do for the CLA:**
+  - choose the governing law
+  - assemble the agreement text from Harmony's template (see [CLA.md](../CLA.md))
+  - connect CLA Assistant to the repository
 
 Changes made while building, compared with the signatures below:
 - `OverlayRenderer` has no `presented()` method. Backends take a `Sender<Presented>` in their constructors instead.
@@ -108,7 +112,8 @@ rust-toolchain.toml     pinned stable toolchain + rustfmt + clippy
 deny.toml               cargo-deny: licenses (permissive allow-list), bans, advisories, sources
 clippy.toml             allow-unwrap-in-tests / allow-expect-in-tests
 LICENSE                 GPL-3.0 text
-CLA.md                  contributor license agreement text
+CLA.md                  which contributor licence agreement, its settings, and its text
+CONTRIBUTING.md         setup, checks, code rules, and why there is a CLA
 crates/
   hootkey-core          types, Timestamp, Monitor geometry, errors shared by all crates
   hootkey-capture       ScreenCapture + MonitorStream traits, mock backend
@@ -127,7 +132,7 @@ docs/
   BRIEF.md  PLAN.md  DECISIONS.md  MODELS.md
   spikes/A-overlay.md  spikes/B-capture.md   results and raw-number summaries
 .github/workflows/
-  ci.yml  cla.yml
+  ci.yml                (hosted CLA Assistant needs no workflow file)
 ```
 
 Two changes from the brief, for your approval:
@@ -423,8 +428,10 @@ Mocks sit behind a `mock` cargo feature in each crate, enabled from dev-dependen
   MPL-2.0 and other weak copyleft licences are left out on purpose. A dependency that needs one gets a `DECISIONS.md` entry and a per-crate `exceptions` line.
 - **CLA tool: [CLA Assistant](https://github.com/cla-assistant/cla-assistant)**, hosted, run by SAP (agreed 2026-11-10). It is maintained; the latest release is v2.13.2, from 2026-10-13. It stores signatures in its own hosted database in the EU.
   - The GitHub Action alternative, CLA Assistant Lite, was archived on 2026-03-23.
-  - Running CLA Assistant needs the GitHub repository. Whether it serves a private repository is checked when setting it up.
+  - It reads the agreement from a GitHub Gist, and runs as a GitHub App, so the repository needs no workflow file.
+  - Whether it serves a private repository is stated nowhere in its README or on cla-assistant.io (checked 2026-11-10). That is tested when connecting it to `mathiasi/hootkey`.
 - **CLA text:** the [Harmony](https://www.harmonyagreements.org/guide.html) individual agreement, "Option Five" (agreed 2026-11-10), with you personally receiving the rights. It allows relicensing under any licence, with a promise that each contribution stays available under the licence it was contributed under.
+  - Harmony has no online generator any more, only static templates, version 1.0 from 2011, under CC BY 3.0. [CLA.md](../CLA.md) records the agreement's settings and how the text is assembled from the official template.
   - The Apache ICLA was the alternative.
   - This is a plan, not legal advice. A lawyer should look at the text once, before the repository goes public or anything is sold.
 
