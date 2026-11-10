@@ -5,16 +5,15 @@ Status: approved 2026-11-02.
 - **Done:** Spikes A and B, with decisions D-007 to D-012.
 - **Open questions answered** on 2026-11-10 (see the end of this plan).
 - **GitHub:** the private repository `mathiasi/hootkey` exists, and CI is green there on all three OSes.
-- **Still to do for the CLA:**
-  - assemble the agreement text from Harmony's template (see [CLA.md](../CLA.md))
-  - connect CLA Assistant to the repository
+- **Deferred:** putting the CLA in force, meaning the agreement text and CLA Assistant ([issue #3](https://github.com/mathiasi/hootkey/issues/3)). It only matters once Hootkey takes outside contributions, so it is done before the repository goes public or the first outside pull request is merged.
+- **Waiting on:** your sign-off on M0.
 
 Changes made while building, compared with the signatures below:
 - `OverlayRenderer` has no `presented()` method. Backends take a `Sender<Presented>` in their constructors instead.
 - `Hint` holds a `hootkey_core::Label` rather than an `ArrayVec`, which saves a dependency.
 - M0's engine runs the invoke path synchronously against the traits. The UI-thread command channel arrives in M1.
 
-M0 ends when CI is green on Windows, macOS and Linux, Spikes A and B have numbers and a written decision in `docs/DECISIONS.md`, and the CLA check runs on pull requests. The repository starts private, so if hosted CLA Assistant can't serve a private repository, the CLA check is switched on before the repository goes public instead (open question 3).
+M0 ends when CI is green on Windows, macOS and Linux, and Spikes A and B have numbers and a written decision in `docs/DECISIONS.md`. The brief also asks for the CLA check to run on pull requests. That was deferred on 2026-11-10 to before the repository goes public or takes an outside contribution ([issue #3](https://github.com/mathiasi/hootkey/issues/3)).
 
 ## Primary machine (measured 2026-11-02)
 
@@ -619,7 +618,7 @@ All answered. Questions 2–5 were answered on 2026-11-10.
      - The rights go to you personally, and the agreement is governed by Danish law.
      - The text is Harmony Option Five. It allows any outbound licence, which covers the paid or App Store relicensing the brief mentions.
      - The tool is hosted CLA Assistant. It stores GitHub usernames and signature dates.
-     - The CLA text and `CONTRIBUTING.md` go in now. The check is switched on in M0 if CLA Assistant serves a private repository, and otherwise before the repository goes public. You don't sign your own CLA.
+     - `CONTRIBUTING.md` and the CLA's settings are in. Assembling the text and connecting CLA Assistant were deferred to before the repository goes public or takes an outside contribution ([issue #3](https://github.com/mathiasi/hootkey/issues/3)). You don't sign your own CLA.
 4. **Two processes.** Should we plan, from M1, for a small native core process plus a separate Tauri settings/calibration process, as Neverclick does? Only the core would need `uiAccess`, signing and Program Files. The webview would stay off the hot path entirely, and the core would own the tray icon.
    - **Answer:** yes, from M1 (see Workspace layout). The reasons:
      - Spike A put the overlay in the native core (D-011), so the webview has no job on the hot path.
