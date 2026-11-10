@@ -1,12 +1,12 @@
 # M1 plan: accessibility-only hints on Windows
 
-Status: **draft, 2026-11-10, waiting for your approval.** Nothing in it is built yet. M0's plan, done and signed off on 2026-11-10, is in [plans/M0.md](plans/M0.md). Its core types, threads and pinned versions still hold unless this plan says otherwise.
+Status: **draft, 2026-11-10.** Its open questions were answered the same day (see the end). Work starts with Spike C once you say go. Nothing in it is built yet. M0's plan, done and signed off on 2026-11-10, is in [plans/M0.md](plans/M0.md). Its core types, threads and pinned versions still hold unless this plan says otherwise.
 
 ## Goal
 
 From the brief: a global hotkey, a keyboard grab, a cached accessibility provider, label assignment, the overlay, clicks via enigo, and Esc to cancel.
 
-**Done when:** you can click through File Explorer, a browser and VS Code with hints, and the logged p95 from hotkey to first painted hint is under 100 ms (the aim is under 50 ms).
+**Done when:** you can click through File Explorer, Chrome and VS Code with hints, and the logged p95 from hotkey to first painted hint is under 100 ms (the aim is under 50 ms).
 
 Also in M1, from the brief's must-haves:
 - all four actions: left click, right click, double click and move cursor
@@ -23,14 +23,14 @@ Not in M1:
 
 1. You press the hotkey. Labels appear on every clickable element on all three monitors, and the monitor with the cursor gets the shortest ones.
 2. You type a label. On its last key, the action happens and the hints go away.
-   - The label alone left-clicks. Holding a modifier on the last key picks another action (open question 2): Shift right-clicks, Ctrl double-clicks, and Alt only moves the cursor.
+   - The label alone left-clicks. Holding a modifier on the last key picks another action: Shift right-clicks, Ctrl double-clicks, and Alt only moves the cursor. The modifiers are set in the config file.
    - Hints that no longer match disappear as you type, and the typed part of the rest is dimmed.
    - Backspace takes back a key. Esc, or the hotkey again, cancels. A key that matches no label is ignored.
 3. Nothing ever takes focus from the app you're in, so its open menus and dropdowns stay open (checked in Spike A).
 
 ## Architecture
 
-One process for now: `hootkey.exe`, from a new binary crate, `crates/hootkey`. The Tauri settings process from the M0 answers waits until there are settings worth a UI (open question 3). The threads build on D-002 and the Spike A harness:
+One process for now: `hootkey.exe`, from a new binary crate, `crates/hootkey`. The Tauri settings process from the M0 answers waits until there are settings worth a UI, at the latest calibration in M4 (open question 3). The threads build on D-002 and the Spike A harness:
 
 | Thread | Does |
 | --- | --- |
@@ -133,9 +133,9 @@ Each step ends in commits that compile and pass CI.
 
 1. **Spike C: what UI Automation costs**, `spikes/uia-snapshot`.
    - For every visible window: the cold walk time and five warm ones, the total and clickable element counts, and the cost of the occlusion check for a whole screen.
-   - The targets are File Explorer, a heavy page in the browser, VS Code with a project open, and the taskbar. It also measures how stale hints get after scrolling a page.
+   - The targets are File Explorer, a heavy page in Chrome, VS Code with a project open, and the taskbar. It also measures how stale hints get after scrolling a page.
    - It sends no input, so you can keep working. It does read the accessibility trees of the windows you have open; it logs only counts and timings, never names or text.
-   - One side effect: querying UIA switches on Chromium's accessibility support in the browser and VS Code, which costs them some CPU. Spike C measures that too.
+   - One side effect: querying UIA switches on Chromium's accessibility support in Chrome and VS Code, which costs them some CPU. Spike C measures that too.
    - Result: a decision on refresh, the alphabet size and occlusion, written to `DECISIONS.md`.
 2. **Labels:** mixed-length assignment, ranking and narrowing in `hootkey-core`, with the unit tests (cross-platform).
 3. **Keyboard:** the hook, the hotkey, the grab with stuck-key safety, the scan-code table and the layout glyphs in `hootkey-input`.
@@ -143,7 +143,7 @@ Each step ends in commits that compile and pass CI.
 5. **Accessibility:** the UIA provider in `hootkey-a11y`, with per-window snapshots, WinEvent refresh, occlusion and timeouts.
 6. **The binary:** the engine on the main thread, actions through enigo, the tray, config, logs and `hootkey report`.
 7. **Measure mode:** `hootkey --measure` with the marker and observer.
-8. **Your trial:** daily use in File Explorer, the browser and VS Code, then a logged session for the done criterion. Every run that needs you hands-off gets your OK first.
+8. **Your trial:** daily use in File Explorer, Chrome and VS Code, then a logged session for the done criterion. Every run that needs you hands-off gets your OK first.
 
 ## Risks
 
@@ -155,8 +155,15 @@ Each step ends in commits that compile and pass CI.
 
 ## Open questions for you
 
+All answered on 2026-11-10.
+
 1. **Default hotkey.** I suggest Ctrl+Alt+Space; it can be changed in the config. It is rarely bound, and the hook swallows it, so no app sees it. Note that on a Danish keyboard, AltGr counts as Ctrl+Alt, so AltGr+Space would trigger it too.
+   - **Answer:** yes, Ctrl+Alt+Space. The Claude app uses it on your machine for now, and you'll move Claude's shortcut. Until then, the two compete for the chord.
 2. **Action modifiers.** Shift on the last key for right click, Ctrl for double click, and Alt for move only. Is that OK?
+   - **Answer:** yes, to try. They are configurable: in the config file in M1, and in the settings UI later.
 3. **No settings UI in M1.** A config file plus the tray menu is enough for now, and the Tauri settings app arrives when there are settings worth a UI, at the latest with calibration in M4. This moves the M0 answer's "from M1" for the second process. Is that OK?
+   - **Answer:** yes.
 4. **The browser for the done check:** Edge, or another one you use daily?
+   - **Answer:** Chrome, which you use on every platform. Edge also runs on macOS and Linux, but it's not your daily browser. Both are built on Chromium, so they expose the same kind of accessibility tree, and what Spike C finds for one carries over to the other. Chrome 156 is installed here.
 5. **Hints on every visible window on all monitors** (my suggestion), or only the foreground window? If Spike C shows whole-desktop walks are too slow, foreground-first is the fallback.
+   - **Answer:** every visible window, with foreground-first as the fallback.
