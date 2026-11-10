@@ -1,6 +1,47 @@
 # Spike B: capture with dirty rects
 
-Status: Desktop Duplication works on all three monitors, across both GPUs. The scenario runs are still to do.
+Status: the driven scenarios are done. Desktop Duplication works on all three monitors, across both GPUs, at under 1.1% of a core per monitor. It never produced a move rect. Still open:
+- the recovery checks (lock, UAC, scale change), which need you
+- `--readback` and `--cross-adapter`, which are not built yet
+
+## Driven scenarios, 2026-11-10
+
+The recorder drove every run itself, so a person's hands play no part in the numbers:
+- **Scrolling, typing and video:** a self-animating local page, [`scenarios/scenario.html`](../../spikes/capture-dirty-rects/scenarios/scenario.html), in Edge app mode with a throwaway profile. The window covers 80% × 85% of the target monitor.
+  - **Scrolling:** 600 px/s.
+  - **Typing:** 12 characters a second into a text box.
+  - **Video:** a 1280×720 CSS px canvas repainted every frame.
+- **Dragging:** a 900×600 window of the recorder's own, swept across all three monitors every 6 s.
+- **Separating the noise:** the summary counts changes inside the scenario window apart from changes elsewhere on that monitor. Changes elsewhere came to 0.03–0.14 Mpx/s in every run.
+
+Each run is 2 minutes:
+
+| Run | Monitor | Window (px) | Frames/s with changes inside | Inside: share of window each frame | Move rects | Capture CPU on that monitor | Handle p95 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| scrolling | `DISPLAY6`, NVIDIA, 100% | 2034×1217 | 59.7 | 97.4% | 0 | 0.84% | 159 µs |
+| typing | `DISPLAY6`, NVIDIA, 100% | 2034×1217 | 12.6 | 39.7% | 0 | 0.13% | 155 µs |
+| video | `DISPLAY6`, NVIDIA, 100% | 2034×1217 | 59.7 | 37.4% | 0 | 0.66% | 164 µs |
+| scrolling | `DISPLAY1`, Intel, 150% | 2030×1351 | 59.6 | 96.4% | 0 | 1.01% | 158 µs |
+| typing | `DISPLAY1`, Intel, 150% | 2030×1351 | 12.0 | 58.1% | 0 | 0.25% | 164 µs |
+| video | `DISPLAY1`, Intel, 150% | 2030×1351 | 59.6 | 75.8% | 0 | 1.05% | 168 µs |
+| dragging | all three | 900×600, moving | 41.6 / 31.9 / 22.3 frames/s (primary / left / laptop) | 11–21% of the monitor | 0 | 0.29–0.64% | 123–168 µs |
+
+What this settles:
+
+1. **Move rects never happen here.** That's zero in all seven runs, the idle run and the mixed-use run: about 20 minutes on three monitors. Scrolling repaints the whole viewport, and a dragged window shows up as dirty rects at its old and new positions. Move-rect handling can go, and reusing detections after a scroll depends entirely on the brief's per-row hashing.
+2. **Dirty rects say where to look, not what changed.**
+   - **Typing:** one character per frame marked the *whole text box* dirty, 12 times a second. That is 40% of the window on the left monitor and 58% on the laptop, about 20 tiles of 256 logical px.
+   - **Canvas:** reported exactly, as 1280×720 CSS px, which is 1920×1080 physical px at 150%.
+   - **What this means:** on dirty rects alone, typing would re-detect about 20 tiles per keystroke. The brief's per-tile content hash is what keeps that down to the one or two tiles that really changed, so it is a requirement, not an optimisation.
+3. **Both GPUs and both scales behave the same.** The Intel-driven 150% panel reported the same patterns as the NVIDIA 100% monitor, scaled by DPI. Logical-pixel tiles keep the work per piece of content equal.
+4. **Capture is not where the latency budget goes.** At 60 full-window changes a second, the capture thread used about 1% of one core. Handling a frame took under 170 µs at p95.
+5. **Crossing GPUs is seamless.** The dragged window crossed from the NVIDIA monitors to the Intel panel and back 20 times without one access-lost error.
+
+To repeat a run (from `D:\private\hootkey`):
+
+```powershell
+.\out\windows\capture-dirty-rects.exe record --scenario scrolling --monitor DISPLAY6 --seconds 120
+```
 
 ## Smoke run, 2026-11-02
 
@@ -60,28 +101,17 @@ What the rects show:
 - **Typical dirty rects are small.** The median single rect was 19,240 px on the primary (about 139×139), 90 px on the left monitor, and 45,360 px on the laptop. Most frames touch one or two 256 px tiles.
 - **Capture stays cheap under real use:** under 0.7% of a core per monitor, and under 200 µs to handle a frame at p95.
 
-## Scenario runs (to do)
+## Still to do
 
-**Each scenario is a separate 2-minute run, with its own label.** Run them one after another. During each run, do only what its row says, and keep your hands off for `idle`. Run them in PowerShell from `D:\private\hootkey`, because logs are written relative to the current folder, into `spikes\capture-dirty-rects\logs\`. Logs are git-ignored and contain rect geometry only, never pixels.
+- **Recovery needs you:** unlocking takes your password, a UAC prompt takes your consent, and changing display scale is a system setting, so I don't drive this one. Start the recorder, and during its 2 minutes:
+  1. Lock and unlock (Win+L).
+  2. Run something that raises a UAC prompt, and cancel it.
+  3. Change `DISPLAY1` scale from 150% to 125% and back.
 
-```powershell
-.\out\windows\capture-dirty-rects.exe record --label idle --seconds 120
-```
+  ```powershell
+  .\out\windows\capture-dirty-rects.exe record --label recovery --seconds 120
+  ```
 
-Then the same command with `--label typing`, `--label scrolling`, and so on.
-
-| Label | What to do during the run |
-| --- | --- |
-| `idle` | Nothing at all: don't touch the mouse or keyboard for the 2 minutes. If the animation on the laptop panel is something you can close, leave it running anyway; we want to see it. |
-| `typing` | Type continuously in VS Code. |
-| `scrolling` | Scroll a long page in Edge up and down. |
-| `video` | Play a 1080p video in a window (not full screen). |
-| `dragging` | Drag a window back and forth across all three monitors. |
-| `recovery` | Lock and unlock (Win+L), trigger a UAC prompt, change `DISPLAY1` scale 150 → 125 → 150%. |
-| `normal` | Use the machine normally, with `--seconds 1800`. |
-
-## Still to build
-
-- `--readback`: copy only the dirty rects to a staging texture and map them, compared with a full-frame copy.
-- `--cross-adapter`: price moving a 256 px tile and a full frame from the Intel device to the NVIDIA device.
-- The Windows.Graphics.Capture backend for comparison (`windows-capture` 2.0.1, dirty regions only).
+- **`--readback`:** copy only the dirty rects to a staging texture and map them, compared with a full-frame copy.
+- **`--cross-adapter`:** price moving a 256 px tile and a full frame from the Intel device to the NVIDIA device.
+- **The Windows.Graphics.Capture comparison** (`windows-capture` 2.0.1, dirty regions only) is now optional. Desktop Duplication already works across both GPUs, and move rects, its one extra, never appear. It is only worth building if the recovery run shows problems.

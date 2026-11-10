@@ -23,6 +23,13 @@ pub enum Record {
         seconds: u64,
         outputs: Vec<OutputInfo>,
     },
+    /// What drove the run. `rect` is the scenario window's desktop rect
+    /// (physical px, left/top/right/bottom) when it stays in one place.
+    Scenario {
+        name: String,
+        out: Option<String>,
+        rect: Option<[i32; 4]>,
+    },
     Frame {
         /// Nanoseconds since the run started, from QPC.
         t_ns: u64,

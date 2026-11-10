@@ -21,6 +21,24 @@ struct PerOutput {
     events: Vec<String>,
 }
 
+/// Changes inside the scenario window, kept apart from everything else on
+/// that monitor (other apps, the taskbar, a person using the machine).
+struct Window {
+    name: String,
+    out: String,
+    /// Output-local left/top/right/bottom.
+    rect: [i32; 4],
+    frames_inside: u64,
+    inside_share: Vec<f64>,
+    outside_px: u64,
+}
+
+fn overlap(a: &[i32; 4], b: &[i32; 4]) -> u64 {
+    let w = (a[2].min(b[2]) - a[0].max(b[0])).max(0) as u64;
+    let h = (a[3].min(b[3]) - a[1].max(b[1])).max(0) as u64;
+    w * h
+}
+
 pub fn run(files: &[PathBuf]) -> Result<(), String> {
     if files.is_empty() {
         return Err("summarize needs at least one .jsonl file".into());
@@ -37,6 +55,8 @@ fn summarize_file(path: &PathBuf) -> Result<(), String> {
     let mut outputs: Vec<OutputInfo> = Vec::new();
     let mut end_ns = 0u64;
     let mut stats: BTreeMap<String, PerOutput> = BTreeMap::new();
+    let mut scenario: Option<String> = None;
+    let mut window: Option<Window> = None;
 
     for (n, line) in BufReader::new(file).lines().enumerate() {
         let line = line.map_err(|e| format!("{}: {e}", path.display()))?;
@@ -54,14 +74,39 @@ fn summarize_file(path: &PathBuf) -> Result<(), String> {
                 label = l;
                 outputs = o;
             }
+            Record::Scenario { name, out, rect } => {
+                if let (Some(out), Some(r)) = (out, rect)
+                    && let Some(o) = outputs.iter().find(|o| o.name == out)
+                {
+                    window = Some(Window {
+                        name: name.clone(),
+                        out,
+                        rect: [r[0] - o.x, r[1] - o.y, r[2] - o.x, r[3] - o.y],
+                        frames_inside: 0,
+                        inside_share: Vec::new(),
+                        outside_px: 0,
+                    });
+                }
+                scenario = Some(name);
+            }
             Record::Frame {
                 out,
                 pointer_only,
                 moves,
+                dirty,
                 dirty_px,
                 handle_us,
                 ..
             } => {
+                if let Some(w) = window.as_mut().filter(|w| w.out == out && !pointer_only) {
+                    let inside: u64 = dirty.iter().map(|d| overlap(d, &w.rect)).sum();
+                    w.outside_px += dirty_px - inside;
+                    if inside > 0 {
+                        w.frames_inside += 1;
+                        let area = overlap(&w.rect, &w.rect).max(1);
+                        w.inside_share.push(inside as f64 / area as f64);
+                    }
+                }
                 let area = outputs
                     .iter()
                     .find(|o| o.name == out)
@@ -93,10 +138,31 @@ fn summarize_file(path: &PathBuf) -> Result<(), String> {
 
     let secs = (end_ns as f64 / 1e9).max(1e-9);
     println!(
-        "### {label} ({secs:.0} s, {})\n",
+        "### {label} ({secs:.0} s, {}{})\n",
         path.file_name()
-            .map_or_else(String::new, |f| f.to_string_lossy().into_owned())
+            .map_or_else(String::new, |f| f.to_string_lossy().into_owned()),
+        scenario.map_or_else(String::new, |s| format!(", driven: {s}"))
     );
+    if let Some(w) = window.as_mut() {
+        let [l, t, r, b] = w.rect;
+        println!(
+            "| Scenario window | Frames/s with changes inside | Inside: share of window p50 | p95 | Elsewhere on {}: Mpx/s |",
+            w.out
+        );
+        println!("| --- | --- | --- | --- | --- |");
+        println!(
+            "| {} {}x{} at ({l}, {t}) | {:.1} | {} | {} | {:.2} |\n",
+            w.name,
+            r - l,
+            b - t,
+            w.frames_inside as f64 / secs,
+            percentile(&mut w.inside_share, 0.50)
+                .map_or("–".into(), |v| format!("{:.1}%", v * 100.0)),
+            percentile(&mut w.inside_share, 0.95)
+                .map_or("–".into(), |v| format!("{:.1}%", v * 100.0)),
+            w.outside_px as f64 / secs / 1e6,
+        );
+    }
     println!(
         "| Monitor | Frames/s | Pointer-only | Dirty area p50 | Dirty area p95 | Move rects/s | Frames with moves | Handle p95 | Capture CPU | Access lost |"
     );

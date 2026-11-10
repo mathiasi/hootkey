@@ -28,6 +28,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::core::Interface;
 
+use crate::drive::{self, Scenario};
 use crate::log::{OutputInfo, Record};
 
 #[derive(Debug)]
@@ -35,6 +36,10 @@ pub struct Options {
     pub label: String,
     pub seconds: u64,
     pub out_dir: PathBuf,
+    pub scenario: Option<Scenario>,
+    /// Which monitor a browser scenario runs on, matched against `\\.\DISPLAYn`.
+    pub monitor: String,
+    pub page: PathBuf,
 }
 
 impl Default for Options {
@@ -43,6 +48,9 @@ impl Default for Options {
             label: "unlabelled".into(),
             seconds: 120,
             out_dir: PathBuf::from("spikes/capture-dirty-rects/logs"),
+            scenario: None,
+            monitor: "DISPLAY6".into(),
+            page: PathBuf::from("spikes/capture-dirty-rects/scenarios/scenario.html"),
         }
     }
 }
@@ -98,7 +106,6 @@ pub fn run(opts: &Options) -> Result<(), String> {
     let path = opts.out_dir.join(format!("{}-{stamp}.jsonl", opts.label));
     let file = File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
 
-    let clock = Clock::new();
     let (tx, rx) = channel::<Record>();
     let writer = thread::spawn(move || -> std::io::Result<()> {
         let mut w = BufWriter::new(file);
@@ -110,11 +117,38 @@ pub fn run(opts: &Options) -> Result<(), String> {
     });
 
     let infos: Vec<OutputInfo> = outputs.iter().map(|o| o.info.clone()).collect();
+
+    // Start the scenario first, so the recording covers it from the first frame
+    // after it has settled.
+    let mut running = None;
+    if let Some(scenario) = opts.scenario {
+        let target = infos
+            .iter()
+            .find(|o| {
+                o.name
+                    .to_ascii_uppercase()
+                    .ends_with(&opts.monitor.to_ascii_uppercase())
+            })
+            .ok_or(format!("no monitor matching {}", opts.monitor))?;
+        eprintln!("starting scenario '{}' on {}", scenario.name(), target.name);
+        let (r, rect) = drive::start(scenario, target, &infos, &opts.page)?;
+        running = Some((r, scenario, target.name.clone(), rect));
+    }
+
+    // Time zero is now, after any scenario has settled.
+    let clock = Clock::new();
     let _ = tx.send(Record::Start {
         label: opts.label.clone(),
         seconds: opts.seconds,
         outputs: infos,
     });
+    if let Some((_, scenario, out, rect)) = &running {
+        let _ = tx.send(Record::Scenario {
+            name: scenario.name().to_string(),
+            out: rect.is_some().then(|| out.clone()),
+            rect: *rect,
+        });
+    }
     for o in &outputs {
         eprintln!(
             "recording {} ({}x{} at {},{}) on {}",
@@ -140,6 +174,9 @@ pub fn run(opts: &Options) -> Result<(), String> {
         .collect();
     for t in threads {
         let _ = t.join();
+    }
+    if let Some((r, ..)) = running {
+        drive::stop(r);
     }
     let _ = tx.send(Record::End {
         t_ns: clock.now_ns(),

@@ -2,6 +2,27 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-008 · 2026-11-10 · Track stillness per tile, and gate re-detection on content hashes
+
+- **Context:** the brief re-detects dirty tiles "once the screen has been still for about 150 ms" and treats dirty rects as the measure of change.
+- **Options:**
+  - screen-wide stillness and dirty-rect-driven re-detection, as the brief has it
+  - per-tile stillness, with the per-tile content hash deciding whether a tile is re-detected at all
+- **Measurements** (Spike B, [B-capture.md](spikes/B-capture.md)):
+  - At idle, a window on the primary repainted 974×1097 px about 60 times a second, so the primary was never still.
+  - Typing one character per frame marked the whole text box dirty, 40–58% of the window or about 20 tiles, 12 times a second.
+  - A blinking caret produced a 3×29 px rect every 0.53 s.
+- **Decision:**
+  - Stillness is tracked per tile. Tiles that change on almost every frame are marked hot and are only detected on demand.
+  - A dirty tile is re-detected only when its content hash changed.
+  - Tiny repeating rects get a floor or a per-tile rate limit, tuned in M2 with `hootkey-bench`.
+
+## D-007 · 2026-11-10 · Move rects are not handled
+
+- **Context:** Desktop Duplication can report move rects for scrolled or dragged content, and the plan was to apply them before dirty rects.
+- **Measurements:** zero move rects across about 20 minutes on three monitors and two GPUs. That covers driven scrolling, typing, video, dragging a window across all monitors, idle, and mixed use (Spike B).
+- **Decision:** the capture backend keeps reporting move rects, since that costs nothing, but the tile cache doesn't use them. Reusing detections after a scroll relies on per-row hashing.
+
 ## D-006 · 2026-11-02 · CPU inference is the default path
 
 - **Context:** the brief's GPU path (D3D11 frame → shader → `ort` IO binding) meets a D3D12-only DirectML input, a CUDA copy step, and a laptop panel driven by the Intel GPU. DirectML is in sustained engineering.
