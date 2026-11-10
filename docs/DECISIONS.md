@@ -2,6 +2,22 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-010 · 2026-11-10 · Desktop Duplication is the Windows capture backend
+
+- **Context:** Spike B was to choose between DXGI Desktop Duplication and Windows.Graphics.Capture for dirty-rect capture on Windows. The primary machine has a hybrid NVIDIA + Intel laptop with three mixed-DPI monitors.
+- **Options:** Desktop Duplication through the `windows` crate; Windows.Graphics.Capture with dirty regions (`windows-capture` 2.0.1).
+- **Measurements** (Spike B, [B-capture.md](spikes/B-capture.md)):
+  - Desktop Duplication opened on all three monitors via `DuplicateOutput1`, including the Intel-driven panel. The hybrid-GPU failure in KB3019314 did not occur.
+  - Capture used under 1.1% of a core per monitor at 60 changed frames a second, and handling a frame took under 170 µs at p95.
+  - There were zero move rects in about 20 minutes of driven and real use, so Windows.Graphics.Capture's lack of move rects is no disadvantage.
+  - After five driven desktop switches, every monitor recovered 23–199 ms after the switch back.
+- **Decision:** Desktop Duplication, through the `windows` crate. The Windows.Graphics.Capture comparison is not built. The backend must:
+  - create one D3D11 device per adapter
+  - treat any `AcquireNextFrame` error as "drop and reopen", since `INVALID_CALL` showed up as well as `ACCESS_LOST`
+  - keep retrying through `E_ACCESSDENIED` while another desktop is showing
+  - survive a reopened duplication being lost again within about 20 ms
+  - expect the first frame after a recovery to be 100% dirty
+
 ## D-009 · 2026-11-10 · Read pixels back only when tiles settle, with one Map per frame
 
 - **Context:** the CPU detection path needs pixels from GPU-side desktop frames. Separately, the Intel-driven laptop panel's frames live on a different GPU from the NVIDIA one.
@@ -77,5 +93,4 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
 ## Not yet decided
 
 - Spike A: overlay renderer on Windows.
-- Spike B: Desktop Duplication or Windows.Graphics.Capture.
 - Click injection on Windows: enigo, or `SendInput` directly (checked in Spike A).

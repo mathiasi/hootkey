@@ -35,6 +35,8 @@ pub enum Scenario {
     Video,
     Blank,
     Dragging,
+    /// Run by `switch::Switcher` from the recorder, not by `start`.
+    DesktopSwitch,
 }
 
 impl Scenario {
@@ -45,6 +47,7 @@ impl Scenario {
             "video" => Self::Video,
             "blank" => Self::Blank,
             "dragging" => Self::Dragging,
+            "desktop-switch" => Self::DesktopSwitch,
             _ => return None,
         })
     }
@@ -56,6 +59,7 @@ impl Scenario {
             Self::Video => "video",
             Self::Blank => "blank",
             Self::Dragging => "dragging",
+            Self::DesktopSwitch => "desktop-switch",
         }
     }
 }

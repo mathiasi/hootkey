@@ -19,6 +19,8 @@ struct PerOutput {
     cpu_ms: f64,
     access_lost: u64,
     events: Vec<String>,
+    /// When capture was working again after a loss, ns since start.
+    recovered_at: Vec<u64>,
     readback_us: Vec<f64>,
     readback_mpx: Vec<f64>,
     full_readback_us: Vec<f64>,
@@ -60,6 +62,8 @@ fn summarize_file(path: &PathBuf) -> Result<(), String> {
     let mut stats: BTreeMap<String, PerOutput> = BTreeMap::new();
     let mut scenario: Option<String> = None;
     let mut window: Option<Window> = None;
+    // The desktop-switch driver's marks: (switched away, switched back), ns.
+    let mut switches: Vec<(u64, Option<u64>)> = Vec::new();
 
     for (n, line) in BufReader::new(file).lines().enumerate() {
         let line = line.map_err(|e| format!("{}: {e}", path.display()))?;
@@ -137,9 +141,23 @@ fn summarize_file(path: &PathBuf) -> Result<(), String> {
                 }
             }
             Record::Cpu { out, cpu_ms, .. } => stats.entry(out).or_default().cpu_ms = cpu_ms,
-            Record::Event { out, what, .. } => {
+            Record::Event { t_ns, out, what } if out == "driver" => {
+                if what == "switch away" {
+                    switches.push((t_ns, None));
+                } else if what == "switched back"
+                    && let Some(last) = switches.last_mut()
+                {
+                    last.1 = Some(t_ns);
+                } else {
+                    println!("driver: {what}");
+                }
+            }
+            Record::Event { t_ns, out, what } => {
                 let s = stats.entry(out).or_default();
                 s.access_lost += u64::from(what == "access lost");
+                if what.starts_with("recovered after") {
+                    s.recovered_at.push(t_ns);
+                }
                 if !what.starts_with("opened via") {
                     s.events.push(what);
                 }
@@ -223,6 +241,52 @@ fn summarize_file(path: &PathBuf) -> Result<(), String> {
                 percentile(&mut s.readback_mpx, 0.50).map_or("–".into(), |v| format!("{v:.2}")),
                 ms(percentile(&mut s.full_readback_us, 0.50)),
                 ms(percentile(&mut s.full_readback_us, 0.95)),
+            );
+        }
+    }
+    if !switches.is_empty() {
+        println!(
+            "\n{} switches to an empty desktop. Recovery = capture working again, measured from the switch back.\n",
+            switches.len()
+        );
+        println!("| Monitor | Access lost | Recovery after each switch back | Worst |");
+        println!("| --- | --- | --- | --- |");
+        for o in &outputs {
+            let Some(s) = stats.get(&o.name) else {
+                continue;
+            };
+            // Pair each switch with the *last* recovery before the next switch:
+            // a duplication reopened right at the switch back can be lost
+            // again within ~20 ms, and only the one that stays counts.
+            let delays: Vec<Option<f64>> = switches
+                .iter()
+                .enumerate()
+                .map(|(i, &(away, back))| {
+                    let back = back?;
+                    let next = switches.get(i + 1).map_or(u64::MAX, |n| n.0);
+                    let rec = s
+                        .recovered_at
+                        .iter()
+                        .rev()
+                        .find(|&&t| t >= away && t < next)?;
+                    Some((*rec as f64 - back as f64) / 1e6)
+                })
+                .collect();
+            let cells: Vec<String> = delays
+                .iter()
+                .map(|d| d.map_or("not lost".into(), |ms| format!("{ms:.0} ms")))
+                .collect();
+            let worst = delays
+                .iter()
+                .flatten()
+                .copied()
+                .fold(None, |m: Option<f64>, d| Some(m.map_or(d, |m| m.max(d))));
+            println!(
+                "| {} | {} | {} | {} |",
+                o.name,
+                s.access_lost,
+                cells.join(", "),
+                worst.map_or("–".into(), |w| format!("{w:.0} ms"))
             );
         }
     }

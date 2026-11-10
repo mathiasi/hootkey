@@ -1,6 +1,26 @@
 # Spike B: capture with dirty rects
 
-Status: Desktop Duplication works on all three monitors, across both GPUs, at under 1.1% of a core per monitor. It never produced a move rect. Reading pixels back costs a fixed 0.5–2 ms per read on real desktop frames. The only thing still open is the recovery check (lock, UAC, scale change), which needs you.
+Status: done. Decision D-010 picks Desktop Duplication as the Windows capture backend. It works on all three monitors, across both GPUs, at under 1.1% of a core per monitor, and it never produced a move rect. Reading pixels back costs a fixed 0.5–2 ms per read on real desktop frames, and capture recovers 23–199 ms after a desktop switch. Optional and not blocking: the same check with a real lock screen, UAC prompt and scale change.
+
+## Recovery after a desktop switch, 2026-11-10
+
+`record --scenario desktop-switch`: five switches to an empty desktop of our own, 2 s each, every 20 s. To Desktop Duplication this is the same event as a lock screen or a UAC prompt: the input desktop goes away and comes back. Nobody had to type a password or click a prompt.
+
+| Monitor | Access lost | Capture working again after each switch back | Worst |
+| --- | --- | --- | --- |
+| `DISPLAY5` (NVIDIA, primary) | 4 | 38, 67, 176, 136, 23 ms | 176 ms |
+| `DISPLAY6` (NVIDIA, left) | 6 | 56, 53, 199, 112, 67 ms | 199 ms |
+| `DISPLAY1` (Intel, laptop) | 5 | 106, 119, 36, 167, 46 ms | 167 ms |
+
+Reconnects were retried every 20 ms, so the times are accurate to about 20 ms.
+
+What the backend has to handle, all seen in this run:
+
+1. **Every monitor loses access within 40–80 ms of the switch.** This usually arrives as `DXGI_ERROR_ACCESS_LOST`. Twice it was `DXGI_ERROR_INVALID_CALL` (0x887A0001) instead, so any `AcquireNextFrame` error has to mean "drop the duplication and reopen", not just `ACCESS_LOST`.
+2. **Reopening fails with `E_ACCESSDENIED` for as long as the other desktop is showing.** That is expected and must not be treated as fatal; the backend keeps retrying.
+3. **A duplication reopened right at the switch back can be lost again about 20 ms later.** This happened twice: `DISPLAY6` on switch 3 and `DISPLAY1` on switch 4. The times above count the reopen that stayed.
+4. **The first frame after every recovery reports 100% of the screen dirty,** on all 16 recoveries. Every lock screen or UAC prompt therefore re-checks every tile. The per-tile content hash (D-008) is what keeps that from turning into a full re-detection when nothing actually changed.
+5. **About 0.2 s to recover** is well inside the time a person takes to get from a lock screen or UAC prompt back to pressing the hotkey.
 
 ## Readback and cross-GPU cost, 2026-11-10
 
@@ -133,15 +153,15 @@ What the rects show:
 - **Typical dirty rects are small.** The median single rect was 19,240 px on the primary (about 139×139), 90 px on the left monitor, and 45,360 px on the laptop. Most frames touch one or two 256 px tiles.
 - **Capture stays cheap under real use:** under 0.7% of a core per monitor, and under 200 µs to handle a frame at p95.
 
-## Still to do
+## Optional extra check
 
-- **Recovery needs you:** unlocking takes your password, a UAC prompt takes your consent, and changing display scale is a system setting, so I don't drive this one. Start the recorder, and during its 2 minutes:
-  1. Lock and unlock (Win+L).
-  2. Run something that raises a UAC prompt, and cancel it.
-  3. Change `DISPLAY1` scale from 150% to 125% and back.
+The driven desktop switch covers how the backend recovers. The real events can be checked any time, by hand, because they need your password, your consent or a system setting. Start the recorder from `D:\private\hootkey`, and during its 2 minutes:
+1. Lock and unlock (Win+L).
+2. Run something that raises a UAC prompt, and cancel it.
+3. Change `DISPLAY1` scale from 150% to 125% and back. This is the only true display mode change; the others are desktop switches.
 
-  ```powershell
-  .\out\windows\capture-dirty-rects.exe record --label recovery --seconds 120
-  ```
+```powershell
+.\out\windows\capture-dirty-rects.exe record --label recovery --seconds 120
+```
 
-- **The Windows.Graphics.Capture comparison** (`windows-capture` 2.0.1, dirty regions only) is now optional. Desktop Duplication already works across both GPUs, and move rects, its one extra, never appear. It is only worth building if the recovery run shows problems.
+The Windows.Graphics.Capture comparison was not built. Desktop Duplication works across both GPUs and recovers in under 0.2 s. The move rects that Desktop Duplication offers and Windows.Graphics.Capture lacks never appeared, so on that point the two backends would be equal anyway.

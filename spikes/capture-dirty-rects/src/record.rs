@@ -28,6 +28,7 @@ use windows::core::Interface;
 use crate::drive::{self, Scenario};
 use crate::gpu;
 use crate::log::{OutputInfo, Record};
+use crate::switch::Switcher;
 
 #[derive(Debug)]
 pub struct Options {
@@ -122,7 +123,7 @@ pub fn run(opts: &Options) -> Result<(), String> {
     // Start the scenario first, so the recording covers it from the first frame
     // after it has settled.
     let mut running = None;
-    if let Some(scenario) = opts.scenario {
+    if let Some(scenario) = opts.scenario.filter(|&s| s != Scenario::DesktopSwitch) {
         let target = infos
             .iter()
             .find(|o| {
@@ -150,6 +151,31 @@ pub fn run(opts: &Options) -> Result<(), String> {
             rect: *rect,
         });
     }
+    // Every 20 s, 2 s on an empty desktop: what a lock screen or UAC prompt does.
+    let switcher = (opts.scenario == Some(Scenario::DesktopSwitch)).then(|| {
+        let _ = tx.send(Record::Scenario {
+            name: Scenario::DesktopSwitch.name().into(),
+            out: None,
+            rect: None,
+        });
+        let tx = tx.clone();
+        let times = (opts.seconds / 20).saturating_sub(1).max(1) as u32;
+        eprintln!(
+            "switching to an empty desktop {times} times, 2 s each: the screens go black briefly"
+        );
+        Switcher::spawn(
+            times,
+            Duration::from_secs(20),
+            Duration::from_secs(2),
+            move |what| {
+                let _ = tx.send(Record::Event {
+                    t_ns: clock.now_ns(),
+                    out: "driver".into(),
+                    what,
+                });
+            },
+        )
+    });
     for o in &outputs {
         eprintln!(
             "recording {} ({}x{} at {},{}) on {}",
@@ -184,6 +210,9 @@ pub fn run(opts: &Options) -> Result<(), String> {
         .collect();
     for t in threads {
         let _ = t.join();
+    }
+    if let Some(s) = switcher {
+        s.stop();
     }
     if let Some((r, ..)) = running {
         drive::stop(r);
@@ -367,6 +396,7 @@ fn capture_loop(
     let mut next_cpu = clock.now_ns() + 1_000_000_000;
     let mut dup: Option<Duplication> = None;
     let mut lost_at: Option<u64> = None;
+    let mut last_error = String::new();
     let mut moves: Vec<DXGI_OUTDUPL_MOVE_RECT> = Vec::new();
     let mut dirty: Vec<RECT> = Vec::new();
 
@@ -393,11 +423,18 @@ fn capture_loop(
                         None => event(format!("opened via {}", d.api)),
                     }
                     dup = Some(d);
+                    last_error.clear();
                 }
                 Err(e) => {
-                    event(format!("open failed: {e}"));
+                    // Retry every 20 ms, so recovery time is measured to ~20 ms,
+                    // but only log a failure when it changes.
+                    let msg = format!("open failed: {e}");
+                    if msg != last_error {
+                        event(msg.clone());
+                        last_error = msg;
+                    }
                     lost_at.get_or_insert(now);
-                    thread::sleep(Duration::from_millis(100));
+                    thread::sleep(Duration::from_millis(20));
                 }
             }
             continue;

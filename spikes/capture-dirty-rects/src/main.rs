@@ -17,13 +17,15 @@ mod drive;
 mod gpu;
 #[cfg(windows)]
 mod record;
+#[cfg(windows)]
+mod switch;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 const USAGE: &str = "usage:
   capture-dirty-rects record [--label NAME] [--seconds N] [--out DIR]
-                             [--scenario scrolling|typing|video|blank|dragging]
+                             [--scenario scrolling|typing|video|blank|dragging|desktop-switch]
                              [--monitor DISPLAYn] [--page scenario.html] [--readback]
   capture-dirty-rects bench [--iterations N]
   capture-dirty-rects summarize FILE.jsonl...
