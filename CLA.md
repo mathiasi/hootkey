@@ -43,7 +43,7 @@ The agreement text is copied word for word from Harmony's official template, not
 2. Fill in the fields as in the table above. Keep only Option Five in section 2.3, and remove the signature blocks.
 3. Keep the template's Creative Commons Attribution 3.0 notice.
 4. Paste the result into the section below, and into a GitHub Gist, which is where CLA Assistant reads the agreement from.
-5. Before the repository goes public, a lawyer looks at the text once ([PLAN.md](docs/PLAN.md), open question 3).
+5. Before the repository goes public, a lawyer looks at the text once ([the M0 plan](docs/plans/M0.md), open question 3).
 
 ## Agreement text
 
