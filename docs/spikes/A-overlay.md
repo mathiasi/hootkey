@@ -4,10 +4,10 @@ Status, 2026-11-10:
 - The native overlay meets the target on every monitor in its `always-visible` mode: t2 p95 of 14–23 ms, against the 34 ms target.
 - When the window is actually hidden and shown, it misses the target on the two NVIDIA monitors, at 52–57 ms p95. Turning off DWM's show animation (V6) brings that to 35–39 ms, which still misses.
 - The cause is visible in the logs: on the NVIDIA monitors, about one show in five first puts the *previous* trigger's frame on screen. The new frame follows up to 90 ms later. The hidden mode is therefore out for the native overlay, and `always-visible` is the native winner.
+- **The Tauri webview overlay misses the target in every variant**, even always-visible: t2 p95 of 59–136 ms. The webview's own pipeline adds about two frames after the page has updated. By the decision rule, native wins.
 - Still to do, in order:
-  1. The Tauri candidate.
-  2. The remaining pass/fail checks.
-  3. The click-accuracy check.
+  1. The remaining pass/fail checks, on the native `always-visible` overlay.
+  2. The click-accuracy check.
 
 ## Native results, 2026-11-10
 
@@ -46,7 +46,38 @@ What it shows:
 4. **Prewarm fixes the cold first show:** the first trigger on the Intel panel dropped from 51.0 ms to 15.9 ms.
 5. **Focus never changed** in any of the 800 triggers. The open-menu check is still to do.
 
-V6 didn't fix the tail, so `always-visible` is the native winner. The decision has to cover what a permanently present, transparent, topmost, click-through window on every monitor means for full-screen games and video. It may stop them using independent flip, so it probably has to be hidden whenever a full-screen app is in front. The first show after such a hide is then a hidden-mode show, with the stale-frame risk above, unless the overlay presents an empty frame before hiding.
+## Tauri results, 2026-11-10
+
+Candidate 1, `spikes/overlay-tauri`: 200 triggers per variant, 300 hints per monitor, hands off, same hook, driver, observer and report as the native runs. **There were zero misses, zero stale frames and zero focus changes in all 600 triggers.**
+
+| Variant | Show and hide | `DISPLAY5` (NVIDIA) t2 p50 / p95 / max | `DISPLAY6` (NVIDIA) t2 p50 / p95 / max | `DISPLAY1` (Intel, 150%) t2 p50 / p95 / max | Meets ≤ 34 ms p95 |
+| --- | --- | --- | --- | --- | --- |
+| 1a | Tauri's `show()` / `hide()` | 27.0 / 64.9 / 118.0 ms | 44.1 / 81.7 / 120.2 ms | 84.5 / 136.4 / 181.6 ms | no |
+| 1b | our `ShowWindow(SW_SHOWNOACTIVATE)` / `SW_HIDE` on Tauri's HWND | 43.2 / 68.6 / 92.6 ms | 48.5 / 84.7 / 107.0 ms | 58.6 / 96.4 / 126.1 ms | no |
+| 1c | shown once; a trigger only changes the page | 37.9 / 58.9 / 76.3 ms | 40.1 / 70.8 / 97.5 ms | 42.1 / 71.0 / 80.6 ms | no |
+
+The setup:
+- One `WebviewWindow` per monitor: transparent, undecorated, no shadow, always on top, off the taskbar, with `no_redirection_bitmap` and `focusable(false)`.
+- Each window is created hidden. It then gets a physical position and size, and `set_ignore_cursor_events(true)`.
+- Placement was right on all three monitors, including the 150% panel: the pages reported 2560×1440 CSS px at ratio 1, and 1707×1067 CSS px at ratio 1.5.
+- The page keeps a pool of 300 hint `div`s. Each trigger sends every hint in one `eval`, and **t1** is when the page's `requestAnimationFrame` after the update reaches Rust through `invoke`.
+
+What it shows:
+
+1. **The webview pipeline costs about two frames on its own.**
+   - In 1c, the page has its update ready 2.6 ms after the hotkey (t1 p50), but the frame reaches the screen 35–39 ms later (t2 − t1 p50).
+   - Window tricks can't remove that time, and even 1c's median misses the target on all three monitors.
+   - Hiding the window adds more. 1a is worst, especially on the Intel panel, at 84.5 ms p50.
+2. **Colour management has to be off.** The first smoke run never saw the marker on `DISPLAY5`. WebView2 colour-corrects to that monitor's ICC profile, so the marker's colour was off by more than the observer's tolerance; the native Direct2D output isn't colour-managed. The runs above use `--force-color-profile=srgb`. In an app, this means webview hint colours would differ between monitors unless that flag is forced.
+3. **Focus held anyway.** After the first show, Tauri's `show()` uses `SW_SHOW`, which in principle activates. But on the `WS_EX_NOACTIVATE` window, the foreground never changed in 200 triggers.
+4. **No stale frames:** unlike the native hidden mode, a re-shown webview never put the previous trigger's hints on screen.
+5. **Cross-compiling works.** Tauri 2.12.5 builds with cargo-xwin, using the container's `llvm-rc` for the resource file: a 8.7 MB exe, and 1 min 14 s for a cold release build. The page lives in `web/`, because the repo's `.gitignore` ignores `dist/`.
+
+By the decision rule (pass every check, and p95 ≤ 34 ms on every monitor), Tauri is out before its pass/fail checks matter. The checks below therefore run on the native `always-visible` overlay. `overlay-tauri check …` runs the same checks on Tauri if they're ever wanted. As planned, Tauri stays for tray, settings and calibration.
+
+## What `always-visible` means for full-screen apps
+
+V6 didn't fix the tail, so `always-visible` is the native winner, and with Tauri out it is the overall winner. The decision has to cover what a permanently present, transparent, topmost, click-through window on every monitor means for full-screen games and video. It may stop them using independent flip, so it probably has to be hidden whenever a full-screen app is in front. The first show after such a hide is then a hidden-mode show, with the stale-frame risk above, unless the overlay presents an empty frame before hiding.
 
 ## What is built
 
@@ -60,8 +91,9 @@ V6 didn't fix the tail, so `always-visible` is the native winner. The decision h
   - The D3D11 device is on the GPU that drives the monitor.
   - 300 hints per monitor, plus a 4×4 marker patch whose colour alternates between triggers.
   - **t1** is when the renderer has handed off.
-- **Observer:** one Desktop Duplication thread per monitor. It logs every change of what the marker patch shows: the even colour, the odd colour, or something else. Each change carries the frame's `LastPresentTime`. The report matches each trigger to the first change to its colour after its own t0; that is **t2**.
+- **Observer:** one Desktop Duplication thread per monitor. It logs every change of what the marker patch shows: the even colour, the odd colour, or something else. "Something else" also logs a change when its colour moves, with the pixel's value, so a wrongly coloured marker shows up in the log. Each change carries the frame's `LastPresentTime`. The report matches each trigger to the first change to its colour after its own t0; that is **t2**. It also counts triggers whose first change showed the previous trigger's colour ("stale first").
 - **Focus check:** the foreground window when the hints go up must still be the foreground window 200 ms later.
+- **Tauri overlay** (candidate 1), `spikes/overlay-tauri`, run as `out\windows\overlay-tauri.exe run --show tauri|win32|always-visible`. It uses the harness above as a library; see the Tauri results for its setup.
 - **Variant flags** (one idea each, per the benchmark-optimization-loop skill):
 
   | Flag | Values |
@@ -81,13 +113,14 @@ The faster a variant put pixels on screen, the more it was hit. `always-visible`
 
 Every run is hands off, from `D:\private\hootkey`, with the machine unlocked. Windows locks after about 5 minutes idle, and capture stops while it's locked.
 
-1. **Candidate 1: the Tauri webview overlay**, with the same harness. Variant 1a uses Tauri's `show()`; variant 1b uses our own `ShowWindow(SW_SHOWNOACTIVATE)` on Tauri's window handle.
-2. **The remaining pass/fail checks:**
+1. **The remaining pass/fail checks**, on the native `always-visible` overlay:
    - an open Notepad menu and an Edge dropdown stay open while hints show
    - a click under the overlay reaches the window beneath
    - the first show after 10 minutes hidden
    - idle cost
-3. **The click-accuracy check:** enigo, `SendInput` with `VIRTUALDESK`, and `SetCursorPos` + `SendInput`, on all three monitors.
-4. **The decision**, in `DECISIONS.md`. If `always-visible` wins, the decision must also cover what an always-present topmost window means for full-screen apps and games.
+2. **The click-accuracy check:** enigo, `SendInput` with `VIRTUALDESK`, and `SetCursorPos` + `SendInput`, on all three monitors.
+3. **The decision**, in `DECISIONS.md`. If `always-visible` wins, the decision must also cover what an always-present topmost window means for full-screen apps and games.
 
-Done: V6, 2026-11-10 (`run --threads per-monitor --text layouts --prewarm --order render-show --no-transitions`).
+Done 2026-11-10:
+- V6: `overlay-latency run --threads per-monitor --text layouts --prewarm --order render-show --no-transitions`
+- Tauri 1a, 1b and 1c: `overlay-tauri run --show tauri|win32|always-visible`
