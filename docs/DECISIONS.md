@@ -26,7 +26,8 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - give each monitor its own render thread, use cached DirectWrite layouts, and draw one prewarm frame at startup
   - keep the window shown, transparent and click-through, and "hide" the hints by presenting an empty frame
   - on a monitor where a full-screen app is in front, present an empty frame and then hide the window, so the full-screen app is not composed under a topmost window. A hotkey on that monitor then renders before showing, and accepts the hidden-mode latency, about 52 ms p95 on NVIDIA. Because of the empty frame, the stale frame it may show first is blank.
-- **Not yet measured:** the first show after 10 minutes without a trigger, and whether a full-screen app actually loses independent flip under the always-visible window.
+- **Known cost:** the first show after 10 minutes idle took 43 ms on the Intel laptop panel (one sample), against 16–17 ms on the NVIDIA monitors. The time is lost after the present, probably while the panel or GPU wakes from power saving. It is accepted for now.
+- **Not yet measured:** whether a full-screen app actually loses independent flip under the always-visible window.
 
 ## D-010 · 2026-11-10 · Desktop Duplication is the Windows capture backend
 

@@ -6,7 +6,8 @@ Status, 2026-11-10:
 - The cause is visible in the logs: on the NVIDIA monitors, about one show in five first puts the *previous* trigger's frame on screen. The new frame follows up to 90 ms later. The hidden mode is therefore out for the native overlay, and `always-visible` is the native winner.
 - **The Tauri webview overlay misses the target in every variant**, even always-visible: t2 p95 of 59–136 ms. The webview's own pipeline adds about two frames after the page has updated. By the decision rule, native wins.
 - The native `always-visible` overlay passes every pass/fail check run so far: click-through, the Win32, Notepad and Edge menus, and idle cost. All three click methods hit every target on every monitor.
-- Still to do: the cold-show check, which needs 10 minutes with the machine unlocked.
+- Cold show, the first show after 10 minutes idle: 15.9 and 17.0 ms on the NVIDIA monitors, but 43.2 ms on the Intel laptop panel. That is one sample per monitor.
+- Spike A is done.
 
 ## Native results, 2026-11-10
 
@@ -114,7 +115,18 @@ The two native processes are the exe and its console host.
 - enigo normalises absolute moves against the primary monitor only (`SM_CXSCREEN`, without `VIRTUALDESK`). Windows still places coordinates outside that range on the other monitors correctly, which is why enigo works at negative x and past the primary's right edge.
 - The rounding costs enigo 1 px on the 150% panel. The other two methods are exact.
 
-**Cold show:** not run yet. It needs `overlay-latency run … --order always-visible --triggers 2 --first-delay 600`, with the machine kept unlocked for 10 minutes. The user can keep working during the wait.
+**Cold show: the Intel panel misses, once.** `overlay-latency run … --order always-visible --triggers 2 --first-delay 600`: the first trigger comes after 10 minutes with nothing presented. The user kept working during the wait, so the machine stayed unlocked.
+
+| Monitor | Trigger 1 (cold) t1 / t2 | Trigger 2 (warm, about 1 s later) t1 / t2 |
+| --- | --- | --- |
+| `DISPLAY5` (NVIDIA) | 1.8 / 15.9 ms | 1.6 / 12.6 ms |
+| `DISPLAY6` (NVIDIA) | 3.2 / 17.0 ms | 1.4 / 6.1 ms |
+| `DISPLAY1` (Intel, laptop panel) | 4.5 / **43.2 ms** | 5.0 / 13.7 ms |
+
+- On the Intel panel, the renderer handed off as fast as when warm. The extra ~30 ms comes after the present, between DWM and the panel.
+- It is likely a power-saving state waking up, such as the panel's self-refresh or the Intel GPU's idle state, but that hasn't been checked.
+- This is one sample per monitor, so it shows the effect exists, not how big it usually is.
+- Keeping the panel awake with regular presents would cost the power that self-refresh saves. For now, a first show after a long idle on the laptop panel takes about 2.5 frames.
 
 Tauri's pass/fail checks were not run, because Tauri already fails the latency gate.
 
@@ -156,16 +168,11 @@ The faster a variant put pixels on screen, the more it was hit. `always-visible`
 
 Every run is hands off, from `D:\private\hootkey`, with the machine unlocked. Windows locks after about 5 minutes idle, and capture stops while it's locked.
 
-1. **Cold show:** the first show after 10 minutes without a trigger, on the native `always-visible` overlay. About 10 minutes, during which the machine must stay unlocked:
-
-   ```powershell
-   .\out\windows\overlay-latency.exe run --threads per-monitor --text layouts --prewarm --order always-visible --triggers 2 --first-delay 600
-   ```
-
-   Trigger 1's t2 is the cold show.
+Nothing is left for Spike A. Optional, if the cold show ever matters: repeat it a few times, and check whether the Intel panel's delay comes from panel self-refresh.
 
 Done 2026-11-10:
 - V6: `overlay-latency run --threads per-monitor --text layouts --prewarm --order render-show --no-transitions`
 - Tauri 1a, 1b and 1c: `overlay-tauri run --show tauri|win32|always-visible`
 - Pass/fail checks and click accuracy: `overlay-latency check click-through|menus|clicks`, and `idle`
+- Cold show: `overlay-latency run --threads per-monitor --text layouts --prewarm --order always-visible --triggers 2 --first-delay 600`
 - The decision: D-011 and D-012 in `DECISIONS.md`
