@@ -6,7 +6,6 @@ Status: approved 2026-11-02.
 - **Open questions answered** on 2026-11-10 (see the end of this plan).
 - **GitHub:** the private repository `mathiasi/hootkey` exists, and CI is green there on all three OSes.
 - **Still to do for the CLA:**
-  - choose the governing law
   - assemble the agreement text from Harmony's template (see [CLA.md](../CLA.md))
   - connect CLA Assistant to the repository
 
@@ -617,7 +616,7 @@ All answered. Questions 2–5 were answered on 2026-11-10.
    - Is Harmony Option Five acceptable?
    - Is CLA Assistant's hosted signature store (run by SAP, in the EU) acceptable?
    - **Answer:**
-     - The rights go to you personally.
+     - The rights go to you personally, and the agreement is governed by Danish law.
      - The text is Harmony Option Five. It allows any outbound licence, which covers the paid or App Store relicensing the brief mentions.
      - The tool is hosted CLA Assistant. It stores GitHub usernames and signature dates.
      - The CLA text and `CONTRIBUTING.md` go in now. The check is switched on in M0 if CLA Assistant serves a private repository, and otherwise before the repository goes public. You don't sign your own CLA.

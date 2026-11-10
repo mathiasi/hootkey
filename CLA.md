@@ -25,7 +25,7 @@ Harmony publishes the agreement as a template with fields to fill in. These are 
 | `[PROJECT_NAME]`, the party called "We" or "Us" | Mathias Immerkær, for the Hootkey project |
 | Section 2.3, outbound licence | Option Five |
 | `[LIST_OF_MEDIA_LICENSES]` | none |
-| `[JURISDICTION]`, governing law (section 6.1) | **to be decided** |
+| `[JURISDICTION]`, governing law (section 6.1) | Denmark |
 | `[SUBMISSION_INSTRUCTIONS]` | Electronically: sign with your GitHub account through CLA Assistant, from the link it posts on your first pull request to `github.com/mathiasi/hootkey`. |
 | `[NONOWNER_INSTRUCTIONS]` | Submit the material in a separate commit, and name its source, copyright owner and licence in the pull request, as in "Material you don't own" above. |
 | Optional wording in brackets, such as "or Your Affiliates" and "or Us" | to be decided while assembling the text |
