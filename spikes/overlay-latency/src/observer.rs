@@ -40,6 +40,8 @@ pub struct Change {
     pub monitor: usize,
     pub present_qpc: i64,
     pub shows: Shows,
+    /// The patch's top-left pixel, BGRA, for diagnosing `Other`.
+    pub px: [u8; 4],
 }
 
 struct Dup {
@@ -119,7 +121,7 @@ fn marker_dirty(d: &Dup, info: &DXGI_OUTDUPL_FRAME_INFO, rects: &mut Vec<RECT>) 
 
 /// Reads the marker patch of the held frame. All 16 pixels must match a
 /// marker colour (small tolerance for colour management) to count.
-fn read_marker(d: &Dup, frame: &ID3D11Texture2D) -> Option<Shows> {
+fn read_marker(d: &Dup, frame: &ID3D11Texture2D) -> Option<(Shows, [u8; 4])> {
     let (mx, my, ms) = MARKER;
     let bx = D3D11_BOX {
         left: mx as u32,
@@ -145,22 +147,27 @@ fn read_marker(d: &Dup, frame: &ID3D11Texture2D) -> Option<Shows> {
             .Map(&d.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
             .ok()?;
         let (mut even, mut odd) = (true, true);
+        let mut first = [0u8; 4];
         for y in 0..ms as usize {
             let row = std::slice::from_raw_parts(
                 (mapped.pData as *const u8).add(y * mapped.RowPitch as usize),
                 ms as usize * 4,
             );
-            for px in row.as_chunks::<4>().0 {
+            for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
+                if x == 0 && y == 0 {
+                    first = *px;
+                }
                 even &= close(px, common::marker_bgra(0));
                 odd &= close(px, common::marker_bgra(1));
             }
         }
         d.ctx.Unmap(&d.staging, 0);
-        Some(match (even, odd) {
+        let shows = match (even, odd) {
             (true, _) => Shows::Marker(0),
             (_, true) => Shows::Marker(1),
             _ => Shows::Other,
-        })
+        };
+        Some((shows, first))
     }
 }
 
@@ -181,7 +188,10 @@ pub fn spawn(
                 return;
             }
         };
-        let mut last: Option<Shows> = None;
+        // A change is a new classification, or an `Other` whose colour moved
+        // by more than the tolerance (so a wrong-coloured marker shows up).
+        let mut last: Option<(Shows, [u8; 4])> = None;
+        let moved = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).take(3).any(|(&x, y)| x.abs_diff(y) > 8);
         let mut rects = Vec::new();
         loop {
             if let Ok(Cmd::Stop) = cmds.try_recv() {
@@ -202,14 +212,17 @@ pub fn spawn(
                         && let Some(frame) = resource
                             .as_ref()
                             .and_then(|r| r.cast::<ID3D11Texture2D>().ok())
-                        && let Some(shows) = read_marker(d, &frame)
-                        && last != Some(shows)
+                        && let Some((shows, px)) = read_marker(d, &frame)
+                        && last.is_none_or(|(s, p)| {
+                            s != shows || (shows == Shows::Other && moved(p, px))
+                        })
                     {
-                        last = Some(shows);
+                        last = Some((shows, px));
                         let _ = changes.send(Change {
                             monitor: m.index,
                             present_qpc: info.LastPresentTime,
                             shows,
+                            px,
                         });
                     }
                     drop(resource);

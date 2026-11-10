@@ -3,6 +3,7 @@
 //! (`spikes/overlay-tauri`) uses the same hook, driver, observer and report.
 #![cfg(windows)]
 
+pub mod checks;
 pub mod common;
 pub mod harness;
 pub mod input;

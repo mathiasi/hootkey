@@ -2,8 +2,11 @@
 //! Spike A, candidate 1: a Tauri v2 webview overlay per monitor, timed with
 //! the same hook, driver, observer and report as the native overlay.
 //!
-//!   overlay-tauri run [--show tauri|win32|always-visible] [--triggers 200] [--hints 300]
-//!                     [--monitors all|DISPLAY5,DISPLAY1]
+//!   overlay-tauri run   [options] [--triggers 200] [--first-delay 2]
+//!   overlay-tauri idle  [options] [--seconds 60]
+//!   overlay-tauri check click-through|menus [options] [--notepad]
+//!
+//!   options: [--show tauri|win32|always-visible] [--hints 300] [--monitors all|DISPLAY5,DISPLAY1]
 //!
 //! `--show` picks how a trigger becomes visible:
 //!   tauri           1a: Tauri's `show()` / `hide()`
@@ -39,6 +42,7 @@ mod win {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use overlay_latency::checks;
     use overlay_latency::common::{self, Monitor};
     use overlay_latency::harness::{self, Stamp};
     use overlay_latency::input::{self, WM_APP_DONE, WM_APP_SHOW};
@@ -54,8 +58,17 @@ mod win {
         ShowWindow, TranslateMessage, WM_TIMER,
     };
 
-    const USAGE: &str = "usage: overlay-tauri run [--show tauri|win32|always-visible] [--triggers N] [--hints N]
-                         [--monitors all|DISPLAYa,DISPLAYb]";
+    const USAGE: &str = "usage: overlay-tauri run   [options] [--triggers N] [--first-delay SECS]
+       overlay-tauri idle  [options] [--seconds N]
+       overlay-tauri check click-through|menus [options] [--notepad]
+options: [--show tauri|win32|always-visible] [--hints N] [--monitors all|DISPLAYa,DISPLAYb]";
+
+    #[derive(Debug)]
+    enum Task {
+        Run,
+        Idle(u64),
+        Check(String),
+    }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum ShowMode {
@@ -76,34 +89,51 @@ mod win {
 
     #[derive(Debug)]
     struct Opts {
+        task: Task,
         show: ShowMode,
         triggers: u64,
+        first_delay: Duration,
         hints: usize,
         monitors: String,
+        notepad: bool,
     }
 
     fn parse() -> Result<Opts, String> {
         let args: Vec<String> = std::env::args().skip(1).collect();
-        if args.first().map(String::as_str) != Some("run") {
-            return Err(USAGE.into());
-        }
+        let (task, rest) = match args.first().map(String::as_str) {
+            Some("run") => (Task::Run, &args[1..]),
+            Some("idle") => (Task::Idle(60), &args[1..]),
+            Some("check") => (
+                Task::Check(args.get(1).cloned().unwrap_or_default()),
+                args.get(2..).ok_or(format!("check needs a name\n{USAGE}"))?,
+            ),
+            _ => return Err(USAGE.into()),
+        };
         let mut opts = Opts {
+            task,
             show: ShowMode::Win32,
             triggers: 200,
+            first_delay: Duration::from_secs(2),
             hints: 300,
             monitors: "all".into(),
+            notepad: false,
         };
-        let mut it = args[1..].iter();
+        let mut it = rest.iter();
         while let Some(a) = it.next() {
+            if a == "--notepad" {
+                opts.notepad = true;
+                continue;
+            }
             let v = it.next().ok_or(format!("{a} needs a value\n{USAGE}"))?;
+            let num = |v: &str| v.parse::<u64>().map_err(|e| format!("{a}: {e}"));
             match (a.as_str(), v.as_str()) {
                 ("--show", "tauri") => opts.show = ShowMode::Tauri,
                 ("--show", "win32") => opts.show = ShowMode::Win32,
                 ("--show", "always-visible") => opts.show = ShowMode::AlwaysVisible,
-                ("--triggers", v) => {
-                    opts.triggers = v.parse().map_err(|e| format!("--triggers: {e}"))?
-                }
-                ("--hints", v) => opts.hints = v.parse().map_err(|e| format!("--hints: {e}"))?,
+                ("--triggers", v) => opts.triggers = num(v)?,
+                ("--first-delay", v) => opts.first_delay = Duration::from_secs(num(v)?),
+                ("--seconds", v) => opts.task = Task::Idle(num(v)?),
+                ("--hints", v) => opts.hints = num(v)? as usize,
                 ("--monitors", v) => opts.monitors = v.to_string(),
                 _ => return Err(format!("bad option {a} {v}\n{USAGE}")),
             }
@@ -167,6 +197,12 @@ mod win {
                     .always_on_top(true)
                     .skip_taskbar(true)
                     .no_redirection_bitmap(true)
+                    // wry's defaults, plus no colour management: the marker
+                    // must reach the screen with its exact sRGB values.
+                    .additional_browser_args(
+                        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
+                         --force-color-profile=srgb",
+                    )
                     .visible(false)
                     .focused(false)
                     .focusable(false)
@@ -189,7 +225,8 @@ mod win {
                 let handle = app.handle().clone();
                 thread::spawn(move || {
                     let code = match control(&opts, &overlays, &loaded_rx) {
-                        Ok(()) => 0,
+                        Ok(true) => 0,
+                        Ok(false) => 2,
                         Err(e) => {
                             eprintln!("{e}");
                             1
@@ -272,11 +309,34 @@ mod win {
         }
     }
 
+    /// The overlays as the shared checks drive them.
+    struct TauriSet<'a> {
+        overlays: &'a [Overlay<'a>],
+        mode: ShowMode,
+        hints: usize,
+    }
+
+    impl checks::Overlays for TauriSet<'_> {
+        fn show(&mut self, trigger: u64) -> Result<(), String> {
+            for o in self.overlays {
+                show(o, self.mode, self.hints, trigger)?;
+            }
+            Ok(())
+        }
+
+        fn hide(&mut self) {
+            for o in self.overlays {
+                hide(o, self.mode);
+            }
+        }
+    }
+
+    /// Ok(false) when a check ran and failed.
     fn control(
         opts: &Opts,
         windows: &[(Monitor, WebviewWindow)],
         loaded: &Receiver<String>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         for _ in windows {
             loaded
                 .recv_timeout(Duration::from_secs(30))
@@ -319,6 +379,33 @@ mod win {
         }
 
         let monitors: Vec<Monitor> = windows.iter().map(|(m, _)| m.clone()).collect();
+        match &opts.task {
+            Task::Run => {}
+            Task::Idle(seconds) => {
+                eprintln!("tauri {} idle for {seconds} s", opts.show.name());
+                thread::sleep(Duration::from_secs(*seconds));
+                return Ok(true);
+            }
+            Task::Check(which) => {
+                harness::print_monitors(&monitors);
+                eprintln!("tauri {}", opts.show.name());
+                let mut set = TauriSet {
+                    overlays: &overlays,
+                    mode: opts.show,
+                    hints: opts.hints,
+                };
+                return match which.as_str() {
+                    "click-through" => checks::click_through(&monitors, &mut set),
+                    "menus" => checks::menus(
+                        &monitors,
+                        &mut set,
+                        opts.notepad,
+                        std::path::Path::new("spikes/overlay-latency/checks/select.html"),
+                    ),
+                    _ => Err(format!("unknown check {which}\n{USAGE}")),
+                };
+            }
+        }
         let ctrl = harness::control_window()?;
         let observers = harness::spawn_observers(&monitors)?;
         harness::print_monitors(&monitors);
@@ -329,7 +416,7 @@ mod win {
         );
 
         let _hook = input::spawn_hook(ctrl);
-        let _driver = input::spawn_driver(ctrl, opts.triggers);
+        let _driver = input::spawn_driver(ctrl, opts.triggers, opts.first_delay);
 
         let mut t0s: Vec<i64> = Vec::new();
         let mut sent: Vec<(u64, usize, i64)> = Vec::new();
@@ -396,5 +483,6 @@ mod win {
             &stamps,
             &changes,
         )
+        .map(|()| true)
     }
 }

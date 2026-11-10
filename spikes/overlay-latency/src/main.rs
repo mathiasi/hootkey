@@ -1,29 +1,39 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Spike A: hotkey to hints on screen.
+//! Spike A: hotkey to hints on screen, for the native overlay.
 //!
-//!   overlay-latency run [--triggers 200] [--hints 300] [--monitors all|DISPLAY5,DISPLAY1]
-//!                       [--prewarm] [--threads single|per-monitor] [--text drawtext|layouts]
+//!   overlay-latency run   [options] [--triggers 200] [--first-delay 2]
+//!   overlay-latency idle  [options] [--seconds 60]
+//!   overlay-latency check click-through|menus|clicks [options] [--notepad]
 //!
-//! For each trigger and monitor it records:
+//!   options: [--hints 300] [--monitors all|DISPLAY5,DISPLAY1] [--prewarm]
+//!            [--threads single|per-monitor] [--text drawtext|layouts]
+//!            [--order render-show|show-render|always-visible] [--no-transitions]
+//!
+//! `run` records, for each trigger and monitor:
 //!   t0  hotkey seen in the low-level keyboard hook
 //!   t1  overlay rendered, presented and shown (renderer has handed off)
 //!   t2  the compositor's present time of the first frame showing the marker,
 //!       from Desktop Duplication
 //! and whether the foreground window changed (the overlay must never take focus).
+//! `idle` only creates the overlays and waits, for measuring idle cost from
+//! outside. `check` runs one pass/fail check (see `checks.rs`).
 
 use std::process::ExitCode;
 
 #[cfg(windows)]
 use overlay_latency::harness;
 
-const USAGE: &str =
-    "usage: overlay-latency run [--triggers N] [--hints N] [--monitors all|DISPLAYa,DISPLAYb]
-                           [--prewarm] [--threads single|per-monitor] [--text drawtext|layouts]
-                           [--order render-show|show-render|always-visible] [--no-transitions]";
+const USAGE: &str = "usage: overlay-latency run   [options] [--triggers N] [--first-delay SECS]
+       overlay-latency idle  [options] [--seconds N]
+       overlay-latency check click-through|menus|clicks [options] [--notepad]
+options: [--hints N] [--monitors all|DISPLAYa,DISPLAYb] [--prewarm]
+         [--threads single|per-monitor] [--text drawtext|layouts]
+         [--order render-show|show-render|always-visible] [--no-transitions]";
 
 fn main() -> ExitCode {
     match run() {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::from(2),
         Err(e) => {
             eprintln!("{e}");
             ExitCode::FAILURE
@@ -32,16 +42,23 @@ fn main() -> ExitCode {
 }
 
 #[cfg(not(windows))]
-fn run() -> Result<(), String> {
+fn run() -> Result<bool, String> {
     Err("overlay-latency needs Windows".into())
 }
 
+/// Ok(false) when a check ran and failed.
 #[cfg(windows)]
-fn run() -> Result<(), String> {
+fn run() -> Result<bool, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) != Some("run") {
-        return Err(USAGE.into());
-    }
+    let (task, rest) = match args.first().map(String::as_str) {
+        Some("run") => ("run", &args[1..]),
+        Some("idle") => ("idle", &args[1..]),
+        Some("check") => (
+            "check",
+            args.get(2..).ok_or(format!("check needs a name\n{USAGE}"))?,
+        ),
+        _ => return Err(USAGE.into()),
+    };
     let mut opts = harness::Options {
         triggers: 200,
         hints: 300,
@@ -51,23 +68,33 @@ fn run() -> Result<(), String> {
         layouts: false,
         order: harness::Order::RenderShow,
         no_transitions: false,
+        first_delay: std::time::Duration::from_secs(2),
     };
-    let mut it = args[1..].iter();
+    let (mut seconds, mut notepad) = (60, false);
+    let mut it = rest.iter();
     while let Some(a) = it.next() {
-        if a == "--no-transitions" {
-            opts.no_transitions = true;
-            continue;
-        }
-        if a == "--prewarm" {
-            opts.prewarm = true;
-            continue;
+        match a.as_str() {
+            "--no-transitions" => {
+                opts.no_transitions = true;
+                continue;
+            }
+            "--prewarm" => {
+                opts.prewarm = true;
+                continue;
+            }
+            "--notepad" => {
+                notepad = true;
+                continue;
+            }
+            _ => {}
         }
         let v = it.next().ok_or(format!("{a} needs a value\n{USAGE}"))?;
+        let num = |v: &str| v.parse::<u64>().map_err(|e| format!("{a}: {e}"));
         match (a.as_str(), v.as_str()) {
-            ("--triggers", v) => {
-                opts.triggers = v.parse().map_err(|e| format!("--triggers: {e}"))?
-            }
-            ("--hints", v) => opts.hints = v.parse().map_err(|e| format!("--hints: {e}"))?,
+            ("--triggers", v) => opts.triggers = num(v)?,
+            ("--first-delay", v) => opts.first_delay = std::time::Duration::from_secs(num(v)?),
+            ("--seconds", v) => seconds = num(v)?,
+            ("--hints", v) => opts.hints = num(v)? as usize,
             ("--monitors", v) => opts.monitors = v.to_string(),
             ("--threads", "single") => opts.per_monitor = false,
             ("--threads", "per-monitor") => opts.per_monitor = true,
@@ -79,5 +106,9 @@ fn run() -> Result<(), String> {
             _ => return Err(format!("bad option {a} {v}\n{USAGE}")),
         }
     }
-    harness::run(&opts)
+    match task {
+        "run" => harness::run(&opts).map(|()| true),
+        "idle" => harness::idle(&opts, seconds).map(|()| true),
+        _ => harness::check(&opts, &args[1], notepad),
+    }
 }

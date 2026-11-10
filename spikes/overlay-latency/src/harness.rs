@@ -21,6 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
+use crate::checks;
 use crate::common::{self, Monitor};
 use crate::input::{self, WM_APP_DONE, WM_APP_HIDE, WM_APP_SHOW};
 use crate::native::NativeOverlay;
@@ -40,6 +41,8 @@ pub struct Options {
     pub order: Order,
     /// Turn off DWM's show/hide animation for the overlay windows.
     pub no_transitions: bool,
+    /// How long the driver waits before the first trigger (cold-show check).
+    pub first_delay: Duration,
 }
 
 /// How a hotkey press turns into hints on screen.
@@ -307,32 +310,170 @@ pub fn print_monitors(monitors: &[Monitor]) {
     }
 }
 
-pub fn run(opts: &Options) -> Result<(), String> {
+/// The native overlays for a run or a check: all on the calling thread, or
+/// one thread each (`--threads per-monitor`).
+pub struct NativeSet {
+    monitors: Vec<Monitor>,
+    hints: usize,
+    order: Order,
+    local: Vec<NativeOverlay>,
+    threads: Vec<(u32, thread::JoinHandle<()>)>,
+    stamps: Sender<Stamp>,
+}
+
+impl NativeSet {
+    pub fn new(opts: &Options, monitors: &[Monitor], stamps: Sender<Stamp>) -> Result<Self, String> {
+        let created = Instant::now();
+        let mut set = Self {
+            monitors: monitors.to_vec(),
+            hints: opts.hints,
+            order: opts.order,
+            local: Vec::new(),
+            threads: Vec::new(),
+            stamps,
+        };
+        for m in monitors {
+            if opts.per_monitor {
+                set.threads
+                    .push(spawn_overlay_thread(m.clone(), opts, set.stamps.clone())?);
+            } else {
+                let o = NativeOverlay::new(m, opts.layouts, opts.no_transitions)
+                    .map_err(|e| format!("overlay on {}: {e}", m.name))?;
+                prepare(&o, m, opts.hints, opts.prewarm, opts.order);
+                set.local.push(o);
+            }
+        }
+        eprintln!(
+            "overlays ready in {:.0} ms",
+            created.elapsed().as_secs_f64() * 1000.0
+        );
+        Ok(set)
+    }
+
+    fn show_trigger(&self, trigger: u64) -> Result<(), String> {
+        for (o, m) in self.local.iter().zip(&self.monitors) {
+            let _ = self
+                .stamps
+                .send(show_one(o, m, self.hints, trigger, self.order)?);
+        }
+        for (tid, _) in &self.threads {
+            // SAFETY: posting to that overlay thread's queue.
+            let _ = unsafe {
+                PostThreadMessageW(*tid, WM_APP_SHOW, WPARAM(trigger as usize), LPARAM(0))
+            };
+        }
+        Ok(())
+    }
+
+    fn hide_all(&self) {
+        for o in &self.local {
+            hide_one(o, self.order);
+        }
+        for (tid, _) in &self.threads {
+            // SAFETY: posting to that overlay thread's queue.
+            let _ = unsafe { PostThreadMessageW(*tid, WM_APP_HIDE, WPARAM(0), LPARAM(0)) };
+        }
+    }
+
+    /// Ends the overlay threads.
+    fn stop(self) {
+        for (tid, h) in self.threads {
+            // SAFETY: ends that thread's message loop.
+            let _ = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
+            let _ = h.join();
+        }
+    }
+}
+
+impl checks::Overlays for NativeSet {
+    fn show(&mut self, trigger: u64) -> Result<(), String> {
+        self.show_trigger(trigger)
+    }
+
+    fn hide(&mut self) {
+        self.hide_all();
+    }
+}
+
+fn dpi_aware() {
     // SAFETY: plain call, before any window exists.
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+}
+
+/// Waits `seconds` in a message loop with the overlays created and hidden
+/// (or, for `always-visible`, shown and empty), for measuring idle cost.
+pub fn idle(opts: &Options, seconds: u64) -> Result<(), String> {
+    dpi_aware();
+    let monitors = select_monitors(&opts.monitors)?;
+    let (tx, _rx) = channel();
+    let set = NativeSet::new(opts, &monitors, tx)?;
+    eprintln!("native {} idle for {seconds} s", opts.variant());
+    // SAFETY: a thread timer, then this thread's message loop until it fires.
+    unsafe {
+        let timer = SetTimer(None, 0, (seconds * 1000) as u32, None);
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if msg.hwnd.is_invalid() && msg.message == WM_TIMER && msg.wParam.0 == timer {
+                break;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    set.stop();
+    Ok(())
+}
+
+/// Runs one pass/fail check: `click-through`, `menus` or `clicks`.
+pub fn check(opts: &Options, which: &str, notepad: bool) -> Result<bool, String> {
+    dpi_aware();
+    let monitors = select_monitors(&opts.monitors)?;
+    print_monitors(&monitors);
+    if which == "clicks" {
+        return click_accuracy(&monitors);
+    }
+    let (tx, _rx) = channel();
+    let mut set = NativeSet::new(opts, &monitors, tx)?;
+    checks::pump(300);
+    eprintln!("native {}", opts.variant());
+    let pass = match which {
+        "click-through" => checks::click_through(&monitors, &mut set)?,
+        "menus" => checks::menus(
+            &monitors,
+            &mut set,
+            notepad,
+            std::path::Path::new("spikes/overlay-latency/checks/select.html"),
+        )?,
+        _ => return Err(format!("unknown check {which}")),
+    };
+    set.stop();
+    Ok(pass)
+}
+
+fn click_accuracy(monitors: &[Monitor]) -> Result<bool, String> {
+    use enigo::{Button, Coordinate, Direction, Enigo, Mouse, Settings};
+    let mut en = Enigo::new(&Settings::default()).map_err(|e| format!("enigo: {e}"))?;
+    let mut by_enigo = |x: i32, y: i32| {
+        let _ = en.move_mouse(x, y, Coordinate::Abs);
+        let _ = en.button(Button::Left, Direction::Click);
+    };
+    let mut by_virtualdesk = checks::click_virtualdesk;
+    let mut by_setcursorpos = checks::click_setcursorpos;
+    let mut methods: [checks::ClickMethod; 3] = [
+        ("enigo 0.6.1", &mut by_enigo),
+        ("`SendInput` + `VIRTUALDESK`", &mut by_virtualdesk),
+        ("`SetCursorPos` + `SendInput`", &mut by_setcursorpos),
+    ];
+    checks::click_accuracy(monitors, &mut methods)
+}
+
+pub fn run(opts: &Options) -> Result<(), String> {
+    dpi_aware();
     let monitors = select_monitors(&opts.monitors)?;
     let ctrl = control_window()?;
 
-    let created = Instant::now();
     let (stamp_tx, stamp_rx) = channel::<Stamp>();
-    let mut local: Vec<NativeOverlay> = Vec::new();
-    let mut threads: Vec<(u32, thread::JoinHandle<()>)> = Vec::new();
-    if opts.per_monitor {
-        for m in &monitors {
-            threads.push(spawn_overlay_thread(m.clone(), opts, stamp_tx.clone())?);
-        }
-    } else {
-        for m in &monitors {
-            let o = NativeOverlay::new(m, opts.layouts, opts.no_transitions)
-                .map_err(|e| format!("overlay on {}: {e}", m.name))?;
-            prepare(&o, m, opts.hints, opts.prewarm, opts.order);
-            local.push(o);
-        }
-    }
-    eprintln!(
-        "overlays ready in {:.0} ms",
-        created.elapsed().as_secs_f64() * 1000.0
-    );
+    let set = NativeSet::new(opts, &monitors, stamp_tx)?;
 
     let observers = spawn_observers(&monitors)?;
     print_monitors(&monitors);
@@ -343,7 +484,7 @@ pub fn run(opts: &Options) -> Result<(), String> {
     );
 
     let _hook = input::spawn_hook(ctrl);
-    let _driver = input::spawn_driver(ctrl, opts.triggers);
+    let _driver = input::spawn_driver(ctrl, opts.triggers, opts.first_delay);
 
     // Per trigger: t0, and the foreground window when the hints went up.
     let mut t0s: Vec<i64> = Vec::new();
@@ -357,13 +498,7 @@ pub fn run(opts: &Options) -> Result<(), String> {
                 let trigger = t0s.len() as u64 + 1;
                 t0s.push(msg.lParam.0 as i64);
                 fg_before.push(GetForegroundWindow());
-                for (o, m) in local.iter().zip(&monitors) {
-                    let _ = stamp_tx.send(show_one(o, m, opts.hints, trigger, opts.order)?);
-                }
-                for (tid, _) in &threads {
-                    let _ =
-                        PostThreadMessageW(*tid, WM_APP_SHOW, WPARAM(trigger as usize), LPARAM(0));
-                }
+                set.show_trigger(trigger)?;
                 SetTimer(Some(ctrl), 1, 200, None);
                 continue;
             }
@@ -375,12 +510,7 @@ pub fn run(opts: &Options) -> Result<(), String> {
                         .last()
                         .is_some_and(|&b| b != GetForegroundWindow()),
                 );
-                for o in &local {
-                    hide_one(o, opts.order);
-                }
-                for (tid, _) in &threads {
-                    let _ = PostThreadMessageW(*tid, WM_APP_HIDE, WPARAM(0), LPARAM(0));
-                }
+                set.hide_all();
                 continue;
             }
             if msg.hwnd == ctrl && msg.message == WM_APP_DONE {
@@ -392,12 +522,7 @@ pub fn run(opts: &Options) -> Result<(), String> {
     }
 
     let changes = observers.finish();
-    for (tid, h) in threads {
-        // SAFETY: ends that thread's message loop.
-        let _ = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
-        let _ = h.join();
-    }
-    drop(stamp_tx);
+    set.stop();
     let stamps: Vec<Stamp> = stamp_rx.try_iter().collect();
     report(
         "native",
@@ -482,7 +607,16 @@ pub fn report(
                 .is_some_and(|c| c.shows == Shows::Marker((trigger + 1) % 2));
             let seen_in_window: Vec<String> = window
                 .iter()
-                .map(|c| format!("{:?}@{:.0}ms", c.shows, ms(c.present_qpc - t0)))
+                .map(|c| match c.shows {
+                    Shows::Other => format!(
+                        "Other(rgb {} {} {})@{:.0}ms",
+                        c.px[2],
+                        c.px[1],
+                        c.px[0],
+                        ms(c.present_qpc - t0)
+                    ),
+                    s => format!("{s:?}@{:.0}ms", ms(c.present_qpc - t0)),
+                })
                 .collect();
             let line = serde_json::json!({
                 "trigger": trigger, "monitor": m.name, "t1_ms": t1, "t2_ms": t2,

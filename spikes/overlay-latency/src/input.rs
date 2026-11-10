@@ -14,7 +14,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-    VK_F24,
+    VIRTUAL_KEY, VK_F24,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, KBDLLHOOKSTRUCT, MSG, PostMessageW,
@@ -73,12 +73,23 @@ pub fn spawn_hook(ctrl: HWND) -> JoinHandle<()> {
     })
 }
 
+/// Presses and releases `vk` with `SendInput`.
+pub fn press(vk: VIRTUAL_KEY) {
+    let inputs = [key_of(vk, KEYBD_EVENT_FLAGS(0)), key_of(vk, KEYEVENTF_KEYUP)];
+    // SAFETY: two well-formed keyboard INPUTs.
+    unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+}
+
 fn key(flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    key_of(VK_F24, flags)
+}
+
+fn key_of(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
-                wVk: VK_F24,
+                wVk: vk,
                 wScan: 0,
                 dwFlags: flags,
                 time: 0,
@@ -88,13 +99,13 @@ fn key(flags: KEYBD_EVENT_FLAGS) -> INPUT {
     }
 }
 
-/// Presses F24 `triggers` times, 600–1100 ms apart (fixed seed), then tells
-/// the UI thread it is done.
-pub fn spawn_driver(ctrl: HWND, triggers: u64) -> JoinHandle<()> {
+/// Presses F24 `triggers` times, the first after `first_delay`, then
+/// 600–1100 ms apart (fixed seed), and then tells the UI thread it is done.
+pub fn spawn_driver(ctrl: HWND, triggers: u64, first_delay: Duration) -> JoinHandle<()> {
     let ctrl = ctrl.0 as isize;
     thread::spawn(move || {
         let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
-        thread::sleep(Duration::from_secs(2));
+        thread::sleep(first_delay);
         for _ in 0..triggers {
             let inputs = [key(KEYBD_EVENT_FLAGS(0)), key(KEYEVENTF_KEYUP)];
             // SAFETY: two well-formed keyboard INPUTs.
