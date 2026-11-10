@@ -5,8 +5,12 @@ use std::sync::mpsc::Sender;
 
 use hootkey_core::{GlobalPoint, Modifiers, PhysicalKey, Timestamp};
 
+pub mod grab;
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
+pub mod scancode;
+#[cfg(windows)]
+pub mod win;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MouseButton {
