@@ -23,6 +23,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_CENTER, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
     IDWriteTextLayout,
 };
+use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
@@ -75,7 +76,7 @@ fn color(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
 impl NativeOverlay {
     /// Creates the hidden overlay for `m`. Call on the thread that runs the
     /// message loop.
-    pub fn new(m: &Monitor, cached_layouts: bool) -> Result<Self> {
+    pub fn new(m: &Monitor, cached_layouts: bool, no_transitions: bool) -> Result<Self> {
         // SAFETY: standard Win32/DXGI/D2D/DComp creation calls with valid arguments;
         // every interface is owned by the returned struct.
         unsafe {
@@ -108,6 +109,16 @@ impl NativeOverlay {
             )?;
             // A layered window stays invisible until its attributes are set.
             SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)?;
+            if no_transitions {
+                // No show/hide animation: the hints should appear in one frame.
+                let off = windows::core::BOOL(1);
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_TRANSITIONS_FORCEDISABLED,
+                    (&raw const off).cast(),
+                    size_of::<windows::core::BOOL>() as u32,
+                )?;
+            }
 
             let adapter = common::adapter(m.adapter_index)?;
             let (d3d, _) = common::device(&adapter)?;

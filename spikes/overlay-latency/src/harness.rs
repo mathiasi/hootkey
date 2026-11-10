@@ -38,6 +38,8 @@ pub struct Options {
     /// Prebuilt DirectWrite layouts per label instead of DrawText per hint.
     pub layouts: bool,
     pub order: Order,
+    /// Turn off DWM's show/hide animation for the overlay windows.
+    pub no_transitions: bool,
 }
 
 /// How a hotkey press turns into hints on screen.
@@ -74,7 +76,7 @@ impl Order {
 impl Options {
     fn variant(&self) -> String {
         format!(
-            "{}-{}-{}-{}",
+            "{}-{}-{}-{}{}",
             self.order.name(),
             if self.per_monitor {
                 "per-monitor"
@@ -83,6 +85,11 @@ impl Options {
             },
             if self.layouts { "layouts" } else { "drawtext" },
             if self.prewarm { "prewarm" } else { "cold" },
+            if self.no_transitions {
+                "-notransitions"
+            } else {
+                ""
+            },
         )
     }
 }
@@ -154,9 +161,15 @@ fn spawn_overlay_thread(
     stamps: Sender<Stamp>,
 ) -> Result<(u32, thread::JoinHandle<()>), String> {
     let (ready_tx, ready_rx) = channel();
-    let (hints, prewarm, layouts, order) = (opts.hints, opts.prewarm, opts.layouts, opts.order);
+    let (hints, prewarm, layouts, order, no_tr) = (
+        opts.hints,
+        opts.prewarm,
+        opts.layouts,
+        opts.order,
+        opts.no_transitions,
+    );
     let handle = thread::spawn(move || {
-        let o = match NativeOverlay::new(&m, layouts) {
+        let o = match NativeOverlay::new(&m, layouts, no_tr) {
             Ok(o) => o,
             Err(e) => return drop(ready_tx.send(Err(format!("overlay on {}: {e}", m.name)))),
         };
@@ -248,7 +261,7 @@ pub fn run(opts: &Options) -> Result<(), String> {
         }
     } else {
         for m in &monitors {
-            let o = NativeOverlay::new(m, opts.layouts)
+            let o = NativeOverlay::new(m, opts.layouts, opts.no_transitions)
                 .map_err(|e| format!("overlay on {}: {e}", m.name))?;
             prepare(&o, m, opts.hints, opts.prewarm, opts.order);
             local.push(o);

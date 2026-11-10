@@ -27,7 +27,7 @@ use std::process::ExitCode;
 const USAGE: &str =
     "usage: overlay-latency run [--triggers N] [--hints N] [--monitors all|DISPLAYa,DISPLAYb]
                            [--prewarm] [--threads single|per-monitor] [--text drawtext|layouts]
-                           [--order render-show|show-render|always-visible]";
+                           [--order render-show|show-render|always-visible] [--no-transitions]";
 
 fn main() -> ExitCode {
     match run() {
@@ -58,9 +58,14 @@ fn run() -> Result<(), String> {
         per_monitor: false,
         layouts: false,
         order: harness::Order::RenderShow,
+        no_transitions: false,
     };
     let mut it = args[1..].iter();
     while let Some(a) = it.next() {
+        if a == "--no-transitions" {
+            opts.no_transitions = true;
+            continue;
+        }
         if a == "--prewarm" {
             opts.prewarm = true;
             continue;
