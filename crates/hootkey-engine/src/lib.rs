@@ -10,9 +10,9 @@ use std::fmt;
 use std::time::Duration;
 
 use hootkey_a11y::AccessibilityProvider;
-use hootkey_core::labels::{self, LabelError};
+use hootkey_core::labels::{self, LabelError, Narrowed};
 use hootkey_core::{
-    Element, GlobalPoint, HOME_ROW, Label, Monitor, MonitorId, PhysicalKey, Timestamp,
+    DEFAULT_ALPHABET, Element, GlobalPoint, Label, Monitor, MonitorId, PhysicalKey, Timestamp, rank,
 };
 use hootkey_gaze::GazeSource;
 use hootkey_input::{HookEvent, InputError, InputInjector, KeyboardGrab, MouseButton};
@@ -28,7 +28,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            alphabet: HOME_ROW.to_vec(),
+            alphabet: DEFAULT_ALPHABET.to_vec(),
             snapshot_budget: Duration::from_millis(5),
         }
     }
@@ -71,7 +71,9 @@ pub enum Outcome {
 enum State {
     Idle,
     Showing {
-        targets: Vec<(Label, Element)>,
+        /// `labels[i]` points at `elements[i]`, best-ranked first.
+        labels: Vec<Label>,
+        elements: Vec<Element>,
         typed: Vec<PhysicalKey>,
     },
 }
@@ -144,15 +146,14 @@ where
         let target = self.target_monitor()?;
         let deadline = at.saturating_add(self.config.snapshot_budget);
 
-        // The target monitor goes first, so its elements get the first labels
-        // (in M1, the shortest ones).
+        // The target monitor is shown first, so its hints reach the screen first.
         let mut order: Vec<MonitorId> = self.monitors.iter().map(|m| m.id).collect();
         order.sort_by_key(|&id| id != target);
 
-        let mut elements = Vec::new();
+        let mut found = Vec::new();
         for &id in &order {
             let snapshot = self.a11y.snapshot(id, deadline);
-            elements.extend(
+            found.extend(
                 snapshot
                     .elements
                     .iter()
@@ -160,18 +161,24 @@ where
                     .copied(),
             );
         }
-        if elements.is_empty() {
+        if found.is_empty() {
             self.finish();
             return Ok(Outcome::NothingToHint);
         }
 
+        // Best-ranked first, so they get the shortest labels.
+        let cursor = self.injector.cursor().ok();
+        let elements: Vec<Element> = rank::rank(&found, &self.monitors, target, cursor)
+            .into_iter()
+            .map(|i| found[i])
+            .collect();
         let labels = labels::assign(elements.len(), &self.config.alphabet)?;
-        let targets: Vec<(Label, Element)> = labels.into_iter().zip(elements).collect();
         for &id in &order {
-            let hints: Vec<Hint> = targets
+            let hints: Vec<Hint> = labels
                 .iter()
+                .zip(&elements)
                 .filter(|(_, e)| e.monitor == id)
-                .map(|&(label, e)| Hint {
+                .map(|(&label, e)| Hint {
                     label,
                     anchor: e.click_point,
                     target: e.bounds,
@@ -182,9 +189,10 @@ where
             }
         }
 
-        let hints = targets.len();
+        let hints = elements.len();
         self.state = State::Showing {
-            targets,
+            labels,
+            elements,
             typed: Vec::new(),
         };
         let elapsed_us =
@@ -213,7 +221,12 @@ where
     }
 
     fn key(&mut self, key: PhysicalKey) -> Result<Outcome, EngineError> {
-        let State::Showing { targets, typed } = &mut self.state else {
+        let State::Showing {
+            labels,
+            elements,
+            typed,
+        } = &mut self.state
+        else {
             return Ok(Outcome::Ignored);
         };
 
@@ -225,23 +238,21 @@ where
             PhysicalKey::Backspace => {
                 typed.pop();
             }
-            _ => {
-                typed.push(key);
-                let mut matching = targets.iter().filter(|(label, _)| label.starts_with(typed));
-                let Some(&(label, element)) = matching.next() else {
-                    typed.pop();
-                    return Ok(Outcome::NoMatch);
-                };
-                if matching.next().is_none() && label.keys().len() == typed.len() {
-                    return self.click(element);
-                }
-            }
+            _ => typed.push(key),
         }
 
-        let remaining = targets
-            .iter()
-            .filter(|(label, _)| label.starts_with(typed))
-            .count();
+        let remaining = match labels::narrow(labels, typed) {
+            Narrowed::Exact(i) => {
+                let element = elements[i];
+                return self.click(element);
+            }
+            Narrowed::Nothing => {
+                // Drop the key; what was typed before still matches.
+                typed.pop();
+                return Ok(Outcome::NoMatch);
+            }
+            Narrowed::Candidates(n) => n,
+        };
         self.overlay.filter(typed)?;
         Ok(Outcome::Narrowed { remaining })
     }

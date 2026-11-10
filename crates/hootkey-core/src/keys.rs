@@ -74,7 +74,23 @@ pub enum PhysicalKey {
     Other(u32),
 }
 
-/// The default label alphabet: the home row, left hand first.
+/// The default label alphabet (D-013): the home row, left hand first, then G
+/// and H. Ten keys give 1,000 labels of up to three keystrokes; Spike C found
+/// 640 visible elements on three monitors.
+pub const DEFAULT_ALPHABET: [PhysicalKey; 10] = [
+    PhysicalKey::KeyA,
+    PhysicalKey::KeyS,
+    PhysicalKey::KeyD,
+    PhysicalKey::KeyF,
+    PhysicalKey::KeyJ,
+    PhysicalKey::KeyK,
+    PhysicalKey::KeyL,
+    PhysicalKey::Semicolon,
+    PhysicalKey::KeyG,
+    PhysicalKey::KeyH,
+];
+
+/// The home row alone, left hand first.
 pub const HOME_ROW: [PhysicalKey; 8] = [
     PhysicalKey::KeyA,
     PhysicalKey::KeyS,

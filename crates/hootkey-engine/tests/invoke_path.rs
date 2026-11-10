@@ -63,6 +63,21 @@ struct Rig {
 }
 
 fn rig(primary_buttons: i32, left_buttons: i32, gaze: Option<MonitorId>) -> Rig {
+    // On PRIMARY, nearest to its button 0, then 1, 2, ...
+    rig_at(
+        primary_buttons,
+        left_buttons,
+        gaze,
+        GlobalPoint::new(200.0, 200.0),
+    )
+}
+
+fn rig_at(
+    primary_buttons: i32,
+    left_buttons: i32,
+    gaze: Option<MonitorId>,
+    cursor: GlobalPoint,
+) -> Rig {
     let a11y = MockA11y::new();
     a11y.set_elements(
         PRIMARY,
@@ -70,7 +85,7 @@ fn rig(primary_buttons: i32, left_buttons: i32, gaze: Option<MonitorId>) -> Rig 
     );
     a11y.set_elements(LEFT, (0..left_buttons).map(|i| button(LEFT, i)).collect());
 
-    let injector = MockInjector::new(GlobalPoint::new(200.0, 200.0)); // on PRIMARY
+    let injector = MockInjector::new(cursor);
     let overlay = MockOverlay::new();
     let (input, overlay_log) = (injector.log(), overlay.log());
 
@@ -175,9 +190,10 @@ fn clicks_on_the_left_monitor_use_negative_global_coordinates() {
     let mut rig = rig(3, 2, None);
     rig.hotkey();
 
-    // Labels a, s, d go to PRIMARY; f, j to LEFT.
+    // A, S, D go to PRIMARY. On LEFT, button 1 (x = -2220) is nearer the
+    // cursor than button 0 (x = -2420), so it gets F and button 0 gets J.
     assert_eq!(
-        rig.press(PhysicalKey::KeyF),
+        rig.press(PhysicalKey::KeyJ),
         Some(Outcome::Clicked {
             at: GlobalPoint::new(-2420.0, 115.0)
         })
@@ -195,33 +211,63 @@ fn the_gazed_monitor_gets_the_first_labels() {
             target: LEFT
         })
     );
+    // LEFT's button nearest the cursor gets A.
     assert_eq!(
         rig.press(PhysicalKey::KeyA),
         Some(Outcome::Clicked {
-            at: GlobalPoint::new(-2420.0, 115.0)
+            at: GlobalPoint::new(-2220.0, 115.0)
+        })
+    );
+}
+
+#[test]
+fn the_element_nearest_the_cursor_gets_the_first_label() {
+    // The cursor sits on PRIMARY's button 2.
+    let mut rig = rig_at(3, 0, None, GlobalPoint::new(540.0, 115.0));
+    rig.hotkey();
+
+    assert_eq!(
+        rig.press(PhysicalKey::KeyA),
+        Some(Outcome::Clicked {
+            at: GlobalPoint::new(540.0, 115.0)
         })
     );
 }
 
 #[test]
 fn two_key_labels_narrow_then_click() {
-    // 12 elements with 8 home-row keys need two-key labels: aa, as, ad, ...
+    // 12 elements with the ten default keys: nine single keys (A S D F J K L
+    // ; G) for the nearest nine, then HA HS HD. PRIMARY's button 9 gets HA,
+    // and LEFT's buttons 1 and 0 get HS and HD.
     let mut rig = rig(10, 2, None);
     rig.hotkey();
 
     assert_eq!(
-        rig.press(PhysicalKey::KeyA),
-        Some(Outcome::Narrowed { remaining: 8 })
+        rig.press(PhysicalKey::KeyH),
+        Some(Outcome::Narrowed { remaining: 3 })
     );
     assert_eq!(
         rig.press(PhysicalKey::Backspace),
         Some(Outcome::Narrowed { remaining: 12 })
     );
-    rig.press(PhysicalKey::KeyA);
+    rig.press(PhysicalKey::KeyH);
     assert_eq!(
         rig.press(PhysicalKey::KeyS),
         Some(Outcome::Clicked {
-            at: GlobalPoint::new(340.0, 115.0)
+            at: GlobalPoint::new(-2220.0, 115.0)
+        })
+    );
+}
+
+#[test]
+fn a_single_key_label_clicks_even_when_longer_labels_exist() {
+    let mut rig = rig(10, 2, None);
+    rig.hotkey();
+
+    assert_eq!(
+        rig.press(PhysicalKey::KeyA),
+        Some(Outcome::Clicked {
+            at: GlobalPoint::new(140.0, 115.0)
         })
     );
 }
