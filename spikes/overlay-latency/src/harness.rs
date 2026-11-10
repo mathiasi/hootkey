@@ -96,12 +96,12 @@ impl Options {
 
 /// When each overlay started rendering, finished, and was shown (QPC).
 #[derive(Clone, Copy, Debug)]
-struct Stamp {
-    trigger: u64,
-    monitor: usize,
-    started: i64,
-    rendered: i64,
-    shown: i64,
+pub struct Stamp {
+    pub trigger: u64,
+    pub monitor: usize,
+    pub started: i64,
+    pub rendered: i64,
+    pub shown: i64,
 }
 
 fn show_one(
@@ -206,15 +206,15 @@ unsafe extern "system" fn ctrl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
 
-pub fn run(opts: &Options) -> Result<(), String> {
-    // SAFETY: plain call, before any window exists.
-    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+/// The monitors `spec` names: `all`, or a comma list of name suffixes such
+/// as `DISPLAY5,DISPLAY1`.
+pub fn select_monitors(spec: &str) -> Result<Vec<Monitor>, String> {
     let monitors: Vec<Monitor> = common::monitors()
         .map_err(|e| format!("monitors: {e}"))?
         .into_iter()
         .filter(|m| {
-            opts.monitors == "all"
-                || opts.monitors.split(',').any(|w| {
+            spec == "all"
+                || spec.split(',').any(|w| {
                     m.name
                         .to_ascii_uppercase()
                         .ends_with(&w.to_ascii_uppercase())
@@ -222,11 +222,16 @@ pub fn run(opts: &Options) -> Result<(), String> {
         })
         .collect();
     if monitors.is_empty() {
-        return Err(format!("no monitor matches {}", opts.monitors));
+        return Err(format!("no monitor matches {spec}"));
     }
+    Ok(monitors)
+}
 
-    // SAFETY: a message-only window on this thread, for the hook and driver to post to.
-    let ctrl = unsafe {
+/// A message-only window on the calling thread, for the hook and the driver
+/// to post to. The caller's message loop must run on this thread.
+pub fn control_window() -> Result<HWND, String> {
+    // SAFETY: registering a class and creating a message-only window with valid arguments.
+    unsafe {
         let module = GetModuleHandleW(PCWSTR::null()).map_err(|e| e.to_string())?;
         RegisterClassW(&WNDCLASSW {
             lpfnWndProc: Some(ctrl_proc),
@@ -248,8 +253,65 @@ pub fn run(opts: &Options) -> Result<(), String> {
             Some(module.into()),
             None,
         )
-        .map_err(|e| format!("control window: {e}"))?
-    };
+        .map_err(|e| format!("control window: {e}"))
+    }
+}
+
+/// The running observers, one per monitor.
+pub struct Observers {
+    threads: Vec<(Sender<observer::Cmd>, thread::JoinHandle<()>)>,
+    changes: std::sync::mpsc::Receiver<Change>,
+}
+
+/// Starts one observer per monitor and waits until each has its duplication.
+pub fn spawn_observers(monitors: &[Monitor]) -> Result<Observers, String> {
+    let (seen_tx, seen_rx) = channel::<Change>();
+    let mut threads = Vec::new();
+    for m in monitors {
+        let (cmd_tx, cmd_rx) = channel();
+        let (ready_tx, ready_rx) = channel();
+        let handle = observer::spawn(m.clone(), cmd_rx, seen_tx.clone(), ready_tx);
+        ready_rx.recv().map_err(|_| "observer died".to_string())??;
+        threads.push((cmd_tx, handle));
+    }
+    Ok(Observers {
+        threads,
+        changes: seen_rx,
+    })
+}
+
+impl Observers {
+    /// Lets the last frames arrive, stops the observers and returns every change.
+    pub fn finish(self) -> Vec<Change> {
+        thread::sleep(Duration::from_millis(300));
+        for (tx, h) in self.threads {
+            let _ = tx.send(observer::Cmd::Stop);
+            let _ = h.join();
+        }
+        self.changes.try_iter().collect()
+    }
+}
+
+pub fn print_monitors(monitors: &[Monitor]) {
+    for m in monitors {
+        eprintln!(
+            "{} {}x{} at ({}, {}), {:.0}% on {}",
+            m.name,
+            m.w,
+            m.h,
+            m.x,
+            m.y,
+            m.scale * 100.0,
+            m.adapter
+        );
+    }
+}
+
+pub fn run(opts: &Options) -> Result<(), String> {
+    // SAFETY: plain call, before any window exists.
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let monitors = select_monitors(&opts.monitors)?;
+    let ctrl = control_window()?;
 
     let created = Instant::now();
     let (stamp_tx, stamp_rx) = channel::<Stamp>();
@@ -272,27 +334,8 @@ pub fn run(opts: &Options) -> Result<(), String> {
         created.elapsed().as_secs_f64() * 1000.0
     );
 
-    let (seen_tx, seen_rx) = channel::<Change>();
-    let mut observers = Vec::new();
-    for m in &monitors {
-        let (cmd_tx, cmd_rx) = channel();
-        let (ready_tx, ready_rx) = channel();
-        let handle = observer::spawn(m.clone(), cmd_rx, seen_tx.clone(), ready_tx);
-        ready_rx.recv().map_err(|_| "observer died".to_string())??;
-        observers.push((cmd_tx, handle));
-    }
-    for m in &monitors {
-        eprintln!(
-            "{} {}x{} at ({}, {}), {:.0}% on {}",
-            m.name,
-            m.w,
-            m.h,
-            m.x,
-            m.y,
-            m.scale * 100.0,
-            m.adapter
-        );
-    }
+    let observers = spawn_observers(&monitors)?;
+    print_monitors(&monitors);
     let variant = opts.variant();
     eprintln!(
         "native {variant}, {} triggers, {} hints per monitor",
@@ -348,11 +391,7 @@ pub fn run(opts: &Options) -> Result<(), String> {
         }
     }
 
-    thread::sleep(Duration::from_millis(300));
-    for (tx, h) in observers {
-        let _ = tx.send(observer::Cmd::Stop);
-        let _ = h.join();
-    }
+    let changes = observers.finish();
     for (tid, h) in threads {
         // SAFETY: ends that thread's message loop.
         let _ = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
@@ -360,8 +399,8 @@ pub fn run(opts: &Options) -> Result<(), String> {
     }
     drop(stamp_tx);
     let stamps: Vec<Stamp> = stamp_rx.try_iter().collect();
-    let changes: Vec<Change> = seen_rx.try_iter().collect();
     report(
+        "native",
         &monitors,
         &variant,
         opts.hints,
@@ -372,7 +411,11 @@ pub fn run(opts: &Options) -> Result<(), String> {
     )
 }
 
-fn report(
+/// Prints the per-monitor table and writes one JSON line per trigger and
+/// monitor to `spikes/overlay-latency/logs/{renderer}-{variant}-{hints}-{time}.jsonl`.
+#[allow(clippy::too_many_arguments)]
+pub fn report(
+    renderer: &str,
     monitors: &[Monitor],
     variant: &str,
     hints: usize,
@@ -387,7 +430,7 @@ fn report(
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let path = dir.join(format!("native-{variant}-{hints}-{stamp}.jsonl"));
+    let path = dir.join(format!("{renderer}-{variant}-{hints}-{stamp}.jsonl"));
     let mut log = File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
 
     let pct = |v: &mut Vec<f64>, p: f64| -> String {
@@ -402,18 +445,21 @@ fn report(
     };
 
     println!(
-        "\n### native {variant}, {hints} hints per monitor, {} triggers\n",
+        "\n### {renderer} {variant}, {hints} hints per monitor, {} triggers\n",
         t0s.len()
     );
-    println!("Trigger 1 is reported on its own (cold); the percentiles cover the rest.\n");
+    println!("Trigger 1 is reported on its own (cold); the percentiles cover the rest.");
     println!(
-        "| Monitor | Render p50 | t1 p50 | t1 p95 | t2 p50 | t2 p95 | t2 max | Trigger 1 t2 | Missed | Focus changed |"
+        "Stale first: the first marker change after t0 showed the previous trigger's colour.\n"
     );
-    println!("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
+    println!(
+        "| Monitor | Render p50 | t1 p50 | t1 p95 | t2 p50 | t2 p95 | t2 max | Trigger 1 t2 | Missed | Stale first | Focus changed |"
+    );
+    println!("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
     let mut misses = Vec::new();
     for m in monitors {
         let (mut render, mut t1s, mut t2s) = (Vec::new(), Vec::new(), Vec::new());
-        let (mut first, mut missed) = (None, 0);
+        let (mut first, mut missed, mut stale) = (None, 0, 0);
         for (n, &t0) in t0s.iter().enumerate() {
             let trigger = n as u64 + 1;
             let st = stamps
@@ -431,6 +477,9 @@ fn report(
                 .iter()
                 .find(|c| c.shows == want)
                 .map(|c| ms(c.present_qpc - t0));
+            let stale_first = window
+                .first()
+                .is_some_and(|c| c.shows == Shows::Marker((trigger + 1) % 2));
             let seen_in_window: Vec<String> = window
                 .iter()
                 .map(|c| format!("{:?}@{:.0}ms", c.shows, ms(c.present_qpc - t0)))
@@ -439,6 +488,7 @@ fn report(
                 "trigger": trigger, "monitor": m.name, "t1_ms": t1, "t2_ms": t2,
                 "render_ms": st.map(|s| ms(s.rendered - s.started)),
                 "focus_changed": focus_changed.get(n),
+                "stale_first": stale_first,
                 "changes": seen_in_window,
             });
             let _ = writeln!(log, "{line}");
@@ -446,6 +496,7 @@ fn report(
                 first = t2;
                 continue;
             }
+            stale += usize::from(stale_first);
             if let Some(s) = st {
                 render.push(ms(s.rendered - s.started));
             }
@@ -467,7 +518,7 @@ fn report(
             }
         }
         println!(
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             m.name,
             pct(&mut render, 0.50),
             pct(&mut t1s, 0.50),
@@ -477,6 +528,7 @@ fn report(
             pct(&mut t2s, 1.0),
             first.map_or("miss".into(), |v| format!("{v:.1} ms")),
             missed,
+            stale,
             focus_changed.iter().filter(|&&c| c).count(),
         );
     }

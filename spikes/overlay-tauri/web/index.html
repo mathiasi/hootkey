@@ -1,0 +1,75 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Spike A, candidate 1: one of these pages per monitor. Rust calls init()
+     once, then show()/hide() per trigger through eval. Positions arrive in
+     monitor-local physical pixels and are divided by the monitor's scale. -->
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: transparent; }
+  .h {
+    position: absolute; left: 0; top: 0; width: 26px; height: 18px; border-radius: 3px;
+    background: rgb(255, 217, 26); color: rgb(26, 26, 26);
+    font: bold 13px "Segoe UI", sans-serif; line-height: 18px; text-align: center;
+    will-change: transform;
+  }
+  /* Covers the observer's 4x4 physical-pixel patch at (8, 8) at any scale. */
+  #marker { position: absolute; left: 0; top: 0; width: 16px; height: 16px; }
+  .off { display: none; }
+</style>
+</head>
+<body>
+<div id="hints" class="off"></div>
+<div id="marker" class="off"></div>
+<script>
+  const hintsEl = document.getElementById('hints');
+  const marker = document.getElementById('marker');
+  const pool = [];
+  let scale = 1;
+  let monitor = 0;
+
+  function invoke(cmd, args) {
+    return window.__TAURI_INTERNALS__.invoke(cmd, args);
+  }
+
+  // A pool of hint nodes, made once so a show only moves and relabels them.
+  function init(s, mon, count) {
+    scale = s;
+    monitor = mon;
+    for (let i = 0; i < count; i++) {
+      const d = document.createElement('div');
+      d.className = 'h';
+      hintsEl.appendChild(d);
+      pool.push(d);
+    }
+    invoke('ready', { monitor, dpr: window.devicePixelRatio, w: innerWidth, h: innerHeight });
+  }
+
+  // hints: [[x, y, label], ...] in physical pixels.
+  function show(trigger, color, hints) {
+    for (let i = 0; i < pool.length; i++) {
+      const d = pool[i];
+      const h = hints[i];
+      if (h) {
+        d.style.transform = `translate(${h[0] / scale}px, ${h[1] / scale}px)`;
+        d.textContent = h[2];
+        d.style.display = '';
+      } else {
+        d.style.display = 'none';
+      }
+    }
+    marker.style.background = color;
+    hintsEl.classList.remove('off');
+    marker.classList.remove('off');
+    // t1: the frame with this update is being produced.
+    requestAnimationFrame(() => invoke('painted', { trigger, monitor }));
+  }
+
+  function hide() {
+    hintsEl.classList.add('off');
+    marker.classList.add('off');
+  }
+</script>
+</body>
+</html>

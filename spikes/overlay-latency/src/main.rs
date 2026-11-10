@@ -11,18 +11,10 @@
 //!       from Desktop Duplication
 //! and whether the foreground window changed (the overlay must never take focus).
 
-#[cfg(windows)]
-mod common;
-#[cfg(windows)]
-mod harness;
-#[cfg(windows)]
-mod input;
-#[cfg(windows)]
-mod native;
-#[cfg(windows)]
-mod observer;
-
 use std::process::ExitCode;
+
+#[cfg(windows)]
+use overlay_latency::harness;
 
 const USAGE: &str =
     "usage: overlay-latency run [--triggers N] [--hints N] [--monitors all|DISPLAYa,DISPLAYb]
