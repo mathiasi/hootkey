@@ -69,6 +69,9 @@ pub trait KeyboardGrab: Send {
 
 /// What a physical key prints on the active layout, for drawing labels.
 pub trait KeyboardLayout {
+    /// Re-reads the active layout. The engine calls it when the hotkey
+    /// fires, since the user may have switched layouts since.
+    fn refresh(&mut self) {}
     fn label(&self, key: PhysicalKey) -> Option<char>;
 }
 

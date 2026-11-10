@@ -12,10 +12,13 @@ use std::time::Duration;
 use hootkey_a11y::AccessibilityProvider;
 use hootkey_core::labels::{self, LabelError, Narrowed};
 use hootkey_core::{
-    DEFAULT_ALPHABET, Element, GlobalPoint, Label, Monitor, MonitorId, PhysicalKey, Timestamp, rank,
+    DEFAULT_ALPHABET, Element, GlobalPoint, Label, Monitor, MonitorId, PhysicalKey, Point,
+    Timestamp, rank,
 };
 use hootkey_gaze::GazeSource;
-use hootkey_input::{HookEvent, InputError, InputInjector, KeyboardGrab, MouseButton};
+use hootkey_input::{
+    HookEvent, InputError, InputInjector, KeyboardGrab, KeyboardLayout, MouseButton,
+};
 use hootkey_overlay::{Hint, OverlayError, OverlayRenderer};
 
 #[derive(Clone, Debug)]
@@ -78,47 +81,48 @@ enum State {
     },
 }
 
-pub struct Engine<A, I, O, K, G> {
+/// The backends the engine drives.
+#[derive(Debug)]
+pub struct Parts<A, I, O, K, G, L> {
+    pub a11y: A,
+    pub injector: I,
+    pub overlay: O,
+    /// Must already be started; the engine only releases the grab.
+    pub keyboard: K,
+    pub gaze: G,
+    /// Read when the hotkey fires, to draw what each label key prints.
+    pub layout: L,
+}
+
+pub struct Engine<A, I, O, K, G, L> {
     config: Config,
     monitors: Vec<Monitor>,
-    a11y: A,
-    injector: I,
-    overlay: O,
-    keyboard: K,
-    gaze: G,
+    parts: Parts<A, I, O, K, G, L>,
     state: State,
 }
 
-impl<A, I, O, K, G> Engine<A, I, O, K, G>
+impl<A, I, O, K, G, L> Engine<A, I, O, K, G, L>
 where
     A: AccessibilityProvider,
     I: InputInjector,
     O: OverlayRenderer,
     K: KeyboardGrab,
     G: GazeSource,
+    L: KeyboardLayout,
 {
-    /// `keyboard` must already be started; the engine only releases the grab.
     pub fn new(
         config: Config,
         monitors: Vec<Monitor>,
-        a11y: A,
-        injector: I,
-        mut overlay: O,
-        keyboard: K,
-        gaze: G,
+        mut parts: Parts<A, I, O, K, G, L>,
     ) -> Result<Self, EngineError> {
         if monitors.is_empty() {
             return Err(EngineError::NoMonitors);
         }
-        overlay.prepare(&monitors)?;
+        parts.overlay.prepare(&monitors)?;
         Ok(Self {
             config,
             monitors,
-            a11y,
-            injector,
-            overlay,
-            keyboard,
-            gaze,
+            parts,
             state: State::Idle,
         })
     }
@@ -152,7 +156,7 @@ where
 
         let mut found = Vec::new();
         for &id in &order {
-            let snapshot = self.a11y.snapshot(id, deadline);
+            let snapshot = self.parts.a11y.snapshot(id, deadline);
             found.extend(
                 snapshot
                     .elements
@@ -167,25 +171,48 @@ where
         }
 
         // Best-ranked first, so they get the shortest labels.
-        let cursor = self.injector.cursor().ok();
+        let cursor = self.parts.injector.cursor().ok();
         let elements: Vec<Element> = rank::rank(&found, &self.monitors, target, cursor)
             .into_iter()
             .map(|i| found[i])
             .collect();
         let labels = labels::assign(elements.len(), &self.config.alphabet)?;
+
+        // What each alphabet key prints right now, upper-cased for drawing.
+        self.parts.layout.refresh();
+        let printed: Vec<(PhysicalKey, char)> = self
+            .config
+            .alphabet
+            .iter()
+            .map(|&k| {
+                let c = self.parts.layout.label(k);
+                (k, c.and_then(|c| c.to_uppercase().next()).unwrap_or('?'))
+            })
+            .collect();
+        let glyphs = |label: &Label| {
+            let mut out = ['?'; Label::MAX_LEN];
+            for (slot, k) in out.iter_mut().zip(label.keys()) {
+                if let Some(&(_, c)) = printed.iter().find(|(p, _)| p == k) {
+                    *slot = c;
+                }
+            }
+            out
+        };
+
         for &id in &order {
             let hints: Vec<Hint> = labels
                 .iter()
                 .zip(&elements)
                 .filter(|(_, e)| e.monitor == id)
-                .map(|(&label, e)| Hint {
-                    label,
-                    anchor: e.click_point,
+                .map(|(label, e)| Hint {
+                    label: *label,
+                    glyphs: glyphs(label),
+                    anchor: Point::new(e.bounds.x, e.bounds.y),
                     target: e.bounds,
                 })
                 .collect();
             if !hints.is_empty() {
-                self.overlay.show(id, &hints)?;
+                self.parts.overlay.show(id, &hints)?;
             }
         }
 
@@ -204,10 +231,10 @@ where
     /// Gaze estimate, else the monitor under the cursor, else the primary.
     fn target_monitor(&self) -> Result<MonitorId, EngineError> {
         let known = |id: MonitorId| self.monitors.iter().any(|m| m.id == id);
-        if let Some(gaze) = self.gaze.current().filter(|g| known(g.monitor)) {
+        if let Some(gaze) = self.parts.gaze.current().filter(|g| known(g.monitor)) {
             return Ok(gaze.monitor);
         }
-        if let Ok(cursor) = self.injector.cursor()
+        if let Ok(cursor) = self.parts.injector.cursor()
             && let Some(m) = self.monitors.iter().find(|m| m.to_local(cursor).is_some())
         {
             return Ok(m.id);
@@ -253,7 +280,7 @@ where
             }
             Narrowed::Candidates(n) => n,
         };
-        self.overlay.filter(typed)?;
+        self.parts.overlay.filter(typed)?;
         Ok(Outcome::Narrowed { remaining })
     }
 
@@ -266,19 +293,19 @@ where
             .find(|m| m.id == element.monitor)
             .ok_or(EngineError::UnknownMonitor(element.monitor))?;
         let at = monitor.to_global(element.click_point);
-        self.injector.move_to(at)?;
-        self.injector.click(MouseButton::Left, 1)?;
+        self.parts.injector.move_to(at)?;
+        self.parts.injector.click(MouseButton::Left, 1)?;
         Ok(Outcome::Clicked { at })
     }
 
     fn finish(&mut self) {
-        self.overlay.hide_all();
-        self.keyboard.set_grabbed(false);
+        self.parts.overlay.hide_all();
+        self.parts.keyboard.set_grabbed(false);
         self.state = State::Idle;
     }
 }
 
-impl<A, I, O, K, G> fmt::Debug for Engine<A, I, O, K, G> {
+impl<A, I, O, K, G, L> fmt::Debug for Engine<A, I, O, K, G, L> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Engine")
             .field("config", &self.config)

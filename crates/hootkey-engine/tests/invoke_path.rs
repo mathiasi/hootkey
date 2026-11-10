@@ -10,10 +10,10 @@ use hootkey_core::{
     Element, GlobalPoint, Modifiers, Monitor, MonitorId, PhysicalKey, Point, Rect, Role, Source,
     Timestamp,
 };
-use hootkey_engine::{Config, Engine, Outcome};
+use hootkey_engine::{Config, Engine, Outcome, Parts};
 use hootkey_gaze::GazeEstimate;
 use hootkey_gaze::mock::MockGaze;
-use hootkey_input::mock::{InputCall, InputLog, MockInjector, MockKeyboard};
+use hootkey_input::mock::{InputCall, InputLog, MockInjector, MockKeyboard, QwertyLayout};
 use hootkey_input::{HookEvent, Hotkey, KeyboardGrab, MouseButton};
 use hootkey_overlay::mock::{MockOverlay, OverlayCall, OverlayLog};
 
@@ -55,7 +55,7 @@ fn button(monitor: MonitorId, i: i32) -> Element {
 }
 
 struct Rig {
-    engine: Engine<MockA11y, MockInjector, MockOverlay, MockKeyboard, MockGaze>,
+    engine: Engine<MockA11y, MockInjector, MockOverlay, MockKeyboard, MockGaze, QwertyLayout>,
     keyboard: MockKeyboard,
     events: Receiver<HookEvent>,
     input: InputLog,
@@ -102,16 +102,15 @@ fn rig_at(
     }));
 
     let monitors = vec![monitor(LEFT, -2560.0, false), monitor(PRIMARY, 0.0, true)];
-    let engine = Engine::new(
-        Config::default(),
-        monitors,
+    let parts = Parts {
         a11y,
         injector,
         overlay,
-        keyboard.clone(),
+        keyboard: keyboard.clone(),
         gaze,
-    )
-    .unwrap();
+        layout: QwertyLayout,
+    };
+    let engine = Engine::new(Config::default(), monitors, parts).unwrap();
     Rig {
         engine,
         keyboard,
@@ -316,25 +315,37 @@ fn nothing_to_hint_releases_the_keyboard() {
 
 #[test]
 fn engine_needs_at_least_one_monitor() {
-    let result = Engine::new(
-        Config::default(),
-        vec![],
-        MockA11y::new(),
-        MockInjector::new(GlobalPoint::default()),
-        MockOverlay::new(),
-        MockKeyboard::new(),
-        MockGaze::default(),
-    );
-    assert!(result.is_err());
+    let parts = Parts {
+        a11y: MockA11y::new(),
+        injector: MockInjector::new(GlobalPoint::default()),
+        overlay: MockOverlay::new(),
+        keyboard: MockKeyboard::new(),
+        gaze: MockGaze::default(),
+        layout: QwertyLayout,
+    };
+    assert!(Engine::new(Config::default(), vec![], parts).is_err());
 }
 
 #[test]
-fn hint_anchors_are_element_click_points() {
+fn hints_sit_at_element_top_left_corners() {
     let mut rig = rig(1, 0, None);
     rig.hotkey();
 
     let Some(OverlayCall::Show { hints, .. }) = rig.overlay.calls().into_iter().next() else {
         panic!("no show call");
     };
-    assert_eq!(hints[0].anchor, Point::new(140, 115));
+    assert_eq!(hints[0].anchor, Point::new(100, 100));
+}
+
+#[test]
+fn hints_carry_what_their_keys_print_upper_cased() {
+    // 12 elements: PRIMARY's button 9 gets the two-key label HA.
+    let mut rig = rig(10, 2, None);
+    rig.hotkey();
+
+    let Some(OverlayCall::Show { hints, .. }) = rig.overlay.calls().into_iter().next() else {
+        panic!("no show call");
+    };
+    assert_eq!(hints[0].text(), "A");
+    assert_eq!(hints[9].text(), "HA");
 }

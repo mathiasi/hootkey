@@ -271,6 +271,10 @@ impl WinLayout {
 }
 
 impl KeyboardLayout for WinLayout {
+    fn refresh(&mut self) {
+        *self = Self::foreground();
+    }
+
     fn label(&self, key: PhysicalKey) -> Option<char> {
         let scan = scancode::from_physical(key)?;
         // SAFETY: pure lookups. ToUnicodeEx gets an all-up key state, and
