@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A visual check of the Windows overlay, for M1 step 4.
 //!
-//!   hints [per monitor]   (default 200)
+//!   hints [per monitor] [warm]   (default 200, no warm-up)
 //!
 //! Puts a grid of hints on every monitor, labelled with the ten default keys
-//! as the foreground window's keyboard layout prints them. After 4 s it
-//! narrows as if the first key of one label had been typed, after 3 s more
-//! the second key, then hides everything. It prints how long each show took
-//! to reach the compositor. The hints are click-through and never take focus.
+//! as the foreground window's keyboard layout prints them, and prints how
+//! long each show took to reach the compositor. It shows them, hides them,
+//! and shows them again, so a cold and a warm show can be compared. Then it
+//! narrows as if one, then two keys of a label had been typed, and hides
+//! everything. `warm` first lays out and draws every label text (1 to 3
+//! keys) at startup. The hints are click-through and never take focus.
 
 #[cfg(not(windows))]
 fn main() {
@@ -18,25 +20,23 @@ fn main() {
 fn main() {
     use std::sync::mpsc::channel;
     use std::thread::sleep;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use hootkey_core::labels::assign;
-    use hootkey_core::{DEFAULT_ALPHABET, Label, Point, Rect, Timestamp};
+    use hootkey_core::{DEFAULT_ALPHABET, Label, MonitorId, Point, Rect, Timestamp};
     use hootkey_input::KeyboardLayout;
     use hootkey_input::win::WinLayout;
-    use hootkey_overlay::OverlayRenderer;
     use hootkey_overlay::win::{Style, WinOverlay, monitors};
-    use hootkey_overlay::{Hint, Presented};
+    use hootkey_overlay::{Hint, OverlayRenderer, Presented, label_texts};
     use windows::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
     };
 
     // SAFETY: plain call before any window exists.
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-    let per_monitor: usize = std::env::args()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(200);
+    let args: Vec<String> = std::env::args().collect();
+    let per_monitor: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(200);
+    let warm = args.get(2).is_some_and(|a| a == "warm");
 
     let monitors = match monitors() {
         Ok(m) => m,
@@ -55,12 +55,6 @@ fn main() {
         );
     }
 
-    let (tx, rx) = channel::<Presented>();
-    let mut overlay = WinOverlay::new(Style::default(), Some(tx));
-    if let Err(e) = overlay.prepare(&monitors) {
-        return eprintln!("prepare: {e}");
-    }
-
     let layout = WinLayout::foreground();
     let glyph = |k| {
         layout
@@ -68,13 +62,34 @@ fn main() {
             .and_then(|c: char| c.to_uppercase().next())
             .unwrap_or('?')
     };
+
+    let (tx, rx) = channel::<Presented>();
+    let mut overlay = WinOverlay::new(Style::default(), Some(tx));
+    if warm {
+        let glyphs: Vec<char> = DEFAULT_ALPHABET.iter().map(|&k| glyph(k)).collect();
+        overlay.set_warm_up(label_texts(&glyphs, 3));
+    }
+    let t = Instant::now();
+    if let Err(e) = overlay.prepare(&monitors) {
+        return eprintln!("prepare: {e}");
+    }
+    println!(
+        "prepared in {:.0} ms ({})",
+        t.elapsed().as_secs_f64() * 1000.0,
+        if warm {
+            "with warm-up of 1110 label texts"
+        } else {
+            "no warm-up"
+        }
+    );
+
     let total = per_monitor * monitors.len();
     let Ok(labels) = assign(total, &DEFAULT_ALPHABET) else {
         return eprintln!("too many hints for the alphabet");
     };
 
     // A grid of element-sized targets per monitor.
-    let mut shows = Vec::new();
+    let mut shows: Vec<(MonitorId, Vec<Hint>)> = Vec::new();
     let mut next = labels.iter();
     for m in &monitors {
         let cols = 20usize;
@@ -104,23 +119,30 @@ fn main() {
         shows.push((m.id, hints));
     }
 
-    let started = Timestamp::now();
-    for (id, hints) in &shows {
-        if let Err(e) = overlay.show(*id, hints) {
-            eprintln!("show: {e}");
+    let show = |overlay: &mut WinOverlay, round: &str| {
+        let started = Timestamp::now();
+        for (id, hints) in &shows {
+            if let Err(e) = overlay.show(*id, hints) {
+                eprintln!("show: {e}");
+            }
         }
-    }
-    for _ in 0..shows.len() {
-        if let Ok(p) = rx.recv_timeout(Duration::from_secs(2)) {
-            println!(
-                "monitor {}: handed to the compositor {:.1} ms after the first show call",
-                p.monitor.0,
-                p.at.duration_since(started).as_secs_f64() * 1000.0
-            );
+        for _ in 0..shows.len() {
+            if let Ok(p) = rx.recv_timeout(Duration::from_secs(2)) {
+                println!(
+                    "{round} show, monitor {}: handed to the compositor {:.1} ms after the show call",
+                    p.monitor.0,
+                    p.at.duration_since(started).as_secs_f64() * 1000.0
+                );
+            }
         }
-    }
+    };
+    show(&mut overlay, "first");
+    sleep(Duration::from_secs(3));
+    overlay.hide_all();
+    sleep(Duration::from_secs(1));
+    show(&mut overlay, "second");
+    sleep(Duration::from_secs(2));
 
-    sleep(Duration::from_secs(4));
     // Narrow towards the last label, which is among the longest.
     let Some(last) = labels.last() else { return };
     for n in 1..last.keys().len() {
@@ -130,7 +152,7 @@ fn main() {
             typed.iter().map(|&k| glyph(k)).collect::<String>()
         );
         let _ = overlay.filter(typed);
-        sleep(Duration::from_secs(3));
+        sleep(Duration::from_secs(2));
     }
     overlay.hide_all();
     sleep(Duration::from_millis(500));

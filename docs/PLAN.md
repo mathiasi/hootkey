@@ -86,7 +86,13 @@ The Spike A native overlay (D-011) moves into `hootkey-overlay` as the Windows b
 New for M1:
 - **Drawing:** real label text, the typed prefix dimmed, and non-matching hints removed. Each label sits at its element's top-left corner, kept on screen.
 - **Full-screen apps:** on a monitor where the foreground window covers the whole monitor, the overlay presents an empty frame and hides its window. A hotkey there renders, then shows.
-- **Display changes:** the overlays are rebuilt on `WM_DISPLAYCHANGE` and on DPI changes.
+- **Display changes:** the overlays are rebuilt on `WM_DISPLAYCHANGE` and on DPI changes. Docking and undocking the laptop counts.
+- **Text warm-up:** at startup, each render thread lays out and draws every label text the alphabet can produce: 1,110 texts of 1 to 3 keys, with the current layout's glyphs. Measured 2026-11-14 on the laptop panel alone (2560×1600 at 150%), with 200 hints, from the show call to the compositor:
+
+  | | Startup | First show | Second show |
+  | --- | --- | --- | --- |
+  | Without warm-up | 68 ms | 15.7 ms (39.5 ms in an earlier run) | 4.7 ms |
+  | With warm-up | 70 ms | 3.1 ms | 3.6 ms |
 
 ### Input
 

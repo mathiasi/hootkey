@@ -13,10 +13,11 @@
 //! [`WinOverlay::prepare`] runs, so all sizes are physical pixels.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::{self, JoinHandle};
 
-use hootkey_core::{GlobalPoint, Monitor, MonitorId, PhysicalKey, Timestamp};
+use hootkey_core::{GlobalPoint, Monitor, MonitorId, PhysicalKey, Point, Timestamp};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
@@ -238,6 +239,7 @@ impl OverlayThread {
 pub struct WinOverlay {
     style: Style,
     presented: Option<Sender<Presented>>,
+    warm_up: Arc<Vec<String>>,
     threads: Vec<OverlayThread>,
 }
 
@@ -260,8 +262,16 @@ impl WinOverlay {
         Self {
             style,
             presented,
+            warm_up: Arc::new(Vec::new()),
             threads: Vec::new(),
         }
+    }
+
+    /// Label texts each render thread lays out and draws once, unseen,
+    /// before its window first appears, so the first show doesn't pay for
+    /// them. Takes effect at the next [`OverlayRenderer::prepare`].
+    pub fn set_warm_up(&mut self, texts: Vec<String>) {
+        self.warm_up = Arc::new(texts);
     }
 
     /// Hides the overlay on `monitor` for real while a full-screen app is in
@@ -306,8 +316,17 @@ impl OverlayRenderer for WinOverlay {
             let (tx, rx) = channel();
             let (ready_tx, ready_rx) = channel();
             let (monitor, style, presented) = (m.clone(), self.style, self.presented.clone());
+            let warm_up = self.warm_up.clone();
             let handle = thread::spawn(move || {
-                run(&monitor, adapter, style, &rx, presented.as_ref(), &ready_tx);
+                run(
+                    &monitor,
+                    adapter,
+                    style,
+                    &warm_up,
+                    &rx,
+                    presented.as_ref(),
+                    &ready_tx,
+                );
             });
             let tid = ready_rx
                 .recv()
@@ -346,6 +365,7 @@ fn run(
     m: &Monitor,
     adapter: u32,
     style: Style,
+    warm_up: &[String],
     commands: &Receiver<Command>,
     presented: Option<&Sender<Presented>>,
     ready: &Sender<Result<u32, OverlayError>>,
@@ -357,9 +377,10 @@ fn run(
             return;
         }
     };
-    // Prewarm: one frame through the whole pipeline, then the empty frame
-    // the always-visible window shows between invokes.
-    let _ = r.render();
+    // Prewarm while the window is still hidden: lay out and draw the warm-up
+    // texts (or at least one frame), then the empty frame the always-visible
+    // window shows between invokes.
+    let _ = r.warm_up(warm_up);
     let _ = r.present_empty();
     r.set_window_shown(true);
     // SAFETY: plain query.
@@ -658,30 +679,57 @@ impl Renderer {
         Some(layout)
     }
 
+    /// The current hints that still match what has been typed.
     fn render(&mut self) -> Result<(), OverlayError> {
+        let typed = self.typed.len();
+        let items: Vec<(String, Point)> = self
+            .hints
+            .iter()
+            .filter(|h| h.label.starts_with(&self.typed))
+            .map(|h| (h.text(), h.anchor))
+            .collect();
+        self.draw(&items, typed)
+    }
+
+    /// Lays out and draws `texts` once in a grid, while the window is still
+    /// hidden: the first real show then finds its layouts cached and its
+    /// glyphs rasterised.
+    fn warm_up(&mut self, texts: &[String]) -> Result<(), OverlayError> {
+        let cols = (self.size.0 / (40.0 * self.scale).max(1.0) as u32).max(1) as usize;
+        let row_h = (24.0 * self.scale) as i32;
+        let col_w = (40.0 * self.scale) as i32;
+        let items: Vec<(String, Point)> = texts
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let (c, r) = ((i % cols) as i32, (i / cols) as i32);
+                (
+                    t.clone(),
+                    Point::new(c * col_w, (r * row_h) % self.size.1 as i32),
+                )
+            })
+            .collect();
+        self.draw(&items, 0)
+    }
+
+    /// Draws one label per item at its anchor; the first `typed` glyphs of
+    /// each get the typed ink.
+    fn draw(&mut self, items: &[(String, Point)], typed: usize) -> Result<(), OverlayError> {
         let s = self.scale;
         let st = self.style;
         let (pad_x, pad_y, radius) = (st.pad_x * s, st.pad_y * s, st.radius * s);
-        let typed = self.typed.clone();
-        let hints: Vec<Hint> = self
-            .hints
-            .iter()
-            .filter(|h| h.label.starts_with(&typed))
-            .copied()
-            .collect();
         // SAFETY: drawing on the device context this struct owns, between
         // BeginDraw and EndDraw; every layout outlives its draw call.
         unsafe {
             self.dc.BeginDraw();
             self.dc.Clear(Some(&color([0.0; 4])));
-            for h in &hints {
-                let text = h.text();
-                let Some(layout) = self.layout(&text) else {
+            for (text, anchor) in items {
+                let Some(layout) = self.layout(text) else {
                     continue;
                 };
                 // The typed part gets its own ink: a fresh layout, since the
                 // cached one is shared by every invoke.
-                let layout = if typed.is_empty() {
+                let layout = if typed == 0 {
                     layout
                 } else {
                     let wide: Vec<u16> = text.encode_utf16().collect();
@@ -693,7 +741,7 @@ impl Renderer {
                     };
                     let range = DWRITE_TEXT_RANGE {
                         startPosition: 0,
-                        length: typed.len() as u32,
+                        length: typed as u32,
                     };
                     let _ = l.SetDrawingEffect(&self.typed_ink, range);
                     l
@@ -705,7 +753,7 @@ impl Renderer {
                 let w = metrics.widthIncludingTrailingWhitespace + 2.0 * pad_x;
                 let hh = metrics.height + 2.0 * pad_y;
                 let at = label_origin(
-                    h.anchor,
+                    *anchor,
                     w.ceil() as u32,
                     hh.ceil() as u32,
                     self.size.0,

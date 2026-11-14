@@ -67,11 +67,36 @@ pub fn label_origin(anchor: Point, w: u32, h: u32, monitor_w: u32, monitor_h: u3
     Point::new(clamp(anchor.x, w, monitor_w), clamp(anchor.y, h, monitor_h))
 }
 
+/// Every label text of 1 to `max_len` glyphs from `glyphs`: whatever an
+/// invoke can draw with that alphabet, for warming a renderer's text cache.
+pub fn label_texts(glyphs: &[char], max_len: usize) -> Vec<String> {
+    let mut all = Vec::new();
+    let mut level = vec![String::new()];
+    for _ in 0..max_len {
+        level = level
+            .iter()
+            .flat_map(|prefix| glyphs.iter().map(move |g| format!("{prefix}{g}")))
+            .collect();
+        all.extend(level.iter().cloned());
+    }
+    all
+}
+
 #[cfg(test)]
 mod tests {
     use hootkey_core::PhysicalKey::{KeyA, KeyS};
 
     use super::*;
+
+    #[test]
+    fn label_texts_cover_every_length_up_to_the_max() {
+        let glyphs: Vec<char> = "ASDFJKLÆGH".chars().collect();
+        let texts = label_texts(&glyphs, 3);
+        assert_eq!(texts.len(), 10 + 100 + 1000);
+        assert_eq!(texts[0], "A");
+        assert!(texts.contains(&"ÆÆÆ".to_string()));
+        assert!(label_texts(&glyphs, 0).is_empty());
+    }
 
     #[test]
     fn labels_sit_at_the_anchor_when_they_fit() {
