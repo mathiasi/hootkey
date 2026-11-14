@@ -10,7 +10,7 @@ use hootkey_core::{
     Element, GlobalPoint, Modifiers, Monitor, MonitorId, PhysicalKey, Point, Rect, Role, Source,
     Timestamp,
 };
-use hootkey_engine::{Config, Engine, Outcome, Parts};
+use hootkey_engine::{Action, Actions, Config, Engine, Outcome, Parts};
 use hootkey_gaze::GazeEstimate;
 use hootkey_gaze::mock::MockGaze;
 use hootkey_input::mock::{InputCall, InputLog, MockInjector, MockKeyboard, QwertyLayout};
@@ -78,6 +78,22 @@ fn rig_at(
     gaze: Option<MonitorId>,
     cursor: GlobalPoint,
 ) -> Rig {
+    rig_full(
+        primary_buttons,
+        left_buttons,
+        gaze,
+        cursor,
+        Config::default(),
+    )
+}
+
+fn rig_full(
+    primary_buttons: i32,
+    left_buttons: i32,
+    gaze: Option<MonitorId>,
+    cursor: GlobalPoint,
+    config: Config,
+) -> Rig {
     let a11y = MockA11y::new();
     a11y.set_elements(
         PRIMARY,
@@ -110,7 +126,7 @@ fn rig_at(
         gaze,
         layout: QwertyLayout,
     };
-    let engine = Engine::new(Config::default(), monitors, parts).unwrap();
+    let engine = Engine::new(config, monitors, parts).unwrap();
     Rig {
         engine,
         keyboard,
@@ -172,7 +188,13 @@ fn typing_a_label_clicks_its_element_and_releases_everything() {
 
     // The cursor's monitor goes first, so "a" is PRIMARY's first button.
     let at = GlobalPoint::new(140.0, 115.0);
-    assert_eq!(rig.press(PhysicalKey::KeyA), Some(Outcome::Clicked { at }));
+    assert_eq!(
+        rig.press(PhysicalKey::KeyA),
+        Some(Outcome::Clicked {
+            at,
+            action: Action::Click
+        })
+    );
     assert_eq!(
         rig.input.calls(),
         vec![
@@ -194,7 +216,8 @@ fn clicks_on_the_left_monitor_use_negative_global_coordinates() {
     assert_eq!(
         rig.press(PhysicalKey::KeyJ),
         Some(Outcome::Clicked {
-            at: GlobalPoint::new(-2420.0, 115.0)
+            at: GlobalPoint::new(-2420.0, 115.0),
+            action: Action::Click
         })
     );
 }
@@ -214,7 +237,8 @@ fn the_gazed_monitor_gets_the_first_labels() {
     assert_eq!(
         rig.press(PhysicalKey::KeyA),
         Some(Outcome::Clicked {
-            at: GlobalPoint::new(-2220.0, 115.0)
+            at: GlobalPoint::new(-2220.0, 115.0),
+            action: Action::Click
         })
     );
 }
@@ -228,7 +252,8 @@ fn the_element_nearest_the_cursor_gets_the_first_label() {
     assert_eq!(
         rig.press(PhysicalKey::KeyA),
         Some(Outcome::Clicked {
-            at: GlobalPoint::new(540.0, 115.0)
+            at: GlobalPoint::new(540.0, 115.0),
+            action: Action::Click
         })
     );
 }
@@ -253,7 +278,8 @@ fn two_key_labels_narrow_then_click() {
     assert_eq!(
         rig.press(PhysicalKey::KeyS),
         Some(Outcome::Clicked {
-            at: GlobalPoint::new(-2220.0, 115.0)
+            at: GlobalPoint::new(-2220.0, 115.0),
+            action: Action::Click
         })
     );
 }
@@ -266,7 +292,8 @@ fn a_single_key_label_clicks_even_when_longer_labels_exist() {
     assert_eq!(
         rig.press(PhysicalKey::KeyA),
         Some(Outcome::Clicked {
-            at: GlobalPoint::new(140.0, 115.0)
+            at: GlobalPoint::new(140.0, 115.0),
+            action: Action::Click
         })
     );
 }
@@ -348,4 +375,153 @@ fn hints_carry_what_their_keys_print_upper_cased() {
     };
     assert_eq!(hints[0].text(), "A");
     assert_eq!(hints[9].text(), "HA");
+}
+
+#[test]
+fn shift_on_the_last_key_right_clicks() {
+    let mut rig = rig(3, 2, None);
+    rig.hotkey();
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::NONE
+    };
+
+    let at = GlobalPoint::new(140.0, 115.0);
+    assert_eq!(
+        rig.press_with(PhysicalKey::KeyA, shift),
+        Some(Outcome::Clicked {
+            at,
+            action: Action::RightClick
+        })
+    );
+    assert_eq!(
+        rig.input.calls(),
+        vec![
+            InputCall::MoveTo(at),
+            InputCall::Click(MouseButton::Right, 1)
+        ]
+    );
+}
+
+#[test]
+fn ctrl_double_clicks_and_alt_only_moves() {
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Modifiers::NONE
+    };
+    let alt = Modifiers {
+        alt: true,
+        ..Modifiers::NONE
+    };
+    let at = GlobalPoint::new(140.0, 115.0);
+
+    let mut doubling = rig(3, 2, None);
+    doubling.hotkey();
+    doubling.press_with(PhysicalKey::KeyA, ctrl);
+    assert_eq!(
+        doubling.input.calls(),
+        vec![
+            InputCall::MoveTo(at),
+            InputCall::Click(MouseButton::Left, 2)
+        ]
+    );
+
+    let mut moving = rig(3, 2, None);
+    moving.hotkey();
+    assert_eq!(
+        moving.press_with(PhysicalKey::KeyA, alt),
+        Some(Outcome::Clicked {
+            at,
+            action: Action::Move
+        })
+    );
+    assert_eq!(moving.input.calls(), vec![InputCall::MoveTo(at)]);
+}
+
+#[test]
+fn only_the_modifiers_on_the_last_key_count() {
+    // 12 elements: HS is a two-key label. Shift on H, nothing on S.
+    let mut rig = rig(10, 2, None);
+    rig.hotkey();
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::NONE
+    };
+    rig.press_with(PhysicalKey::KeyH, shift);
+    assert_eq!(
+        rig.press(PhysicalKey::KeyS),
+        Some(Outcome::Clicked {
+            at: GlobalPoint::new(-2220.0, 115.0),
+            action: Action::Click
+        })
+    );
+}
+
+#[test]
+fn restore_cursor_moves_back_after_a_click_but_not_after_a_move() {
+    let config = Config {
+        actions: Actions {
+            restore_cursor: true,
+            ..Actions::default()
+        },
+        ..Config::default()
+    };
+    let start = GlobalPoint::new(200.0, 200.0);
+    let at = GlobalPoint::new(140.0, 115.0);
+
+    let mut rig = rig_full(3, 0, None, start, config.clone());
+    rig.hotkey();
+    rig.press(PhysicalKey::KeyA);
+    assert_eq!(
+        rig.input.calls(),
+        vec![
+            InputCall::MoveTo(at),
+            InputCall::Click(MouseButton::Left, 1),
+            InputCall::MoveTo(start)
+        ]
+    );
+
+    let mut moving = rig_full(3, 0, None, start, config);
+    moving.hotkey();
+    let alt = Modifiers {
+        alt: true,
+        ..Modifiers::NONE
+    };
+    moving.press_with(PhysicalKey::KeyA, alt);
+    assert_eq!(moving.input.calls(), vec![InputCall::MoveTo(at)]);
+}
+
+#[test]
+fn an_action_can_be_turned_off() {
+    let actions = Actions {
+        right_click: None,
+        ..Actions::default()
+    };
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::NONE
+    };
+    assert_eq!(actions.pick(shift), Action::Click);
+    let both = Modifiers {
+        shift: true,
+        ctrl: true,
+        ..Modifiers::NONE
+    };
+    assert_eq!(Actions::default().pick(both), Action::RightClick);
+}
+
+#[test]
+fn an_invoke_records_its_step_times() {
+    let mut rig = rig(3, 2, None);
+    assert!(rig.engine.last_invoke().is_none());
+    rig.hotkey();
+
+    let stats = rig.engine.last_invoke().unwrap();
+    assert_eq!((stats.hints, stats.target), (5, PRIMARY));
+    assert!(stats.complete);
+    assert!(stats.at <= stats.started);
+    assert!(stats.started <= stats.snapshots);
+    assert!(stats.snapshots <= stats.labelled);
+    assert!(stats.labelled <= stats.shown);
+    assert!(stats.oldest_snapshot <= stats.started);
 }

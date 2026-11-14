@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Windows backends: the `WH_KEYBOARD_LL` hook around [`GrabState`], and
-//! keyboard layouts through `ToUnicodeEx`.
+//! Windows backends: the `WH_KEYBOARD_LL` hook around [`GrabState`],
+//! keyboard layouts through `ToUnicodeEx`, and mouse input through enigo
+//! (D-012).
 
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
-use hootkey_core::{PhysicalKey, Timestamp};
+use enigo::{Button, Coordinate, Direction, Enigo, Mouse, Settings};
+use hootkey_core::{GlobalPoint, PhysicalKey, Timestamp};
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -25,7 +27,9 @@ use windows::core::PCWSTR;
 
 use crate::grab::{GrabState, RawKey};
 use crate::scancode::{self, EXTENDED};
-use crate::{HookEvent, Hotkey, InputError, KeyboardGrab, KeyboardLayout};
+use crate::{
+    HookEvent, Hotkey, InputError, InputInjector, KeyboardGrab, KeyboardLayout, MouseButton,
+};
 
 /// Marks the keys we inject, so the hook lets them pass untouched.
 const MASK_MARKER: usize = 0x484B_4D4B; // "HKMK"
@@ -298,5 +302,56 @@ impl KeyboardLayout for WinLayout {
                 .ok()
                 .filter(|c| !c.is_control())
         }
+    }
+}
+
+/// Mouse input through enigo (D-012). The process must be per-monitor DPI
+/// aware (v2), so global points are physical pixels.
+pub struct WinInjector {
+    enigo: Enigo,
+}
+
+impl std::fmt::Debug for WinInjector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WinInjector").finish_non_exhaustive()
+    }
+}
+
+fn input_error<E: std::fmt::Display>(e: E) -> InputError {
+    InputError::Os(e.to_string())
+}
+
+impl WinInjector {
+    pub fn new() -> Result<Self, InputError> {
+        let enigo = Enigo::new(&Settings::default()).map_err(input_error)?;
+        Ok(Self { enigo })
+    }
+}
+
+impl InputInjector for WinInjector {
+    fn cursor(&self) -> Result<GlobalPoint, InputError> {
+        let (x, y) = self.enigo.location().map_err(input_error)?;
+        Ok(GlobalPoint::new(f64::from(x), f64::from(y)))
+    }
+
+    fn move_to(&mut self, to: GlobalPoint) -> Result<(), InputError> {
+        let (x, y) = (to.x.round() as i32, to.y.round() as i32);
+        self.enigo
+            .move_mouse(x, y, Coordinate::Abs)
+            .map_err(input_error)
+    }
+
+    fn click(&mut self, button: MouseButton, count: u8) -> Result<(), InputError> {
+        let button = match button {
+            MouseButton::Left => Button::Left,
+            MouseButton::Right => Button::Right,
+            MouseButton::Middle => Button::Middle,
+        };
+        for _ in 0..count {
+            self.enigo
+                .button(button, Direction::Click)
+                .map_err(input_error)?;
+        }
+        Ok(())
     }
 }

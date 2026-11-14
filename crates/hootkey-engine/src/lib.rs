@@ -12,8 +12,8 @@ use std::time::Duration;
 use hootkey_a11y::AccessibilityProvider;
 use hootkey_core::labels::{self, LabelError, Narrowed};
 use hootkey_core::{
-    DEFAULT_ALPHABET, Element, GlobalPoint, Label, Monitor, MonitorId, PhysicalKey, Point,
-    Timestamp, rank,
+    DEFAULT_ALPHABET, Element, GlobalPoint, Label, Modifiers, Monitor, MonitorId, PhysicalKey,
+    Point, Timestamp, rank,
 };
 use hootkey_gaze::GazeSource;
 use hootkey_input::{
@@ -26,6 +26,7 @@ pub struct Config {
     pub alphabet: Vec<PhysicalKey>,
     /// How long the hotkey path waits for an in-flight accessibility refresh.
     pub snapshot_budget: Duration,
+    pub actions: Actions,
 }
 
 impl Default for Config {
@@ -33,8 +34,100 @@ impl Default for Config {
         Self {
             alphabet: DEFAULT_ALPHABET.to_vec(),
             snapshot_budget: Duration::from_millis(5),
+            actions: Actions::default(),
         }
     }
+}
+
+/// What typing a label does to its element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Action {
+    Click,
+    RightClick,
+    DoubleClick,
+    /// Only moves the cursor there.
+    Move,
+}
+
+/// A modifier held on a label's last key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ActionModifier {
+    Shift,
+    Ctrl,
+    Alt,
+    /// The Windows key, or Command.
+    Meta,
+}
+
+impl ActionModifier {
+    pub fn held_in(self, m: Modifiers) -> bool {
+        match self {
+            Self::Shift => m.shift,
+            Self::Ctrl => m.ctrl,
+            Self::Alt => m.alt,
+            Self::Meta => m.meta,
+        }
+    }
+}
+
+/// Which modifier on a label's last key picks which action (M1 plan).
+/// `None` turns an action off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Actions {
+    pub right_click: Option<ActionModifier>,
+    pub double_click: Option<ActionModifier>,
+    pub move_only: Option<ActionModifier>,
+    /// After a click, move the cursor back to where it was.
+    pub restore_cursor: bool,
+}
+
+impl Default for Actions {
+    fn default() -> Self {
+        Self {
+            right_click: Some(ActionModifier::Shift),
+            double_click: Some(ActionModifier::Ctrl),
+            move_only: Some(ActionModifier::Alt),
+            restore_cursor: false,
+        }
+    }
+}
+
+impl Actions {
+    /// The action for the modifiers held on the last key. With several
+    /// held, right click wins over double click, and both over move.
+    pub fn pick(&self, held: Modifiers) -> Action {
+        let on = |m: Option<ActionModifier>| m.is_some_and(|m| m.held_in(held));
+        if on(self.right_click) {
+            Action::RightClick
+        } else if on(self.double_click) {
+            Action::DoubleClick
+        } else if on(self.move_only) {
+            Action::Move
+        } else {
+            Action::Click
+        }
+    }
+}
+
+/// When each step of the newest invoke finished, for the latency log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvokeStats {
+    /// When the hook saw the hotkey.
+    pub at: Timestamp,
+    /// When the engine started on it.
+    pub started: Timestamp,
+    /// After every monitor's snapshot was read.
+    pub snapshots: Timestamp,
+    /// After ranking and labelling.
+    pub labelled: Timestamp,
+    /// After the last show call returned.
+    pub shown: Timestamp,
+    pub hints: usize,
+    pub target: MonitorId,
+    /// Every monitor's snapshot was complete.
+    pub complete: bool,
+    /// The oldest `taken_at` among the snapshots read.
+    pub oldest_snapshot: Timestamp,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -65,8 +158,10 @@ pub enum Outcome {
     },
     /// The key matched no label; it is dropped and the hints stay up.
     NoMatch,
+    /// A label was typed and `action` done at `at`.
     Clicked {
         at: GlobalPoint,
+        action: Action,
     },
     Cancelled,
 }
@@ -99,6 +194,7 @@ pub struct Engine<A, I, O, K, G, L> {
     monitors: Vec<Monitor>,
     parts: Parts<A, I, O, K, G, L>,
     state: State,
+    last_invoke: Option<InvokeStats>,
 }
 
 impl<A, I, O, K, G, L> Engine<A, I, O, K, G, L>
@@ -124,13 +220,38 @@ where
             monitors,
             parts,
             state: State::Idle,
+            last_invoke: None,
         })
+    }
+
+    /// The backends, for platform calls the traits don't cover (such as
+    /// suspending an overlay under a full-screen app).
+    pub fn parts(&self) -> &Parts<A, I, O, K, G, L> {
+        &self.parts
+    }
+
+    pub fn monitors(&self) -> &[Monitor] {
+        &self.monitors
+    }
+
+    /// The step times of the newest invoke that showed hints.
+    pub fn last_invoke(&self) -> Option<InvokeStats> {
+        self.last_invoke
+    }
+
+    pub fn is_showing(&self) -> bool {
+        matches!(self.state, State::Showing { .. })
+    }
+
+    /// Hides the hints and releases the keyboard, as Esc does.
+    pub fn cancel(&mut self) {
+        self.finish();
     }
 
     pub fn handle(&mut self, event: HookEvent) -> Result<Outcome, EngineError> {
         let result = match event {
             HookEvent::Hotkey { at } => self.invoke(at),
-            HookEvent::Key(k) if k.down => self.key(k.key),
+            HookEvent::Key(k) if k.down => self.key(k.key, k.modifiers),
             HookEvent::Key(_) => Ok(Outcome::Ignored),
         };
         // A failed invoke must never leave the keyboard swallowing keys.
@@ -147,6 +268,7 @@ where
             return Ok(Outcome::Cancelled);
         }
 
+        let started = Timestamp::now();
         let target = self.target_monitor()?;
         let deadline = at.saturating_add(self.config.snapshot_budget);
 
@@ -155,8 +277,12 @@ where
         order.sort_by_key(|&id| id != target);
 
         let mut found = Vec::new();
+        let mut complete = true;
+        let mut oldest_snapshot = started;
         for &id in &order {
             let snapshot = self.parts.a11y.snapshot(id, deadline);
+            complete &= snapshot.complete;
+            oldest_snapshot = oldest_snapshot.min(snapshot.taken_at);
             found.extend(
                 snapshot
                     .elements
@@ -165,6 +291,7 @@ where
                     .copied(),
             );
         }
+        let snapshots = Timestamp::now();
         if found.is_empty() {
             self.finish();
             return Ok(Outcome::NothingToHint);
@@ -198,6 +325,7 @@ where
             }
             out
         };
+        let labelled = Timestamp::now();
 
         for &id in &order {
             let hints: Vec<Hint> = labels
@@ -222,8 +350,19 @@ where
             elements,
             typed: Vec::new(),
         };
-        let elapsed_us =
-            u64::try_from(Timestamp::now().duration_since(at).as_micros()).unwrap_or(u64::MAX);
+        let shown = Timestamp::now();
+        self.last_invoke = Some(InvokeStats {
+            at,
+            started,
+            snapshots,
+            labelled,
+            shown,
+            hints,
+            target,
+            complete,
+            oldest_snapshot,
+        });
+        let elapsed_us = u64::try_from(shown.duration_since(at).as_micros()).unwrap_or(u64::MAX);
         tracing::debug!(hints, monitor = target.0, elapsed_us, "hints shown");
         Ok(Outcome::Shown { hints, target })
     }
@@ -247,7 +386,7 @@ where
             .ok_or(EngineError::NoMonitors)
     }
 
-    fn key(&mut self, key: PhysicalKey) -> Result<Outcome, EngineError> {
+    fn key(&mut self, key: PhysicalKey, modifiers: Modifiers) -> Result<Outcome, EngineError> {
         let State::Showing {
             labels,
             elements,
@@ -271,7 +410,8 @@ where
         let remaining = match labels::narrow(labels, typed) {
             Narrowed::Exact(i) => {
                 let element = elements[i];
-                return self.click(element);
+                let action = self.config.actions.pick(modifiers);
+                return self.act(element, action);
             }
             Narrowed::Nothing => {
                 // Drop the key; what was typed before still matches.
@@ -284,7 +424,7 @@ where
         Ok(Outcome::Narrowed { remaining })
     }
 
-    fn click(&mut self, element: Element) -> Result<Outcome, EngineError> {
+    fn act(&mut self, element: Element, action: Action) -> Result<Outcome, EngineError> {
         // Hide first so the target app sees its own window, not ours.
         self.finish();
         let monitor = self
@@ -293,9 +433,20 @@ where
             .find(|m| m.id == element.monitor)
             .ok_or(EngineError::UnknownMonitor(element.monitor))?;
         let at = monitor.to_global(element.click_point);
+        let back = (self.config.actions.restore_cursor && action != Action::Move)
+            .then(|| self.parts.injector.cursor().ok())
+            .flatten();
         self.parts.injector.move_to(at)?;
-        self.parts.injector.click(MouseButton::Left, 1)?;
-        Ok(Outcome::Clicked { at })
+        match action {
+            Action::Click => self.parts.injector.click(MouseButton::Left, 1)?,
+            Action::RightClick => self.parts.injector.click(MouseButton::Right, 1)?,
+            Action::DoubleClick => self.parts.injector.click(MouseButton::Left, 2)?,
+            Action::Move => {}
+        }
+        if let Some(back) = back {
+            self.parts.injector.move_to(back)?;
+        }
+        Ok(Outcome::Clicked { at, action })
     }
 
     fn finish(&mut self) {

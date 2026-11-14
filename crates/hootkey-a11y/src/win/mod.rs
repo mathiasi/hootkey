@@ -34,6 +34,12 @@ use crate::{A11yError, A11yEvent, A11ySnapshot, AccessibilityProvider};
 use desk::Key;
 use events::{Listener, RawEvent};
 
+/// The executable name of the foreground window's app, such as
+/// `chrome.exe`, for logs. Never the window title.
+pub fn foreground_exe() -> Option<String> {
+    desk::foreground().map(desk::exe_of)
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub policy: Policy,

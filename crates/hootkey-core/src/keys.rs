@@ -120,3 +120,122 @@ impl Modifiers {
         meta: false,
     };
 }
+
+/// The named keys with their W3C `code` names, for config files and logs.
+macro_rules! named_keys {
+    ($($key:ident),* $(,)?) => {
+        const NAMED: &[(PhysicalKey, &str)] = &[$((PhysicalKey::$key, stringify!($key))),*];
+    };
+}
+
+named_keys!(
+    KeyA,
+    KeyB,
+    KeyC,
+    KeyD,
+    KeyE,
+    KeyF,
+    KeyG,
+    KeyH,
+    KeyI,
+    KeyJ,
+    KeyK,
+    KeyL,
+    KeyM,
+    KeyN,
+    KeyO,
+    KeyP,
+    KeyQ,
+    KeyR,
+    KeyS,
+    KeyT,
+    KeyU,
+    KeyV,
+    KeyW,
+    KeyX,
+    KeyY,
+    KeyZ,
+    Digit0,
+    Digit1,
+    Digit2,
+    Digit3,
+    Digit4,
+    Digit5,
+    Digit6,
+    Digit7,
+    Digit8,
+    Digit9,
+    Semicolon,
+    Quote,
+    Comma,
+    Period,
+    Slash,
+    BracketLeft,
+    BracketRight,
+    Backslash,
+    Minus,
+    Equal,
+    Backquote,
+    Escape,
+    Backspace,
+    Enter,
+    Space,
+    Tab,
+    CapsLock,
+    F1,
+    F2,
+    F3,
+    F4,
+    F5,
+    F6,
+    F7,
+    F8,
+    F9,
+    F10,
+    F11,
+    F12,
+);
+
+impl PhysicalKey {
+    /// The W3C `code` name, such as `KeyA`, `Semicolon` or `CapsLock`;
+    /// `None` for [`PhysicalKey::Other`].
+    pub fn name(self) -> Option<&'static str> {
+        NAMED.iter().find(|(k, _)| *k == self).map(|(_, n)| *n)
+    }
+
+    /// A key by its W3C `code` name, ignoring case.
+    pub fn from_name(name: &str) -> Option<Self> {
+        NAMED
+            .iter()
+            .find(|(_, n)| n.eq_ignore_ascii_case(name.trim()))
+            .map(|(k, _)| *k)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_round_trip() {
+        for &(key, name) in NAMED {
+            assert_eq!(key.name(), Some(name));
+            assert_eq!(PhysicalKey::from_name(name), Some(key));
+        }
+    }
+
+    #[test]
+    fn names_ignore_case_and_spaces() {
+        assert_eq!(
+            PhysicalKey::from_name(" capslock "),
+            Some(PhysicalKey::CapsLock)
+        );
+        assert_eq!(PhysicalKey::from_name("Caps"), None);
+        assert_eq!(PhysicalKey::Other(0x56).name(), None);
+    }
+
+    #[test]
+    fn every_default_alphabet_key_has_a_name() {
+        assert!(DEFAULT_ALPHABET.iter().all(|k| k.name().is_some()));
+    }
+}

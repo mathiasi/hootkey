@@ -125,14 +125,17 @@ These are small, and the mocks and the M0 engine test move with them:
 | --- | --- | --- | --- |
 | uiautomation | 0.25.1 | the UIA provider; uses `windows` 0.62.2, the same as ours | Apache-2.0 |
 | enigo | 0.6.1 | clicks (D-012); brings `windows` 0.61, a duplicate that `deny.toml` only warns about | MIT |
-| tray-icon | 0.26.1 | the tray icon | MIT OR Apache-2.0 |
+| tray-icon | 0.26.1 | the tray icon; without default features, see below | MIT OR Apache-2.0 |
 | toml | 1.2.1 | the config file | MIT OR Apache-2.0 |
-| directories | 6.0.0 | config and log folders | MIT OR Apache-2.0 |
+| ~~directories~~ | ~~6.0.0~~ | dropped, see below | |
+| serde, serde_json | 1.0.229, 1.0.154 | the config file and `invokes.jsonl` | MIT OR Apache-2.0 |
 | tracing-subscriber | 0.3.23 | logs | MIT |
 | tracing-appender | 0.2.5 | rolling log file | MIT |
 | embed-resource | 3.0.12 | the Windows manifest | MIT |
 
 Versions checked on crates.io on 2026-11-10.
+
+Changed in step 6, 2026-11-14: `directories` pulls in `option-ext`, which is MPL-2.0, and `deny.toml` allows only permissive licences. The two folders come from `SHGetKnownFolderPath` instead. tray-icon's default `libappindicator` feature, its Linux backend, pulls in the same crate, so it is turned off; Hootkey uses tray-icon only on Windows.
 
 ## Steps
 

@@ -1,0 +1,487 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! `config.toml`: what can be set, the defaults, and turning the file into
+//! the engine's settings. A bad value is reported and its default used, so
+//! a typo never stops the app.
+
+use std::fs;
+use std::path::Path;
+
+use hootkey_core::{Modifiers, PhysicalKey};
+use hootkey_engine::{ActionModifier, Actions};
+use hootkey_input::Hotkey;
+use serde::Deserialize;
+
+/// Written on first start. Its values are the defaults (a test checks).
+pub const DEFAULT_FILE: &str = r##"# Hootkey settings. After editing, choose "Reload config" in the tray menu.
+
+# The hotkey: a key, with modifiers joined by "+" if you want them, such as
+# "Ctrl+Alt+Space". Keys go by their W3C names: KeyA, Digit1, Semicolon,
+# Space, F5 and so on.
+hotkey = "CapsLock"
+
+# The label keys, by position: "Semicolon" is the key right of L on any
+# layout (Æ on a Danish keyboard). The first keys go to the elements nearest
+# the cursor.
+alphabet = ["KeyA", "KeyS", "KeyD", "KeyF", "KeyJ", "KeyK", "KeyL", "Semicolon", "KeyG", "KeyH"]
+
+# How long an invoke may wait, in ms, for a walk of the window in front
+# that is under way.
+snapshot_budget_ms = 5
+
+# How much goes into hootkey.log: "info", or for example
+# "info,hootkey_a11y=debug".
+log = "info"
+
+[actions]
+# The modifier held on a label's last key: "Shift", "Ctrl", "Alt", "Win",
+# or "" to turn the action off.
+right_click = "Shift"
+double_click = "Ctrl"
+move_only = "Alt"
+# Move the cursor back to where it was after a click.
+restore_cursor = false
+
+[style]
+# Sizes in logical pixels. Colours as "#RRGGBB" or "#RRGGBBAA".
+font_size = 13.0
+padding_x = 4.0
+padding_y = 1.0
+radius = 3.0
+fill = "#FFD91A"
+border = "#8C6B00"
+ink = "#1A1A1A"
+typed_ink = "#8C6B00"
+"##;
+
+/// The file as written. Missing fields take their defaults.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct File {
+    pub hotkey: String,
+    pub alphabet: Vec<String>,
+    pub snapshot_budget_ms: u64,
+    pub log: String,
+    pub actions: ActionsFile,
+    pub style: StyleFile,
+}
+
+impl Default for File {
+    fn default() -> Self {
+        Self {
+            hotkey: "CapsLock".into(),
+            alphabet: [
+                "KeyA",
+                "KeyS",
+                "KeyD",
+                "KeyF",
+                "KeyJ",
+                "KeyK",
+                "KeyL",
+                "Semicolon",
+                "KeyG",
+                "KeyH",
+            ]
+            .map(String::from)
+            .to_vec(),
+            snapshot_budget_ms: 5,
+            log: "info".into(),
+            actions: ActionsFile::default(),
+            style: StyleFile::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ActionsFile {
+    pub right_click: String,
+    pub double_click: String,
+    pub move_only: String,
+    pub restore_cursor: bool,
+}
+
+impl Default for ActionsFile {
+    fn default() -> Self {
+        Self {
+            right_click: "Shift".into(),
+            double_click: "Ctrl".into(),
+            move_only: "Alt".into(),
+            restore_cursor: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct StyleFile {
+    pub font_size: f32,
+    pub padding_x: f32,
+    pub padding_y: f32,
+    pub radius: f32,
+    pub fill: String,
+    pub border: String,
+    pub ink: String,
+    pub typed_ink: String,
+}
+
+impl Default for StyleFile {
+    fn default() -> Self {
+        Self {
+            font_size: 13.0,
+            padding_x: 4.0,
+            padding_y: 1.0,
+            radius: 3.0,
+            fill: "#FFD91A".into(),
+            border: "#8C6B00".into(),
+            ink: "#1A1A1A".into(),
+            typed_ink: "#8C6B00".into(),
+        }
+    }
+}
+
+/// How hints look, platform-free. Colours are straight RGBA, 0 to 1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HintStyle {
+    pub font_size: f32,
+    pub pad_x: f32,
+    pub pad_y: f32,
+    pub radius: f32,
+    pub fill: [f32; 4],
+    pub border: [f32; 4],
+    pub ink: [f32; 4],
+    pub typed_ink: [f32; 4],
+}
+
+/// The settings the app runs with.
+#[derive(Clone, Debug)]
+pub struct Settings {
+    pub hotkey: Hotkey,
+    pub engine: hootkey_engine::Config,
+    pub style: HintStyle,
+    /// A `tracing` filter, such as `info,hootkey_a11y=debug`.
+    pub log: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        resolve(&File::default()).0
+    }
+}
+
+/// `Ctrl+Alt+Space`, `CapsLock`, ...
+pub fn parse_hotkey(s: &str) -> Result<Hotkey, String> {
+    let mut parts: Vec<&str> = s.split('+').map(str::trim).collect();
+    let key_name = parts.pop().unwrap_or_default();
+    let key =
+        PhysicalKey::from_name(key_name).ok_or_else(|| format!("unknown key {key_name:?}"))?;
+    let mut modifiers = Modifiers::NONE;
+    for m in parts {
+        match m.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => modifiers.ctrl = true,
+            "alt" => modifiers.alt = true,
+            "shift" => modifiers.shift = true,
+            "win" | "meta" | "super" => modifiers.meta = true,
+            _ => return Err(format!("unknown modifier {m:?}")),
+        }
+    }
+    Ok(Hotkey { modifiers, key })
+}
+
+fn parse_modifier(s: &str) -> Result<Option<ActionModifier>, String> {
+    Ok(Some(match s.trim().to_ascii_lowercase().as_str() {
+        "" => return Ok(None),
+        "shift" => ActionModifier::Shift,
+        "ctrl" | "control" => ActionModifier::Ctrl,
+        "alt" => ActionModifier::Alt,
+        "win" | "meta" | "super" => ActionModifier::Meta,
+        other => return Err(format!("unknown modifier {other:?}")),
+    }))
+}
+
+/// `#RRGGBB` or `#RRGGBBAA`, as straight RGBA from 0 to 1.
+pub fn parse_colour(s: &str) -> Result<[f32; 4], String> {
+    let hex = s.trim().strip_prefix('#').unwrap_or(s.trim());
+    if !(hex.len() == 6 || hex.len() == 8) || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("{s:?} is not #RRGGBB or #RRGGBBAA"));
+    }
+    let byte = |i: usize| {
+        hex.get(i..i + 2)
+            .and_then(|b| u8::from_str_radix(b, 16).ok())
+            .map_or(1.0, |b| f32::from(b) / 255.0)
+    };
+    Ok([
+        byte(0),
+        byte(2),
+        byte(4),
+        if hex.len() == 8 { byte(6) } else { 1.0 },
+    ])
+}
+
+fn parse_alphabet(names: &[String], hotkey: &Hotkey) -> Result<Vec<PhysicalKey>, String> {
+    let mut keys = Vec::new();
+    for name in names {
+        let key = PhysicalKey::from_name(name).ok_or_else(|| format!("unknown key {name:?}"))?;
+        if matches!(key, PhysicalKey::Escape | PhysicalKey::Backspace) {
+            return Err(format!("{name} is needed to cancel and to take back a key"));
+        }
+        if key == hotkey.key {
+            return Err(format!("{name} is the hotkey"));
+        }
+        if keys.contains(&key) {
+            return Err(format!("{name} is in it twice"));
+        }
+        keys.push(key);
+    }
+    if keys.len() < 2 {
+        return Err("it needs at least two keys".into());
+    }
+    Ok(keys)
+}
+
+fn or_default<T>(notes: &mut Vec<String>, what: &str, r: Result<T, String>, default: T) -> T {
+    r.unwrap_or_else(|e| {
+        notes.push(format!("{what}: {e}; using the default"));
+        default
+    })
+}
+
+fn in_range(v: f32, lo: f32, hi: f32) -> Result<f32, String> {
+    if v.is_finite() && (lo..=hi).contains(&v) {
+        Ok(v)
+    } else {
+        Err(format!("{v} is outside {lo} to {hi}"))
+    }
+}
+
+/// The settings for `file`, and a note for every value that was bad and
+/// replaced by its default.
+pub fn resolve(file: &File) -> (Settings, Vec<String>) {
+    let d = File::default();
+    let mut notes = Vec::new();
+    let n = &mut notes;
+
+    let hotkey = or_default(n, "hotkey", parse_hotkey(&file.hotkey), Hotkey::DEFAULT);
+    let fallback = parse_alphabet(&d.alphabet, &hotkey).unwrap_or_default();
+    let alphabet = or_default(
+        n,
+        "alphabet",
+        parse_alphabet(&file.alphabet, &hotkey),
+        fallback,
+    );
+
+    let ad = Actions::default();
+    let a = &file.actions;
+    let actions = Actions {
+        right_click: or_default(
+            n,
+            "actions.right_click",
+            parse_modifier(&a.right_click),
+            ad.right_click,
+        ),
+        double_click: or_default(
+            n,
+            "actions.double_click",
+            parse_modifier(&a.double_click),
+            ad.double_click,
+        ),
+        move_only: or_default(
+            n,
+            "actions.move_only",
+            parse_modifier(&a.move_only),
+            ad.move_only,
+        ),
+        restore_cursor: a.restore_cursor,
+    };
+
+    let (f, ds) = (&file.style, &d.style);
+    let colour = |n: &mut Vec<String>, what: &str, s: &str, default: &str| {
+        let fallback = parse_colour(default).unwrap_or([1.0; 4]);
+        or_default(n, what, parse_colour(s), fallback)
+    };
+    let style = HintStyle {
+        font_size: or_default(
+            n,
+            "style.font_size",
+            in_range(f.font_size, 6.0, 72.0),
+            ds.font_size,
+        ),
+        pad_x: or_default(
+            n,
+            "style.padding_x",
+            in_range(f.padding_x, 0.0, 32.0),
+            ds.padding_x,
+        ),
+        pad_y: or_default(
+            n,
+            "style.padding_y",
+            in_range(f.padding_y, 0.0, 32.0),
+            ds.padding_y,
+        ),
+        radius: or_default(n, "style.radius", in_range(f.radius, 0.0, 32.0), ds.radius),
+        fill: colour(n, "style.fill", &f.fill, &ds.fill),
+        border: colour(n, "style.border", &f.border, &ds.border),
+        ink: colour(n, "style.ink", &f.ink, &ds.ink),
+        typed_ink: colour(n, "style.typed_ink", &f.typed_ink, &ds.typed_ink),
+    };
+    let budget = if file.snapshot_budget_ms <= 100 {
+        Ok(file.snapshot_budget_ms)
+    } else {
+        Err(format!("{} is over 100", file.snapshot_budget_ms))
+    };
+    let snapshot_budget_ms = or_default(n, "snapshot_budget_ms", budget, d.snapshot_budget_ms);
+
+    let settings = Settings {
+        hotkey,
+        engine: hootkey_engine::Config {
+            alphabet,
+            snapshot_budget: std::time::Duration::from_millis(snapshot_budget_ms),
+            actions,
+        },
+        style,
+        log: file.log.clone(),
+    };
+    (settings, notes)
+}
+
+/// Parses the text of a config file.
+pub fn parse(text: &str) -> (Settings, Vec<String>) {
+    match toml::from_str::<File>(text) {
+        Ok(file) => resolve(&file),
+        Err(e) => (
+            Settings::default(),
+            vec![format!(
+                "the file doesn't parse, so every default is used: {e}"
+            )],
+        ),
+    }
+}
+
+/// Reads `path`, writing the default file first if there is none. The
+/// notes are problems, worth a warning.
+pub fn load(path: &Path) -> (Settings, Vec<String>) {
+    match fs::read_to_string(path) {
+        Ok(text) => parse(&text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let written = path
+                .parent()
+                .map_or(Ok(()), fs::create_dir_all)
+                .and_then(|()| fs::write(path, DEFAULT_FILE));
+            let notes = match written {
+                Ok(()) => {
+                    tracing::info!("wrote the default config to {}", path.display());
+                    Vec::new()
+                }
+                Err(e) => vec![format!(
+                    "couldn't write the default config to {}: {e}",
+                    path.display()
+                )],
+            };
+            (Settings::default(), notes)
+        }
+        Err(e) => (
+            Settings::default(),
+            vec![format!(
+                "couldn't read {}: {e}; using the defaults",
+                path.display()
+            )],
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hootkey_core::DEFAULT_ALPHABET;
+    use hootkey_engine::Action;
+
+    use super::*;
+
+    #[test]
+    fn the_default_file_is_the_defaults() {
+        let file: File = toml::from_str(DEFAULT_FILE).unwrap();
+        assert_eq!(file, File::default());
+        let (settings, problems) = parse(DEFAULT_FILE);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(settings.hotkey, Hotkey::DEFAULT);
+        assert_eq!(settings.engine.alphabet, DEFAULT_ALPHABET.to_vec());
+        assert_eq!(settings.engine.actions, Actions::default());
+    }
+
+    #[test]
+    fn hotkeys_with_modifiers_parse() {
+        let h = parse_hotkey("Ctrl + Alt+Space").unwrap();
+        assert!(h.modifiers.ctrl && h.modifiers.alt && !h.modifiers.shift);
+        assert_eq!(h.key, PhysicalKey::Space);
+        assert!(parse_hotkey("Hyper+Space").is_err());
+        assert!(parse_hotkey("Ctrl+").is_err());
+    }
+
+    #[test]
+    fn a_bad_value_falls_back_to_its_default_with_a_note() {
+        let (settings, problems) = parse("hotkey = \"Ctrl+Nope\"\n[style]\nfill = \"yellow\"\n");
+        assert_eq!(settings.hotkey, Hotkey::DEFAULT);
+        assert_eq!(settings.style.fill, Settings::default().style.fill);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+    }
+
+    #[test]
+    fn an_unknown_field_is_reported() {
+        let (_, problems) = parse("hotkye = \"CapsLock\"\n");
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("hotkye"), "{problems:?}");
+    }
+
+    #[test]
+    fn the_alphabet_cannot_hold_the_hotkey_escape_or_repeats() {
+        let hotkey = Hotkey::DEFAULT;
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(parse_alphabet(&names(&["KeyA", "CapsLock"]), &hotkey).is_err());
+        assert!(parse_alphabet(&names(&["KeyA", "Escape"]), &hotkey).is_err());
+        assert!(parse_alphabet(&names(&["KeyA", "KeyA"]), &hotkey).is_err());
+        assert!(parse_alphabet(&names(&["KeyA"]), &hotkey).is_err());
+        assert_eq!(
+            parse_alphabet(&names(&["KeyQ", "KeyW"]), &hotkey),
+            Ok(vec![PhysicalKey::KeyQ, PhysicalKey::KeyW])
+        );
+    }
+
+    #[test]
+    fn actions_can_be_moved_or_turned_off() {
+        let (settings, problems) = parse(
+            "[actions]\nright_click = \"\"\ndouble_click = \"Shift\"\nrestore_cursor = true\n",
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+        let a = settings.engine.actions;
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        };
+        assert_eq!(a.pick(shift), Action::DoubleClick);
+        assert!(a.restore_cursor);
+    }
+
+    #[test]
+    fn colours_parse_with_and_without_alpha() {
+        assert_eq!(parse_colour("#FF0000").unwrap(), [1.0, 0.0, 0.0, 1.0]);
+        let c = parse_colour("#00000080").unwrap();
+        assert!((c[3] - 128.0 / 255.0).abs() < 1e-6);
+        assert!(parse_colour("#12345").is_err());
+    }
+
+    #[test]
+    fn a_file_that_does_not_parse_gives_the_defaults() {
+        let (settings, problems) = parse("hotkey = ");
+        assert_eq!(settings.hotkey, Hotkey::DEFAULT);
+        assert_eq!(problems.len(), 1);
+    }
+
+    #[test]
+    fn a_missing_file_is_written_with_the_defaults() {
+        let dir = std::env::temp_dir().join(format!("hootkey-config-test-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        let _ = fs::remove_file(&path);
+        let (_, notes) = load(&path);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), DEFAULT_FILE);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
