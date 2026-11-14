@@ -28,6 +28,17 @@
 //!   the certificate, not the bundle identifier, carries the grant.
 //! - Asking for the focused app failed with kAXErrorCannotComplete in every
 //!   case, trusted or not, so it proves nothing on its own.
+//!
+//! Again on macOS 27.2.1, the same day. Before updating, the grant had been
+//! removed with `tccutil reset Accessibility dev.hootkey.mac-permission-check`:
+//! - Build 2 was untrusted, as a reset app should be. TCC logged authValue=0,
+//!   authReason=4 for it, so that is also what a reset looks like.
+//! - Switched back on in System Settings, build 2 was trusted again.
+//! - Build 3, with different code again (CDHash e5d56726… against 6075b688…),
+//!   was then still trusted, and the Dock answered. Rebuilds keep the grant on
+//!   27.2.1 too.
+//! - Whether a macOS update keeps a grant is untested: none existed across
+//!   this one.
 
 #[cfg(target_os = "macos")]
 fn main() {
