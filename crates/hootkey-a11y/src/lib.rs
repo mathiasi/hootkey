@@ -1,14 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Clickable elements from the OS accessibility tree (UI Automation, macOS AX,
 //! AT-SPI), kept warm in the background so the hotkey path only reads a cache.
+//!
+//! The platform-free parts of a backend are here, so they are tested on
+//! every OS: which elements are [`clickable`], which windows are
+//! [`visibility`] candidates, when to walk a window ([`schedule`]), and
+//! composing per-window snapshots into per-monitor ones ([`compose`]).
 
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
 use hootkey_core::{Element, MonitorId, Timestamp};
 
+pub mod clickable;
+pub mod compose;
+pub mod geom;
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
+pub mod schedule;
+pub mod visibility;
+#[cfg(windows)]
+pub mod win;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct A11ySnapshot {
@@ -35,4 +47,26 @@ pub trait AccessibilityProvider: Send + Sync {
     /// Ask the worker to refresh soon; `None` means every monitor.
     fn invalidate(&self, monitor: Option<MonitorId>);
     fn subscribe(&self) -> Receiver<A11yEvent>;
+}
+
+/// So the engine can own a provider that the app also keeps a handle to,
+/// for display changes and stats.
+impl<T: AccessibilityProvider + ?Sized> AccessibilityProvider for Arc<T> {
+    fn snapshot(&self, monitor: MonitorId, deadline: Timestamp) -> Arc<A11ySnapshot> {
+        (**self).snapshot(monitor, deadline)
+    }
+
+    fn invalidate(&self, monitor: Option<MonitorId>) {
+        (**self).invalidate(monitor);
+    }
+
+    fn subscribe(&self) -> Receiver<A11yEvent> {
+        (**self).subscribe()
+    }
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum A11yError {
+    #[error("accessibility provider failed: {0}")]
+    Os(String),
 }

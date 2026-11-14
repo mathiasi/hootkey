@@ -21,6 +21,10 @@ hootkey-vision = { path = "crates/hootkey-vision" }
 
 thiserror = "2.0.21"
 tracing = "0.1.44"
+# 0.25.1's core imports `inputs::MouseButton` whatever the features, so it
+# needs `input`. `UIAutomation::new()` makes the old client without timeouts;
+# hootkey-a11y creates `CUIAutomation8` itself (D-013).
+uiautomation = { version = "=0.25.1", default-features = false, features = ["input"] }
 windows = "0.62.2"
 windows-numerics = "0.3.1"
 

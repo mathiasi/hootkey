@@ -46,18 +46,18 @@ The hook posts to a message-only window on the main thread, as in the spike. The
 
 This is M1's main unknown, so Spike C measures it first (see Steps).
 
-- **Which windows:** every visible top-level window on any monitor, in z-order. That includes open menus and popups (they are top-level windows too) and the taskbar. Excluded are minimised and cloaked windows (`DWMWA_CLOAKED`, for other virtual desktops and suspended apps) and our own overlays.
+- **Which windows:** every visible top-level window on any monitor, in z-order. That includes open menus and popups (they are top-level windows too) and the taskbar. Excluded are minimised and cloaked windows (`DWMWA_CLOAKED`, for other virtual desktops and suspended apps), windows the mouse clicks through (layered and transparent, like our own overlays), and windows outside every monitor, such as ones left on a monitor that was unplugged (D-015).
 - **One cached query per window:** `FindAllBuildCache` over the window's subtree with the `uiautomation` crate.
   - The condition: control elements that are not off-screen.
-  - The cache request: bounding rectangle, control type, enabled, keyboard-focusable, and whether the Invoke, Toggle, SelectionItem and ExpandCollapse patterns are available. Element mode is "none", so no live references are kept.
-- **Clickable means:** an interactive control type (button, hyperlink, menu item, tab item, list item, tree item, check box, radio button, combo box, edit, data item, split button, header item), or an element with one of those patterns. It also has to be enabled and have a non-empty area inside its window. When a container exactly covers a single clickable child, only one of them is kept.
-- **Click point:** the centre of the element's visible part. UIA's `GetClickablePoint` is a live cross-process call, so it isn't used.
+  - The cache request: bounding rectangle, control type, enabled, and whether the Invoke, Toggle, SelectionItem and ExpandCollapse patterns are available. Keyboard-focusable was dropped, since the clickable rule doesn't use it. Element mode is "none", so no live references are kept.
+- **Clickable means:** an interactive control type (button, hyperlink, menu item, tab item, list item, tree item, check box, radio button, combo box, edit, data item, split button, header item), or an element with one of those patterns. It also has to be enabled and have a non-empty area inside its window. When a container exactly covers a single clickable child (each edge within 2 px), only one of them is kept, preferring a specific role.
+- **Click point:** the centre of the largest part of the element that its window shows and the windows above it leave visible. UIA's `GetClickablePoint` is a live cross-process call, so it isn't used.
 - **Freshness:** snapshots are cached per window and never walked on the hotkey path, as the brief requires.
-  - WinEvents trigger a refresh of the window they concern, debounced by 150 ms and capped per window per second: foreground change, show, hide, destroy, menu start and end, and minimise and restore.
-  - When a window only moves or resizes (`EVENT_OBJECT_LOCATIONCHANGE`), its cached bounds are moved along before the re-walk lands.
+  - A window's WinEvents schedule a walk of it 150 ms after the last one, but no later than 1 s after the first, and two walks of one window start at least 500 ms apart (D-013, D-015). Capture changes and caret and cursor moves are ignored.
+  - When a window only moves, its cached elements move along with it. A change of size schedules a walk.
   - Scrolling and page changes inside a browser fire no reliable window events. Spike C shows how stale that leaves hints. One option, decided with Spike C's numbers: refresh the foreground window when the hotkey fires, and use the result for the next invoke.
 - **Occlusion:** when the hotkey fires, an element is dropped if its click point lies on a different top-level window (`WindowFromPoint`). That is cheap per element, and Spike C measures it for a full screen.
-- **Timeouts:** UIA's connection and transaction timeouts are set low (`IUIAutomation2`), so a hung app can't stall the worker for UIA's default 20 s. A window whose walk hits the limit keeps its old snapshot, and the snapshot is marked incomplete.
+- **Timeouts:** UIA's connection and transaction timeouts are set low (`IUIAutomation2`), so a hung app can't stall the worker for UIA's default 20 s. A window whose walk hits the limit, or whose app is hung (`IsHungAppWindow`), keeps its old snapshot, marked incomplete, and is retried after 5 s, doubling up to 60 s.
 
 ### Labels
 

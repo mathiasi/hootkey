@@ -2,6 +2,21 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-015 · 2026-11-14 · Details of the UI Automation provider
+
+- **Context:** M1 step 5 built D-013's provider. Some of its rules needed details that D-013 left open. Spike C's question about virtual desktops also got an answer: the windows nobody could see were most likely on monitors that had been unplugged.
+- **Options:** for each detail, D-013's rule as written, or a refinement. The refinements below have no numbers of their own. The test run measured the result as a whole.
+- **Decision:**
+  - **No virtual-desktop check.** Windows on other virtual desktops are cloaked already. Visibility is judged inside the monitors, so windows left on an unplugged monitor are skipped.
+  - **Windows the mouse clicks through** (layered and `WS_EX_TRANSPARENT`, like our overlays) are neither walked nor counted as covering others. Window rectangles are DWM's frame bounds, without the invisible resize borders. A window counts as visible when a part of at least 4 × 4 px shows.
+  - **The debounce has a ceiling:** a walk starts 150 ms after a window's last event, but no later than 1 s after the first one, so a window whose events never stop is still walked. Capture changes and caret and cursor moves don't count. A window that only moves isn't walked: its elements move with it.
+  - **Failures back off:** after a timeout, or while `IsHungAppWindow` says the app is hung, the window keeps its old snapshot, marked incomplete. It is retried after 5 s, then 10 s, doubling up to 60 s.
+  - **Click points:** each element is clipped to the part of its window that the windows above it leave visible. The click point is the centre of the largest visible piece, and `WindowFromPoint` must find that point on the element's own window.
+- **Measurements:** the `live` example on 2026-11-14, on the laptop panel alone, with 17 windows listed and 99–161 hints per invoke:
+  - Per invoke, listing the windows took 0.6–1.3 ms and composing 0.3–0.8 ms. The engine was done 1.2–2.4 ms after the key, and the first frame reached the compositor 2.2–4.5 ms after it.
+  - Warm walks, p50: Claude and Chrome 51–77 ms, Notepad 37–40 ms, the taskbar 29–153 ms. Fork's first walk took 1.2 s. No walk timed out.
+  - The user saw hints on clickable elements and none on covered parts, and the cursor landed on each element whose label was typed.
+
 ## D-014 · 2026-11-10 · The default hotkey is Caps Lock
 
 - **Context:** M1's plan made Ctrl + Alt + Space the default hotkey. In the first manual test of the keyboard hook, pressing it in Notepad made Notepad show its menu access keys (the small letters on Fil, Rediger, ...). Notepad reacts to Alt going down and up, and the hook only swallows Space.

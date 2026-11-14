@@ -22,5 +22,13 @@ hootkey-gaze = { workspace = true, features = ["mock"] }
 hootkey-input = { workspace = true, features = ["mock"] }
 hootkey-overlay = { workspace = true, features = ["mock"] }
 
+# The `live` example moves the cursor and sets DPI awareness itself.
+[target.'cfg(windows)'.dev-dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
 [lints]
 workspace = true

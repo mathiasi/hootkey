@@ -63,3 +63,4 @@ D-013 in [DECISIONS.md](../DECISIONS.md). In short:
 
 - **How File Explorer (folder changes) and VS Code (scrolling, switching files) signal changes.** M1's provider logs the same data in normal use, so this gets answered there.
 - **The three Chrome windows that part 1 counted** (visible, not minimised, not cloaked), which the user couldn't see. If they are on another virtual desktop, the provider needs `IVirtualDesktopManager::IsWindowOnCurrentVirtualDesktop` as well as the cloaked check.
+  - **Answered 2026-11-14:** most likely they were left on monitors that had been unplugged; they come back to the laptop panel when focused. No virtual-desktop check, then: windows on other desktops are cloaked anyway. The provider judges visibility inside the monitors, so it skips them (D-015).
