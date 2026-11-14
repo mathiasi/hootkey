@@ -153,6 +153,14 @@ Each step ends in commits that compile and pass CI.
 5. **Accessibility:** the UIA provider in `hootkey-a11y`, with per-window snapshots, WinEvent refresh, occlusion and timeouts.
 6. **The binary:** the engine on the main thread, actions through enigo, the tray, config, logs and `hootkey report`.
 7. **Measure mode:** `hootkey --measure` with the marker and observer.
+   - Measured 2026-11-14 on the laptop panel alone with `scripts/measure-run.ps1`: 60 driven invokes, 20 each in Claude (184 hints), File Explorer (293) and Edge InPrivate on a long Wikipedia list (230). Every invoke got its t2.
+
+     | | p50 | p95 | max |
+     | --- | --- | --- | --- |
+     | Hotkey to compositor (t1) | 4.3 ms | 6.7 ms | 8.5 ms |
+     | Hotkey to screen (t2) | 10.0 ms | 13.8 ms | 15.9 ms |
+
+   - Reading the snapshots took 2.0 ms at p50 (3.3 ms p95), and t2 came 3–9 ms after t1. The script presses Caps Lock with `keybd_event`; the hook timestamps it as it does a real key, so only the keyboard's own delay is left out, as it is for real keys.
 8. **Your trial:** daily use in File Explorer, Chrome and VS Code, then a logged session for the done criterion. Every run that needs you hands-off gets your OK first.
 
 ## Risks

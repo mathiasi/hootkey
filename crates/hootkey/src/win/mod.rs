@@ -26,6 +26,7 @@ use hootkey_engine::{Action, Engine, InvokeStats, Outcome, Parts};
 use hootkey_gaze::NoGaze;
 use hootkey_input::win::{WinInjector, WinKeyboard, WinLayout};
 use hootkey_input::{HookEvent, KeyboardGrab, KeyboardLayout};
+use hootkey_overlay::measure::{MarkerObserver, MarkerSeen};
 use hootkey_overlay::win::{Style, WinOverlay, fullscreen_monitor, monitors};
 use hootkey_overlay::{Presented, label_texts};
 use tracing_appender::non_blocking::WorkerGuard;
@@ -43,10 +44,10 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetMessageW,
-    KillTimer, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNORMAL, SetTimer,
-    TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, FindWindowW,
+    GetMessageW, KillTimer, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNORMAL,
+    SetTimer, TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -60,6 +61,8 @@ type HootEngine = Engine<Arc<WinA11y>, WinInjector, WinOverlay, WinKeyboard, NoG
 
 /// Posted when hook events or tray commands are waiting.
 const WM_APP_WAKE: u32 = WM_APP + 1;
+/// Sent by `hootkey quit`.
+const WM_APP_QUIT: u32 = WM_APP + 2;
 /// Every second: is a full-screen app in front?
 const TIMER_TICK: usize = 1;
 /// Half a second after the last display change: rebuild.
@@ -122,6 +125,9 @@ pub fn attach_console() {
 struct Running {
     engine: HootEngine,
     a11y: Arc<WinA11y>,
+    /// With `--measure`: watches the screen for the overlay's marker,
+    /// until dropped.
+    _observer: Option<MarkerObserver>,
     suspended: Option<MonitorId>,
 }
 
@@ -146,6 +152,10 @@ struct App {
     presented_rx: Receiver<Presented>,
     walks_tx: Sender<WalkReport>,
     walks_rx: Receiver<WalkReport>,
+    /// `hootkey --measure`: log when hints are on screen (t2).
+    measure: bool,
+    seen_tx: Sender<MarkerSeen>,
+    seen_rx: Receiver<MarkerSeen>,
     running: Option<Running>,
     paused: bool,
     problem: Option<String>,
@@ -303,6 +313,7 @@ impl App {
         let mut overlay =
             WinOverlay::new(style(&self.settings.style), Some(self.presented_tx.clone()));
         overlay.set_warm_up(label_texts(&glyphs, LABEL_LEN_WARMED));
+        overlay.set_marker(self.measure);
 
         let hwnd = self.hwnd;
         let mut keyboard = WinKeyboard::with_waker(move || post_wake(hwnd));
@@ -323,9 +334,17 @@ impl App {
         let engine = Engine::new(self.settings.engine.clone(), monitors, parts)
             .map_err(|e| e.to_string())?;
         tracing::info!(monitors = count, "engine started");
+        // Without the observer, invokes are still logged, only without t2.
+        let observer = self.measure.then(|| {
+            MarkerObserver::start(engine.monitors(), self.seen_tx.clone())
+                .inspect(|_| tracing::info!("measuring: t2 from Desktop Duplication"))
+                .inspect_err(|e| tracing::warn!("measuring needs Desktop Duplication: {e}"))
+                .ok()
+        });
         Ok(Running {
             engine,
             a11y,
+            _observer: observer.flatten(),
             suspended: None,
         })
     }
@@ -382,16 +401,24 @@ impl App {
     /// Logs the invoke and appends its line to `invokes.jsonl`.
     fn finish_invoke(&mut self, outcome: &str, end: Timestamp) {
         let presented: Vec<Presented> = self.presented_rx.try_iter().collect();
+        let seen: Vec<MarkerSeen> = self.seen_rx.try_iter().collect();
         let Some(p) = self.pending.take() else {
             return;
         };
         let s = p.stats;
         // This invoke's frame on the cursor's monitor, not an older one.
-        let t1 = presented
+        let frame = presented
             .iter()
             .filter(|x| x.monitor == s.target && x.at >= s.labelled)
-            .map(|x| x.at)
-            .min();
+            .min_by_key(|x| x.at);
+        let t1 = frame.map(|x| x.at);
+        // On screen: the first frame with this show's marker colour.
+        let t2 = frame.and_then(|f| {
+            seen.iter()
+                .filter(|m| m.monitor == s.target && m.parity == f.show % 2 && m.at >= s.at)
+                .map(|m| m.at)
+                .min()
+        });
         let c = p.composed.as_deref();
         let record = InvokeRecord {
             unix_ms: p.unix_ms,
@@ -404,7 +431,7 @@ impl App {
             labels_ms: ms_between(s.snapshots, s.labelled),
             show_ms: ms_between(s.labelled, s.shown),
             t1_ms: t1.map(|t| ms_between(s.at, t)),
-            t2_ms: None,
+            t2_ms: t2.map(|t| ms_between(s.at, t)),
             list_ms: c.map(|c| c.list_time.as_secs_f64() * 1000.0),
             compose_ms: c.map(|c| c.compose_time.as_secs_f64() * 1000.0),
             occluded: c.map(|c| c.occluded),
@@ -417,6 +444,7 @@ impl App {
             exe = %record.exe,
             hints = record.hints,
             t1_ms = record.t1_ms.map(|t| format!("{t:.1}")),
+            t2_ms = record.t2_ms.map(|t| format!("{t:.1}")),
             outcome,
             "invoke"
         );
@@ -493,6 +521,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     match msg {
         WM_APP_WAKE => {
             with_app(App::pump);
+            LRESULT(0)
+        }
+        WM_APP_QUIT => {
+            if !with_app(|app| app.command(Command::Quit)) {
+                // SAFETY: posting to our own window, to try again.
+                let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_QUIT, WPARAM(0), LPARAM(0)) };
+            }
             LRESULT(0)
         }
         WM_TIMER => {
@@ -621,7 +656,19 @@ fn init_logging(dir: &Path, filter: &str) -> (Option<WorkerGuard>, Option<String
     (Some(guard), note)
 }
 
-pub fn run() -> ExitCode {
+/// Asks a running Hootkey to quit, as its tray menu would. False if none
+/// is running.
+pub fn quit_running() -> bool {
+    // SAFETY: plain calls; the window is our own app's, found by its class.
+    unsafe {
+        let Ok(hwnd) = FindWindowW(CLASS, PCWSTR::null()) else {
+            return false;
+        };
+        PostMessageW(Some(hwnd), WM_APP_QUIT, WPARAM(0), LPARAM(0)).is_ok()
+    }
+}
+
+pub fn run(measure: bool) -> ExitCode {
     let Some(paths) = Paths::new() else {
         return ExitCode::FAILURE;
     };
@@ -658,6 +705,7 @@ pub fn run() -> ExitCode {
     let (hook_tx, hook_rx) = channel();
     let (presented_tx, presented_rx) = channel();
     let (walks_tx, walks_rx) = channel();
+    let (seen_tx, seen_rx) = channel();
     let mut app = App {
         hwnd: hwnd_key,
         paths,
@@ -670,6 +718,9 @@ pub fn run() -> ExitCode {
         presented_rx,
         walks_tx,
         walks_rx,
+        measure,
+        seen_tx,
+        seen_rx,
         running: None,
         paused: false,
         problem: None,

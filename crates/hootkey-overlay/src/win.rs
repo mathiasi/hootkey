@@ -108,15 +108,31 @@ impl Default for Style {
     }
 }
 
+/// The measuring marker (`hootkey --measure`): a 4 × 4 patch at (8, 8) in
+/// monitor pixels. Its colour alternates between shows, so an observer can
+/// tell this show's first frame from an older one (Spike A).
+pub const MARKER: (i32, i32, i32) = (8, 8, 4);
+
+/// The marker's straight RGB for show number `show`: magenta when even,
+/// yellow when odd. The overlay's output isn't colour-managed.
+pub fn marker_rgb(show: u64) -> [u8; 3] {
+    if show.is_multiple_of(2) {
+        [255, 0, 254]
+    } else {
+        [255, 254, 0]
+    }
+}
+
 /// Where a monitor's output is in DXGI, to put its device on the right GPU.
-struct Output {
-    adapter_index: u32,
-    desktop: RECT,
+pub(crate) struct Output {
+    pub(crate) adapter_index: u32,
+    pub(crate) output_index: u32,
+    pub(crate) desktop: RECT,
     device_name: String,
     hmonitor: HMONITOR,
 }
 
-fn outputs() -> Result<Vec<Output>, OverlayError> {
+pub(crate) fn outputs() -> Result<Vec<Output>, OverlayError> {
     let mut found = Vec::new();
     // SAFETY: DXGI enumeration; the loops end at the first error.
     unsafe {
@@ -130,6 +146,7 @@ fn outputs() -> Result<Vec<Output>, OverlayError> {
                 {
                     found.push(Output {
                         adapter_index: a,
+                        output_index: o,
                         desktop: desc.DesktopCoordinates,
                         device_name: wide(&desc.DeviceName),
                         hmonitor: desc.Monitor,
@@ -240,6 +257,7 @@ pub struct WinOverlay {
     style: Style,
     presented: Option<Sender<Presented>>,
     warm_up: Arc<Vec<String>>,
+    marker: bool,
     threads: Vec<OverlayThread>,
 }
 
@@ -263,8 +281,16 @@ impl WinOverlay {
             style,
             presented,
             warm_up: Arc::new(Vec::new()),
+            marker: false,
             threads: Vec::new(),
         }
+    }
+
+    /// Paints the measuring [`MARKER`] with every show, for
+    /// [`crate::measure::MarkerObserver`]. Takes effect at the next
+    /// [`OverlayRenderer::prepare`].
+    pub fn set_marker(&mut self, on: bool) {
+        self.marker = on;
     }
 
     /// Label texts each render thread lays out and draws once, unseen,
@@ -316,12 +342,13 @@ impl OverlayRenderer for WinOverlay {
             let (tx, rx) = channel();
             let (ready_tx, ready_rx) = channel();
             let (monitor, style, presented) = (m.clone(), self.style, self.presented.clone());
-            let warm_up = self.warm_up.clone();
+            let (warm_up, marker) = (self.warm_up.clone(), self.marker);
             let handle = thread::spawn(move || {
                 run(
                     &monitor,
                     adapter,
                     style,
+                    marker,
                     &warm_up,
                     &rx,
                     presented.as_ref(),
@@ -361,16 +388,21 @@ impl OverlayRenderer for WinOverlay {
 }
 
 /// One monitor's render thread.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one call site, with plain values"
+)]
 fn run(
     m: &Monitor,
     adapter: u32,
     style: Style,
+    marker: bool,
     warm_up: &[String],
     commands: &Receiver<Command>,
     presented: Option<&Sender<Presented>>,
     ready: &Sender<Result<u32, OverlayError>>,
 ) {
-    let mut r = match Renderer::new(m, adapter, style) {
+    let mut r = match Renderer::new(m, adapter, style, marker) {
         Ok(r) => r,
         Err(e) => {
             let _ = ready.send(Err(e));
@@ -433,6 +465,10 @@ struct Renderer {
     typed: Vec<PhysicalKey>,
     shown: bool,
     suspended: bool,
+    /// The measuring marker's even and odd brushes, when it is on.
+    markers: Option<[ID2D1SolidColorBrush; 2]>,
+    /// Shows so far, for the marker's colour and [`Presented::show`].
+    shows: u64,
     // Kept alive for the window's lifetime.
     _dcomp: IDCompositionDevice,
     _target: IDCompositionTarget,
@@ -447,7 +483,12 @@ impl Drop for Renderer {
 }
 
 impl Renderer {
-    fn new(m: &Monitor, adapter_index: u32, style: Style) -> Result<Self, OverlayError> {
+    fn new(
+        m: &Monitor,
+        adapter_index: u32,
+        style: Style,
+        marker: bool,
+    ) -> Result<Self, OverlayError> {
         let (w, h) = m.size_px;
         let scale = m.scale;
         // SAFETY: standard Win32/DXGI/D3D/D2D/DComp creation calls with valid
@@ -574,6 +615,15 @@ impl Renderer {
                 brush(style.ink)?,
                 brush(style.typed_ink)?,
             );
+            let marker_brush = |show: u64| {
+                let [r, g, b] = marker_rgb(show).map(|c| f32::from(c) / 255.0);
+                brush([r, g, b, 1.0])
+            };
+            let markers = if marker {
+                Some([marker_brush(0)?, marker_brush(1)?])
+            } else {
+                None
+            };
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
                 .map_err(os("DWriteCreateFactory"))?;
             let format = dwrite
@@ -606,6 +656,8 @@ impl Renderer {
                 typed: Vec::new(),
                 shown: false,
                 suspended: false,
+                markers,
+                shows: 0,
                 _dcomp: dcomp,
                 _target: target,
                 _visual: visual,
@@ -635,6 +687,7 @@ impl Renderer {
                 Command::Show(hints) => {
                     self.hints = hints;
                     self.typed.clear();
+                    self.shows += 1;
                     showed = true;
                 }
                 Command::Filter(typed) => self.typed = typed,
@@ -657,6 +710,7 @@ impl Renderer {
                 let _ = tx.send(Presented {
                     monitor,
                     at: Timestamp::now(),
+                    show: self.shows,
                 });
             }
             // Render first, then show: a suspended window never shows a stale frame.
@@ -688,7 +742,11 @@ impl Renderer {
             .filter(|h| h.label.starts_with(&self.typed))
             .map(|h| (h.text(), h.anchor))
             .collect();
-        self.draw(&items, typed)
+        let marker = self
+            .markers
+            .as_ref()
+            .map(|m| m[usize::from(!self.shows.is_multiple_of(2))].clone());
+        self.draw(&items, typed, marker.as_ref())
     }
 
     /// Lays out and draws `texts` once in a grid, while the window is still
@@ -709,12 +767,17 @@ impl Renderer {
                 )
             })
             .collect();
-        self.draw(&items, 0)
+        self.draw(&items, 0, None)
     }
 
     /// Draws one label per item at its anchor; the first `typed` glyphs of
-    /// each get the typed ink.
-    fn draw(&mut self, items: &[(String, Point)], typed: usize) -> Result<(), OverlayError> {
+    /// each get the typed ink. The marker, if given, goes on top.
+    fn draw(
+        &mut self,
+        items: &[(String, Point)],
+        typed: usize,
+        marker: Option<&ID2D1SolidColorBrush>,
+    ) -> Result<(), OverlayError> {
         let s = self.scale;
         let st = self.style;
         let (pad_x, pad_y, radius) = (st.pad_x * s, st.pad_y * s, st.radius * s);
@@ -782,6 +845,16 @@ impl Renderer {
                     &self.ink,
                     D2D1_DRAW_TEXT_OPTIONS_NONE,
                 );
+            }
+            if let Some(brush) = marker {
+                let (x, y, side) = (MARKER.0 as f32, MARKER.1 as f32, MARKER.2 as f32);
+                let patch = D2D_RECT_F {
+                    left: x,
+                    top: y,
+                    right: x + side,
+                    bottom: y + side,
+                };
+                self.dc.FillRectangle(&patch, brush);
             }
             self.dc.EndDraw(None, None).map_err(os("EndDraw"))?;
             self.swap

@@ -5,6 +5,8 @@
 
 use hootkey_core::{Label, Monitor, MonitorId, PhysicalKey, Point, Rect, Timestamp};
 
+#[cfg(windows)]
+pub mod measure;
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
 #[cfg(windows)]
@@ -35,6 +37,9 @@ impl Hint {
 pub struct Presented {
     pub monitor: MonitorId,
     pub at: Timestamp,
+    /// That monitor's show count, from 1. With the measuring marker on, odd
+    /// and even shows paint it in different colours.
+    pub show: u64,
 }
 
 /// Lives on the UI thread that owns the windows, so it is not `Send`; other
