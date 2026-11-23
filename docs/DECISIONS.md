@@ -2,6 +2,23 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-016 · 2026-11-23 · Overlays tell the shell they aren't full-screen apps
+
+- **Context:** with the app running, Windows' Do Not Disturb turned itself on. Each overlay is topmost, always visible (D-011) and exactly covers its monitor.
+- **Options:**
+  - set the `NonRudeHWND` window property before the overlay is first shown (documented in the remarks for `ITaskbarList2::MarkFullscreenWindow`)
+  - make each overlay 1 px smaller than its monitor
+  - hide the overlays between invokes, which costs the latency D-011 measured
+- **Measurements:** 2026-11-23, three monitors, Windows 11 build 26300, Chrome or an Electron app in front the whole time. For 40 s each, sampled 4 times a second, two rounds: the active Do Not Disturb profile (an undocumented WNF state) and `SHQueryUserNotificationState`. The two builds differ only in this property.
+
+  | | Samples | Do Not Disturb | Notification state |
+  | --- | --- | --- | --- |
+  | Hootkey closed | 306 | off in all | 5 (accepts notifications) |
+  | Without the property | 305 | on in all (profile 2) | 2 (busy) |
+  | With the property | 305 | off in all | 5 |
+
+- **Decision:** set `NonRudeHWND`, and remove it on `WM_NCDESTROY`. It keeps the overlays' size and the always-visible mode. Not measured: whether t1 or t2 change.
+
 ## D-015 · 2026-11-14 · Details of the UI Automation provider
 
 - **Context:** M1 step 5 built D-013's provider. Some of its rules needed details that D-013 left open. Spike C's question about virtual desktops also got an answer: the windows nobody could see were most likely on monitors that had been unplugged.

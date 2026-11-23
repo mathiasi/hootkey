@@ -18,7 +18,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::{self, JoinHandle};
 
 use hootkey_core::{GlobalPoint, Monitor, MonitorId, PhysicalKey, Point, Timestamp};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
@@ -56,9 +56,10 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClassNameW,
     GetForegroundWindow, GetMessageW, GetWindowRect, LWA_ALPHA, MSG, PostThreadMessageW,
-    RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SetLayeredWindowAttributes, ShowWindow,
-    TranslateMessage, WM_APP, WM_QUIT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    RegisterClassW, RemovePropW, SW_HIDE, SW_SHOWNOACTIVATE, SetLayeredWindowAttributes, SetPropW,
+    ShowWindow, TranslateMessage, WM_APP, WM_NCDESTROY, WM_QUIT, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{Interface, PCWSTR, w};
 use windows_numerics::Vector2;
@@ -68,6 +69,10 @@ use crate::{Hint, OverlayError, OverlayRenderer, Presented, label_origin};
 /// Posted to an overlay thread when commands are waiting on its channel.
 const WM_APP_COMMANDS: u32 = WM_APP + 1;
 const CLASS: PCWSTR = w!("HootkeyOverlay");
+/// Tells the shell that a window covering a whole monitor isn't a
+/// full-screen app, and not to guess either (the remarks for
+/// `ITaskbarList2::MarkFullscreenWindow`). Set before the window is shown.
+const NON_RUDE: PCWSTR = w!("NonRudeHWND");
 
 fn os<E: std::fmt::Display>(what: &'static str) -> impl Fn(E) -> OverlayError {
     move |e| OverlayError::Os(format!("{what}: {e}"))
@@ -433,8 +438,14 @@ fn run(
 }
 
 unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    // SAFETY: forwarding our own window's messages unchanged.
-    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+    // SAFETY: our own window; its property goes before it does, and every
+    // message is forwarded unchanged.
+    unsafe {
+        if msg == WM_NCDESTROY {
+            let _ = RemovePropW(hwnd, NON_RUDE);
+        }
+        DefWindowProcW(hwnd, msg, wp, lp)
+    }
 }
 
 fn color(c: [f32; 4]) -> D2D1_COLOR_F {
@@ -521,6 +532,14 @@ impl Renderer {
                 None,
             )
             .map_err(os("CreateWindowExW"))?;
+            // Without it, the shell may take the overlay for a full-screen
+            // app, which can turn on Do Not Disturb. Hints work without it,
+            // so a failure isn't worth stopping for.
+            let _ = SetPropW(
+                hwnd,
+                NON_RUDE,
+                Some(HANDLE(std::ptr::without_provenance_mut(1))),
+            );
             // A layered window stays invisible until its attributes are set.
             SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)
                 .map_err(os("SetLayeredWindowAttributes"))?;
