@@ -25,6 +25,16 @@ impl Paths {
     pub fn invokes(&self) -> PathBuf {
         self.logs.join("invokes.jsonl")
     }
+
+    /// When this run started, was last alive, and how it ended.
+    pub fn run(&self) -> PathBuf {
+        self.logs.join("run.json")
+    }
+
+    /// Panics, and the main thread getting stuck.
+    pub fn exits(&self) -> PathBuf {
+        self.logs.join("exits.jsonl")
+    }
 }
 
 /// The roaming app-data and local app-data folders.

@@ -108,6 +108,8 @@ New for M1:
 - **Logs**, in `%LOCALAPPDATA%\Hootkey\logs\` and never sent anywhere:
   - `hootkey.log`, a daily rolling `tracing` log
   - `invokes.jsonl`, one line per invoke with the time of each step, the element counts, the snapshot's age and the foreground app's executable name. Window titles and element names are not recorded.
+  - `run.json`: when this run started, was last alive (updated each minute), and how it ended. The next start logs a warning if the run before never ended.
+  - `exits.jsonl`: one line per panic on any thread, and when the main thread stops responding for about 15 s or resumes. Added 2026-11-23, after Hootkey disappeared on 2026-11-17 with no stop line and no crash record. Windows records native crashes, and panics that abort in a callback, in the Application event log. It records nothing for a process that is killed, or for a panic on the main thread outside callbacks.
 - **`hootkey report`** prints p50, p95 and max for each step from `invokes.jsonl`, overall and per app. The done criterion is read from it.
 - **`hootkey --measure`** adds the spike's 4×4 marker and Desktop Duplication observer, so `invokes.jsonl` gets the true first-paint time (t2) instead of only the hand-off time (t1). In Spike A's always-visible runs, t2 came 9–10 ms after t1 at p50.
 

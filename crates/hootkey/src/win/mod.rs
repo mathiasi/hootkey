@@ -17,8 +17,10 @@ use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hootkey_a11y::win::{Composed, Config as A11yConfig, WalkReport, WinA11y, foreground_exe};
 use hootkey_core::{MonitorId, Timestamp};
@@ -47,11 +49,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, FindWindowW,
     GetMessageW, KillTimer, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNORMAL,
     SetTimer, TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW,
+    WS_POPUP,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::config::{self, HintStyle, Settings};
+use crate::exits::{self, ExitLine, RunFile, Stall, StallChange};
 use crate::invokes::InvokeRecord;
 use crate::paths::Paths;
 use tray::{Command, Tray};
@@ -71,6 +75,12 @@ const TIMER_DISPLAY: usize = 2;
 const TIMER_WALKS: usize = 3;
 const CLASS: PCWSTR = w!("HootkeyApp");
 const LABEL_LEN_WARMED: usize = 3;
+
+/// Raised by the one-second timer, so it stands still if the main thread
+/// stops handling messages.
+static BEAT: AtomicU64 = AtomicU64::new(0);
+/// How often the stall check looks at [`BEAT`].
+const STALL_CHECK: Duration = Duration::from_secs(5);
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -162,6 +172,9 @@ struct App {
     pending: Option<Pending>,
     invokes: Option<File>,
     walk_stats: WalkStats,
+    run_file: Option<RunFile>,
+    /// Why the app is quitting, for the log and the run file.
+    quit_why: &'static str,
 }
 
 fn style(s: &HintStyle) -> Style {
@@ -263,6 +276,9 @@ impl App {
             }
             Command::OpenLogs => open(&self.paths.logs, false),
             Command::Quit => {
+                if self.quit_why.is_empty() {
+                    self.quit_why = "quit from the tray menu";
+                }
                 self.stop();
                 // SAFETY: ends this thread's message loop.
                 unsafe { PostQuitMessage(0) };
@@ -515,6 +531,54 @@ impl App {
         }
         self.walk_stats.log_and_clear();
     }
+
+    /// Once a minute: the walk summary, and that this run is still alive.
+    fn minute(&mut self) {
+        self.log_walks();
+        if let Some(run) = &mut self.run_file
+            && let Err(e) = run.alive(exits::unix_ms())
+        {
+            tracing::warn!("can't update run.json: {e}");
+        }
+    }
+
+    fn record_end(&mut self, why: &str) {
+        if let Some(run) = &mut self.run_file
+            && let Err(e) = run.end(why, exits::unix_ms())
+        {
+            tracing::warn!("can't update run.json: {e}");
+        }
+    }
+}
+
+/// Logs when the main thread stops handling messages, and when it resumes.
+/// It only watches, and ends with the process.
+fn watch_main_thread(exits_path: std::path::PathBuf) {
+    let spawned = thread::Builder::new()
+        .name("hootkey-watch".into())
+        .spawn(move || {
+            let mut stall = Stall::default();
+            loop {
+                thread::sleep(STALL_CHECK);
+                let Some(change) = stall.check(BEAT.load(Ordering::Relaxed)) else {
+                    continue;
+                };
+                let line = match change {
+                    StallChange::Stuck => ExitLine::new(
+                        "stuck",
+                        format!("no message handled for {} checks", Stall::LIMIT),
+                    ),
+                    StallChange::Unstuck(n) => {
+                        ExitLine::new("unstuck", format!("after {n} checks"))
+                    }
+                };
+                let _ = line.append(&exits_path);
+                tracing::warn!(kind = %line.kind, "the main thread: {}", line.message);
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!("can't watch the main thread: {e}");
+    }
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -524,7 +588,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_APP_QUIT => {
-            if !with_app(|app| app.command(Command::Quit)) {
+            let quit = |app: &mut App| {
+                app.quit_why = "asked by `hootkey quit`";
+                app.command(Command::Quit);
+            };
+            if !with_app(quit) {
                 // SAFETY: posting to our own window, to try again.
                 let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_QUIT, WPARAM(0), LPARAM(0)) };
             }
@@ -533,10 +601,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_TIMER => {
             match wparam.0 {
                 TIMER_TICK => {
+                    BEAT.fetch_add(1, Ordering::Relaxed);
                     with_app(App::check_fullscreen);
                 }
                 TIMER_WALKS => {
-                    with_app(App::log_walks);
+                    with_app(App::minute);
                 }
                 TIMER_DISPLAY => {
                     // SAFETY: our own timer on our own window.
@@ -554,6 +623,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // Docking sends several in a row: act once they stop.
             // SAFETY: our own timer on our own window.
             unsafe { SetTimer(Some(hwnd), TIMER_DISPLAY, 500, None) };
+            LRESULT(0)
+        }
+        WM_ENDSESSION => {
+            // Signing out, shutting down or restarting: Windows may end the
+            // process as soon as this returns.
+            if wparam.0 != 0 {
+                with_app(|app| {
+                    app.record_end("Windows ended the session");
+                    tracing::info!("Windows is ending the session");
+                });
+            }
             LRESULT(0)
         }
         // SAFETY: everything else gets the default handling.
@@ -668,6 +748,34 @@ pub fn quit_running() -> bool {
     }
 }
 
+/// Starts this run's record, and logs it if the run before never ended.
+fn begin_run(paths: &Paths) -> Option<RunFile> {
+    match RunFile::begin(&paths.run(), std::process::id(), exits::unix_ms()) {
+        Ok((run, previous)) => {
+            if let Some(p) = previous {
+                tracing::warn!(
+                    pid = p.pid,
+                    started = %exits::utc(p.started_unix_ms),
+                    last_alive = %exits::utc(p.alive_unix_ms),
+                    "the previous run ended without saying why; look in exits.jsonl and the Application event log"
+                );
+            }
+            Some(run)
+        }
+        Err(e) => {
+            tracing::warn!("can't write run.json: {e}");
+            None
+        }
+    }
+}
+
+/// Ends the record of a run that failed before the app got going.
+fn end_run(run_file: Option<RunFile>, why: &str) {
+    if let Some(mut run) = run_file {
+        let _ = run.end(why, exits::unix_ms());
+    }
+}
+
 pub fn run(measure: bool) -> ExitCode {
     let Some(paths) = Paths::new() else {
         return ExitCode::FAILURE;
@@ -684,10 +792,15 @@ pub fn run(measure: bool) -> ExitCode {
         tracing::info!("Hootkey is already running; this one quits");
         return ExitCode::SUCCESS;
     };
+    // Only for the one instance that runs: these files are its record.
+    let exits_path = paths.exits();
+    exits::install_panic_hook(exits_path.clone());
+    let run_file = begin_run(&paths);
     let hwnd = match create_window() {
         Ok(h) => h,
         Err(e) => {
             tracing::error!("couldn't create the app window: {e}");
+            end_run(run_file, "couldn't create the app window");
             return ExitCode::FAILURE;
         }
     };
@@ -699,6 +812,7 @@ pub fn run(measure: bool) -> ExitCode {
         Ok(t) => t,
         Err(e) => {
             tracing::error!("couldn't create the tray icon: {e}");
+            end_run(run_file, "couldn't create the tray icon");
             return ExitCode::FAILURE;
         }
     };
@@ -727,6 +841,8 @@ pub fn run(measure: bool) -> ExitCode {
         pending: None,
         invokes: None,
         walk_stats: WalkStats::default(),
+        run_file,
+        quit_why: "",
     };
     app.start();
     APP.with(|a| *a.borrow_mut() = Some(app));
@@ -746,6 +862,7 @@ pub fn run(measure: bool) -> ExitCode {
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         )
     };
+    watch_main_thread(exits_path);
     let mut msg = MSG::default();
     // SAFETY: this thread's message loop.
     unsafe {
@@ -759,7 +876,12 @@ pub fn run(measure: bool) -> ExitCode {
     if let Some(mut app) = APP.with(|a| a.borrow_mut().take()) {
         app.stop();
         app.log_walks();
+        let why = match app.quit_why {
+            "" => "the message loop ended",
+            why => why,
+        };
+        app.record_end(why);
+        tracing::info!(why, "Hootkey stopped");
     }
-    tracing::info!("Hootkey stopped");
     ExitCode::SUCCESS
 }

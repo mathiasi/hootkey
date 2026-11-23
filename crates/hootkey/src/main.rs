@@ -16,6 +16,8 @@
 #[cfg_attr(not(windows), allow(dead_code))]
 mod config;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod exits;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod invokes;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod paths;
