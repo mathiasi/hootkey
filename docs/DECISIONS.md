@@ -2,6 +2,22 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-022 · 2026-11-24 · The keyboard hook stays our own
+
+- **Context:** the hook swallows every key while hints show, matches keys by scan code, lets the keys it injects itself pass by their marker, and does as little as possible in its callback: Windows silently removes a hook that is too slow.
+- **Options:** our own `WH_KEYBOARD_LL` hook, or a crate. Read in their published sources: `rdev` 0.5.3, `handy-keys` 0.3.5, `win-hotkeys` 0.5.1 (all MIT), and two that came up in a search of crates.io, `inputs` 0.1.1 (MIT OR Apache-2.0) and `monio` 0.2.0 (Apache-2.0).
+- **Measurements:** none; nothing was built, since each fails on what it offers:
+
+  | | Can swallow every key | Scan codes | Injected-key markers | Added to the callback |
+  | --- | --- | --- | --- | --- |
+  | `rdev` | yes | no, virtual keys | no | a name lookup per key press, and a mouse hook it always installs |
+  | `handy-keys` | no, only registered hotkeys | no, its own key names | its own only | modifier state checks, and a mouse hook it always installs |
+  | `win-hotkeys` | key presses only, not releases | no, virtual keys | no; it passes every 0xE8 | a wait of up to 250 ms for another thread's answer |
+  | `monio` | yes | no, virtual keys | yes | two or three locks, a trait call, and a mouse hook it always installs |
+  | `inputs` | yes | as physical keys | yes | a lock, a 256-byte table copied out and back per key press, a panic guard |
+
+- **Decision:** our own hook. `inputs` is the closest, and was three months old. But a key injected by virtual key alone arrives as scan code 0, without the virtual key we look its scan code up from. It also injects by scan code only, so it couldn't send the mask key 0xE8 that D-014's release disguise needs.
+
 ## D-021 · 2026-11-24 · The overlay stays on raw Direct2D and DirectComposition
 
 - **Context:** the overlay holds about half of the lines inside `unsafe` blocks. Microsoft's `windows-canvas`, `windows-composition` and `windows-window` 0.100.0 (MIT OR Apache-2.0) wrap Direct2D, Windows.UI.Composition and windows in safe calls.
