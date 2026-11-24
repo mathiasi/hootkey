@@ -2,6 +2,22 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-019 · 2026-11-24 · WinEvent hooks stay our own
+
+- **Context:** `hootkey-a11y` hooks two ranges of WinEvents on a thread of its own, and the app hooks foreground changes on its main thread. Two crates wrap `SetWinEventHook`.
+- **Options:**
+  - our own calls
+  - `win_event_hook` 0.4.2 (MIT): runs on the caller's thread and message loop, or on a thread of its own
+  - `wineventhook` 0.11.0 (MIT)
+- **Measurements:**
+  - `win_event_hook` next to our own hook on one thread, out of context, both ranges, with 4,000 known events from a hidden window of another process, twice: both saw all 4,000, with the same event, window, object and child ids, in the same order. Neither saw our own process's events.
+  - It handles each event under a lock, with a hash lookup. Over three runs, the thread spent 63,000, 39,000 and 48,000 cycles per event with it and 44,000, 61,000 and 36,000 without, so the cost is lost in the noise.
+  - When `SetWinEventHook` fails (tried with an empty range), `install` still returns `Ok` and `installed()` is true. Dropping that hook panics. Dropping two on the wrong thread panicked twice, which aborted the process.
+  - `with_event_range` can only widen the default range, which is every event. Setting the config's fields directly does narrow it.
+  - It adds eight packages to `Cargo.lock`, among them `rayon`, which it uses only for the thread of its own.
+  - `wineventhook` wasn't built: `tokio` is a required dependency, `hook` is an `async fn`, and each hook runs on a thread of its own. The two ranges would lose their order between them, and the app's hook has to run on the main thread.
+- **Decision:** our own calls, behind small safe functions. `win_event_hook` would hide a failed hook, which the app now reports in its tray menu as the reason hints aren't running, and stopping would then panic. Against that it saves two calls and the two callbacks; the message loops stay either way.
+
 ## D-018 · 2026-11-24 · The app-data folders come from known-folders
 
 - **Context:** `paths.rs` called `SHGetKnownFolderPath` itself, in a 6-line `unsafe` block that also frees the shell's string. It was the only `unsafe` in that file.
