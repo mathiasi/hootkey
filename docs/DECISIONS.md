@@ -77,6 +77,17 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - the same, with `forbid` in every crate that has none
 - **Measurements:** none. Checked by adding an `unsafe` block to `hootkey-core` (forbidden), to `hootkey-a11y`'s `geom.rs` (denied) and to the app's `tray.rs`, whose parent module allows it (forbidden): each stops the build.
 - **Decision:** deny it in `[workspace.lints.rust]`. A file that needs it starts with `#![allow(unsafe_code, reason = "...")]`. Bench, capture, core, engine, gaze, tilecache and vision have none and forbid it, as do child modules of a file that allows it.
+- **After:** the raw calls that are left sit in small safe functions, nearly all one call to a block. Counted from `unsafe {` to its closing brace, in `crates/`:
+
+  | | e4e85b1 | With D-018 and the split |
+  | --- | --- | --- |
+  | Lines inside blocks | 636 of 11,646 | 197 of 12,157 |
+  | Largest block | 178 | 16 (one `CreateWindowExW`) |
+  | Blocks | 74 | 136 |
+  | Functions declared `unsafe` | 6 | 4 |
+  | Files with any | 12 of 50 | 9 of 54 |
+
+  More blocks is the price of one call to a block. The renderer, the marker observer, the accessibility worker and the app's message handling have none.
 
 ## D-016 · 2026-11-23 · Overlays tell the shell they aren't full-screen apps
 
