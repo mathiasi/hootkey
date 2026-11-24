@@ -88,6 +88,16 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   | Files with any | 12 of 50 | 9 of 54 |
 
   More blocks is the price of one call to a block. The renderer, the marker observer, the accessibility worker and the app's message handling have none.
+- **Latency:** the same before and after, within the noise. Measured 2026-11-24 with `--measure`: each build twice in mirrored order, with 15 invokes on each of the three monitors per run and 520 hints in every invoke. All 180 got their t2.
+
+  | | e4e85b1 | 59f8172 | Difference, 95% interval |
+  | --- | --- | --- | --- |
+  | Hotkey to compositor (t1), p50 | 4.2 ms | 4.1 ms | -0.3 to +0.1 ms |
+  | t1, p95 | 5.7 ms | 5.5 ms | -0.8 to +0.5 ms |
+  | Hotkey to screen (t2), p50 | 18.4 ms | 19.2 ms | -2.3 to +2.5 ms |
+  | t2, p95 | 25.1 ms | 25.7 ms | -1.4 to +1.4 ms |
+
+  e4e85b1's own two runs were 3.5 ms apart at t2's p50. Both builds are above step 8's 22.1 ms at t2's p95; the setup differed, so compare only within this table.
 
 ## D-016 · 2026-11-23 · Overlays tell the shell they aren't full-screen apps
 
