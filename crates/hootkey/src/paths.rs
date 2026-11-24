@@ -5,8 +5,6 @@
 //! The `directories` crate would do this, but it pulls in `option-ext`,
 //! which is MPL-2.0, and `deny.toml` allows only permissive licences.
 
-#![allow(unsafe_code, reason = "SHGetKnownFolderPath")]
-
 use std::path::PathBuf;
 
 #[derive(Clone, Debug)]
@@ -42,25 +40,11 @@ impl Paths {
 /// The roaming app-data and local app-data folders.
 #[cfg(windows)]
 fn base_dirs() -> Option<(PathBuf, PathBuf)> {
-    use windows::Win32::System::Com::CoTaskMemFree;
-    use windows::Win32::UI::Shell::{
-        FOLDERID_LocalAppData, FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
-    };
-    use windows::core::GUID;
+    use known_folders::{KnownFolder, get_known_folder_path};
 
-    fn known(id: &GUID) -> Option<PathBuf> {
-        // SAFETY: the shell allocates the string, and it is freed here
-        // after it has been copied.
-        unsafe {
-            let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
-            let path = p.to_string().ok().map(PathBuf::from);
-            CoTaskMemFree(Some(p.0.cast()));
-            path
-        }
-    }
     Some((
-        known(&FOLDERID_RoamingAppData)?,
-        known(&FOLDERID_LocalAppData)?,
+        get_known_folder_path(KnownFolder::RoamingAppData)?,
+        get_known_folder_path(KnownFolder::LocalAppData)?,
     ))
 }
 

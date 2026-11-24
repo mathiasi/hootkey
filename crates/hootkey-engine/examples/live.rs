@@ -16,7 +16,7 @@
 //! the background walks per app. Only executable names, window classes,
 //! counts and times: never titles, element names or text.
 
-#![allow(unsafe_code, reason = "Win32 calls: the cursor and DPI awareness")]
+#![allow(unsafe_code, reason = "a Win32 call: DPI awareness")]
 
 #[cfg(not(windows))]
 fn main() {
@@ -41,35 +41,28 @@ mod live {
     use hootkey_core::{DEFAULT_ALPHABET, GlobalPoint, MonitorId, Timestamp};
     use hootkey_engine::{Config, Engine, Outcome, Parts};
     use hootkey_gaze::NoGaze;
-    use hootkey_input::win::{WinKeyboard, WinLayout};
+    use hootkey_input::win::{WinInjector, WinKeyboard, WinLayout};
     use hootkey_input::{
         HookEvent, Hotkey, InputError, InputInjector, KeyboardGrab, KeyboardLayout, MouseButton,
     };
     use hootkey_overlay::win::{Style, WinOverlay, monitors};
     use hootkey_overlay::{Presented, label_texts};
-    use windows::Win32::Foundation::POINT;
     use windows::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
 
     const SUMMARY_EVERY: Duration = Duration::from_secs(15);
 
     /// Moves the cursor, never clicks.
-    struct CursorOnly;
+    struct CursorOnly(WinInjector);
 
     impl InputInjector for CursorOnly {
         fn cursor(&self) -> Result<GlobalPoint, InputError> {
-            let mut p = POINT::default();
-            // SAFETY: a valid out-pointer.
-            unsafe { GetCursorPos(&mut p) }.map_err(|e| InputError::Os(e.to_string()))?;
-            Ok(GlobalPoint::new(f64::from(p.x), f64::from(p.y)))
+            self.0.cursor()
         }
 
         fn move_to(&mut self, to: GlobalPoint) -> Result<(), InputError> {
-            // SAFETY: plain call.
-            unsafe { SetCursorPos(to.x.round() as i32, to.y.round() as i32) }
-                .map_err(|e| InputError::Os(e.to_string()))
+            self.0.move_to(to)
         }
 
         fn click(&mut self, _: MouseButton, _: u8) -> Result<(), InputError> {
@@ -148,10 +141,11 @@ mod live {
         keyboard
             .start(Hotkey::DEFAULT, keys_tx)
             .map_err(|e| format!("keyboard hook: {e}"))?;
+        let injector = WinInjector::new().map_err(|e| format!("mouse input: {e}"))?;
 
         let parts = Parts {
             a11y: a11y.clone(),
-            injector: CursorOnly,
+            injector: CursorOnly(injector),
             overlay,
             keyboard,
             gaze: NoGaze,

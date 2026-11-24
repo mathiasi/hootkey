@@ -10,8 +10,7 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    QueryFullProcessImageNameW,
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetForegroundWindow,
@@ -93,8 +92,7 @@ pub fn list() -> Vec<WindowNow<Key>> {
     // SAFETY: the callback only uses `all` during the call.
     let _ = unsafe { EnumWindows(Some(each), LPARAM(&raw mut all as isize)) };
 
-    // SAFETY: plain query.
-    let own = unsafe { GetCurrentProcessId() };
+    let own = std::process::id();
     let click_through = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
     let mut out = Vec::new();
     for h in all {

@@ -24,6 +24,8 @@ embed-resource = "3.0.12"
 # Clicks on Windows (D-012). It brings windows 0.61, a duplicate that
 # deny.toml only warns about.
 enigo = "0.6.1"
+# The app-data folders on Windows (D-018).
+known-folders = "1.4.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2.0.21"

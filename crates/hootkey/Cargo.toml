@@ -20,6 +20,7 @@ tracing.workspace = true
 hootkey-a11y.workspace = true
 hootkey-gaze.workspace = true
 hootkey-overlay.workspace = true
+known-folders.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
 tray-icon.workspace = true
@@ -27,7 +28,6 @@ windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",
-    "Win32_System_Com",
     "Win32_System_Console",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",

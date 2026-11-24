@@ -2,6 +2,16 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-018 · 2026-11-24 · The app-data folders come from known-folders
+
+- **Context:** `paths.rs` called `SHGetKnownFolderPath` itself, in a 6-line `unsafe` block that also frees the shell's string. It was the only `unsafe` in that file.
+- **Options:**
+  - leave it
+  - `known-folders` 1.4.2 (Apache-2.0 OR MIT): the same call with the same default flags, freeing the string whether the call succeeded or not
+  - `%APPDATA%` and `%LOCALAPPDATA%`, which need no crate, but any process that starts Hootkey can change them
+- **Measurements:** none. It adds one package to `Cargo.lock`; its only dependency, `windows-sys` 0.61.2, was already there. `hootkey report` from the new build found the same log folder.
+- **Decision:** `known-folders`. A folder name that isn't valid UTF-16 is now kept as it is, where it used to be an error.
+
 ## D-017 · 2026-11-24 · `unsafe` is denied outside the Windows backend files
 
 - **Context:** e4e85b1 has 74 `unsafe` blocks, in 12 of 50 files. Nothing kept them there.
