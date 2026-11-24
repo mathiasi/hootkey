@@ -2,6 +2,16 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-020 · 2026-11-24 · `--measure` keeps its own Desktop Duplication
+
+- **Context:** `measure.rs` reads one 4 × 4 patch per changed frame, on the GPU that drives each monitor, and needs the frame's dirty rects and `LastPresentTime`. D-010 already chose the `windows` crate for capture; this is whether a safe crate can replace it in `--measure`.
+- **Options:** our own calls; `dxgi-capture-rs` 1.2.2 (MIT).
+- **Measurements:** on the primary machine, with no frame captured.
+  - `dxgi-capture-rs` gives the dirty rects and `LastPresentTime`.
+  - Every one of its capture calls copies the whole frame, first to a staging texture it creates for that frame, then to memory. There is no call that copies a part.
+  - It picks an output by its index within an adapter, and takes the first adapter that has one. DXGI lists two 2560 × 1440 monitors on the NVIDIA GPU and the 2560 × 1600 panel on the Intel one. Indexes 0 and 1 gave the two NVIDIA monitors, and 2 and 3 gave nothing: the panel can't be reached.
+- **Decision:** our own calls. Two of the three conditions fail, and a whole-frame copy per frame would also change what `--measure` measures.
+
 ## D-019 · 2026-11-24 · WinEvent hooks stay our own
 
 - **Context:** `hootkey-a11y` hooks two ranges of WinEvents on a thread of its own, and the app hooks foreground changes on its main thread. Two crates wrap `SetWinEventHook`.
