@@ -20,16 +20,16 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS,
-    KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC_EX, MAPVK_VSC_TO_VK_EX,
-    MapVirtualKeyExW, SendInput, ToUnicodeEx, VIRTUAL_KEY, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
-    VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAP_VIRTUAL_KEY_TYPE, MAPVK_VK_TO_VSC_EX,
+    MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW, SendInput, ToUnicodeEx, VIRTUAL_KEY, VK_LCONTROL,
+    VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
-    KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP, MSG, PostThreadMessageW, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_QUIT,
+    HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP, MSG, PostThreadMessageW, SetWindowsHookExW,
+    TranslateMessage, WH_KEYBOARD_LL, WM_QUIT,
 };
-use windows::core::PCWSTR;
+use windows::core::{Owned, PCWSTR};
 
 use crate::grab::{GrabState, RawKey};
 use crate::scancode::{self, EXTENDED, ModifierKey};
@@ -119,28 +119,16 @@ impl KeyboardGrab for WinKeyboard {
 
         let (ready_tx, ready_rx) = channel();
         let handle = thread::spawn(move || {
-            // SAFETY: installing a low-level hook for this module, then this
-            // thread's message loop, which is what keeps the hook running.
-            // The hook is removed when the loop ends.
-            unsafe {
-                let module = GetModuleHandleW(PCWSTR::null()).ok();
-                let installed =
-                    SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), module.map(Into::into), 0);
-                let hhook = match installed {
-                    Ok(h) => h,
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e.to_string()));
-                        return;
-                    }
-                };
-                let _ = ready_tx.send(Ok(GetCurrentThreadId()));
-                let mut msg = MSG::default();
-                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
+            // Removed when the loop, which keeps it running, ends.
+            let _hook = match install_hook() {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e.to_string()));
+                    return;
                 }
-                let _ = UnhookWindowsHookEx(hhook);
-            }
+            };
+            let _ = ready_tx.send(Ok(thread_id()));
+            message_loop();
         });
         match ready_rx.recv() {
             Ok(Ok(tid)) => {
@@ -164,8 +152,8 @@ impl KeyboardGrab for WinKeyboard {
 
     fn stop(&mut self) {
         if let Some((tid, handle)) = self.thread.take() {
-            // SAFETY: ends that thread's message loop, which removes the hook.
-            let _ = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
+            // The hook goes with it.
+            post_quit(tid);
             let _ = handle.join();
         }
         clear_hook();
@@ -181,6 +169,47 @@ impl Drop for WinKeyboard {
 
 fn clear_hook() {
     *HOOK.lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+/// Installs the hook until it is dropped. It runs on this thread, which has
+/// to run a message loop.
+fn install_hook() -> windows::core::Result<Owned<HHOOK>> {
+    // SAFETY: plain query for this program's own module.
+    let module = unsafe { GetModuleHandleW(PCWSTR::null()) }.ok();
+    let module = module.map(Into::into);
+    // SAFETY: `hook_proc` is a low-level keyboard procedure in this module.
+    let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), module, 0) }?;
+    // SAFETY: the hook just installed, which nothing else removes.
+    Ok(unsafe { Owned::new(hook) })
+}
+
+/// This thread's message loop, until `WM_QUIT`.
+fn message_loop() {
+    let mut msg = MSG::default();
+    // SAFETY: a valid out-pointer.
+    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+        // SAFETY: the message GetMessageW just gave.
+        let _ = unsafe { TranslateMessage(&msg) };
+        // SAFETY: as above.
+        unsafe { DispatchMessageW(&msg) };
+    }
+}
+
+fn thread_id() -> u32 {
+    // SAFETY: plain query.
+    unsafe { GetCurrentThreadId() }
+}
+
+/// Ends that thread's message loop.
+fn post_quit(tid: u32) {
+    // SAFETY: plain call, which fails if the thread is gone.
+    let _ = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
+}
+
+/// A virtual key's scan code, or the other way round. 0 if there is none.
+fn map_key(code: u32, how: MAP_VIRTUAL_KEY_TYPE, layout: Option<HKL>) -> u32 {
+    // SAFETY: a pure lookup.
+    unsafe { MapVirtualKeyExW(code, how, layout) }
 }
 
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -202,8 +231,7 @@ fn handle(k: &KBDLLHOOKSTRUCT) -> bool {
     let mut scan = k.scanCode & 0xFF;
     if scan == 0 {
         // Injected keys sent by virtual key alone carry no scan code.
-        // SAFETY: a pure lookup.
-        scan = unsafe { MapVirtualKeyExW(k.vkCode, MAPVK_VK_TO_VSC_EX, None) };
+        scan = map_key(k.vkCode, MAPVK_VK_TO_VSC_EX, None);
     } else if k.flags.contains(LLKHF_EXTENDED) {
         scan |= EXTENDED;
     }
@@ -288,12 +316,13 @@ pub struct WinLayout {
 impl WinLayout {
     /// The layout of the foreground window's thread: what the user is typing with.
     pub fn foreground() -> Self {
-        // SAFETY: plain queries; a null foreground window gives thread 0,
-        // which means this thread's layout.
-        let hkl = unsafe {
-            let tid = GetWindowThreadProcessId(GetForegroundWindow(), None);
-            GetKeyboardLayout(tid)
-        };
+        // SAFETY: plain query.
+        let foreground = unsafe { GetForegroundWindow() };
+        // SAFETY: plain query. Without a foreground window it gives thread 0,
+        // which below means this thread.
+        let tid = unsafe { GetWindowThreadProcessId(foreground, None) };
+        // SAFETY: plain query.
+        let hkl = unsafe { GetKeyboardLayout(tid) };
         Self { hkl }
     }
 }
@@ -305,27 +334,25 @@ impl KeyboardLayout for WinLayout {
 
     fn label(&self, key: PhysicalKey) -> Option<char> {
         let scan = scancode::from_physical(key)?;
-        // SAFETY: pure lookups. ToUnicodeEx gets an all-up key state, and
-        // flag 0x4 keeps it from changing the kernel's dead-key state.
-        unsafe {
-            let vk = MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK_EX, Some(self.hkl));
-            if vk == 0 {
-                return None;
-            }
-            let state = [0u8; 256];
-            let mut buf = [0u16; 8];
-            let n = ToUnicodeEx(vk, scan & 0xFF, &state, &mut buf, 0x4, Some(self.hkl));
-            // A dead key returns -1 with its spacing character in the buffer.
-            let len = match n {
-                -1 => 1,
-                n if n > 0 => usize::try_from(n).ok()?.min(buf.len()),
-                _ => return None,
-            };
-            char::decode_utf16(buf[..len].iter().copied())
-                .next()?
-                .ok()
-                .filter(|c| !c.is_control())
+        let vk = map_key(scan, MAPVK_VSC_TO_VK_EX, Some(self.hkl));
+        if vk == 0 {
+            return None;
         }
+        let state = [0u8; 256];
+        let mut buf = [0u16; 8];
+        // SAFETY: a lookup with an all-up key state, into our buffer. Flag
+        // 0x4 keeps it from changing the kernel's dead-key state.
+        let n = unsafe { ToUnicodeEx(vk, scan & 0xFF, &state, &mut buf, 0x4, Some(self.hkl)) };
+        // A dead key returns -1 with its spacing character in the buffer.
+        let len = match n {
+            -1 => 1,
+            n if n > 0 => usize::try_from(n).ok()?.min(buf.len()),
+            _ => return None,
+        };
+        char::decode_utf16(buf[..len].iter().copied())
+            .next()?
+            .ok()
+            .filter(|c| !c.is_control())
     }
 }
 
