@@ -2,6 +2,20 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-021 · 2026-11-24 · The overlay stays on raw Direct2D and DirectComposition
+
+- **Context:** the overlay holds about half of the lines inside `unsafe` blocks. Microsoft's `windows-canvas`, `windows-composition` and `windows-window` 0.100.0 (MIT OR Apache-2.0) wrap Direct2D, Windows.UI.Composition and windows in safe calls.
+- **Options:**
+  - leave the overlay on the `windows` crate, in smaller safe functions
+  - replace it with the three crates
+  - keep our window, device and swap chain, and draw with `windows-canvas`
+- **Measurements** (Spike D, [D-canvas.md](spikes/D-canvas.md)), off screen, on the primary machine:
+  - `GpuDevice` used the NVIDIA GPU. The laptop panel is on the Intel one, and there is no way to choose.
+  - `SwapChain::present` waits for the display: 36–37 ms per frame at p50 on a swap chain nothing shows, against 1.6–1.7 ms for `Present(0)`. Nothing in `windows-composition` shows a swap chain.
+  - Colouring the typed part as a layout of its own moves the rest of the label in 357 of 2,100 cases, by up to 1.9 px at 150%.
+  - `windows-window` put the window at (0, 0) instead of where it was wanted, and activated and focused it.
+- **Decision:** leave it. D-011's latency, and not taking focus, rest on what these crates don't offer. The raw calls go into small safe functions instead. Not measured: the latency of a `CompositionDrawingSurface`, the one safe way to draw into a transparent window.
+
 ## D-020 · 2026-11-24 · `--measure` keeps its own Desktop Duplication
 
 - **Context:** `measure.rs` reads one 4 × 4 patch per changed frame, on the GPU that drives each monitor, and needs the frame's dirty rects and `LastPresentTime`. D-010 already chose the `windows` crate for capture; this is whether a safe crate can replace it in `--measure`.
