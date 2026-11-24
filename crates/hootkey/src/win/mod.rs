@@ -22,8 +22,10 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use hootkey_a11y::win::{Composed, Config as A11yConfig, WalkReport, WinA11y, foreground_exe};
-use hootkey_core::{MonitorId, Timestamp};
+use hootkey_a11y::win::{
+    Composed, Config as A11yConfig, WalkReport, WinA11y, foreground_exe, window_at,
+};
+use hootkey_core::{GlobalPoint, Monitor, MonitorId, Timestamp};
 use hootkey_engine::{Action, Engine, InvokeStats, Outcome, Parts};
 use hootkey_gaze::NoGaze;
 use hootkey_input::win::{WinInjector, WinKeyboard, WinLayout};
@@ -56,7 +58,7 @@ use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::config::{self, HintStyle, Settings};
 use crate::exits::{self, ExitLine, RunFile, Stall, StallChange};
-use crate::invokes::InvokeRecord;
+use crate::invokes::{InvokeRecord, Target};
 use crate::paths::Paths;
 use tray::{Command, Tray};
 use walks::WalkStats;
@@ -187,6 +189,19 @@ fn style(s: &HintStyle) -> Style {
         border: s.border,
         ink: s.ink,
         typed_ink: s.typed_ink,
+    }
+}
+
+/// The window an action went to, for its log line.
+fn target(monitors: &[Monitor], at: GlobalPoint) -> Target {
+    let monitor = monitors.iter().find(|m| m.to_local(at).is_some());
+    // The same rounding as the click's.
+    let window = window_at(at.x.round() as i32, at.y.round() as i32);
+    let (exe, class) = window.unzip();
+    Target {
+        target_monitor: monitor.map(|m| m.id.0),
+        target_exe: exe,
+        target_class: class,
     }
 }
 
@@ -398,24 +413,25 @@ impl App {
                     p.keys += 1;
                 }
             }
-            Ok(Outcome::Clicked { action, .. }) => {
+            Ok(Outcome::Clicked { at, action }) => {
+                let target = target(r.engine.monitors(), at);
                 if let Some(p) = &mut self.pending {
                     p.keys += 1;
                 }
-                self.finish_invoke(action_name(action), now);
+                self.finish_invoke(action_name(action), now, target);
             }
-            Ok(Outcome::Cancelled) => self.finish_invoke("cancel", now),
+            Ok(Outcome::Cancelled) => self.finish_invoke("cancel", now, Target::default()),
             Ok(Outcome::NothingToHint) => tracing::info!("hotkey: nothing to hint"),
             Ok(Outcome::Ignored) => {}
             Err(e) => {
                 tracing::warn!("invoke failed: {e}");
-                self.finish_invoke("error", now);
+                self.finish_invoke("error", now, Target::default());
             }
         }
     }
 
     /// Logs the invoke and appends its line to `invokes.jsonl`.
-    fn finish_invoke(&mut self, outcome: &str, end: Timestamp) {
+    fn finish_invoke(&mut self, outcome: &str, end: Timestamp, target: Target) {
         let presented: Vec<Presented> = self.presented_rx.try_iter().collect();
         let seen: Vec<MarkerSeen> = self.seen_rx.try_iter().collect();
         let Some(p) = self.pending.take() else {
@@ -439,6 +455,7 @@ impl App {
         let record = InvokeRecord {
             unix_ms: p.unix_ms,
             exe: p.exe,
+            monitor: Some(s.target.0),
             hints: s.hints,
             complete: s.complete,
             snapshot_age_ms: ms_between(s.oldest_snapshot, s.at),
@@ -455,6 +472,7 @@ impl App {
             outcome: outcome.into(),
             keys: p.keys,
             total_ms: ms_between(s.at, end),
+            target,
         };
         tracing::info!(
             exe = %record.exe,

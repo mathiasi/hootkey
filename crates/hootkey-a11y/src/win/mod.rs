@@ -40,6 +40,13 @@ pub fn foreground_exe() -> Option<String> {
     desk::foreground().map(desk::exe_of)
 }
 
+/// The executable name and window class of the top-level window at a
+/// point, for logs. Never its title.
+pub fn window_at(x: i32, y: i32) -> Option<(String, String)> {
+    let k = desk::root_at(x, y);
+    (k != 0).then(|| (desk::exe_of(k), desk::class_of(k)))
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub policy: Policy,

@@ -1,6 +1,17 @@
 # M1 plan: accessibility-only hints on Windows
 
-Status: **approved 2026-11-10**, with the answers to its open questions at the end. Work has started with Spike C. M0's plan, done and signed off on 2026-11-10, is in [plans/M0.md](plans/M0.md). Its core types, threads and pinned versions still hold unless this plan says otherwise.
+Status: **done, signed off 2026-11-24.** Approved 2026-11-10, with the answers to its open questions at the end. M0's plan, done and signed off on 2026-11-10, is in [plans/M0.md](plans/M0.md). Its core types, threads and pinned versions still hold unless this plan says otherwise.
+- **Built:** steps 1–7, with decisions D-013 to D-016.
+- **Measured:** step 8's run on all three monitors; p95 from hotkey to first painted hint is 22.1 ms.
+- **Left for later:**
+  - Windows' own popups and elevated apps, with `uiAccess` (see Risks)
+  - double hints in VS Code's file list and on File Explorer's icons (step 8)
+  - Alt-Tab counts as a full-screen app, so the overlay hides for a moment
+  - Ctrl+Alt+Del while hints are showing can leave a modifier stuck
+  - two threads wake about 60 times a second while idle; the cost isn't measured
+  - `scripts/measure-run.ps1` measures only the cursor's monitor and closes every File Explorer window at `C:\Windows`
+- **Not tested:** the stuck-modifier fix with admin prompts and apps, `restore_cursor`, and reloading the config.
+- **Unexplained:** Hootkey disappearing on 2026-11-17, and two cancelled invokes in File Explorer on 2026-11-23.
 
 ## Goal
 
@@ -107,10 +118,10 @@ New for M1:
 - **Manifest:** per-monitor DPI awareness v2, `asInvoker`. It is embedded with `embed-resource` 3.0.12, which already worked for the Tauri spike with the container's `llvm-rc`.
 - **Logs**, in `%LOCALAPPDATA%\Hootkey\logs\` and never sent anywhere:
   - `hootkey.log`, a daily rolling `tracing` log
-  - `invokes.jsonl`, one line per invoke with the time of each step, the element counts, the snapshot's age and the foreground app's executable name. Window titles and element names are not recorded.
+  - `invokes.jsonl`, one line per invoke with the time of each step, the element counts, the snapshot's age, the foreground app's executable name and the cursor's monitor. For an action, also the executable name, window class and monitor it went to, since hints cover every window (added 2026-11-24). Window titles and element names are not recorded.
   - `run.json`: when this run started, was last alive (updated each minute), and how it ended. The next start logs a warning if the run before never ended.
   - `exits.jsonl`: one line per panic on any thread, and when the main thread stops responding for about 15 s or resumes. Added 2026-11-23, after Hootkey disappeared on 2026-11-17 with no stop line and no crash record. Windows records native crashes, and panics that abort in a callback, in the Application event log. It records nothing for a process that is killed, or for a panic on the main thread outside callbacks.
-- **`hootkey report`** prints p50, p95 and max for each step from `invokes.jsonl`, overall and per app. The done criterion is read from it.
+- **`hootkey report`** prints p50, p95 and max for each step from `invokes.jsonl`, overall, per app and per monitor, and which windows the actions went to. The done criterion is read from it.
 - **`hootkey --measure`** adds the spike's 4×4 marker and Desktop Duplication observer, so `invokes.jsonl` gets the true first-paint time (t2) instead of only the hand-off time (t1). In Spike A's always-visible runs, t2 came 9–10 ms after t1 at p50.
 
 ## Trait changes
@@ -164,6 +175,18 @@ Each step ends in commits that compile and pass CI.
 
    - Reading the snapshots took 2.0 ms at p50 (3.3 ms p95), and t2 came 3–9 ms after t1. The script presses Caps Lock with `keybd_event`; the hook timestamps it as it does a real key, so only the keyboard's own delay is left out, as it is for real keys.
 8. **Your trial:** daily use in File Explorer, Chrome and VS Code, then a logged session for the done criterion. Every run that needs you hands-off gets your OK first.
+   - Measured 2026-11-24 on all three monitors with `--measure`, driven by a script: 168 invokes with 333–369 hints in File Explorer, Chrome (incognito, a local page with 100 buttons) and VS Code, each in a throwaway window on every monitor. Every invoke got its t2.
+
+     | Hotkey to screen (t2) | p50 | p95 | max | n |
+     | --- | --- | --- | --- | --- |
+     | Laptop panel, 150% | 10.2 ms | 16.3 ms | 16.4 ms | 56 |
+     | Middle monitor | 17.8 ms | 22.9 ms | 56.1 ms | 56 |
+     | Left monitor, negative x | 16.8 ms | 22.6 ms | 30.3 ms | 56 |
+     | All | 15.6 ms | 22.1 ms | 56.1 ms | 168 |
+
+   - Of those, 39 were actions with a known target: 12 clicks, 9 right clicks, 9 double clicks and 9 moves, over every app on every monitor. All landed within 1 px of the target's centre. The clicks and double clicks also did the right thing, read back from the page, File Explorer and VS Code; for right clicks in File Explorer and VS Code, only that a menu or popup appeared was checked.
+   - Screenshots of the nine combinations showed the labels on the right elements at the right scale, Æ included. The script can't judge how it feels to use.
+   - Found: a row in VS Code's file list gets two hints, the second most likely for an element inside the row, and its label is mostly hidden under the first. File Explorer's icons get two as well, at the icon and at its name.
 
 ## Risks
 

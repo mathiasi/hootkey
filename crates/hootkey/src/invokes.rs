@@ -3,7 +3,7 @@
 //! `hootkey report`, which turns the file into p50, p95 and max per step.
 //! The lines hold executable names and counts: never titles or text.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,8 @@ pub struct InvokeRecord {
     pub unix_ms: u64,
     /// The foreground app's executable name.
     pub exe: String,
+    /// The cursor's monitor, which t1 and t2 are for, by display number.
+    pub monitor: Option<u32>,
     pub hints: usize,
     /// Every monitor's snapshot was complete.
     pub complete: bool,
@@ -44,6 +46,22 @@ pub struct InvokeRecord {
     pub keys: u32,
     /// Hotkey to the end.
     pub total_ms: f64,
+    /// Where the action went. Hints cover every window, so this is often
+    /// not the foreground app.
+    #[serde(flatten)]
+    pub target: Target,
+}
+
+/// The window an action went to. Read after the action.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Target {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_monitor: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_exe: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_class: Option<String>,
 }
 
 impl InvokeRecord {
@@ -104,6 +122,51 @@ fn push_row(out: &mut String, name: &str, r: &Row) {
     );
 }
 
+/// The actions that went to one kind of window.
+#[derive(Default)]
+struct ActedOn {
+    /// In the order of `ACTIONS`.
+    counts: [usize; 4],
+    monitors: BTreeSet<u32>,
+}
+
+const ACTIONS: [&str; 4] = ["click", "right_click", "double_click", "move"];
+
+/// The actions per window they went to, and on which monitors.
+fn push_targets(out: &mut String, shown: &[&InvokeRecord]) {
+    let mut targets: BTreeMap<(&str, &str), ActedOn> = BTreeMap::new();
+    for r in shown {
+        let Some(exe) = r.target.target_exe.as_deref() else {
+            continue;
+        };
+        let Some(action) = ACTIONS.iter().position(|a| *a == r.outcome) else {
+            continue;
+        };
+        let class = r.target.target_class.as_deref().unwrap_or("?");
+        let t = targets.entry((exe, class)).or_default();
+        t.counts[action] += 1;
+        t.monitors.extend(r.target.target_monitor);
+    }
+    if targets.is_empty() {
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "\n{:<42} {:>6} {:>6} {:>6} {:>6}  displays",
+        "Acted on", "click", "right", "double", "move"
+    );
+    for ((exe, class), t) in &targets {
+        let [click, right, double, mv] = t.counts;
+        let name = format!("{exe} {class}");
+        let monitors: Vec<String> = t.monitors.iter().map(u32::to_string).collect();
+        let _ = writeln!(
+            out,
+            "  {name:<40} {click:>6} {right:>6} {double:>6} {mv:>6}  {}",
+            monitors.join(", ")
+        );
+    }
+}
+
 /// The report for the lines of an `invokes.jsonl`.
 pub fn report(text: &str) -> String {
     let mut records = Vec::new();
@@ -152,6 +215,22 @@ pub fn report(text: &str) -> String {
             push_row(&mut out, exe, &r);
         }
     }
+
+    let mut by_monitor: BTreeMap<u32, Vec<&InvokeRecord>> = BTreeMap::new();
+    for r in &shown {
+        if let Some(m) = r.monitor {
+            by_monitor.entry(m).or_default().push(r);
+        }
+    }
+    if !by_monitor.is_empty() {
+        header(&mut out, &format!("Per monitor, hotkey to {short}"));
+        for (m, rs) in &by_monitor {
+            if let Some(r) = row(rs, get) {
+                push_row(&mut out, &format!("display {m}"), &r);
+            }
+        }
+    }
+    push_targets(&mut out, &shown);
 
     let hints = row(&shown, |r| Some(r.hints as f64));
     let incomplete = shown.iter().filter(|r| !r.complete).count();
@@ -236,6 +315,62 @@ mod tests {
         assert!(!text.contains("explorer.exe"), "no hints, so not counted");
         // 20 values: 1..=19 and 150, so p95 is 19.
         assert!(text.contains("(t1) p95 is 19.0 ms, under"), "{text}");
+    }
+
+    fn acted(outcome: &str, monitor: u32, target_monitor: u32, exe: &str, class: &str) -> String {
+        InvokeRecord {
+            monitor: Some(monitor),
+            outcome: outcome.into(),
+            target: Target {
+                target_monitor: Some(target_monitor),
+                target_exe: Some(exe.into()),
+                target_class: Some(class.into()),
+            },
+            ..rec("claude.exe", f64::from(monitor), 100)
+        }
+        .to_line()
+    }
+
+    #[test]
+    fn the_report_has_monitors_and_where_actions_went() {
+        let chrome = ("chrome.exe", "Chrome_WidgetWin_1");
+        let lines = [
+            acted("click", 5, 6, chrome.0, chrome.1),
+            acted("click", 1, 1, chrome.0, chrome.1),
+            acted("right_click", 5, 5, "explorer.exe", "CabinetWClass"),
+            acted("cancel", 5, 5, "Code.exe", "Chrome_WidgetWin_1"),
+            rec("Slack.exe", 2.0, 100).to_line(),
+        ];
+        let text = report(&lines.join("\n"));
+        let line = |start: &str| {
+            let found = text.lines().find(|l| l.trim_start().starts_with(start));
+            let words: Vec<&str> = found.unwrap_or("").split_whitespace().collect();
+            words.join(" ")
+        };
+        assert_eq!(line("display 1"), "display 1 1.0 1.0 1.0 1");
+        assert_eq!(line("display 5"), "display 5 5.0 5.0 5.0 3");
+        assert_eq!(
+            line("chrome.exe Chrome"),
+            "chrome.exe Chrome_WidgetWin_1 2 0 0 0 1, 6"
+        );
+        assert_eq!(
+            line("explorer.exe Cabinet"),
+            "explorer.exe CabinetWClass 0 1 0 0 5"
+        );
+        assert!(!text.contains("Code.exe"), "a cancel acts on nothing");
+    }
+
+    #[test]
+    fn lines_from_before_monitors_were_recorded_still_parse() {
+        let old = r#"{"unix_ms":1,"exe":"chrome.exe","hints":3,"t1_ms":4.0,"outcome":"click"}"#;
+        let r: InvokeRecord = serde_json::from_str(old).unwrap();
+        assert_eq!((r.monitor, &r.target), (None, &Target::default()));
+        assert!(
+            !r.to_line().contains("target_"),
+            "left out without a target"
+        );
+        let text = report(old);
+        assert!(!text.contains("Per monitor") && !text.contains("Acted on"));
     }
 
     #[test]
