@@ -5,7 +5,7 @@
 
 use std::ffi::c_void;
 
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
@@ -17,7 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
     IsWindow, IsWindowVisible, WS_EX_LAYERED, WS_EX_TRANSPARENT, WindowFromPoint,
 };
-use windows::core::{BOOL, PWSTR};
+use windows::core::{BOOL, Owned, PWSTR};
 
 use crate::compose::WindowNow;
 use crate::geom::ScreenRect;
@@ -40,15 +40,9 @@ fn wide(s: &[u16]) -> String {
 
 fn cloaked(h: HWND) -> bool {
     let mut v = 0u32;
+    let size = size_of_val(&v) as u32;
     // SAFETY: a u32 out-value of the size passed.
-    let ok = unsafe {
-        DwmGetWindowAttribute(
-            h,
-            DWMWA_CLOAKED,
-            (&raw mut v).cast(),
-            size_of::<u32>() as u32,
-        )
-    };
+    let ok = unsafe { DwmGetWindowAttribute(h, DWMWA_CLOAKED, (&raw mut v).cast(), size) };
     ok.is_ok() && v != 0
 }
 
@@ -56,15 +50,10 @@ fn cloaked(h: HWND) -> bool {
 /// `GetWindowRect` includes on Windows 10 and 11.
 fn frame(h: HWND) -> Option<ScreenRect> {
     let mut r = RECT::default();
+    let size = size_of_val(&r) as u32;
+    let bounds = DWMWA_EXTENDED_FRAME_BOUNDS;
     // SAFETY: a RECT out-value of the size passed.
-    let dwm = unsafe {
-        DwmGetWindowAttribute(
-            h,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            (&raw mut r).cast(),
-            size_of::<RECT>() as u32,
-        )
-    };
+    let dwm = unsafe { DwmGetWindowAttribute(h, bounds, (&raw mut r).cast(), size) };
     // SAFETY: a valid out-pointer.
     if dwm.is_err() && unsafe { GetWindowRect(h, &mut r) }.is_err() {
         return None;
@@ -77,11 +66,31 @@ pub fn window_rect(k: Key) -> Option<ScreenRect> {
     frame(hwnd(k))
 }
 
-/// The top-level windows a hint could be on, topmost first: shown, not
-/// minimised, not cloaked (another virtual desktop, a suspended app), with
-/// an area, not ours, and not transparent to the mouse (layered and
-/// `WS_EX_TRANSPARENT`, as our own overlays are).
-pub fn list() -> Vec<WindowNow<Key>> {
+fn is_shown(h: HWND) -> bool {
+    // SAFETY: plain query; a window that is gone answers false.
+    unsafe { IsWindowVisible(h) }.as_bool()
+}
+
+fn is_minimised(h: HWND) -> bool {
+    // SAFETY: plain query; a window that is gone answers false.
+    unsafe { IsIconic(h) }.as_bool()
+}
+
+fn ex_style(h: HWND) -> u32 {
+    // SAFETY: plain query; a window that is gone answers 0.
+    unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 }
+}
+
+/// The process a window belongs to, or 0 if the window is gone.
+fn pid_of(h: HWND) -> u32 {
+    let mut pid = 0u32;
+    // SAFETY: a valid out-pointer.
+    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+    pid
+}
+
+/// Every top-level window, topmost first.
+fn all_windows() -> Vec<HWND> {
     unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
         // SAFETY: lp is the &mut Vec passed below, alive for EnumWindows.
         let all = unsafe { &mut *(lp.0 as *mut Vec<HWND>) };
@@ -91,27 +100,24 @@ pub fn list() -> Vec<WindowNow<Key>> {
     let mut all: Vec<HWND> = Vec::with_capacity(512);
     // SAFETY: the callback only uses `all` during the call.
     let _ = unsafe { EnumWindows(Some(each), LPARAM(&raw mut all as isize)) };
+    all
+}
 
+/// The top-level windows a hint could be on, topmost first: shown, not
+/// minimised, not cloaked (another virtual desktop, a suspended app), with
+/// an area, not ours, and not transparent to the mouse (layered and
+/// `WS_EX_TRANSPARENT`, as our own overlays are).
+pub fn list() -> Vec<WindowNow<Key>> {
     let own = std::process::id();
     let click_through = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
     let mut out = Vec::new();
-    for h in all {
-        // SAFETY: plain queries on a window EnumWindows just returned; a
-        // window that is gone by now answers false or 0.
-        let (shown, minimised, ex_style, pid) = unsafe {
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(h, Some(&mut pid));
-            (
-                IsWindowVisible(h).as_bool(),
-                IsIconic(h).as_bool(),
-                GetWindowLongPtrW(h, GWL_EXSTYLE) as u32,
-                pid,
-            )
-        };
-        if !shown || minimised || pid == own || ex_style & click_through == click_through {
-            continue;
-        }
-        if cloaked(h) {
+    for h in all_windows() {
+        if !is_shown(h)
+            || is_minimised(h)
+            || pid_of(h) == own
+            || ex_style(h) & click_through == click_through
+            || cloaked(h)
+        {
             continue;
         }
         if let Some(rect) = frame(h) {
@@ -162,33 +168,29 @@ pub fn class_of(k: Key) -> String {
     wide(&buf[..usize::try_from(n).unwrap_or(0)])
 }
 
-/// The executable's file name, e.g. `chrome.exe`. Never the window title.
-pub fn exe_of(k: Key) -> String {
-    let mut pid = 0u32;
-    // SAFETY: valid out-pointer.
-    unsafe { GetWindowThreadProcessId(hwnd(k), Some(&mut pid)) };
-    // SAFETY: opening a process for a name query only; closed below.
-    let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
-    else {
-        return String::from("?");
-    };
+/// A process, opened for a name query only.
+fn open_process(pid: u32) -> Option<Owned<HANDLE>> {
+    // SAFETY: plain call.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    // SAFETY: the handle just opened, which nothing else closes.
+    Some(unsafe { Owned::new(process) })
+}
+
+/// The full path of a process's executable.
+fn image_path(process: &Owned<HANDLE>) -> Option<String> {
     let mut buf = [0u16; 512];
     let mut len = buf.len() as u32;
+    let out = PWSTR(buf.as_mut_ptr());
     // SAFETY: the buffer and its length outlive the call.
-    let ok = unsafe {
-        QueryFullProcessImageNameW(
-            process,
-            PROCESS_NAME_WIN32,
-            PWSTR(buf.as_mut_ptr()),
-            &mut len,
-        )
-    }
-    .is_ok();
-    // SAFETY: the handle opened above.
-    let _ = unsafe { CloseHandle(process) };
-    if !ok {
+    unsafe { QueryFullProcessImageNameW(**process, PROCESS_NAME_WIN32, out, &mut len) }.ok()?;
+    Some(wide(&buf[..(len as usize).min(buf.len())]))
+}
+
+/// The executable's file name, e.g. `chrome.exe`. Never the window title.
+pub fn exe_of(k: Key) -> String {
+    let path = open_process(pid_of(hwnd(k))).and_then(|process| image_path(&process));
+    let Some(path) = path else {
         return String::from("?");
-    }
-    let path = wide(&buf[..(len as usize).min(buf.len())]);
+    };
     path.rsplit('\\').next().unwrap_or(&path).to_string()
 }

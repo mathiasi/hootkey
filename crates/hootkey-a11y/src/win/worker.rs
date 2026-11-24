@@ -2,19 +2,16 @@
 //! The worker thread: lists the windows, decides what to walk, walks it,
 //! and stores the snapshots the hotkey path composes.
 
-#![allow(unsafe_code, reason = "COM for the worker thread")]
-
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use hootkey_core::{MonitorId, Timestamp};
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 
 use super::desk::{self, Key};
 use super::events::{self as ev, RawEvent};
-use super::uia::{Query, WalkError};
+use super::uia::{Com, Query, WalkError};
 use super::{Config, Msg, Shared, State, WalkOutcome, WalkReport, lock};
 use crate::A11yEvent;
 use crate::clickable::{Item, clickable};
@@ -40,12 +37,14 @@ pub(super) fn run(
     config: Config,
     ready: Sender<Result<(), String>>,
 ) {
-    // SAFETY: COM for this thread, as MTA, before any UIA object exists.
-    let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    if com.is_err() {
-        let _ = ready.send(Err(format!("CoInitializeEx: {com:?}")));
-        return;
-    }
+    // Outlives every UIA object below.
+    let _com = match Com::start() {
+        Ok(com) => com,
+        Err(e) => {
+            let _ = ready.send(Err(e));
+            return;
+        }
+    };
     match Query::new(config.connection_timeout, config.transaction_timeout) {
         Ok(query) => {
             let _ = ready.send(Ok(()));
@@ -55,8 +54,6 @@ pub(super) fn run(
             let _ = ready.send(Err(e));
         }
     }
-    // SAFETY: balances CoInitializeEx; every UIA object is gone by now.
-    unsafe { CoUninitialize() };
 }
 
 /// What the worker knows about a top-level window it has listed.

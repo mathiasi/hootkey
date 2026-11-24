@@ -6,16 +6,19 @@
 
 #![allow(
     unsafe_code,
-    reason = "creating the UI Automation client with its timeouts (COM)"
+    reason = "COM, and the UI Automation client with its timeouts"
 )]
 
+use std::marker::PhantomData;
 use std::time::Duration;
 
 use uiautomation::core::{UIAutomation, UICacheRequest, UICondition, UIElement};
 use uiautomation::types::{ElementMode, Handle, TreeScope, UIProperty};
 use uiautomation::variants::Variant;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation8, IUIAutomation, IUIAutomation2, UIA_E_TIMEOUT,
 };
@@ -38,6 +41,47 @@ pub enum WalkError {
     Failed(String),
 }
 
+/// COM on this thread, as MTA, until dropped: after everything that uses it.
+pub struct Com {
+    /// It belongs to the thread that made it.
+    _not_send: PhantomData<*const ()>,
+}
+
+impl Com {
+    pub fn start() -> Result<Self, String> {
+        // SAFETY: joining the MTA on this thread, left again in `drop`.
+        let joined = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if joined.is_err() {
+            return Err(format!("CoInitializeEx: {joined:?}"));
+        }
+        Ok(Self {
+            _not_send: PhantomData,
+        })
+    }
+}
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        // SAFETY: balances the CoInitializeEx that made this value, on the
+        // same thread.
+        unsafe { CoUninitialize() };
+    }
+}
+
+/// The client. `UIAutomation::new()` creates the original `CUIAutomation`,
+/// which has no `IUIAutomation2` and so no timeouts; `CUIAutomation8` has.
+fn client(connection: Duration, transaction: Duration) -> windows::core::Result<IUIAutomation> {
+    // SAFETY: creating an in-process object; without COM it just fails.
+    let client: IUIAutomation =
+        unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) }?;
+    let timeouts: IUIAutomation2 = client.cast()?;
+    // SAFETY: a setter on a live client.
+    unsafe { timeouts.SetConnectionTimeout(ms(connection)) }?;
+    // SAFETY: as above.
+    unsafe { timeouts.SetTransactionTimeout(ms(transaction)) }?;
+    Ok(client)
+}
+
 pub struct Query {
     ua: UIAutomation,
     cache: UICacheRequest,
@@ -56,18 +100,7 @@ impl Query {
     /// COM must be initialised on this thread (MTA). The timeouts bound how
     /// long one hung app can stall a walk; UIA's default is 20 s.
     pub fn new(connection: Duration, transaction: Duration) -> Result<Self, String> {
-        // `UIAutomation::new()` creates the original `CUIAutomation`, which
-        // has no `IUIAutomation2` and so no timeouts; `CUIAutomation8` has.
-        // SAFETY: creating the in-process client on a COM thread.
-        let raw: IUIAutomation =
-            unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) }.map_err(s)?;
-        let ua2: IUIAutomation2 = raw.cast().map_err(s)?;
-        // SAFETY: setters on a live client.
-        unsafe {
-            ua2.SetConnectionTimeout(ms(connection)).map_err(s)?;
-            ua2.SetTransactionTimeout(ms(transaction)).map_err(s)?;
-        }
-        let ua = UIAutomation::from(raw);
+        let ua = UIAutomation::from(client(connection, transaction).map_err(s)?);
         let cache = ua.create_cache_request().map_err(s)?;
         for p in [
             UIProperty::BoundingRectangle,

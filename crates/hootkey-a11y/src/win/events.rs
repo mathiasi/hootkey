@@ -3,10 +3,7 @@
 //! its own, which tells the worker which top-level window each event came
 //! from. Out-of-context events arrive through this thread's message loop.
 
-#![allow(
-    unsafe_code,
-    reason = "the WinEvent hook, its callback and its message loop"
-)]
+#![allow(unsafe_code, reason = "the WinEvent hooks and their message loop")]
 
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Mutex, PoisonError};
@@ -15,11 +12,12 @@ use std::thread::{self, JoinHandle};
 use hootkey_core::Timestamp;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, MSG, PostThreadMessageW, TranslateMessage,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_QUIT,
 };
+use windows::core::Owned;
 
 use super::Msg;
 use super::desk::{self, Key};
@@ -68,7 +66,7 @@ pub struct RawEvent {
 /// Where the callback sends events; it has no context pointer of its own.
 static SINK: Mutex<Option<Sender<Msg>>> = Mutex::new(None);
 
-unsafe extern "system" fn on_event(
+extern "system" fn on_event(
     _hook: HWINEVENTHOOK,
     event: u32,
     hwnd: HWND,
@@ -98,6 +96,40 @@ unsafe extern "system" fn on_event(
     }
 }
 
+/// Hooks a range of events, out of context and without our own. The events
+/// arrive through this thread's message loop until the hook is dropped, on
+/// this thread.
+fn hook((min, max): (u32, u32)) -> Option<Owned<HWINEVENTHOOK>> {
+    let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+    // SAFETY: the callback lives as long as the program.
+    let hook = unsafe { SetWinEventHook(min, max, None, Some(on_event), 0, 0, flags) };
+    // SAFETY: the hook just set, which nothing else removes.
+    (!hook.is_invalid()).then(|| unsafe { Owned::new(hook) })
+}
+
+/// This thread's message loop, until `WM_QUIT`.
+fn message_loop() {
+    let mut msg = MSG::default();
+    // SAFETY: a valid out-pointer.
+    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+        // SAFETY: the message GetMessageW just gave.
+        let _ = unsafe { TranslateMessage(&msg) };
+        // SAFETY: as above.
+        unsafe { DispatchMessageW(&msg) };
+    }
+}
+
+fn thread_id() -> u32 {
+    // SAFETY: plain query.
+    unsafe { GetCurrentThreadId() }
+}
+
+/// Ends that thread's message loop.
+fn post_quit(tid: u32) {
+    // SAFETY: plain call, which fails if the thread is gone.
+    let _ = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
+}
+
 pub struct Listener {
     tid: u32,
     handle: Option<JoinHandle<()>>,
@@ -117,32 +149,14 @@ impl Listener {
         }
         let (ready_tx, ready_rx) = channel();
         let handle = thread::spawn(move || {
-            // SAFETY: out-of-context hooks, then this thread's message loop,
-            // where their events are delivered. They are removed when the
-            // loop ends.
-            unsafe {
-                let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-                let hooks: Vec<HWINEVENTHOOK> = RANGES
-                    .iter()
-                    .map(|&(min, max)| SetWinEventHook(min, max, None, Some(on_event), 0, 0, flags))
-                    .collect();
-                if hooks.iter().any(HWINEVENTHOOK::is_invalid) {
-                    for h in hooks.into_iter().filter(|h| !h.is_invalid()) {
-                        let _ = UnhookWinEvent(h);
-                    }
-                    let _ = ready_tx.send(Err(()));
-                    return;
-                }
-                let _ = ready_tx.send(Ok(GetCurrentThreadId()));
-                let mut msg = MSG::default();
-                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-                for h in hooks {
-                    let _ = UnhookWinEvent(h);
-                }
-            }
+            // Removed when the loop ends, or at once if one of them fails.
+            let hooks: Option<Vec<_>> = RANGES.into_iter().map(hook).collect();
+            let Some(_hooks) = hooks else {
+                let _ = ready_tx.send(Err(()));
+                return;
+            };
+            let _ = ready_tx.send(Ok(thread_id()));
+            message_loop();
         });
         match ready_rx.recv() {
             Ok(Ok(tid)) => Ok(Self {
@@ -159,8 +173,8 @@ impl Listener {
 
     pub fn stop(&mut self) {
         if let Some(handle) = self.handle.take() {
-            // SAFETY: ends that thread's message loop, which unhooks.
-            let _ = unsafe { PostThreadMessageW(self.tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
+            // Its hooks go with it.
+            post_quit(self.tid);
             let _ = handle.join();
             clear_sink();
         }
