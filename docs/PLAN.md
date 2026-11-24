@@ -16,6 +16,7 @@ Also in M1, from the brief's must-haves:
 Not in M1:
 - vision and capture (M2), gaze (M4)
 - elevated apps, which need `uiAccess`, a signed binary and Program Files
+- Windows' own popups, such as notifications, which also wait for `uiAccess` (see Risks)
 - a settings UI (open question 3), an installer, autostart
 - macOS and Linux backends; they keep compiling, with mocks, so CI stays green on all three OSes
 
@@ -151,6 +152,11 @@ Each step ends in commits that compile and pass CI.
 - **Stale hints** after scrolling or navigating without window events. M2's dirty rects will give a much better staleness signal.
 - **The hook can be dropped silently** if its callback is ever slow, so it is kept trivial.
 - **Elevated apps** get no hotkey and no hints until `uiAccess` (later).
+- **Windows' own popups** get no hints either; apps' menus and dialogs do. Checked with a notification on 2026-11-24:
+  - `EnumWindows` left its window out. `FindWindowEx` returned it, in 0.2–0.4 ms for every window on the desktop, and UI Automation then showed five invokable elements in it.
+  - Windows had it in z-order band 4 and the overlay in band 1 (the undocumented `GetWindowBand`), so hints would be drawn underneath it.
+  - The windows of Start, Search and quick settings are missing from `EnumWindows` too, in bands 4 and 6. They weren't tested open.
+  - Plan: do both parts with `uiAccess`, after a test that it puts the overlay above these popups.
 - **UIA deadlocks** if it is called from a thread that owns windows UIA might query. The worker owns no windows.
 
 ## Open questions for you
