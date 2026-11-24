@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The tray icon and its menu.
 
+#![forbid(unsafe_code)]
+
 use std::sync::mpsc::Sender;
 
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};

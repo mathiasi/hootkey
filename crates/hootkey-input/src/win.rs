@@ -3,6 +3,11 @@
 //! keyboard layouts through `ToUnicodeEx`, and mouse input through enigo
 //! (D-012).
 
+#![allow(
+    unsafe_code,
+    reason = "the low-level keyboard hook and the keyboard layout queries"
+)]
+
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};

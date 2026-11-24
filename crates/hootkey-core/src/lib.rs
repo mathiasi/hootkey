@@ -5,6 +5,8 @@
 //! rect belongs to one monitor, with its origin at that monitor's top-left
 //! pixel. Only input injection uses [`GlobalPoint`], via [`Monitor::to_global`].
 
+#![forbid(unsafe_code)]
+
 mod element;
 mod geometry;
 mod keys;

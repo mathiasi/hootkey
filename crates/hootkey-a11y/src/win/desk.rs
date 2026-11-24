@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Top-level windows in z-order, and which one is under a point.
 
+#![allow(unsafe_code, reason = "Win32 window queries")]
+
 use std::ffi::c_void;
 
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};

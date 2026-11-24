@@ -8,6 +8,11 @@
 //! Threads of their own: the keyboard hook, one renderer per monitor, and
 //! the accessibility worker with its WinEvent listener.
 
+#![allow(
+    unsafe_code,
+    reason = "the app window, its message loop and its timers"
+)]
+
 mod tray;
 mod walks;
 

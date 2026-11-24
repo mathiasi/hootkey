@@ -2,6 +2,16 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-017 · 2026-11-24 · `unsafe` is denied outside the Windows backend files
+
+- **Context:** e4e85b1 has 74 `unsafe` blocks, in 12 of 50 files. Nothing kept them there.
+- **Options:**
+  - leave it to review
+  - deny `unsafe_code` in the workspace lints, and allow it per file with a reason
+  - the same, with `forbid` in every crate that has none
+- **Measurements:** none. Checked by adding an `unsafe` block to `hootkey-core` (forbidden), to `hootkey-a11y`'s `geom.rs` (denied) and to the app's `tray.rs`, whose parent module allows it (forbidden): each stops the build.
+- **Decision:** deny it in `[workspace.lints.rust]`. A file that needs it starts with `#![allow(unsafe_code, reason = "...")]`. Bench, capture, core, engine, gaze, tilecache and vision have none and forbid it, as do child modules of a file that allows it.
+
 ## D-016 · 2026-11-23 · Overlays tell the shell they aren't full-screen apps
 
 - **Context:** with the app running, Windows' Do Not Disturb turned itself on. Each overlay is topmost, always visible (D-011) and exactly covers its monitor.

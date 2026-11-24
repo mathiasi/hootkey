@@ -6,6 +6,8 @@
 //! M1 moves the overlay behind a command channel to its UI thread, and M2
 //! merges in vision results.
 
+#![forbid(unsafe_code)]
+
 use std::fmt;
 use std::time::Duration;
 

@@ -5,6 +5,8 @@
 //! The `directories` crate would do this, but it pulls in `option-ext`,
 //! which is MPL-2.0, and `deny.toml` allows only permissive licences.
 
+#![allow(unsafe_code, reason = "SHGetKnownFolderPath")]
+
 use std::path::PathBuf;
 
 #[derive(Clone, Debug)]

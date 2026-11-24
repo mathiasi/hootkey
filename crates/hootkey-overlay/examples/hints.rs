@@ -11,6 +11,8 @@
 //! everything. `warm` first lays out and draws every label text (1 to 3
 //! keys) at startup. The hints are click-through and never take focus.
 
+#![allow(unsafe_code, reason = "a Win32 call: DPI awareness")]
+
 #[cfg(not(windows))]
 fn main() {
     eprintln!("this example needs Windows");

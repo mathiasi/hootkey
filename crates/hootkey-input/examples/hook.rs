@@ -13,6 +13,8 @@
 //! the hook injects before releasing its Alt (0xE8 is unassigned, 0x87 is
 //! F24). Neither mask key stopped Notepad showing its menu access keys (D-014).
 
+#![allow(unsafe_code, reason = "a Win32 call: Beep")]
+
 #[cfg(not(windows))]
 fn main() {
     eprintln!("this example needs Windows");

@@ -3,6 +3,11 @@
 //! its own, which tells the worker which top-level window each event came
 //! from. Out-of-context events arrive through this thread's message loop.
 
+#![allow(
+    unsafe_code,
+    reason = "the WinEvent hook, its callback and its message loop"
+)]
+
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Mutex, PoisonError};
 use std::thread::{self, JoinHandle};

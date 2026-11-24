@@ -4,6 +4,8 @@
 //! Model plan: a classical baseline (M2), UI-DETR-1 as teacher, then a small
 //! student model through `ort` (M5).
 
+#![forbid(unsafe_code)]
+
 use hootkey_core::{Point, Rect};
 
 #[cfg(any(test, feature = "mock"))]

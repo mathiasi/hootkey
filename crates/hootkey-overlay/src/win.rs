@@ -12,6 +12,11 @@
 //! The process must be per-monitor DPI aware (v2) before [`monitors`] or
 //! [`WinOverlay::prepare`] runs, so all sizes are physical pixels.
 
+#![allow(
+    unsafe_code,
+    reason = "the overlay windows, Direct3D, Direct2D and DirectComposition"
+)]
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};

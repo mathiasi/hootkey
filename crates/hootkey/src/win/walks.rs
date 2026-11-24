@@ -4,6 +4,8 @@
 //! and how often the walk found a change. That is the data D-013 left open
 //! for File Explorer and VS Code.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 

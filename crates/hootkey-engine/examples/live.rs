@@ -16,6 +16,8 @@
 //! the background walks per app. Only executable names, window classes,
 //! counts and times: never titles, element names or text.
 
+#![allow(unsafe_code, reason = "Win32 calls: the cursor and DPI awareness")]
+
 #[cfg(not(windows))]
 fn main() {
     eprintln!("this example needs Windows");

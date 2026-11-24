@@ -2,6 +2,8 @@
 //! The worker thread: lists the windows, decides what to walk, walks it,
 //! and stores the snapshots the hotkey path composes.
 
+#![allow(unsafe_code, reason = "COM for the worker thread")]
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};

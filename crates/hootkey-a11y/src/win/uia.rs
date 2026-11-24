@@ -4,6 +4,11 @@
 //! are not off-screen, caching only what deciding "clickable" needs, and no
 //! live element references (element mode "none").
 
+#![allow(
+    unsafe_code,
+    reason = "creating the UI Automation client with its timeouts (COM)"
+)]
+
 use std::time::Duration;
 
 use uiautomation::core::{UIAutomation, UICacheRequest, UICondition, UIElement};

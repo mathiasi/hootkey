@@ -9,6 +9,8 @@
 //! Only the 4 × 4 marker patch is copied out of each frame, and only when a
 //! dirty rect touches it. No pixels are kept or written anywhere.
 
+#![allow(unsafe_code, reason = "Desktop Duplication and Direct3D")]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
