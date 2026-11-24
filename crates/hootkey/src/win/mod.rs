@@ -8,11 +8,7 @@
 //! Threads of their own: the keyboard hook, one renderer per monitor, and
 //! the accessibility worker with its WinEvent listener.
 
-#![allow(
-    unsafe_code,
-    reason = "the app window, its message loop and its timers"
-)]
-
+mod sys;
 mod tray;
 mod walks;
 
@@ -42,45 +38,24 @@ use tracing_appender::non_blocking::WorkerGuard;
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::prelude::*;
-use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
-};
-use windows::Win32::System::Console::{
-    ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
-};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, FindWindowW,
-    GetMessageW, KillTimer, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNORMAL,
-    SetTimer, TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW,
-    WS_POPUP,
-};
-use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::config::{self, HintStyle, Settings};
 use crate::exits::{self, ExitLine, RunFile, Stall, StallChange};
 use crate::invokes::{InvokeRecord, Target};
 use crate::paths::Paths;
+pub use sys::attach_console;
+use sys::{AppWindow, Message};
 use tray::{Command, Tray};
 use walks::WalkStats;
 
 type HootEngine = Engine<Arc<WinA11y>, WinInjector, WinOverlay, WinKeyboard, NoGaze, WinLayout>;
 
-/// Posted when hook events or tray commands are waiting.
-const WM_APP_WAKE: u32 = WM_APP + 1;
-/// Sent by `hootkey quit`.
-const WM_APP_QUIT: u32 = WM_APP + 2;
 /// Every second: is a full-screen app in front?
 const TIMER_TICK: usize = 1;
 /// Half a second after the last display change: rebuild.
 const TIMER_DISPLAY: usize = 2;
 /// Every minute: the walk summary.
 const TIMER_WALKS: usize = 3;
-const CLASS: PCWSTR = w!("HootkeyApp");
 const LABEL_LEN_WARMED: usize = 3;
 
 /// Raised by the one-second timer, so it stands still if the main thread
@@ -91,19 +66,7 @@ const STALL_CHECK: Duration = Duration::from_secs(5);
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
-    static WINDOW: Cell<isize> = const { Cell::new(0) };
-}
-
-fn post_wake(hwnd: isize) {
-    // SAFETY: posting to our own window; a stale handle just fails.
-    let _ = unsafe {
-        PostMessageW(
-            Some(HWND(hwnd as *mut _)),
-            WM_APP_WAKE,
-            WPARAM(0),
-            LPARAM(0),
-        )
-    };
+    static WINDOW: Cell<AppWindow> = const { Cell::new(AppWindow::NONE) };
 }
 
 /// Runs `f` on the app. If the app is busy further up this thread's stack
@@ -120,21 +83,9 @@ fn with_app(f: impl FnOnce(&mut App)) -> bool {
         Err(_) => false,
     });
     if !ran {
-        post_wake(WINDOW.with(Cell::get));
+        WINDOW.with(Cell::get).wake();
     }
     ran
-}
-
-/// Writes go to the terminal Hootkey was started from, if any: a release
-/// build has no console of its own.
-pub fn attach_console() {
-    // SAFETY: plain calls; attaching fails harmlessly without a parent console.
-    unsafe {
-        let has_stdout = GetStdHandle(STD_OUTPUT_HANDLE).is_ok_and(|h| !h.is_invalid());
-        if !has_stdout {
-            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
-        }
-    }
 }
 
 /// While running: the engine, which owns the hook and the overlays, and
@@ -158,7 +109,7 @@ struct Pending {
 }
 
 struct App {
-    hwnd: isize,
+    window: AppWindow,
     paths: Paths,
     settings: Settings,
     tray: Tray,
@@ -223,33 +174,6 @@ fn ms_between(a: Timestamp, b: Timestamp) -> f64 {
     b.duration_since(a).as_secs_f64() * 1000.0
 }
 
-/// Opens a file or folder the way Explorer would. A `.toml` file may have
-/// no app for it, so a file falls back to Notepad.
-fn open(path: &Path, is_file: bool) {
-    let target = HSTRING::from(path.as_os_str());
-    // SAFETY: plain calls; the strings outlive them.
-    unsafe {
-        let r = ShellExecuteW(
-            None,
-            w!("open"),
-            &target,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        );
-        if r.0 as isize <= 32 && is_file {
-            ShellExecuteW(
-                None,
-                w!("open"),
-                w!("notepad.exe"),
-                &target,
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            );
-        }
-    }
-}
-
 impl App {
     fn pump(&mut self) {
         let commands: Vec<Command> = self.commands.try_iter().collect();
@@ -278,7 +202,7 @@ impl App {
                 }
                 self.show_state();
             }
-            Command::OpenConfig => open(&self.paths.config, true),
+            Command::OpenConfig => sys::open(&self.paths.config, true),
             Command::ReloadConfig => {
                 let (settings, notes) = config::load(&self.paths.config);
                 for n in &notes {
@@ -294,14 +218,13 @@ impl App {
                     self.start();
                 }
             }
-            Command::OpenLogs => open(&self.paths.logs, false),
+            Command::OpenLogs => sys::open(&self.paths.logs, false),
             Command::Quit => {
                 if self.quit_why.is_empty() {
                     self.quit_why = "quit from the tray menu";
                 }
                 self.stop();
-                // SAFETY: ends this thread's message loop.
-                unsafe { PostQuitMessage(0) };
+                sys::end_message_loop();
             }
         }
     }
@@ -351,8 +274,8 @@ impl App {
         overlay.set_warm_up(label_texts(&glyphs, LABEL_LEN_WARMED));
         overlay.set_marker(self.measure);
 
-        let hwnd = self.hwnd;
-        let mut keyboard = WinKeyboard::with_waker(move || post_wake(hwnd));
+        let window = self.window;
+        let mut keyboard = WinKeyboard::with_waker(move || window.wake());
         keyboard
             .start(self.settings.hotkey, self.hook_tx.clone())
             .map_err(|e| format!("keyboard hook: {e}"))?;
@@ -604,131 +527,53 @@ fn watch_main_thread(exits_path: std::path::PathBuf) {
     }
 }
 
-unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    match msg {
-        WM_APP_WAKE => {
+/// What the app window is told, on the main thread.
+fn on_message(window: AppWindow, message: Message) {
+    match message {
+        Message::Wake => {
             with_app(App::pump);
-            LRESULT(0)
         }
-        WM_APP_QUIT => {
+        Message::Quit => {
             let quit = |app: &mut App| {
                 app.quit_why = "asked by `hootkey quit`";
                 app.command(Command::Quit);
             };
             if !with_app(quit) {
-                // SAFETY: posting to our own window, to try again.
-                let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_QUIT, WPARAM(0), LPARAM(0)) };
+                // To try again.
+                window.quit();
             }
-            LRESULT(0)
         }
-        WM_TIMER => {
-            match wparam.0 {
-                TIMER_TICK => {
-                    BEAT.fetch_add(1, Ordering::Relaxed);
-                    with_app(App::check_fullscreen);
-                }
-                TIMER_WALKS => {
-                    with_app(App::minute);
-                }
-                TIMER_DISPLAY => {
-                    // SAFETY: our own timer on our own window.
-                    let _ = unsafe { KillTimer(Some(hwnd), TIMER_DISPLAY) };
-                    if !with_app(App::display_changed) {
-                        // SAFETY: as above.
-                        unsafe { SetTimer(Some(hwnd), TIMER_DISPLAY, 500, None) };
-                    }
-                }
-                _ => {}
+        Message::Timer(TIMER_TICK) => {
+            BEAT.fetch_add(1, Ordering::Relaxed);
+            with_app(App::check_fullscreen);
+        }
+        Message::Timer(TIMER_WALKS) => {
+            with_app(App::minute);
+        }
+        Message::Timer(TIMER_DISPLAY) => {
+            window.kill_timer(TIMER_DISPLAY);
+            if !with_app(App::display_changed) {
+                window.set_timer(TIMER_DISPLAY, 500);
             }
-            LRESULT(0)
         }
-        WM_DISPLAYCHANGE | WM_DPICHANGED => {
-            // Docking sends several in a row: act once they stop.
-            // SAFETY: our own timer on our own window.
-            unsafe { SetTimer(Some(hwnd), TIMER_DISPLAY, 500, None) };
-            LRESULT(0)
+        Message::Timer(_) => {}
+        // Docking sends several in a row: act once they stop.
+        Message::Displays => window.set_timer(TIMER_DISPLAY, 500),
+        // Signing out, shutting down or restarting: Windows may end the
+        // process as soon as this returns.
+        Message::EndSession(true) => {
+            with_app(|app| {
+                app.record_end("Windows ended the session");
+                tracing::info!("Windows is ending the session");
+            });
         }
-        WM_ENDSESSION => {
-            // Signing out, shutting down or restarting: Windows may end the
-            // process as soon as this returns.
-            if wparam.0 != 0 {
-                with_app(|app| {
-                    app.record_end("Windows ended the session");
-                    tracing::info!("Windows is ending the session");
-                });
-            }
-            LRESULT(0)
-        }
-        // SAFETY: everything else gets the default handling.
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        Message::EndSession(false) => {}
     }
 }
 
-unsafe extern "system" fn on_foreground(
-    _hook: HWINEVENTHOOK,
-    _event: u32,
-    _hwnd: HWND,
-    _id_object: i32,
-    _id_child: i32,
-    _thread: u32,
-    _time: u32,
-) {
+/// Another app came to the front.
+fn on_foreground() {
     with_app(App::check_fullscreen);
-}
-
-fn create_window() -> Result<HWND, String> {
-    // SAFETY: registering a class whose procedure is above, then one hidden
-    // window of it on this thread. It is never shown; it is top-level so
-    // that it gets WM_DISPLAYCHANGE.
-    unsafe {
-        let module = GetModuleHandleW(None).map_err(|e| e.to_string())?;
-        RegisterClassW(&WNDCLASSW {
-            lpfnWndProc: Some(wndproc),
-            hInstance: module.into(),
-            lpszClassName: CLASS,
-            ..Default::default()
-        });
-        CreateWindowExW(
-            WS_EX_TOOLWINDOW,
-            CLASS,
-            w!("Hootkey"),
-            WS_POPUP,
-            0,
-            0,
-            0,
-            0,
-            None,
-            None,
-            Some(module.into()),
-            None,
-        )
-        .map_err(|e| e.to_string())
-    }
-}
-
-/// Held while this is the only Hootkey running.
-struct Instance(HANDLE);
-
-impl Drop for Instance {
-    fn drop(&mut self) {
-        // SAFETY: the handle CreateMutexW gave us.
-        let _ = unsafe { CloseHandle(self.0) };
-    }
-}
-
-/// `None` if another Hootkey is running in this session.
-fn single_instance() -> Option<Option<Instance>> {
-    // SAFETY: a named mutex, closed when the guard drops.
-    let created = unsafe { CreateMutexW(None, false, w!("Local\\Hootkey.SingleInstance")) };
-    let Ok(handle) = created else {
-        return Some(None);
-    };
-    // SAFETY: plain query, right after the call that set it.
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        drop(Instance(handle));
-        return None;
-    }
-    Some(Some(Instance(handle)))
 }
 
 fn init_logging(dir: &Path, filter: &str) -> (Option<WorkerGuard>, Option<String>) {
@@ -762,13 +607,7 @@ fn init_logging(dir: &Path, filter: &str) -> (Option<WorkerGuard>, Option<String
 /// Asks a running Hootkey to quit, as its tray menu would. False if none
 /// is running.
 pub fn quit_running() -> bool {
-    // SAFETY: plain calls; the window is our own app's, found by its class.
-    unsafe {
-        let Ok(hwnd) = FindWindowW(CLASS, PCWSTR::null()) else {
-            return false;
-        };
-        PostMessageW(Some(hwnd), WM_APP_QUIT, WPARAM(0), LPARAM(0)).is_ok()
-    }
+    AppWindow::find().is_some_and(AppWindow::quit)
 }
 
 /// Starts this run's record, and logs it if the run before never ended.
@@ -811,7 +650,7 @@ pub fn run(measure: bool) -> ExitCode {
         tracing::warn!("config: {n}");
     }
 
-    let Some(_instance) = single_instance() else {
+    let Some(_instance) = sys::single_instance() else {
         tracing::info!("Hootkey is already running; this one quits");
         return ExitCode::SUCCESS;
     };
@@ -819,19 +658,18 @@ pub fn run(measure: bool) -> ExitCode {
     let exits_path = paths.exits();
     exits::install_panic_hook(exits_path.clone());
     let run_file = begin_run(&paths);
-    let hwnd = match create_window() {
-        Ok(h) => h,
+    let window = match AppWindow::create() {
+        Ok(w) => w,
         Err(e) => {
             tracing::error!("couldn't create the app window: {e}");
             end_run(run_file, "couldn't create the app window");
             return ExitCode::FAILURE;
         }
     };
-    let hwnd_key = hwnd.0 as isize;
-    WINDOW.with(|w| w.set(hwnd_key));
+    WINDOW.with(|w| w.set(window));
 
     let (commands_tx, commands) = channel();
-    let tray = match Tray::new(commands_tx, move || post_wake(hwnd_key)) {
+    let tray = match Tray::new(commands_tx, move || window.wake()) {
         Ok(t) => t,
         Err(e) => {
             tracing::error!("couldn't create the tray icon: {e}");
@@ -844,7 +682,7 @@ pub fn run(measure: bool) -> ExitCode {
     let (walks_tx, walks_rx) = channel();
     let (seen_tx, seen_rx) = channel();
     let mut app = App {
-        hwnd: hwnd_key,
+        window,
         paths,
         settings,
         tray,
@@ -870,31 +708,12 @@ pub fn run(measure: bool) -> ExitCode {
     app.start();
     APP.with(|a| *a.borrow_mut() = Some(app));
 
-    // SAFETY: timers on our window, and a foreground hook whose events come
-    // through this thread's message loop. Both end with the loop.
-    let hook = unsafe {
-        SetTimer(Some(hwnd), TIMER_TICK, 1000, None);
-        SetTimer(Some(hwnd), TIMER_WALKS, 60_000, None);
-        SetWinEventHook(
-            EVENT_SYSTEM_FOREGROUND,
-            EVENT_SYSTEM_FOREGROUND,
-            None,
-            Some(on_foreground),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-        )
-    };
+    window.set_timer(TIMER_TICK, 1000);
+    window.set_timer(TIMER_WALKS, 60_000);
+    let foreground = sys::watch_foreground();
     watch_main_thread(exits_path);
-    let mut msg = MSG::default();
-    // SAFETY: this thread's message loop.
-    unsafe {
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-        let _ = UnhookWinEvent(hook);
-    }
+    sys::message_loop();
+    drop(foreground);
 
     if let Some(mut app) = APP.with(|a| a.borrow_mut().take()) {
         app.stop();
