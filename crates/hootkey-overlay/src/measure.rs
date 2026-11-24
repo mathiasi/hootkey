@@ -9,7 +9,7 @@
 //! Only the 4 × 4 marker patch is copied out of each frame, and only when a
 //! dirty rect touches it. No pixels are kept or written anywhere.
 
-#![allow(unsafe_code, reason = "Desktop Duplication and Direct3D")]
+mod duplication;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,23 +18,12 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use hootkey_core::{Monitor, MonitorId, Timestamp};
-use windows::Win32::Foundation::{E_POINTER, RECT};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
-};
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIFactory1,
-    IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication,
-};
-use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-use windows::core::Interface;
+use windows::Win32::Foundation::RECT;
 
 use crate::OverlayError;
-use crate::win::{MARKER, marker_rgb, outputs};
+use crate::win::gpu::outputs;
+use crate::win::{MARKER, marker_rgb};
+use duplication::{Duplication, Frame, Patch, counter};
 
 /// The marker appeared on `monitor` in the colour of shows with this
 /// parity, in the frame put on screen `at`.
@@ -59,12 +48,7 @@ struct Clock {
 
 impl Clock {
     fn new() -> Self {
-        let (mut count, mut per_second) = (0i64, 0i64);
-        // SAFETY: plain calls with valid out-pointers.
-        unsafe {
-            let _ = QueryPerformanceFrequency(&mut per_second);
-            let _ = QueryPerformanceCounter(&mut count);
-        }
+        let (count, per_second) = counter();
         Self {
             anchor_count: count,
             anchor: Timestamp::now(),
@@ -77,138 +61,28 @@ impl Clock {
     }
 }
 
-struct Duplication {
-    dup: IDXGIOutputDuplication,
-    ctx: ID3D11DeviceContext,
-    staging: ID3D11Texture2D,
-    _device: ID3D11Device,
-}
-
-fn open(adapter_index: u32, output_index: u32) -> windows::core::Result<Duplication> {
-    // SAFETY: DXGI and D3D11 calls with valid arguments; the out-pointers
-    // live for the calls, and the interfaces are owned by the result.
-    unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
-        let adapter = factory.EnumAdapters1(adapter_index)?;
-        let output = adapter.EnumOutputs(output_index)?;
-        let (mut device, mut ctx) = (None, None);
-        D3D11CreateDevice(
-            &adapter,
-            D3D_DRIVER_TYPE_UNKNOWN,
-            Default::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            None,
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            None,
-            Some(&mut ctx),
-        )?;
-        let device: ID3D11Device = device.ok_or(windows::core::Error::from(E_POINTER))?;
-        let ctx = ctx.ok_or(windows::core::Error::from(E_POINTER))?;
-        let dup = match output
-            .cast::<IDXGIOutput5>()
-            .and_then(|o| o.DuplicateOutput1(&device, 0, &[DXGI_FORMAT_B8G8R8A8_UNORM]))
-        {
-            Ok(d) => d,
-            Err(_) => output.cast::<IDXGIOutput1>()?.DuplicateOutput(&device)?,
-        };
-        let side = MARKER.2 as u32;
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: side,
-            Height: side,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_STAGING,
-            BindFlags: 0,
-            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-            MiscFlags: 0,
-        };
-        let mut staging = None;
-        device.CreateTexture2D(&desc, None, Some(&mut staging))?;
-        let staging = staging.ok_or(windows::core::Error::from(E_POINTER))?;
-        Ok(Duplication {
-            dup,
-            ctx,
-            staging,
-            _device: device,
-        })
-    }
-}
-
-/// True if a dirty rect touches the marker, or the frame came without any.
-fn marker_dirty(d: &Duplication, info: &DXGI_OUTDUPL_FRAME_INFO, rects: &mut Vec<RECT>) -> bool {
-    if info.TotalMetadataBufferSize == 0 {
-        return true;
-    }
-    let cap = info.TotalMetadataBufferSize as usize / size_of::<RECT>() + 1;
-    rects.resize(cap, RECT::default());
-    let mut used = 0u32;
-    // SAFETY: the buffer holds `cap` RECTs, and its size in bytes is passed.
-    let got = unsafe {
-        d.dup.GetFrameDirtyRects(
-            (cap * size_of::<RECT>()) as u32,
-            rects.as_mut_ptr(),
-            &mut used,
-        )
-    };
-    if got.is_err() {
-        return true;
-    }
+/// True if a dirty rect touches the marker, or the frame doesn't say what
+/// changed.
+fn marker_dirty(frame: &Frame<'_>, rects: &mut Vec<RECT>) -> bool {
     let (mx, my, side) = MARKER;
-    rects[..(used as usize / size_of::<RECT>()).min(cap)]
-        .iter()
-        .any(|r| r.left < mx + side && r.right > mx && r.top < my + side && r.bottom > my)
+    frame.dirty_rects(rects).is_none_or(|rects| {
+        rects
+            .iter()
+            .any(|r| r.left < mx + side && r.right > mx && r.top < my + side && r.bottom > my)
+    })
 }
 
 /// Which show parity's colour the whole marker patch has, if either.
-fn read_marker(d: &Duplication, frame: &ID3D11Texture2D) -> Option<u64> {
-    let (mx, my, side) = MARKER;
-    let patch = D3D11_BOX {
-        left: mx as u32,
-        top: my as u32,
-        front: 0,
-        right: (mx + side) as u32,
-        bottom: (my + side) as u32,
-        back: 1,
-    };
-    let close = |bgra: &[u8], rgb: [u8; 3]| {
+fn parity(patch: &Patch) -> Option<u64> {
+    let close = |bgra: &[u8; 4], rgb: [u8; 3]| {
         bgra[2].abs_diff(rgb[0]) <= TOLERANCE
             && bgra[1].abs_diff(rgb[1]) <= TOLERANCE
             && bgra[0].abs_diff(rgb[2]) <= TOLERANCE
     };
-    let (even, odd) = (marker_rgb(0), marker_rgb(1));
-    let (mut all_even, mut all_odd) = (true, true);
-    // SAFETY: the box is inside the frame; the staging texture is 4 × 4
-    // BGRA on the same device; the mapped rows are read before Unmap.
-    unsafe {
-        d.ctx
-            .CopySubresourceRegion(&d.staging, 0, 0, 0, 0, frame, 0, Some(&patch));
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        d.ctx
-            .Map(&d.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-            .ok()?;
-        for y in 0..side as usize {
-            let row = std::slice::from_raw_parts(
-                mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize),
-                side as usize * 4,
-            );
-            for px in row.as_chunks::<4>().0 {
-                all_even &= close(px, even);
-                all_odd &= close(px, odd);
-            }
-        }
-        d.ctx.Unmap(&d.staging, 0);
-    }
-    match (all_even, all_odd) {
-        (true, _) => Some(0),
-        (_, true) => Some(1),
-        _ => None,
-    }
+    [0, 1].into_iter().find(|&show| {
+        let rgb = marker_rgb(show);
+        patch.iter().all(|px| close(px, rgb))
+    })
 }
 
 /// Watches one monitor until `stop` is set.
@@ -224,44 +98,40 @@ fn watch(
     let mut last: Option<u64> = None;
     let mut rects = Vec::new();
     while !stop.load(Ordering::Relaxed) {
-        let Some(d) = &dup else {
+        let Some(d) = &mut dup else {
             // At start, and after the desktop switched (a lock, UAC):
             // duplication has to be opened again.
-            dup = open(adapter, output).ok();
+            dup = Duplication::open(adapter, output).ok();
             if dup.is_none() {
                 thread::sleep(Duration::from_millis(250));
             }
             continue;
         };
-        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-        let mut resource = None;
-        // SAFETY: info and resource outlive the call.
-        match unsafe { d.dup.AcquireNextFrame(20, &mut info, &mut resource) } {
-            Ok(()) => {
-                if info.LastPresentTime != 0
-                    && marker_dirty(d, &info, &mut rects)
-                    && let Some(frame) = resource
-                        .as_ref()
-                        .and_then(|r| r.cast::<ID3D11Texture2D>().ok())
+        let lost = match d.next_frame(20) {
+            Ok(Some(frame)) => {
+                if let Some(presented) = frame.presented()
+                    && marker_dirty(&frame, &mut rects)
+                    && let Some(image) = frame.image()
                 {
-                    let now = read_marker(d, &frame);
+                    let now = image.patch().as_ref().and_then(parity);
                     if let Some(parity) = now
                         && last != now
                     {
                         let _ = seen.send(MarkerSeen {
                             monitor,
                             parity,
-                            at: clock.at(info.LastPresentTime),
+                            at: clock.at(presented),
                         });
                     }
                     last = now;
                 }
-                drop(resource);
-                // SAFETY: a frame is held.
-                let _ = unsafe { d.dup.ReleaseFrame() };
+                false
             }
-            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {}
-            Err(_) => dup = None,
+            Ok(None) => false,
+            Err(_) => true,
+        };
+        if lost {
+            dup = None;
         }
     }
 }
@@ -299,7 +169,7 @@ impl MarkerObserver {
             let (ready_tx, ready_rx) = channel();
             threads.push(thread::spawn(move || {
                 let _ = ready_tx.send(
-                    open(output.0, output.1)
+                    Duplication::open(output.0, output.1)
                         .map(drop)
                         .map_err(|e| e.to_string()),
                 );
@@ -335,5 +205,34 @@ impl Drop for MarkerObserver {
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn patch(rgb: [u8; 3]) -> Patch {
+        let [r, g, b] = rgb;
+        let mut patch = Patch::default();
+        patch.fill([b, g, r, 255]);
+        patch
+    }
+
+    #[test]
+    fn the_patch_tells_even_and_odd_shows_apart() {
+        assert_eq!(parity(&patch(marker_rgb(4))), Some(0));
+        assert_eq!(parity(&patch(marker_rgb(7))), Some(1));
+        assert_eq!(parity(&patch([0, 0, 0])), None);
+    }
+
+    #[test]
+    fn one_other_pixel_spoils_the_patch() {
+        let mut p = patch(marker_rgb(0));
+        p[5] = [0, 0, 0, 255];
+        assert_eq!(parity(&p), None);
+        // Nearly the right colour still counts.
+        p[5] = [250, 4, 251, 255];
+        assert_eq!(parity(&p), Some(0));
     }
 }

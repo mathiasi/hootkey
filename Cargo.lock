@@ -367,7 +367,6 @@ dependencies = [
  "hootkey-overlay",
  "thiserror",
  "tracing",
- "windows 0.62.2",
 ]
 
 [[package]]

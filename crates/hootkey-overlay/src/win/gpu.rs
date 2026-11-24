@@ -1,0 +1,387 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Drawing into an overlay window, behind safe functions: a Direct3D device
+//! on the GPU that drives the monitor, a DirectComposition flip swap chain,
+//! and Direct2D and DirectWrite on top.
+
+#![allow(
+    unsafe_code,
+    reason = "DXGI, Direct3D, DirectComposition, Direct2D and DirectWrite"
+)]
+
+use std::collections::HashMap;
+
+use windows::Win32::Foundation::{E_POINTER, HMODULE, RECT};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_NONE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Device,
+    ID2D1DeviceContext, ID2D1Factory1, ID2D1SolidColorBrush,
+};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+};
+use windows::Win32::Graphics::DirectComposition::{
+    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWriteCreateFactory,
+    IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIDevice,
+    IDXGIFactory1, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
+};
+use windows::Win32::Graphics::Gdi::HMONITOR;
+use windows::core::{Interface, w};
+use windows_numerics::Vector2;
+
+use super::window::Window;
+use super::{os, wide};
+use crate::OverlayError;
+
+/// Where a monitor's output is in DXGI, to put its device on the right GPU.
+pub struct Output {
+    pub adapter_index: u32,
+    pub output_index: u32,
+    pub desktop: RECT,
+    pub device_name: String,
+    pub hmonitor: HMONITOR,
+}
+
+fn dxgi_factory() -> windows::core::Result<IDXGIFactory1> {
+    // SAFETY: plain creation call.
+    unsafe { CreateDXGIFactory1() }
+}
+
+/// The outputs attached to the desktop.
+pub fn outputs() -> Result<Vec<Output>, OverlayError> {
+    let factory = dxgi_factory().map_err(os("CreateDXGIFactory1"))?;
+    let mut found = Vec::new();
+    let mut a = 0;
+    // SAFETY: plain enumeration; it fails past the last adapter.
+    while let Ok(adapter) = unsafe { factory.EnumAdapters1(a) } {
+        let mut o = 0;
+        // SAFETY: plain enumeration; it fails past the last output.
+        while let Ok(output) = unsafe { adapter.EnumOutputs(o) } {
+            // SAFETY: plain query.
+            if let Ok(desc) = unsafe { output.GetDesc() }
+                && desc.AttachedToDesktop.as_bool()
+            {
+                found.push(Output {
+                    adapter_index: a,
+                    output_index: o,
+                    desktop: desc.DesktopCoordinates,
+                    device_name: wide(&desc.DeviceName),
+                    hmonitor: desc.Monitor,
+                });
+            }
+            o += 1;
+        }
+        a += 1;
+    }
+    Ok(found)
+}
+
+pub fn adapter(index: u32) -> windows::core::Result<IDXGIAdapter1> {
+    let factory = dxgi_factory()?;
+    // SAFETY: plain enumeration.
+    unsafe { factory.EnumAdapters1(index) }
+}
+
+/// A Direct3D device on that GPU.
+pub fn d3d_device(adapter: &IDXGIAdapter1) -> windows::core::Result<ID3D11Device> {
+    let mut device = None;
+    // SAFETY: a live adapter, and an out-pointer that outlives the call.
+    unsafe {
+        D3D11CreateDevice(
+            adapter,
+            D3D_DRIVER_TYPE_UNKNOWN,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            None,
+        )
+    }?;
+    device.ok_or_else(|| E_POINTER.into())
+}
+
+/// A transparent flip swap chain, to be shown by a [`Composition`].
+fn swap_chain(
+    adapter: &IDXGIAdapter1,
+    device: &ID3D11Device,
+    (width, height): (u32, u32),
+) -> Result<IDXGISwapChain1, OverlayError> {
+    let desc = DXGI_SWAP_CHAIN_DESC1 {
+        Width: width,
+        Height: height,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        BufferCount: 2,
+        Scaling: DXGI_SCALING_STRETCH,
+        SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+        Flags: 0,
+        ..Default::default()
+    };
+    // SAFETY: plain query on a live adapter.
+    let factory: IDXGIFactory2 = unsafe { adapter.GetParent() }.map_err(os("IDXGIFactory2"))?;
+    // SAFETY: a device on that adapter; the description outlives the call.
+    unsafe { factory.CreateSwapChainForComposition(device, &desc, None) }
+        .map_err(os("CreateSwapChainForComposition"))
+}
+
+/// Shows a swap chain in a window, for as long as it lives.
+struct Composition {
+    _device: IDCompositionDevice,
+    _target: IDCompositionTarget,
+    _visual: IDCompositionVisual,
+}
+
+impl Composition {
+    fn new(
+        dxgi: &IDXGIDevice,
+        window: &Window,
+        swap: &IDXGISwapChain1,
+    ) -> Result<Self, OverlayError> {
+        // SAFETY: plain creation call on a live device.
+        let device: IDCompositionDevice =
+            unsafe { DCompositionCreateDevice(dxgi) }.map_err(os("DCompositionCreateDevice"))?;
+        // SAFETY: a live window of this thread.
+        let target = unsafe { device.CreateTargetForHwnd(window.hwnd(), true) }
+            .map_err(os("CreateTargetForHwnd"))?;
+        // SAFETY: plain creation call on a live device.
+        let visual = unsafe { device.CreateVisual() }.map_err(os("CreateVisual"))?;
+        // SAFETY: live objects of one device.
+        unsafe { visual.SetContent(swap) }.map_err(os("SetContent"))?;
+        // SAFETY: as above.
+        unsafe { target.SetRoot(&visual) }.map_err(os("SetRoot"))?;
+        // SAFETY: as above.
+        unsafe { device.Commit() }.map_err(os("Commit"))?;
+        Ok(Self {
+            _device: device,
+            _target: target,
+            _visual: visual,
+        })
+    }
+}
+
+/// A Direct2D context that draws into the swap chain's back buffer.
+fn device_context(
+    dxgi: &IDXGIDevice,
+    swap: &IDXGISwapChain1,
+) -> Result<ID2D1DeviceContext, OverlayError> {
+    // SAFETY: plain creation call.
+    let factory: ID2D1Factory1 =
+        unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
+            .map_err(os("D2D1CreateFactory"))?;
+    // SAFETY: plain creation call on a live device.
+    let device: ID2D1Device =
+        unsafe { factory.CreateDevice(dxgi) }.map_err(os("CreateDeviceContext"))?;
+    // SAFETY: as above.
+    let dc = unsafe { device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE) }
+        .map_err(os("CreateDeviceContext"))?;
+    // SAFETY: a live swap chain, which always has a buffer 0.
+    let surface: IDXGISurface = unsafe { swap.GetBuffer(0) }.map_err(os("GetBuffer"))?;
+    let props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        ..Default::default()
+    };
+    // SAFETY: a surface of the same device; the properties outlive the call.
+    let bitmap = unsafe { dc.CreateBitmapFromDxgiSurface(&surface, Some(&props)) }
+        .map_err(os("CreateBitmapFromDxgiSurface"))?;
+    // SAFETY: a target bitmap of this context.
+    unsafe { dc.SetTarget(&bitmap) };
+    Ok(dc)
+}
+
+fn color(c: [f32; 4]) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: c[0],
+        g: c[1],
+        b: c[2],
+        a: c[3],
+    }
+}
+
+/// A solid colour to draw with.
+#[derive(Clone)]
+pub struct Brush(ID2D1SolidColorBrush);
+
+/// What one overlay window shows.
+pub struct Canvas {
+    swap: IDXGISwapChain1,
+    dc: ID2D1DeviceContext,
+    _composition: Composition,
+}
+
+impl Canvas {
+    /// Fills the window, with the device on the given GPU.
+    pub fn new(
+        window: &Window,
+        adapter_index: u32,
+        size: (u32, u32),
+    ) -> Result<Self, OverlayError> {
+        let adapter = adapter(adapter_index).map_err(os("EnumAdapters1"))?;
+        let device = d3d_device(&adapter).map_err(os("D3D11CreateDevice"))?;
+        let dxgi: IDXGIDevice = device.cast().map_err(os("IDXGIDevice"))?;
+        let swap = swap_chain(&adapter, &device, size)?;
+        let composition = Composition::new(&dxgi, window, &swap)?;
+        let dc = device_context(&dxgi, &swap)?;
+        Ok(Self {
+            swap,
+            dc,
+            _composition: composition,
+        })
+    }
+
+    /// A brush of the given straight (not premultiplied) RGBA.
+    pub fn brush(&self, rgba: [f32; 4]) -> Result<Brush, OverlayError> {
+        // SAFETY: the colour outlives the call.
+        unsafe { self.dc.CreateSolidColorBrush(&color(rgba), None) }
+            .map(Brush)
+            .map_err(os("CreateSolidColorBrush"))
+    }
+
+    /// Draws one frame, on nothing, and presents it without waiting.
+    pub fn frame(&self, draw: impl FnOnce(&Frame<'_>)) -> Result<(), OverlayError> {
+        // SAFETY: our own context, whose target was set when it was made.
+        unsafe { self.dc.BeginDraw() };
+        // SAFETY: between BeginDraw and EndDraw; the colour outlives it.
+        unsafe { self.dc.Clear(Some(&color([0.0; 4]))) };
+        draw(&Frame(&self.dc));
+        // SAFETY: ends what BeginDraw began.
+        unsafe { self.dc.EndDraw(None, None) }.map_err(os("EndDraw"))?;
+        // SAFETY: our own swap chain.
+        unsafe { self.swap.Present(0, DXGI_PRESENT(0)) }
+            .ok()
+            .map_err(os("Present"))
+    }
+}
+
+/// A frame being drawn, between BeginDraw and EndDraw.
+pub struct Frame<'a>(&'a ID2D1DeviceContext);
+
+impl Frame<'_> {
+    pub fn fill(&self, rect: &D2D_RECT_F, brush: &Brush) {
+        // SAFETY: drawing is open, and the rectangle outlives the call.
+        unsafe { self.0.FillRectangle(rect, &brush.0) };
+    }
+
+    pub fn fill_rounded(&self, rect: &D2D1_ROUNDED_RECT, brush: &Brush) {
+        // SAFETY: as above.
+        unsafe { self.0.FillRoundedRectangle(rect, &brush.0) };
+    }
+
+    pub fn stroke_rounded(&self, rect: &D2D1_ROUNDED_RECT, brush: &Brush, width: f32) {
+        // SAFETY: as above.
+        unsafe { self.0.DrawRoundedRectangle(rect, &brush.0, width, None) };
+    }
+
+    pub fn text(&self, at: Vector2, layout: &Layout, ink: &Brush) {
+        let options = D2D1_DRAW_TEXT_OPTIONS_NONE;
+        // SAFETY: drawing is open, and the layout outlives the call.
+        unsafe { self.0.DrawTextLayout(at, &layout.0, &ink.0, options) };
+    }
+}
+
+/// Label texts in the overlay's font.
+pub struct Text {
+    factory: IDWriteFactory,
+    format: IDWriteTextFormat,
+    /// One layout per text, made on first use.
+    layouts: HashMap<String, Layout>,
+}
+
+impl Text {
+    /// `size` is in pixels.
+    pub fn new(size: f32) -> Result<Self, OverlayError> {
+        // SAFETY: plain creation call.
+        let factory: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
+            .map_err(os("DWriteCreateFactory"))?;
+        // SAFETY: plain creation call; the strings live as long as the program.
+        let format = unsafe {
+            factory.CreateTextFormat(
+                w!("Segoe UI"),
+                None,
+                DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                w!("en-us"),
+            )
+        }
+        .map_err(os("CreateTextFormat"))?;
+        Ok(Self {
+            factory,
+            format,
+            layouts: HashMap::new(),
+        })
+    }
+
+    /// The layout every use of this text shares.
+    pub fn layout(&mut self, text: &str) -> Option<Layout> {
+        if let Some(l) = self.layouts.get(text) {
+            return Some(l.clone());
+        }
+        let layout = self.own_layout(text)?;
+        self.layouts.insert(text.to_string(), layout.clone());
+        Some(layout)
+    }
+
+    /// A layout of its own, which can be inked.
+    pub fn own_layout(&self, text: &str) -> Option<Layout> {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        // SAFETY: a live factory and format; the text outlives the call.
+        let layout = unsafe {
+            self.factory
+                .CreateTextLayout(&wide, &self.format, 1000.0, 200.0)
+        };
+        layout.ok().map(Layout)
+    }
+}
+
+/// A text laid out, ready to draw.
+#[derive(Clone)]
+pub struct Layout(IDWriteTextLayout);
+
+impl Layout {
+    /// Draws the first `n` characters with `ink` instead.
+    pub fn ink_first(&self, n: u32, ink: &Brush) {
+        let range = DWRITE_TEXT_RANGE {
+            startPosition: 0,
+            length: n,
+        };
+        // SAFETY: a live layout, which keeps the brush alive.
+        let _ = unsafe { self.0.SetDrawingEffect(&ink.0, range) };
+    }
+
+    /// Width and height.
+    pub fn size(&self) -> Option<(f32, f32)> {
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        // SAFETY: a valid out-pointer.
+        unsafe { self.0.GetMetrics(&mut metrics) }.ok()?;
+        Some((metrics.widthIncludingTrailingWhitespace, metrics.height))
+    }
+}

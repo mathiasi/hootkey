@@ -16,8 +16,6 @@
 //! the background walks per app. Only executable names, window classes,
 //! counts and times: never titles, element names or text.
 
-#![allow(unsafe_code, reason = "a Win32 call: DPI awareness")]
-
 #[cfg(not(windows))]
 fn main() {
     eprintln!("this example needs Windows");
@@ -45,11 +43,8 @@ mod live {
     use hootkey_input::{
         HookEvent, Hotkey, InputError, InputInjector, KeyboardGrab, KeyboardLayout, MouseButton,
     };
-    use hootkey_overlay::win::{Style, WinOverlay, monitors};
+    use hootkey_overlay::win::{Style, WinOverlay, monitors, set_dpi_aware};
     use hootkey_overlay::{Presented, label_texts};
-    use windows::Win32::UI::HiDpi::{
-        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
-    };
 
     const SUMMARY_EVERY: Duration = Duration::from_secs(15);
 
@@ -84,9 +79,7 @@ mod live {
     }
 
     pub fn run() -> Result<(), String> {
-        // SAFETY: plain call before any window or UIA object exists.
-        let _ =
-            unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        set_dpi_aware();
         let seconds: u64 = std::env::args()
             .nth(1)
             .and_then(|s| s.parse().ok())

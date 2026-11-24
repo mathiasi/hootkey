@@ -11,8 +11,6 @@
 //! everything. `warm` first lays out and draws every label text (1 to 3
 //! keys) at startup. The hints are click-through and never take focus.
 
-#![allow(unsafe_code, reason = "a Win32 call: DPI awareness")]
-
 #[cfg(not(windows))]
 fn main() {
     eprintln!("this example needs Windows");
@@ -28,14 +26,10 @@ fn main() {
     use hootkey_core::{DEFAULT_ALPHABET, Label, MonitorId, Point, Rect, Timestamp};
     use hootkey_input::KeyboardLayout;
     use hootkey_input::win::WinLayout;
-    use hootkey_overlay::win::{Style, WinOverlay, monitors};
+    use hootkey_overlay::win::{Style, WinOverlay, monitors, set_dpi_aware};
     use hootkey_overlay::{Hint, OverlayRenderer, Presented, label_texts};
-    use windows::Win32::UI::HiDpi::{
-        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
-    };
 
-    // SAFETY: plain call before any window exists.
-    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    set_dpi_aware();
     let args: Vec<String> = std::env::args().collect();
     let per_monitor: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(200);
     let warm = args.get(2).is_some_and(|a| a == "warm");

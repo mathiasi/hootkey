@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The overlay windows, their threads' message loops and the window queries,
+//! behind safe functions.
+
+#![allow(unsafe_code, reason = "the overlay windows and their message loops")]
+
+use hootkey_core::Monitor;
+use windows::Win32::Foundation::{
+    COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Gdi::HMONITOR;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
+    SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClassNameW,
+    GetForegroundWindow, GetMessageW, GetWindowRect, LWA_ALPHA, MSG, PostThreadMessageW,
+    RegisterClassW, RemovePropW, SW_HIDE, SW_SHOWNOACTIVATE, SetLayeredWindowAttributes, SetPropW,
+    ShowWindow, TranslateMessage, WM_APP, WM_NCDESTROY, WM_QUIT, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
+};
+use windows::core::{BOOL, PCWSTR, w};
+
+use super::{os, wide};
+use crate::OverlayError;
+
+/// Posted to an overlay thread when commands are waiting on its channel.
+const WM_APP_COMMANDS: u32 = WM_APP + 1;
+const CLASS: PCWSTR = w!("HootkeyOverlay");
+/// Tells the shell that a window covering a whole monitor isn't a
+/// full-screen app, and not to guess either (the remarks for
+/// `ITaskbarList2::MarkFullscreenWindow`). Set before the window is shown.
+const NON_RUDE: PCWSTR = w!("NonRudeHWND");
+
+unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_NCDESTROY {
+        // SAFETY: our own window, whose property goes before it does.
+        let _ = unsafe { RemovePropW(hwnd, NON_RUDE) };
+    }
+    // SAFETY: every message is forwarded unchanged.
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+fn module() -> Result<HINSTANCE, OverlayError> {
+    // SAFETY: plain query for this program's own module.
+    let module = unsafe { GetModuleHandleW(PCWSTR::null()) };
+    module.map(Into::into).map_err(os("GetModuleHandleW"))
+}
+
+fn register_class(module: HINSTANCE) {
+    let class = WNDCLASSW {
+        lpfnWndProc: Some(overlay_proc),
+        hInstance: module,
+        lpszClassName: CLASS,
+        ..Default::default()
+    };
+    // Fails harmlessly after the first monitor.
+    // SAFETY: the class and the strings it points to outlive the call.
+    unsafe { RegisterClassW(&class) };
+}
+
+/// An overlay's window, until it is dropped. It belongs to the thread that
+/// made it.
+pub struct Window(HWND);
+
+impl Window {
+    /// A window that exactly covers the monitor: topmost, click-through,
+    /// never focused, and hidden until [`Window::set_shown`].
+    pub fn new(m: &Monitor) -> Result<Self, OverlayError> {
+        let module = module()?;
+        register_class(module);
+        let ex_style = WS_EX_NOREDIRECTIONBITMAP
+            | WS_EX_TOPMOST
+            | WS_EX_TOOLWINDOW
+            | WS_EX_NOACTIVATE
+            | WS_EX_LAYERED
+            | WS_EX_TRANSPARENT;
+        // SAFETY: a window of the class above, whose procedure lives as long
+        // as the program.
+        let created = unsafe {
+            CreateWindowExW(
+                ex_style,
+                CLASS,
+                w!("hootkey hints"),
+                WS_POPUP,
+                m.origin.x as i32,
+                m.origin.y as i32,
+                m.size_px.0 as i32,
+                m.size_px.1 as i32,
+                None,
+                None,
+                Some(module),
+                None,
+            )
+        };
+        let window = Self(created.map_err(os("CreateWindowExW"))?);
+        window.set_non_rude();
+        window.set_opaque()?;
+        window.disable_transitions();
+        Ok(window)
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.0
+    }
+
+    /// Without it, the shell may take the overlay for a full-screen app,
+    /// which can turn on Do Not Disturb. Hints work without it, so a failure
+    /// isn't worth stopping for.
+    fn set_non_rude(&self) {
+        let value = HANDLE(std::ptr::without_provenance_mut(1));
+        // SAFETY: our own window; the value is only a number.
+        let _ = unsafe { SetPropW(self.0, NON_RUDE, Some(value)) };
+    }
+
+    /// A layered window stays invisible until its attributes are set.
+    fn set_opaque(&self) -> Result<(), OverlayError> {
+        // SAFETY: our own layered window.
+        unsafe { SetLayeredWindowAttributes(self.0, COLORREF(0), 255, LWA_ALPHA) }
+            .map_err(os("SetLayeredWindowAttributes"))
+    }
+
+    /// No fade when a suspended overlay is shown.
+    fn disable_transitions(&self) {
+        let off = BOOL(1);
+        let (value, size) = ((&raw const off).cast(), size_of_val(&off) as u32);
+        // SAFETY: a BOOL of the size passed, which outlives the call.
+        let _ =
+            unsafe { DwmSetWindowAttribute(self.0, DWMWA_TRANSITIONS_FORCEDISABLED, value, size) };
+    }
+
+    /// Shows the window without taking the focus, or hides it.
+    pub fn set_shown(&self, shown: bool) {
+        let command = if shown { SW_SHOWNOACTIVATE } else { SW_HIDE };
+        // SAFETY: our own window.
+        let _ = unsafe { ShowWindow(self.0, command) };
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        // SAFETY: our own window, on the thread that made it: a `Window` is
+        // not `Send`.
+        let _ = unsafe { DestroyWindow(self.0) };
+    }
+}
+
+pub fn thread_id() -> u32 {
+    // SAFETY: plain query.
+    unsafe { GetCurrentThreadId() }
+}
+
+fn post(tid: u32, msg: u32) {
+    // SAFETY: a message without pointers; it fails if the thread is gone.
+    let _ = unsafe { PostThreadMessageW(tid, msg, WPARAM(0), LPARAM(0)) };
+}
+
+/// Has that thread's [`message_loop`] look at its commands.
+pub fn wake(tid: u32) {
+    post(tid, WM_APP_COMMANDS);
+}
+
+/// Ends that thread's [`message_loop`].
+pub fn quit(tid: u32) {
+    post(tid, WM_QUIT);
+}
+
+/// This thread's message loop, until [`quit`]. `on_wake` runs for each
+/// [`wake`].
+pub fn message_loop(mut on_wake: impl FnMut()) {
+    let mut msg = MSG::default();
+    // SAFETY: a valid out-pointer.
+    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+        if msg.hwnd.is_invalid() && msg.message == WM_APP_COMMANDS {
+            on_wake();
+            continue;
+        }
+        // SAFETY: the message GetMessageW just gave.
+        let _ = unsafe { TranslateMessage(&msg) };
+        // SAFETY: as above.
+        unsafe { DispatchMessageW(&msg) };
+    }
+}
+
+/// The foreground window's rectangle and class.
+pub fn foreground() -> Option<(RECT, String)> {
+    // SAFETY: plain query.
+    let window = unsafe { GetForegroundWindow() };
+    if window.is_invalid() {
+        return None;
+    }
+    let mut rect = RECT::default();
+    // SAFETY: a valid out-pointer; it fails if the window is gone.
+    unsafe { GetWindowRect(window, &mut rect) }.ok()?;
+    let mut class = [0u16; 64];
+    // SAFETY: the buffer outlives the call.
+    let n = unsafe { GetClassNameW(window, &mut class) };
+    Some((rect, wide(&class[..n.max(0) as usize])))
+}
+
+/// The monitor's effective DPI, or 96 if Windows won't say.
+pub fn dpi(monitor: HMONITOR) -> u32 {
+    let (mut x, mut y) = (96, 96);
+    // SAFETY: valid out-pointers.
+    let _ = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y) };
+    x
+}
+
+/// Makes the process per-monitor DPI aware (v2), for a program without the
+/// manifest that says so. Call it before anything else in this module.
+pub fn set_dpi_aware() {
+    // SAFETY: plain call, which fails if the awareness is already set.
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+}
