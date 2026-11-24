@@ -20,6 +20,12 @@
 //!   The app then sees another key between Alt going down and up. Without
 //!   that, releasing Alt shows the app's menu access keys (Notepad did, in
 //!   M1's first manual test), and releasing Windows opens Start.
+//! - A modifier can go up where the hook doesn't see it: on the lock screen,
+//!   after the Win of Win+L went down, for example. So when the hotkey's key
+//!   goes down, the OS is asked about the modifiers thought to be down. One
+//!   that isn't is forgotten; it would otherwise block the hotkey until it
+//!   is pressed and released again. Swallowed modifiers are kept, because
+//!   the OS never saw those go down.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -122,7 +128,17 @@ impl GrabState {
         }
     }
 
-    pub fn on_key(&mut self, k: RawKey) -> Decision {
+    /// Forgets modifiers that went up where the hook didn't see it.
+    fn forget_released(&mut self, is_down: impl Fn(ModifierKey) -> bool) {
+        let held = &self.held;
+        self.modifiers_down
+            .retain(|&m| held.contains(&scancode_of(m)) || is_down(m));
+    }
+
+    /// `is_down` asks the OS whether a modifier is down. It is called only
+    /// when the hotkey's key goes down, and only for modifiers thought to be
+    /// down, so most events never call it.
+    pub fn on_key(&mut self, k: RawKey, is_down: impl Fn(ModifierKey) -> bool) -> Decision {
         let modifier = scancode::modifier(k.scan);
         if let Some(m) = modifier {
             if k.down {
@@ -150,11 +166,11 @@ impl GrabState {
         }
 
         let key = scancode::to_physical(k.scan);
-        if k.down
-            && modifier.is_none()
-            && key == self.hotkey.key
-            && self.all_modifiers() == self.hotkey.modifiers
-        {
+        let hotkey_key = k.down && modifier.is_none() && key == self.hotkey.key;
+        if hotkey_key {
+            self.forget_released(is_down);
+        }
+        if hotkey_key && self.all_modifiers() == self.hotkey.modifiers {
             self.grabbed.store(true, Ordering::Release);
             self.held.insert(k.scan);
             // Only keys whose key-down reached the app need their release disguised.
@@ -244,20 +260,26 @@ mod tests {
         GrabState::new(hotkey, Arc::new(AtomicBool::new(false)))
     }
 
-    fn down(s: &mut GrabState, scan: u32) -> Decision {
-        s.on_key(RawKey {
+    fn key(scan: u32, down: bool) -> RawKey {
+        RawKey {
             scan,
-            down: true,
+            down,
             at: Timestamp(0),
-        })
+        }
+    }
+
+    /// A key-down while the OS agrees about every modifier.
+    fn down(s: &mut GrabState, scan: u32) -> Decision {
+        s.on_key(key(scan, true), |_| true)
+    }
+
+    /// A key-down while only `os_down` are down according to the OS.
+    fn down_with(s: &mut GrabState, scan: u32, os_down: &[ModifierKey]) -> Decision {
+        s.on_key(key(scan, true), |m| os_down.contains(&m))
     }
 
     fn up(s: &mut GrabState, scan: u32) -> Decision {
-        s.on_key(RawKey {
-            scan,
-            down: false,
-            at: Timestamp(0),
-        })
+        s.on_key(key(scan, false), |_| true)
     }
 
     fn reported_key(d: Decision) -> Option<(PhysicalKey, Modifiers)> {
@@ -484,6 +506,83 @@ mod tests {
             down(&mut s, CAPS).report,
             Some(HookEvent::Hotkey { .. })
         ));
+    }
+
+    fn caps_state() -> GrabState {
+        GrabState::new(Hotkey::DEFAULT, Arc::new(AtomicBool::new(false)))
+    }
+
+    #[test]
+    fn a_modifier_released_out_of_sight_does_not_block_the_hotkey() {
+        // Win+L: both keys go up on the lock screen, where no hook runs.
+        let mut s = caps_state();
+        down(&mut s, LEFT_WIN);
+        down(&mut s, 0x26);
+        let d = down_with(&mut s, CAPS, &[]);
+        assert!(d.swallow && matches!(d.report, Some(HookEvent::Hotkey { .. })));
+        // The Windows key isn't disguised later, as it isn't the hotkey's.
+        up(&mut s, CAPS);
+        s.grabbed.store(false, Ordering::Release);
+        assert_eq!(down(&mut s, LEFT_WIN), Decision::PASS);
+        assert_eq!(up(&mut s, LEFT_WIN), Decision::PASS);
+    }
+
+    #[test]
+    fn only_the_released_modifiers_are_forgotten() {
+        // Win was released out of sight, but Shift is really down.
+        let mut s = caps_state();
+        down(&mut s, LEFT_WIN);
+        down(&mut s, SHIFT);
+        let shift = [ModifierKey::LeftShift];
+        assert_eq!(down_with(&mut s, CAPS, &shift), Decision::PASS);
+        up(&mut s, CAPS);
+        up(&mut s, SHIFT);
+        assert!(down_with(&mut s, CAPS, &[]).swallow);
+    }
+
+    #[test]
+    fn a_hotkeys_own_modifier_released_out_of_sight_does_not_trigger_it() {
+        // Ctrl+Alt+Del, then Space alone.
+        let mut s = state();
+        down(&mut s, CTRL);
+        down(&mut s, ALT);
+        assert_eq!(down_with(&mut s, SPACE, &[]), Decision::PASS);
+        assert!(!s.is_grabbed());
+    }
+
+    #[test]
+    fn a_swallowed_modifier_counts_although_the_os_never_saw_it() {
+        let mut s = caps_state();
+        down(&mut s, CAPS);
+        up(&mut s, CAPS);
+        down(&mut s, SHIFT);
+        let d = down_with(&mut s, CAPS, &[]);
+        let shifted = Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        };
+        assert_eq!(reported_key(d), Some((PhysicalKey::CapsLock, shifted)));
+    }
+
+    #[test]
+    fn the_os_is_asked_only_at_the_hotkey_and_only_about_modifiers_thought_down() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let ask = |m| {
+            asked.borrow_mut().push(m);
+            true
+        };
+        let mut s = caps_state();
+        s.on_key(key(A, true), ask);
+        s.on_key(key(A, false), ask);
+        s.on_key(key(CAPS, true), ask);
+        s.on_key(key(CAPS, true), ask); // a repeat
+        s.on_key(key(CAPS, false), ask);
+        s.grabbed.store(false, Ordering::Release);
+        s.on_key(key(SHIFT, true), ask);
+        s.on_key(key(A, true), ask);
+        assert_eq!(*asked.borrow(), []);
+        s.on_key(key(CAPS, true), ask);
+        assert_eq!(*asked.borrow(), [ModifierKey::LeftShift]);
     }
 
     #[test]

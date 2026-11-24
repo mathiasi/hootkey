@@ -14,9 +14,10 @@ use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC_EX, MAPVK_VSC_TO_VK_EX,
-    MapVirtualKeyExW, SendInput, ToUnicodeEx, VIRTUAL_KEY,
+    GetAsyncKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS,
+    KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC_EX, MAPVK_VSC_TO_VK_EX,
+    MapVirtualKeyExW, SendInput, ToUnicodeEx, VIRTUAL_KEY, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
+    VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
@@ -26,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PCWSTR;
 
 use crate::grab::{GrabState, RawKey};
-use crate::scancode::{self, EXTENDED};
+use crate::scancode::{self, EXTENDED, ModifierKey};
 use crate::{
     HookEvent, Hotkey, InputError, InputInjector, KeyboardGrab, KeyboardLayout, MouseButton,
 };
@@ -207,7 +208,7 @@ fn handle(k: &KBDLLHOOKSTRUCT) -> bool {
     let Some(ctx) = hook.as_mut() else {
         return false;
     };
-    let decision = ctx.state.on_key(RawKey { scan, down, at });
+    let decision = ctx.state.on_key(RawKey { scan, down, at }, is_down);
     if let Some(event) = decision.report {
         // A closed channel means nobody listens any more; the key is still ours.
         let _ = ctx.events.send(event);
@@ -220,6 +221,24 @@ fn handle(k: &KBDLLHOOKSTRUCT) -> bool {
         disguised_release(k);
     }
     decision.swallow
+}
+
+/// Whether Windows itself sees a modifier as down. It also knows about the
+/// ones released where the hook doesn't run, such as on the lock screen.
+fn is_down(m: ModifierKey) -> bool {
+    use ModifierKey::*;
+    let vk = match m {
+        LeftCtrl => VK_LCONTROL,
+        RightCtrl => VK_RCONTROL,
+        LeftShift => VK_LSHIFT,
+        RightShift => VK_RSHIFT,
+        LeftAlt => VK_LMENU,
+        RightAlt => VK_RMENU,
+        LeftMeta => VK_LWIN,
+        RightMeta => VK_RWIN,
+    };
+    // SAFETY: a plain query. The top bit, which makes it negative, is "down".
+    unsafe { GetAsyncKeyState(i32::from(vk.0)) < 0 }
 }
 
 /// The swallowed release `k` of an Alt or Windows key, sent again after a
