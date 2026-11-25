@@ -220,6 +220,7 @@ Each step ends in commits that compile and pass CI, and every run that needs you
 
 1. **Idle baseline.** Name Hootkey's own threads, measure Hootkey on a still screen for 10 minutes, and find out what wakes the driver's two threads (done, see What we know: the devices themselves, and no flag stops it). Fix `measure-run.ps1`, which measures only the cursor's monitor and closes your File Explorer windows.
    - Hands-off: 10 minutes, best while you're away.
+   - **First idle run, 2026-11-25, not usable as the baseline:** 0.407% of a core over 600 s, but there was input before it ended, and the script only compared the start with the end. NVIDIA's driver threads took 0.100% of that, about half of the bar. The script now measures in one-minute slices and counts only the still ones, so the run is to be done again.
    - **Latency before vision**, 2026-11-25, with the rewritten `measure-run.ps1` on bab87f8: 90 invokes, 10 per window and monitor, with 643–916 hints. All 90 got their t2, and no snapshot was incomplete.
 
      | Hotkey to screen (t2) | p50 | p95 | max | n |
