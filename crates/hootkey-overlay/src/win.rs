@@ -6,7 +6,7 @@
 //! flip swap chain that Direct2D and DirectWrite draw into. Its D3D11 device
 //! is on the GPU that drives the monitor, and it has a render thread of its
 //! own. The window stays shown; "hiding" presents an empty frame. A show
-//! first raises it above anything that has come above it since (D-023).
+//! then raises it above anything that has come above it since (D-023).
 //! While a full-screen app is in front on its monitor, the window is
 //! suspended (really hidden), and a show then renders before showing the
 //! window.
@@ -429,10 +429,6 @@ impl Renderer {
             self.set_window_shown(!self.suspended);
             return;
         }
-        if showed {
-            // Before the frame, so its first hints aren't under a taskbar.
-            self.window.raise_if_covered();
-        }
         if self.render().is_ok() {
             if showed && let Some(tx) = presented {
                 let _ = tx.send(Presented {
@@ -440,6 +436,10 @@ impl Renderer {
                     at: Timestamp::now(),
                     show: self.shows,
                 });
+            }
+            if showed {
+                // After the frame: a raise before it delays it more (D-023).
+                self.window.raise_if_covered();
             }
             // Render first, then show: a suspended window never shows a stale frame.
             self.set_window_shown(true);

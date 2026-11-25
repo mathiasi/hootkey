@@ -151,8 +151,9 @@ impl Window {
 
     /// Puts the window back on top, without taking the focus, if something
     /// is over a part of it: a taskbar goes above it when it gets the focus, and
-    /// a menu or popup when it opens (D-023). Looking takes microseconds,
-    /// raising about a millisecond.
+    /// a menu or popup when it opens (D-023). Looking takes microseconds. A
+    /// raise takes about a millisecond, and the frame on its way to the
+    /// screen then comes 6–10 ms later.
     pub fn raise_if_covered(&self) {
         if self.is_covered() {
             self.raise();

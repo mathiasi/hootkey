@@ -4,25 +4,31 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
 
 ## D-023 · 2026-11-25 · A show raises the overlay if something covers it
 
-- **Context:** an overlay became topmost when it was made and was never raised again. A topmost window raised later, such as a taskbar, stayed above it until Hootkey restarted, and hid its hints. On 2026-11-25 the taskbars of two of three monitors were above their overlays. A log of the z-order, sampled about every 30 ms for 50 minutes of normal use, caught one taskbar going above its overlay: pressing the primary one, which took the focus, put it on top by the next sample. Two presses on the other monitors' taskbars didn't. Hiding and showing an overlay doesn't raise it.
+- **Context:** an overlay became topmost when it was made and was never raised again. A topmost window raised later, such as a taskbar, stayed above it until Hootkey restarted, and hid its hints. On 2026-11-25 the taskbars of two of three monitors were above their overlays. What raises one:
+  - The primary taskbar getting the focus, as when it is pressed: seen once in a z-order log of 50 minutes of normal use, and 2 of 2 times in a test. Two presses on the other monitors' taskbars didn't raise them.
+  - A full-screen window closing: the shell takes the taskbar out of the topmost windows meanwhile, and puts it back above the overlay (1 of 1).
+  - D-016's property made it show. Without it, in 2 of 2 starts, the taskbar wasn't topmost and stayed below the overlay, also with the focus. With it, it is topmost.
 - **Options:**
-  - raise it on every show, before the frame is presented, or after it
-  - raise it before the frame, but only if a window above overlaps it and is visible and not cloaked
-  - raise it whenever another window comes on top, off the hotkey path; not built, since it would also go above every new menu and compete with other programs that do the same
-- **Measurements:** on a desktop that is never shown, three monitors, 600 shows per cell. Time the raise takes on the overlay thread, with the check if there is one, and time from the show call to the compositor; p50 / p95 in ms:
+  - raise on every show, before the frame is presented, or after it
+  - raise only if a visible, uncloaked window above overlaps the overlay, before the frame or after it
+  - raise in the background when something comes on top, so that shows needn't; not built
+- **Measurements:** raising takes 0.9–1.1 ms at p50 and 1.9–3.0 ms at p95 on the overlay thread, and the check alone 0.001 and 0.003 ms (600 shows per case, three monitors, on a desktop that is never shown). Raising on every show would cost that each time.
 
-  | | Raise, nothing above | Raise, a topmost window above | To the compositor, nothing above | To the compositor, a topmost window above |
-  | --- | --- | --- | --- | --- |
-  | No raise | | | 1.4 / 2.4 | 1.4 / 2.5 |
-  | Every show, before | 1.0 / 2.1 | 1.1 / 3.0 | 2.5 / 4.5 | 2.7 / 6.7 |
-  | Every show, after | 0.9 / 2.3 | 0.9 / 1.9 | 2.6 / 5.0 | 2.5 / 3.9 |
-  | Only if covered, before | 0.001 / 0.003 | 1.1 / 2.0 | 1.4 / 2.6 | 2.7 / 4.1 |
+  On the real desktop, 2026-11-25: 432 invokes, two runs per build in mirrored order, 24 per monitor and run, 680 hints. A small topmost window was kept below the overlay (free), above it but away from the marker (elsewhere), or over the marker (covered). t2 in ms, p50 / p95, and the difference from free within the same run and monitor, with its 95% interval (medians):
 
-  In "every show, after" the frame itself was not delayed; the message that reports it was sent after the raise.
+  | | Free | Elsewhere | Covered | Elsewhere against free | Covered against free |
+  | --- | --- | --- | --- | --- | --- |
+  | bc7a724, no raise | 26.8 / 48.3 | 24.6 / 68.9 | never shown, 48 of 48 | -0.5 (-2.6 to +3.4) | |
+  | Raise before the frame | 23.3 / 56.2 | 35.8 / 67.0 | 35.5 / 59.6 | +15.6 (+11.2 to +19.1) | +13.8 (+8.5 to +17.0) |
+  | Raise after the frame | 21.7 / 37.9 | 25.9 / 53.7 | 28.0 / 54.3 | +10.3 (+5.0 to +12.8) | +5.9 (+3.2 to +12.1) |
 
-  A topmost window was raised on each monitor, and a menu opened, after the overlays. Without a raise they stayed above all three overlays, through the show and the narrowing. With it, all three overlays were above them at the next show, the menu stayed open, and the window kept the focus, as far as a desktop without input can tell.
-- **Decision:** raise before the frame, only if covered: `SetWindowPos(HWND_TOPMOST)` without moving, sizing or activating, on the overlay thread. It costs microseconds until something has come above, and about a millisecond at the next show, whose first frame it doesn't split. Only a show raises: narrowing and hiding don't, and a suspended overlay stays hidden. Windows in a band above topmost ones, such as Start, stay above.
-- **Not yet measured:** t1 and t2 on the real desktop, with and without a covering window; the focus, menus, Do Not Disturb, flicker and full-screen apps there; whether a full-screen app ending raises the taskbar; whether the taskbars were lowered before D-016's property.
+  - t1 against free, elsewhere and covered: +1.9 and +1.5 ms before, +0.2 and +0.2 after.
+  - The machine was busier in the first two runs (t1 p95 20–58 ms, against 7–17 in the rest), so compare across the row, not between builds. A show that needs no raise can't be told from no raise here.
+  - So a show that has to raise had p95 54 ms after the frame and 60–67 before it, above the 50 ms goal. It is the first show after something covers the overlay.
+  - With the raise, the overlay was above the covering window in all 192 shows that had to raise it, and no focus change in any of the 432 shows. Do Not Disturb was off and the notification state 5 in all of them.
+  - Tested with the raise before the frame only: an open menu stayed open through three shows, with the overlay above it (its window wasn't in front); in 24 shows over a covering window the marker appeared once and stayed (sampled about 140 times a second); over a full-screen topmost window the overlay was suspended, its hints showed above it on a hotkey, and it was hidden again after the cancel.
+- **Decision:** raise after the frame, only if covered: `SetWindowPos(HWND_TOPMOST)` without moving, sizing or activating, on the overlay thread. Only a show raises: narrowing and hiding don't, and a suspended overlay stays hidden. Windows in a band above topmost ones, such as Start, stay above.
+- **Not measured:** flicker, the menu and full-screen apps with the raise after the frame; a full-screen window that isn't topmost (the test failed to bring one to the front).
 
 ## D-022 · 2026-11-24 · The keyboard hook stays our own
 
