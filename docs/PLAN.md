@@ -1,6 +1,6 @@
 # M2 plan: vision where accessibility is blind
 
-Status: **draft, 2026-11-25, waiting for approval.** The open questions are at the end. M1's plan, done and signed off on 2026-11-24, is in [plans/M1.md](plans/M1.md), and M0's is in [plans/M0.md](plans/M0.md). Their core types, threads and pinned versions still hold unless this plan says otherwise.
+Status: **approved 2026-11-25**, with the answers to its open questions at the end. M1's plan, done and signed off on 2026-11-24, is in [plans/M1.md](plans/M1.md), and M0's is in [plans/M0.md](plans/M0.md). Their core types, threads and pinned versions still hold unless this plan says otherwise.
 
 ## Goal
 
@@ -250,9 +250,17 @@ These stay in M1's list and don't block M2: Ctrl+Alt+Del while hints show, the u
 
 ## Open questions for you
 
+Answered on 2026-11-25 by approving the plan as drafted. Two are left for later.
+
 1. **Which app is the done check?** I suggest Fusion 360 or Bambu Studio, whichever you use more, once Spike F says what its tree misses. Or name another, such as a remote desktop.
+   - **Left until Spike F** shows what each tree misses.
 2. **Vision only where accessibility is blind,** as planned, or everywhere? I suggest only there. And on by default, since pixels never leave memory?
+   - **Answer:** only there, and on by default.
 3. **May `collect` save screenshots of your real apps** into a git-ignored folder, only when you run it, for the local corpus? Without it, the detector is tuned on our own pages alone.
+   - **Answer:** yes.
 4. **Scroll offsets only if step 3 shows they pay:** is that OK, or do you want them regardless?
+   - **Answer:** only if it pays.
 5. **"Near zero" as 0.2% of a core** for all of Hootkey on a still screen: is that the bar you had in mind? Step 1 may show that today's Hootkey is already above it.
+   - **Answer:** yes.
 6. **After M2:** the brief's next milestone is macOS (M3), and M0's plan says there is no Mac here. Is there one by now? If not, I suggest M4 (webcam) before M3, since it needs only this machine and the C920. It doesn't change M2.
+   - **Left until M2 ends.**
