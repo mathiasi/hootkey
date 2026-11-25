@@ -1,5 +1,5 @@
 # A measured Hootkey run that needs nobody at the keyboard, for the latency
-# numbers in docs/PLAN.md. Run it from PowerShell on the Windows host, with
+# numbers in docs/plans/M1.md. Run it from PowerShell on the Windows host, with
 # the machine unlocked, after `scripts/win-build.sh --release`:
 #
 #   .\scripts\measure-run.ps1 [-PerWindow 20]

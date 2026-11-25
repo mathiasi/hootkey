@@ -1,6 +1,6 @@
 # Contributing to Hootkey
 
-Thanks for wanting to help. Hootkey is early: the scaffold and the first measurements (milestone M0) are done, and the first usable version (M1) is next. The plan lives in [docs/PLAN.md](docs/PLAN.md), and every design decision, with the measurements behind it, is in [docs/DECISIONS.md](docs/DECISIONS.md).
+Thanks for wanting to help. Hootkey is early: the first usable version (milestone M1: hints from accessibility, on Windows) is done, and vision (M2) is being planned. The plan lives in [docs/PLAN.md](docs/PLAN.md), and every design decision, with the measurements behind it, is in [docs/DECISIONS.md](docs/DECISIONS.md).
 
 ## Before your first pull request: the CLA
 
