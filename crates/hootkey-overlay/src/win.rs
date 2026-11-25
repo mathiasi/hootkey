@@ -5,9 +5,11 @@
 //! TOOLWINDOW | NOACTIVATE | LAYERED | TRANSPARENT`, hosting a DirectComposition
 //! flip swap chain that Direct2D and DirectWrite draw into. Its D3D11 device
 //! is on the GPU that drives the monitor, and it has a render thread of its
-//! own. The window stays shown; "hiding" presents an empty frame. While a
-//! full-screen app is in front on its monitor, the window is suspended
-//! (really hidden), and a show then renders before showing the window.
+//! own. The window stays shown; "hiding" presents an empty frame. A show
+//! first raises it above anything that has come above it since (D-023).
+//! While a full-screen app is in front on its monitor, the window is
+//! suspended (really hidden), and a show then renders before showing the
+//! window.
 //!
 //! The process must be per-monitor DPI aware (v2) before [`monitors`] or
 //! [`WinOverlay::prepare`] runs, so all sizes are physical pixels.
@@ -426,6 +428,10 @@ impl Renderer {
             // Suspended windows are really hidden between invokes.
             self.set_window_shown(!self.suspended);
             return;
+        }
+        if showed {
+            // Before the frame, so its first hints aren't under a taskbar.
+            self.window.raise_if_covered();
         }
         if self.render().is_ok() {
             if showed && let Some(tx) = presented {
