@@ -264,18 +264,23 @@ impl OverlayRenderer for WinOverlay {
             let (ready_tx, ready_rx) = channel();
             let (monitor, style, presented) = (m.clone(), self.style, self.presented.clone());
             let (warm_up, marker) = (self.warm_up.clone(), self.marker);
-            let handle = thread::spawn(move || {
-                run(
-                    &monitor,
-                    adapter,
-                    style,
-                    marker,
-                    &warm_up,
-                    &rx,
-                    presented.as_ref(),
-                    &ready_tx,
-                );
-            });
+            let handle = thread::Builder::new()
+                .name(format!("hootkey-overlay-{}", m.id.0))
+                .spawn(move || {
+                    run(
+                        &monitor,
+                        adapter,
+                        style,
+                        marker,
+                        &warm_up,
+                        &rx,
+                        presented.as_ref(),
+                        &ready_tx,
+                    );
+                })
+                .map_err(|e| {
+                    OverlayError::Os(format!("spawning the overlay thread for {}: {e}", m.name))
+                })?;
             let tid = ready_rx
                 .recv()
                 .map_err(|_| OverlayError::Os(format!("overlay thread for {} died", m.name)))??;

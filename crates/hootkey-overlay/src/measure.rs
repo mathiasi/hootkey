@@ -167,14 +167,26 @@ impl MarkerObserver {
             // Open once here, so a monitor that can't be duplicated fails
             // the start rather than going quiet.
             let (ready_tx, ready_rx) = channel();
-            threads.push(thread::spawn(move || {
-                let _ = ready_tx.send(
-                    Duplication::open(output.0, output.1)
-                        .map(drop)
-                        .map_err(|e| e.to_string()),
-                );
-                watch(id, output, clock, &thread_stop, &seen);
-            }));
+            let spawned = thread::Builder::new()
+                .name(format!("hootkey-measure-{}", id.0))
+                .spawn(move || {
+                    let _ = ready_tx.send(
+                        Duplication::open(output.0, output.1)
+                            .map(drop)
+                            .map_err(|e| e.to_string()),
+                    );
+                    watch(id, output, clock, &thread_stop, &seen);
+                });
+            match spawned {
+                Ok(handle) => threads.push(handle),
+                Err(e) => {
+                    drop(Self { stop, threads });
+                    return Err(OverlayError::Os(format!(
+                        "spawning the observer for {}: {e}",
+                        m.name
+                    )));
+                }
+            }
             match ready_rx.recv() {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {

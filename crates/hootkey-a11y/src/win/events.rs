@@ -148,16 +148,25 @@ impl Listener {
             *sink = Some(tx);
         }
         let (ready_tx, ready_rx) = channel();
-        let handle = thread::spawn(move || {
-            // Removed when the loop ends, or at once if one of them fails.
-            let hooks: Option<Vec<_>> = RANGES.into_iter().map(hook).collect();
-            let Some(_hooks) = hooks else {
-                let _ = ready_tx.send(Err(()));
-                return;
-            };
-            let _ = ready_tx.send(Ok(thread_id()));
-            message_loop();
-        });
+        let spawned = thread::Builder::new()
+            .name("hootkey-events".into())
+            .spawn(move || {
+                // Removed when the loop ends, or at once if one of them fails.
+                let hooks: Option<Vec<_>> = RANGES.into_iter().map(hook).collect();
+                let Some(_hooks) = hooks else {
+                    let _ = ready_tx.send(Err(()));
+                    return;
+                };
+                let _ = ready_tx.send(Ok(thread_id()));
+                message_loop();
+            });
+        let handle = match spawned {
+            Ok(handle) => handle,
+            Err(e) => {
+                clear_sink();
+                return Err(A11yError::Os(format!("spawning the listener: {e}")));
+            }
+        };
         match ready_rx.recv() {
             Ok(Ok(tid)) => Ok(Self {
                 tid,
