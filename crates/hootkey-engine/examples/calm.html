@@ -7,7 +7,8 @@
 <title>Hootkey calm test</title>
 <style>
   body { margin: 20px; font: 16px sans-serif; }
-  #buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+  /* Low on the page: Edge puts popups over its top. */
+  #buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 420px; }
   button { box-sizing: border-box; width: 61px; height: 43px; padding: 0; border: 1px solid #888; }
 </style>
 <p id="clock"></p>

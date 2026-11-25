@@ -42,7 +42,7 @@ impl Default for Policy {
             backoff: Duration::from_secs(5),
             max_backoff: Duration::from_secs(60),
             calm_after: 3,
-            max_calm_gap: Duration::from_secs(10),
+            max_calm_gap: Duration::from_secs(3),
         }
     }
 }
@@ -411,8 +411,12 @@ mod tests {
         s.finished(k, Walked::Changed);
     }
 
+    /// The policy, with a longer calm gap so that the steps up to it show.
     fn sched() -> Scheduler<u32> {
-        Scheduler::new(Policy::default())
+        Scheduler::new(Policy {
+            max_calm_gap: Duration::from_secs(10),
+            ..Policy::default()
+        })
     }
 
     #[test]
@@ -621,6 +625,11 @@ mod tests {
         let gaps: Vec<u64> = walks.windows(2).map(|w| w[1] - w[0]).collect();
         assert!(gaps.is_sorted(), "{gaps:?}");
         assert_eq!(gaps.last(), Some(&10_000), "{gaps:?}");
+    }
+
+    #[test]
+    fn the_default_calm_gap_is_three_seconds() {
+        assert_eq!(Policy::default().max_calm_gap, Duration::from_secs(3));
     }
 
     #[test]

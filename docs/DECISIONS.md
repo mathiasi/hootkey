@@ -2,6 +2,27 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-024 · 2026-11-25 · Windows whose events lead to nothing are walked less often
+
+- **Context:** a Chrome window that raised one event a second was walked once a second, and no walk found a change. In three minutes without input that took 1.65% of a core, against M2's bar of 0.2%. Which page it was, and what raised the events, isn't known.
+- **Options:**
+  - walk as before
+  - double the gap between walks after three in a row that followed events and found nothing, up to a cap of 3 s or 10 s, and walk at the normal pace again when an event of a kind that hadn't led to nothing comes, when more events come at once than usual, when the window is resized, or when a change is found
+- **Measurements:** `scripts/calm-run.ps1`, 2026-11-25, with the machine locked for nearly all of it, on a hidden desktop: a page that ticks every second and changes its buttons every 20 s, 3 minutes per run, two runs per case in mirrored order. Times to the snapshot that has the change.
+
+  | | Walks a minute | % of a core | One button changed: p50 (max) | About thirty changed: p50 (max) |
+  | --- | --- | --- | --- | --- |
+  | Off | 64, 64 | 0.91, 0.75 | 204 ms (1341), 193 (194) | 202 (216), 188 (198) |
+  | Cap 3 s | 32, 32 | 0.36, 0.39 | 669 ms (2996), 657 (2625) | 186 (214), 189 (193) |
+  | Cap 10 s | 26, 25 | 0.30, 0.28 | 7629 ms (7647), 7636 (7637) | 44 (201), 42 (47) |
+
+  - Nothing was missed in any run: 4 or 5 changes of each kind per run, 9 of each per case. With n this small, only the large differences count.
+  - The page resets the calm state every 20 s, so a page that only ticks is walked less often than this: 20 times a minute at a 3 s cap and 6 at 10 s, by the schedule. Not measured live.
+  - The cost per walk differs by app: 57 walks a minute of the Chrome window cost 1.65% of a core. Scaled by walks, 3 s would leave about 0.6% on that page and 10 s about 0.17%. An estimate, not a measurement.
+  - A first version of the live test, on the visible desktop, was never run: an Edge popup over the top of the page would probably have hidden its buttons.
+- **Decision:** cap 3 s. A change that looks like a tick is seen 0.7 s late at p50 and 3 s at most, where 10 s would leave hints missing for 7.6 s. Changes that look different are as fast as before. **To be confirmed by the user**, since 10 s meets the idle bar on such a page and 3 s doesn't.
+- **Not measured:** the real app, hotkey latency with it, and whether a lock matters (the runs were locked, so nothing compares).
+
 ## D-023 · 2026-11-25 · The overlay is raised again when something covers it
 
 - **Context:** an overlay became topmost when it was made and was never raised again. A topmost window raised later, such as a taskbar, stayed above it until Hootkey restarted, and hid its hints. On 2026-11-25 the taskbars of two of three monitors were above their overlays. What raises one:

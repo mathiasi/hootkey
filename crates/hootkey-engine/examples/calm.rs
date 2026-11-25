@@ -2,13 +2,14 @@
 //! What the calm gap (`schedule::Policy`) saves on a page that ticks for
 //! nothing, and how late it makes a real change.
 //!
-//!   calm <on|off> <seconds>
+//!   calm <off|on> <seconds> [largest calm gap in s, default the policy's]
 //!
 //! Runs only the accessibility provider, with the calm gap on or off: no
 //! hook, no overlay, no input. `calm.html`, next to this file, has to be
 //! open and in view, in a window no other window covers. The page changes
 //! its buttons every 20 s of the wall clock, and this prints how long after
-//! each change a snapshot has it. `scripts/calm-run.ps1` does all of that.
+//! each change a snapshot has it. `scripts/calm-run.ps1` does all of that,
+//! on a desktop that is never shown.
 //!
 //! Only executable names, counts and times: never titles, element names or
 //! text.
@@ -91,14 +92,17 @@ mod calm {
         let calm = match args.next().as_deref() {
             Some("on") => true,
             Some("off") => false,
-            _ => return Err("calm <on|off> <seconds>".into()),
+            _ => return Err("calm <off|on> <seconds> [largest calm gap in s]".into()),
         };
         let seconds: u64 = args.next().and_then(|s| s.parse().ok()).unwrap_or(240);
+        let cap: Option<u64> = args.next().and_then(|s| s.parse().ok());
 
         let monitors = monitors().map_err(|e| format!("monitors: {e}"))?;
         let mut policy = Policy::default();
         if !calm {
             policy.calm_after = u32::MAX;
+        } else if let Some(cap) = cap {
+            policy.max_calm_gap = Duration::from_secs(cap);
         }
         let (walks_tx, walks) = channel();
         let config = Config {
@@ -108,7 +112,11 @@ mod calm {
         };
         let a11y = Arc::new(WinA11y::start(&monitors, config).map_err(|e| e.to_string())?);
         let changes = a11y.subscribe();
-        println!("calm gap {}, {seconds} s", if calm { "on" } else { "off" });
+        println!(
+            "calm gap {}, at most {:?}, {seconds} s",
+            if calm { "on" } else { "off" },
+            policy.max_calm_gap
+        );
 
         let end = Instant::now() + Duration::from_secs(seconds);
         // The step under way now is skipped: its change was before.
