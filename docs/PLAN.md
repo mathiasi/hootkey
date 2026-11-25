@@ -32,7 +32,7 @@ Not in M2:
   | Bambu Studio | 17 | 27 (126) |
 
   This says that their trees are slow. It doesn't say what is missing from them; Spike F finds out.
-- **What Hootkey costs now**, one sample on 2026-11-25 of the build before the taskbar fix, over about 53 s while other apps were in use, so not idle: about 2% of a core in the accessibility worker. Three threads without a name woke 65, 65 and 121 times a second and took under 0.1% of a core each. They aren't threads that Hootkey names, so most likely the graphics driver's or UI Automation's.
+- **What Hootkey costs now**, one sample on 2026-11-25 of the build before the taskbar fix, over about 53 s while other apps were in use, so not idle: about 2% of a core in the accessibility worker. Three threads without a name woke 65, 65 and 121 times a second and took under 0.1% of a core each. Their start addresses, read the same day: the two at 65 are NVIDIA's driver's (`nvwgf2umx.dll`, which 73 of the 87 threads come from), and the third is one of Hootkey's own unnamed threads, most likely the WinEvent listener. That one follows what other apps do, so it says little about idle.
 - **Capture** (D-007 to D-010, Spike B): under 1.1% of a core per monitor at 60 changed frames a second. No move rects. Each read of pixels has a fixed cost of 0.5–2 ms. A dirty rect says where to look, not what changed.
 - **Limits of Desktop Duplication**, from its documentation:
   - A wait in `AcquireNextFrame` can't be cancelled.
@@ -206,7 +206,7 @@ Versions and licences checked on crates.io on 2026-11-25; `deny.toml` already al
 
 Each step ends in commits that compile and pass CI, and every run that needs you hands-off gets your OK first.
 
-1. **Idle baseline.** Find what the three nameless threads are, then measure Hootkey on a still screen for 10 minutes. Fix `measure-run.ps1`, which measures only the cursor's monitor and closes your File Explorer windows.
+1. **Idle baseline.** Name Hootkey's own threads, measure Hootkey on a still screen for 10 minutes, and try to stop the driver's two threads from waking. `D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS` is the first thing to try, if it doesn't cost latency. Fix `measure-run.ps1`, which measures only the cursor's monitor and closes your File Explorer windows.
    - Hands-off: 10 minutes, best while you're away.
 2. **Spike F: what accessibility misses**, `spikes/gaps`. For every visible window, the share of its area that is a gap, under two or three rules for "known". It sends no input. It also has the first version of `collect`, which needs your OK (open question 3).
    - Targets: Fusion 360, Bambu Studio, Chrome, VS Code, Slack, Outlook, File Explorer, and any remote desktop or canvas app you use.
