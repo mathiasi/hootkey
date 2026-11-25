@@ -17,7 +17,7 @@ use crate::A11yEvent;
 use crate::clickable::{Item, clickable};
 use crate::compose::WindowSnapshot;
 use crate::geom::ScreenRect;
-use crate::schedule::{Scheduler, Started};
+use crate::schedule::{Scheduler, Started, Walked};
 use crate::visibility::visible_windows;
 
 /// Chromium and Electron top-level windows: their first query returns a
@@ -185,7 +185,7 @@ impl Worker {
         // A window that only moved keeps its layout; the listing notices a
         // change of size and asks for a walk then.
         if !(e.top_level && e.event == ev::OBJECT_LOCATIONCHANGE) {
-            self.sched.event(e.root, e.at);
+            self.sched.event(e.root, e.event, e.at);
         }
     }
 
@@ -224,7 +224,7 @@ impl Worker {
         for (w, visible) in listed.iter().zip(visible) {
             if let Some(known) = self.windows.get_mut(&w.key) {
                 if !known.rect.same_size(&w.rect) {
-                    self.sched.event(w.key, now);
+                    self.sched.resized(w.key, now);
                 }
                 known.rect = w.rect;
                 known.listed = true;
@@ -309,7 +309,7 @@ impl Worker {
         };
 
         if desk::is_hung(k) {
-            self.sched.finished(k, false);
+            self.sched.finished(k, Walked::Failed);
             mark_incomplete(&mut lock(&self.shared.state), k);
             report(WalkOutcome::Hung, 0, 0, 0);
             return;
@@ -364,7 +364,12 @@ impl Worker {
 
         match outcome {
             Ok((elements, n, changed)) => {
-                self.sched.finished(k, true);
+                let how = if changed > 0 {
+                    Walked::Changed
+                } else {
+                    Walked::Same
+                };
+                self.sched.finished(k, how);
                 if changed > 0 {
                     let monitor = self.monitor_of(&rect);
                     self.shared.emit(A11yEvent::StructureChanged { monitor });
@@ -377,7 +382,7 @@ impl Worker {
                 report(WalkOutcome::Gone, 0, 0, 0);
             }
             Err(outcome) => {
-                self.sched.finished(k, false);
+                self.sched.finished(k, Walked::Failed);
                 report(outcome, 0, 0, 0);
             }
         }

@@ -1,0 +1,43 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- For calm.rs: a clock that ticks every second, and buttons that change
+     every 20 s of the wall clock. Buttons are 61 x 43 CSS px, a size nothing
+     else is likely to have. -->
+<meta charset="utf-8">
+<title>Hootkey calm test</title>
+<style>
+  body { margin: 20px; font: 16px sans-serif; }
+  #buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+  button { box-sizing: border-box; width: 61px; height: 43px; padding: 0; border: 1px solid #888; }
+</style>
+<p id="clock"></p>
+<div id="buttons"></div>
+<script>
+  // Into an odd step one button changes, into an even one about thirty.
+  const COUNTS = [10, 11, 40, 41];
+  const buttons = document.getElementById('buttons');
+  const clock = document.getElementById('clock');
+  let shown = -1;
+  function change() {
+    const step = Math.floor(Date.now() / 20000);
+    if (step === shown) return;
+    shown = step;
+    const want = COUNTS[step % 4];
+    while (buttons.children.length > want) buttons.lastChild.remove();
+    while (buttons.children.length < want) {
+      const b = document.createElement('button');
+      b.textContent = String(buttons.children.length + 1);
+      buttons.append(b);
+    }
+  }
+  function tick() {
+    clock.textContent = new Date().toLocaleTimeString();
+    setTimeout(tick, 1000 - Date.now() % 1000 + 400);
+  }
+  function watch() {
+    change();
+    setTimeout(watch, 20000 - Date.now() % 20000 + 1);
+  }
+  watch();
+  tick();
+</script>
