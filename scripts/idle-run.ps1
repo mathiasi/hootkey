@@ -1,0 +1,137 @@
+# What a running process costs while nothing happens: CPU time, and which of
+# its threads wake up. For M2's "near zero" (docs/PLAN.md). Run it from
+# PowerShell on the Windows host:
+#
+#   .\scripts\idle-run.ps1 [-Minutes 10] [-Name hootkey] [-Out result.txt]
+#
+# It only reads: it starts nothing, stops nothing and sends no input. Keep
+# off the keyboard and mouse while it runs, with nothing playing or updating
+# on any monitor. If there was input in the meantime, it says so.
+#
+# The share of a core comes from each thread's cycle counter. CPU time isn't
+# used: Windows counts it in ticks of 15.6 ms, and reads 0 for threads that
+# wake often and briefly (docs/PLAN.md). Wakeups are context switches, from
+# Windows' performance counters, which take a while to read.
+param([double]$Minutes = 10, [string]$Name = 'hootkey', [int]$SettleSeconds = 20, [string]$Out)
+$ErrorActionPreference = 'Stop'
+
+Add-Type -Namespace HootkeyIdle -Name Native -MemberDefinition @'
+[DllImport("kernel32.dll")] public static extern IntPtr OpenThread(uint access, bool inherit, uint id);
+[DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
+[DllImport("kernelbase.dll")] public static extern int GetThreadDescription(IntPtr h, out IntPtr text);
+[DllImport("kernel32.dll")] public static extern IntPtr LocalFree(IntPtr p);
+[DllImport("ntdll.dll")] public static extern int NtQueryInformationThread(IntPtr h, int cls, out IntPtr v, int len, IntPtr ret);
+[DllImport("kernel32.dll")] public static extern bool QueryThreadCycleTime(IntPtr h, out ulong c);
+[DllImport("kernel32.dll")] public static extern IntPtr GetCurrentThread();
+[DllImport("user32.dll")] public static extern bool GetLastInputInfo(ref LASTINPUTINFO i);
+[StructLayout(LayoutKind.Sequential)] public struct LASTINPUTINFO { public uint Size; public uint Tick; }
+'@
+
+function LastInput {
+    $i = New-Object HootkeyIdle.Native+LASTINPUTINFO
+    $i.Size = 8
+    [void][HootkeyIdle.Native]::GetLastInputInfo([ref]$i)
+    $i.Tick
+}
+
+# Cycles per second of a busy thread, the best of five tries.
+function CyclesPerSecond {
+    $me = [HootkeyIdle.Native]::GetCurrentThread()
+    (1..5 | ForEach-Object {
+        $a = [uint64]0; $b = [uint64]0
+        $w = [Diagnostics.Stopwatch]::StartNew()
+        [void][HootkeyIdle.Native]::QueryThreadCycleTime($me, [ref]$a)
+        while ($w.ElapsedMilliseconds -lt 200) { }
+        [void][HootkeyIdle.Native]::QueryThreadCycleTime($me, [ref]$b)
+        ($b - $a) / $w.Elapsed.TotalSeconds
+    } | Measure-Object -Maximum).Maximum
+}
+
+$p = @(Get-Process $Name)
+if ($p.Count -ne 1) { throw "$($p.Count) processes are named $Name; need one." }
+$p = $p[0]
+
+function Switches {
+    $m = @{}
+    Get-CimInstance Win32_PerfRawData_PerfProc_Thread -Filter "IDProcess=$($p.Id)" | ForEach-Object {
+        $m[[int]$_.IDThread] = [pscustomobject]@{ N = [uint32]$_.ContextSwitchesPersec; T = [int64]$_.Timestamp_Sys100NS }
+    }
+    $m
+}
+
+$mods = $p.Modules | ForEach-Object {
+    $base = $_.BaseAddress.ToInt64()
+    [pscustomobject]@{ Name = $_.ModuleName; Base = $base; End = $base + $_.ModuleMemorySize }
+}
+$threads = @{}
+foreach ($t in $p.Threads) {
+    $h = [HootkeyIdle.Native]::OpenThread(0x0840, $false, $t.Id) # query
+    if ($h -eq [IntPtr]::Zero) { continue }
+    $start = [IntPtr]::Zero
+    [void][HootkeyIdle.Native]::NtQueryInformationThread($h, 9, [ref]$start, [IntPtr]::Size, [IntPtr]::Zero)
+    $text = [IntPtr]::Zero
+    [void][HootkeyIdle.Native]::GetThreadDescription($h, [ref]$text)
+    $desc = if ($text -ne [IntPtr]::Zero) { [Runtime.InteropServices.Marshal]::PtrToStringUni($text) } else { '' }
+    [void][HootkeyIdle.Native]::LocalFree($text)
+    $a = $start.ToInt64()
+    $mod = $mods | Where-Object { $a -ge $_.Base -and $a -lt $_.End } | Select-Object -First 1
+    $threads[[int]$t.Id] = [pscustomobject]@{ H = $h; Name = $desc; Module = if ($mod) { $mod.Name } else { '?' } }
+}
+
+Start-Sleep -Seconds $SettleSeconds
+$s1 = Switches
+$c1 = @{}
+foreach ($id in $threads.Keys) {
+    $c = [uint64]0
+    [void][HootkeyIdle.Native]::QueryThreadCycleTime($threads[$id].H, [ref]$c)
+    $c1[$id] = $c
+}
+$input1 = LastInput
+$clock = [Diagnostics.Stopwatch]::StartNew()
+
+Start-Sleep -Seconds ($Minutes * 60)
+
+$p.Refresh()
+$seconds = $clock.Elapsed.TotalSeconds
+$input2 = LastInput
+$c2 = @{}
+foreach ($id in $threads.Keys) {
+    $c = [uint64]0
+    [void][HootkeyIdle.Native]::QueryThreadCycleTime($threads[$id].H, [ref]$c)
+    $c2[$id] = $c
+}
+$s2 = Switches
+$hz = CyclesPerSecond
+
+$rows = foreach ($id in $threads.Keys) {
+    $perSec = $null
+    if ($s1.ContainsKey($id) -and $s2.ContainsKey($id)) {
+        $dt = ($s2[$id].T - $s1[$id].T) / 1e7
+        $perSec = [math]::Round(($s2[$id].N - $s1[$id].N) / $dt, 1)
+    }
+    [pscustomobject]@{
+        Thread = $id; Name = $threads[$id].Name; Module = $threads[$id].Module
+        WakesPerSec = $perSec; Cycles = $c2[$id] - $c1[$id]
+        PercentOfCore = [math]::Round(100 * ($c2[$id] - $c1[$id]) / $hz / $seconds, 4)
+    }
+}
+$total = ($rows | Measure-Object Cycles -Sum).Sum
+
+$result = @(
+    '{0:yyyy-MM-dd HH:mm}: {1} (pid {2}), {3}' -f (Get-Date), $Name, $p.Id, $p.Path
+    '{0:N1} s: {1:N3}% of a core ({2:N1} million cycles, at {3:N2} GHz); {4:N0} MB working set; {5} threads' -f
+        $seconds, (100 * $total / $hz / $seconds), ($total / 1e6), ($hz / 1e9), ($p.WorkingSet64 / 1MB), $threads.Count
+    'By module: ' + (($rows | Group-Object Module | ForEach-Object {
+        [pscustomobject]@{ N = $_.Name; P = ($_.Group | Measure-Object PercentOfCore -Sum).Sum }
+    } | Where-Object P -gt 0.0005 | Sort-Object P -Descending | ForEach-Object { '{0} {1:N3}%' -f $_.N, $_.P }) -join ', ')
+    'Keyboard or mouse used meanwhile: {0}' -f $(if ($input2 -ne $input1) { 'YES, so not idle' } else { 'no' })
+    ''
+    ($rows | Where-Object { $_.WakesPerSec -gt 0.2 -or $_.Cycles -gt $total * 0.01 } | Sort-Object Cycles -Descending |
+        Select-Object Thread, Name, Module, WakesPerSec, PercentOfCore | Format-Table -AutoSize | Out-String -Width 160).Trim()
+    ''
+    ($threads.Values | Group-Object Module | Sort-Object Count -Descending |
+        ForEach-Object { '{0} x {1}' -f $_.Count, $_.Name }) -join ', '
+)
+foreach ($t in $threads.Values) { [void][HootkeyIdle.Native]::CloseHandle($t.H) }
+if ($Out) { $result | Set-Content $Out }
+$result
