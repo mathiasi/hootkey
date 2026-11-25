@@ -98,6 +98,7 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   | t2, p95 | 25.1 ms | 25.7 ms | -1.4 to +1.4 ms |
 
   e4e85b1's own two runs were 3.5 ms apart at t2's p50. Both builds are above step 8's 22.1 ms at t2's p95; the setup differed, so compare only within this table.
+- **Real app, 2026-11-25:** the drawing types were also kept on the thread that made them (`gpu.rs`; they had been `Send` and `Sync`), and that build then ran M1's sign-off driver. All 39 actions (move, click, right click and double click in File Explorer, Chrome and VS Code on all three monitors) had the right effect, within 1 px. 168 invokes with 343–375 hints: hotkey to screen 16.1/23.0/34.8 ms (p50/p95/max), against 15.6/22.1/56.1 at step 8.
 
 ## D-016 · 2026-11-23 · Overlays tell the shell they aren't full-screen apps
 

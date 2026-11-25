@@ -9,6 +9,7 @@
 )]
 
 use std::collections::HashMap;
+use std::marker::PhantomData;
 
 use windows::Win32::Foundation::{E_POINTER, HMODULE, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -47,6 +48,10 @@ use windows_numerics::Vector2;
 use super::window::Window;
 use super::{os, wide};
 use crate::OverlayError;
+
+/// Keeps a type on the thread it was made on. The Direct2D factory is
+/// single-threaded, but the `windows` crate's interfaces are `Send` and `Sync`.
+type OneThread = PhantomData<*const ()>;
 
 /// Where a monitor's output is in DXGI, to put its device on the right GPU.
 pub struct Output {
@@ -227,13 +232,14 @@ fn color(c: [f32; 4]) -> D2D1_COLOR_F {
 
 /// A solid colour to draw with.
 #[derive(Clone)]
-pub struct Brush(ID2D1SolidColorBrush);
+pub struct Brush(ID2D1SolidColorBrush, OneThread);
 
 /// What one overlay window shows.
 pub struct Canvas {
     swap: IDXGISwapChain1,
     dc: ID2D1DeviceContext,
     _composition: Composition,
+    _one_thread: OneThread,
 }
 
 impl Canvas {
@@ -253,6 +259,7 @@ impl Canvas {
             swap,
             dc,
             _composition: composition,
+            _one_thread: PhantomData,
         })
     }
 
@@ -260,7 +267,7 @@ impl Canvas {
     pub fn brush(&self, rgba: [f32; 4]) -> Result<Brush, OverlayError> {
         // SAFETY: the colour outlives the call.
         unsafe { self.dc.CreateSolidColorBrush(&color(rgba), None) }
-            .map(Brush)
+            .map(|b| Brush(b, PhantomData))
             .map_err(os("CreateSolidColorBrush"))
     }
 
@@ -270,7 +277,7 @@ impl Canvas {
         unsafe { self.dc.BeginDraw() };
         // SAFETY: between BeginDraw and EndDraw; the colour outlives it.
         unsafe { self.dc.Clear(Some(&color([0.0; 4]))) };
-        draw(&Frame(&self.dc));
+        draw(&Frame(&self.dc, PhantomData));
         // SAFETY: ends what BeginDraw began.
         unsafe { self.dc.EndDraw(None, None) }.map_err(os("EndDraw"))?;
         // SAFETY: our own swap chain.
@@ -281,7 +288,7 @@ impl Canvas {
 }
 
 /// A frame being drawn, between BeginDraw and EndDraw.
-pub struct Frame<'a>(&'a ID2D1DeviceContext);
+pub struct Frame<'a>(&'a ID2D1DeviceContext, OneThread);
 
 impl Frame<'_> {
     pub fn fill(&self, rect: &D2D_RECT_F, brush: &Brush) {
@@ -358,13 +365,13 @@ impl Text {
             self.factory
                 .CreateTextLayout(&wide, &self.format, 1000.0, 200.0)
         };
-        layout.ok().map(Layout)
+        layout.ok().map(|l| Layout(l, PhantomData))
     }
 }
 
 /// A text laid out, ready to draw.
 #[derive(Clone)]
-pub struct Layout(IDWriteTextLayout);
+pub struct Layout(IDWriteTextLayout, OneThread);
 
 impl Layout {
     /// Draws the first `n` characters with `ink` instead.
