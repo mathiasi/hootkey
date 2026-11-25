@@ -24,12 +24,23 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
 
   - t1 against free, elsewhere and covered: +1.9 and +1.5 ms before, +0.2 and +0.2 after.
   - The machine was busier in the first two runs (t1 p95 20–58 ms, against 7–17 in the rest), so compare across the row, not between builds. A show that needs no raise can't be told from no raise here.
-  - So a show that has to raise had p95 54 ms after the frame and 60–67 before it, above the 50 ms goal. It is the first show after something covers the overlay.
+  - So a show that has to raise had p95 54 ms after the frame and 60–67 before it, above the 50 ms goal. That is the first show after something covers the overlay. The background raise below takes it off most of them.
   - With the raise, the overlay was above the covering window in all 192 shows that had to raise it, and no focus change in any of the 432 shows. Do Not Disturb was off and the notification state 5 in all of them.
-  - Tested with the raise before the frame only: an open menu stayed open through three shows, with the overlay above it (its window wasn't in front); in 24 shows over a covering window the marker appeared once and stayed (sampled about 140 times a second); over a full-screen topmost window the overlay was suspended, its hints showed above it on a hotkey, and it was hidden again after the cancel.
+  - With the raise before the frame: an open menu stayed open through three shows, with the overlay above it (its window wasn't in front); in 24 shows over a covering window the marker appeared once and stayed (sampled about 140 times a second); over a full-screen topmost window the overlay was suspended, its hints showed above it on a hotkey, and it was hidden again after the cancel.
+
+  With both raises, on the real desktop and a quieter machine (t1 p95 6–8 ms in every run), 2026-11-25: 288 invokes, four runs per build in mirrored order, 12 per monitor and run, 598 hints. "Focus" gave the square the focus over the marker, as a pressed taskbar gets it, then gave the focus back, 1.2 s before the hotkey. "Covered" raised it without a change of focus, as a menu is. t2 in ms, p50 / p95:
+
+  | | Free | Covered | Focus |
+  | --- | --- | --- | --- |
+  | bc7a724 | 18.0 / 26.0 | never shown, 48 of 48 | never shown, 48 of 48 |
+  | Both raises | 19.3 / 27.1 | 20.5 / 52.0 | 19.1 / 22.6 |
+
+  - Against free in the same run and monitor (difference of medians, 95% interval): covered +6.8 ms (+3.2 to +11.7), focus -1.4 (-2.9 to +0.1). t1 +0.3 (-0.1 to +0.7) and 0.0 (-0.3 to +0.3).
+  - The overlay was back on top before the show in 48 of 48 focus cases, and never with bc7a724.
+  - No focus change in any of the 288 shows, and no Do Not Disturb. An open menu in the focused window stayed open, and the window kept the focus, through three shows with the overlay above it. In 24 shows over a covering window the marker appeared once and stayed.
   - The background raise, on the desktop that is never shown: it put all three overlays above a bar raised on each monitor, and neither raised nor showed them while they were suspended.
-- **Decision:** raise only if covered, with `SetWindowPos(HWND_TOPMOST)`, without moving, sizing or activating, on the overlay thread. When another app comes to the front, at once and again half a second later, since the shell puts a taskbar back a moment after Start search or a full-screen app closes. And in a show, after the frame, for what came on top since without such a change, such as a menu. A suspended overlay is neither raised nor shown in the background. Windows in a band above topmost ones, such as Start, stay above.
-- **Not measured:** t2 with the background raise, and whether the overlay is above the real taskbar after it gets the focus and after a full-screen app closes; flicker, the menu and full-screen apps with the raise after the frame; a full-screen window that isn't topmost (the test failed to bring one to the front).
+- **Decision:** raise only if covered, with `SetWindowPos(HWND_TOPMOST)`, without moving, sizing or activating, on the overlay thread. When another app comes to the front, at once and again half a second later, since the shell puts a taskbar back about 0.2 s after Start search closes. And in a show, after the frame, for what came on top since without such a change, such as a menu. A suspended overlay is neither raised nor shown in the background. Windows in a band above topmost ones, such as Start, stay above.
+- **Not measured:** whether the overlay is above the real taskbar after it gets the focus, and after a full-screen window closes; full-screen apps with these raises; a full-screen window that isn't topmost (the test failed to bring one to the front).
 
 ## D-022 · 2026-11-24 · The keyboard hook stays our own
 
