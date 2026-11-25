@@ -6,7 +6,7 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
 
 - **Context:** an overlay became topmost when it was made and was never raised again. A topmost window raised later, such as a taskbar, stayed above it until Hootkey restarted, and hid its hints. On 2026-11-25 the taskbars of two of three monitors were above their overlays. What raises one:
   - The primary taskbar getting the focus, as when it is pressed: seen once in a z-order log of 50 minutes of normal use, and 2 of 2 times in a test. Two presses on the other monitors' taskbars didn't raise them.
-  - A full-screen window closing: the shell takes the taskbar out of the topmost windows meanwhile, and puts it back above the overlay (1 of 1).
+  - A full-screen window closing: the shell takes the taskbar out of the topmost windows meanwhile, and puts it back above the overlay (3 of 3).
   - D-016's property made it show. Without it, in 2 of 2 starts, the taskbar wasn't topmost and stayed below the overlay, also with the focus. With it, it is topmost.
 - **Options:**
   - raise on every show, before the frame is presented, or after it
@@ -39,8 +39,10 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - The overlay was back on top before the show in 48 of 48 focus cases, and never with bc7a724.
   - No focus change in any of the 288 shows, and no Do Not Disturb. An open menu in the focused window stayed open, and the window kept the focus, through three shows with the overlay above it. In 24 shows over a covering window the marker appeared once and stayed.
   - The background raise, on the desktop that is never shown: it put all three overlays above a bar raised on each monitor, and neither raised nor showed them while they were suspended.
-- **Decision:** raise only if covered, with `SetWindowPos(HWND_TOPMOST)`, without moving, sizing or activating, on the overlay thread. When another app comes to the front, at once and again half a second later, since the shell puts a taskbar back about 0.2 s after Start search closes. And in a show, after the frame, for what came on top since without such a change, such as a menu. A suspended overlay is neither raised nor shown in the background. Windows in a band above topmost ones, such as Start, stay above.
-- **Not measured:** whether the overlay is above the real taskbar after it gets the focus, and after a full-screen window closes; full-screen apps with these raises; a full-screen window that isn't topmost (the test failed to bring one to the front).
+  - The real taskbar on the primary monitor, with bc7a724: above the overlay after it got the focus, and still after the focus went back (2 of 2). With the raises: above it at first, and below it again 495 ms after it got the focus, 466 and 473 ms after a full-screen window closed, and once the focus had gone back (untimed). A first version also raised at once on the change of focus. The taskbar was above the overlay at 1 ms all the same (4 of 4 traces), so that raise came too early, and the final code doesn't have it.
+  - Full-screen windows on the primary monitor, one topmost and one not, with the raises: the overlay was suspended, its hints showed above the window at a hotkey with the window still in front, and it was hidden again after the cancel.
+- **Decision:** raise only if covered, with `SetWindowPos(HWND_TOPMOST)`, without moving, sizing or activating, on the overlay thread. Half a second after another app comes to the front, since the taskbar's place in the z-order changes only after that event (and the shell puts a taskbar back about 0.2 s after Start search closes). And in a show, after the frame, for what came on top since without such a change, such as a menu. A suspended overlay is neither raised nor shown in the background. Windows in a band above topmost ones, such as Start, stay above.
+- **Not measured:** the code without the raise at once, on the real desktop; it is otherwise the code measured.
 
 ## D-022 · 2026-11-24 · The keyboard hook stays our own
 

@@ -454,11 +454,10 @@ impl App {
     }
 
     /// Another app came to the front, and a taskbar may have come above the
-    /// overlays with it (D-023): at once when it gets the focus itself, and
-    /// a little later when a full-screen app or Start search closes.
+    /// overlays with it (D-023). Its place in the z-order changes only after
+    /// this, so the overlays are raised half a second later.
     fn foreground_changed(&mut self) {
         self.check_fullscreen();
-        self.raise_overlays();
         self.window.set_timer(TIMER_RAISE, 500);
     }
 
