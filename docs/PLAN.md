@@ -12,7 +12,7 @@ From the brief: capture backend, tile cache, classical detector, background loop
 | --- | --- |
 | Hints appear in an app with a poor accessibility tree | A test page drawn on a canvas: at least 95 of its 100 buttons get a hint that clicks them, on all three monitors. And an app of yours (open question 1), judged by you. |
 | The bench reports per-stage p50 and p95 | `hootkey-bench run`, on the committed fixtures, in CI |
-| Idle background CPU is near zero | On a screen where nothing changes, over 10 minutes: at most 0.2% of a core for all of Hootkey, and at most 0.05 points more with vision on than off (open question 5) |
+| Idle background CPU is near zero | On a screen where nothing changes, over 10 minutes: at most 0.2% of a core, in cycles, for all of Hootkey, and at most 0.05 points more with vision on than off (open question 5) |
 | Hotkey to first painted hint, p95 under 100 ms | The same, with vision on; the aim stays under 50 ms. M1 measured 22.1 ms. |
 
 Not in M2:
@@ -33,6 +33,18 @@ Not in M2:
 
   This says that their trees are slow. It doesn't say what is missing from them; Spike F finds out.
 - **What Hootkey costs now**, one sample on 2026-11-25 of the build before the taskbar fix, over about 53 s while other apps were in use, so not idle: about 2% of a core in the accessibility worker. Three threads without a name woke 65, 65 and 121 times a second and took under 0.1% of a core each. Their start addresses, read the same day: the two at 65 are NVIDIA's driver's (`nvwgf2umx.dll`, which 73 of the 87 threads come from), and the third is one of Hootkey's own unnamed threads, most likely the WinEvent listener. That one follows what other apps do, so it says little about idle.
+- **Every Direct3D device on the NVIDIA GPU costs a thread that wakes 65 times a second**, drawn to or not (`spikes/driver-threads`, 2026-11-25, driver 32.0.15.9647). Off screen, after 60 empty frames, 30 s per run, two runs each, with the machine in use:
+
+  | Devices | Waking driver threads | Process total, % of a core | Threads |
+  | --- | --- | --- | --- |
+  | One per GPU (1 NVIDIA, 1 Intel) | 1 | 0.11, 0.06 | 24–25 |
+  | One per monitor (2 NVIDIA, 1 Intel), as the overlay has | 2 | 0.09, 0.12 | 41 |
+  | Two per monitor (4 NVIDIA, 2 Intel) | 4 | 0.17, 0.15 | 77–78 |
+
+  - The number of waking threads was the same in both runs of each case. The cost isn't settled: single runs differ by almost 2×, so sharing a device isn't shown to be cheaper than one per monitor. Two per monitor cost more than either in both runs.
+  - The Intel GPU's driver had no waking thread.
+  - `PREVENT_INTERNAL_THREADING_OPTIMIZATIONS` and `SINGLETHREADED` change nothing here: two waking threads at 65 a second with each flag and with none, two runs each. The first leaves 6 fewer NVIDIA driver threads, and none of Intel's; those didn't wake anyway.
+- **CPU time can't measure "near zero".** Windows counts it in ticks of 15.6 ms, and read 0.000% in runs where the cycle counters showed steady work. `scripts/idle-run.ps1` counts cycles, and so does the bar in the table above.
 - **Capture** (D-007 to D-010, Spike B): under 1.1% of a core per monitor at 60 changed frames a second. No move rects. Each read of pixels has a fixed cost of 0.5–2 ms. A dirty rect says where to look, not what changed.
 - **Limits of Desktop Duplication**, from its documentation:
   - A wait in `AcquireNextFrame` can't be cancelled.
@@ -62,7 +74,7 @@ A window whose newest walk failed keeps its old `known`. One that was never walk
 
 `hootkey-capture` gets the Desktop Duplication backend (D-010), with all that Spike B found it must survive. New for M2:
 - **A shadow copy per monitor:** each frame's dirty rects are copied into a texture of ours on the same GPU, and the frame is released at once. Tiles are read from that. It takes 15–16 MB of video memory per monitor, 46 MB for all three. Spike G measures it, against reading without one.
-- **Who reads:** a capture thread waits in a call that can't be cancelled, so another thread has to read the shadow. Either both use one D3D11 device with multithread protection on, or the reader has its own device and a shared texture. Spike G picks.
+- **Who reads:** a capture thread waits in a call that can't be cancelled, so another thread has to read the shadow. Either both use one D3D11 device with multithread protection on, or the reader has its own device and a shared texture. Spike G picks, and counts devices: each one on the NVIDIA GPU adds a waking thread, and the overlay's two already take about half of the 0.2% or more (0.10 and 0.19% in two samples of Hootkey).
 - **Long waits:** 1 s, so three monitors wake 3 times a second when nothing changes, against 30 in Spike B.
 - **Move rects count as dirty,** both ends. None has ever come, but if one did, ignoring it would leave a stale cache. This replaces D-007's "keeps reporting move rects".
 - **Reopening backs off:** every 20 ms for half a second after access is lost, then every 250 ms, so a locked machine isn't busy retrying.
@@ -206,7 +218,7 @@ Versions and licences checked on crates.io on 2026-11-25; `deny.toml` already al
 
 Each step ends in commits that compile and pass CI, and every run that needs you hands-off gets your OK first.
 
-1. **Idle baseline.** Name Hootkey's own threads, measure Hootkey on a still screen for 10 minutes, and try to stop the driver's two threads from waking. `D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS` is the first thing to try, if it doesn't cost latency. Fix `measure-run.ps1`, which measures only the cursor's monitor and closes your File Explorer windows.
+1. **Idle baseline.** Name Hootkey's own threads, measure Hootkey on a still screen for 10 minutes, and find out what wakes the driver's two threads (done, see What we know: the devices themselves, and no flag stops it). Fix `measure-run.ps1`, which measures only the cursor's monitor and closes your File Explorer windows.
    - Hands-off: 10 minutes, best while you're away.
 2. **Spike F: what accessibility misses**, `spikes/gaps`. For every visible window, the share of its area that is a gap, under two or three rules for "known". It sends no input. It also has the first version of `collect`, which needs your OK (open question 3).
    - Targets: Fusion 360, Bambu Studio, Chrome, VS Code, Slack, Outlook, File Explorer, and any remote desktop or canvas app you use.
