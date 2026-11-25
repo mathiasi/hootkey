@@ -6,7 +6,8 @@
 //! flip swap chain that Direct2D and DirectWrite draw into. Its D3D11 device
 //! is on the GPU that drives the monitor, and it has a render thread of its
 //! own. The window stays shown; "hiding" presents an empty frame. A show
-//! then raises it above anything that has come above it since (D-023).
+//! then raises it above anything that has come above it since, unless
+//! [`WinOverlay::raise_if_covered`] already has (D-023).
 //! While a full-screen app is in front on its monitor, the window is
 //! suspended (really hidden), and a show then renders before showing the
 //! window.
@@ -145,6 +146,7 @@ enum Command {
     Filter(Vec<PhysicalKey>),
     Hide,
     Suspend(bool),
+    Raise,
 }
 
 struct OverlayThread {
@@ -216,6 +218,14 @@ impl WinOverlay {
     pub fn set_suspended(&self, monitor: MonitorId, suspended: bool) -> Result<(), OverlayError> {
         self.thread(monitor)?.send(Command::Suspend(suspended));
         Ok(())
+    }
+
+    /// Puts each overlay that something covers back on top, ahead of the
+    /// next show. Suspended ones stay where they are.
+    pub fn raise_if_covered(&self) {
+        for t in &self.threads {
+            t.send(Command::Raise);
+        }
     }
 
     fn thread(&self, monitor: MonitorId) -> Result<&OverlayThread, OverlayError> {
@@ -398,14 +408,14 @@ impl Renderer {
         }
     }
 
-    /// Applies a batch of commands and renders once.
+    /// Applies a batch of commands and renders at most once.
     fn apply(
         &mut self,
         batch: impl Iterator<Item = Command>,
         monitor: MonitorId,
         presented: Option<&Sender<Presented>>,
     ) {
-        let (mut dirty, mut showed) = (false, false);
+        let (mut dirty, mut showed, mut raise) = (false, false, false);
         for c in batch {
             match c {
                 Command::Show(hints) => {
@@ -417,12 +427,23 @@ impl Renderer {
                 Command::Filter(typed) => self.typed = typed,
                 Command::Hide => self.hints.clear(),
                 Command::Suspend(s) => self.suspended = s,
+                Command::Raise => {
+                    raise = true;
+                    continue;
+                }
             }
             dirty = true;
         }
-        if !dirty {
-            return;
+        if dirty {
+            self.refresh(showed, monitor, presented);
         }
+        if raise && !self.suspended {
+            self.window.raise_if_covered();
+        }
+    }
+
+    /// Puts the current hints, or none, on screen.
+    fn refresh(&mut self, showed: bool, monitor: MonitorId, presented: Option<&Sender<Presented>>) {
         if self.hints.is_empty() {
             let _ = self.present_empty();
             // Suspended windows are really hidden between invokes.

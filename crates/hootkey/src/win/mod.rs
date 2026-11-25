@@ -56,6 +56,8 @@ const TIMER_TICK: usize = 1;
 const TIMER_DISPLAY: usize = 2;
 /// Every minute: the walk summary.
 const TIMER_WALKS: usize = 3;
+/// Half a second after another app came to the front: raise the overlays.
+const TIMER_RAISE: usize = 4;
 const LABEL_LEN_WARMED: usize = 3;
 
 /// Raised by the one-second timer, so it stands still if the main thread
@@ -451,6 +453,22 @@ impl App {
         r.suspended = now;
     }
 
+    /// Another app came to the front, and a taskbar may have come above the
+    /// overlays with it (D-023): at once when it gets the focus itself, and
+    /// a little later when a full-screen app or Start search closes.
+    fn foreground_changed(&mut self) {
+        self.check_fullscreen();
+        self.raise_overlays();
+        self.window.set_timer(TIMER_RAISE, 500);
+    }
+
+    /// Off the hotkey path, so that the next show needn't raise them.
+    fn raise_overlays(&mut self) {
+        if let Some(r) = &self.running {
+            r.engine.parts().overlay.raise_if_covered();
+        }
+    }
+
     /// Docking, undocking, resolution and scale changes.
     fn display_changed(&mut self) {
         let Ok(now) = monitors() else {
@@ -550,6 +568,10 @@ fn on_message(window: AppWindow, message: Message) {
         Message::Timer(TIMER_WALKS) => {
             with_app(App::minute);
         }
+        Message::Timer(TIMER_RAISE) => {
+            window.kill_timer(TIMER_RAISE);
+            with_app(App::raise_overlays);
+        }
         Message::Timer(TIMER_DISPLAY) => {
             window.kill_timer(TIMER_DISPLAY);
             if !with_app(App::display_changed) {
@@ -573,7 +595,7 @@ fn on_message(window: AppWindow, message: Message) {
 
 /// Another app came to the front.
 fn on_foreground() {
-    with_app(App::check_fullscreen);
+    with_app(App::foreground_changed);
 }
 
 fn init_logging(dir: &Path, filter: &str) -> (Option<WorkerGuard>, Option<String>) {

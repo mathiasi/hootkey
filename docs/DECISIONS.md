@@ -2,7 +2,7 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
-## D-023 · 2026-11-25 · A show raises the overlay if something covers it
+## D-023 · 2026-11-25 · The overlay is raised again when something covers it
 
 - **Context:** an overlay became topmost when it was made and was never raised again. A topmost window raised later, such as a taskbar, stayed above it until Hootkey restarted, and hid its hints. On 2026-11-25 the taskbars of two of three monitors were above their overlays. What raises one:
   - The primary taskbar getting the focus, as when it is pressed: seen once in a z-order log of 50 minutes of normal use, and 2 of 2 times in a test. Two presses on the other monitors' taskbars didn't raise them.
@@ -11,7 +11,7 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
 - **Options:**
   - raise on every show, before the frame is presented, or after it
   - raise only if a visible, uncloaked window above overlaps the overlay, before the frame or after it
-  - raise in the background when something comes on top, so that shows needn't; not built
+  - also raise in the background, when another app comes to the front, so that the next show needn't. Doing it for every change of the z-order instead could go round in circles with another program that does the same
 - **Measurements:** raising takes 0.9–1.1 ms at p50 and 1.9–3.0 ms at p95 on the overlay thread, and the check alone 0.001 and 0.003 ms (600 shows per case, three monitors, on a desktop that is never shown). Raising on every show would cost that each time.
 
   On the real desktop, 2026-11-25: 432 invokes, two runs per build in mirrored order, 24 per monitor and run, 680 hints. A small topmost window was kept below the overlay (free), above it but away from the marker (elsewhere), or over the marker (covered). t2 in ms, p50 / p95, and the difference from free within the same run and monitor, with its 95% interval (medians):
@@ -27,8 +27,9 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - So a show that has to raise had p95 54 ms after the frame and 60–67 before it, above the 50 ms goal. It is the first show after something covers the overlay.
   - With the raise, the overlay was above the covering window in all 192 shows that had to raise it, and no focus change in any of the 432 shows. Do Not Disturb was off and the notification state 5 in all of them.
   - Tested with the raise before the frame only: an open menu stayed open through three shows, with the overlay above it (its window wasn't in front); in 24 shows over a covering window the marker appeared once and stayed (sampled about 140 times a second); over a full-screen topmost window the overlay was suspended, its hints showed above it on a hotkey, and it was hidden again after the cancel.
-- **Decision:** raise after the frame, only if covered: `SetWindowPos(HWND_TOPMOST)` without moving, sizing or activating, on the overlay thread. Only a show raises: narrowing and hiding don't, and a suspended overlay stays hidden. Windows in a band above topmost ones, such as Start, stay above.
-- **Not measured:** flicker, the menu and full-screen apps with the raise after the frame; a full-screen window that isn't topmost (the test failed to bring one to the front).
+  - The background raise, on the desktop that is never shown: it put all three overlays above a bar raised on each monitor, and neither raised nor showed them while they were suspended.
+- **Decision:** raise only if covered, with `SetWindowPos(HWND_TOPMOST)`, without moving, sizing or activating, on the overlay thread. When another app comes to the front, at once and again half a second later, since the shell puts a taskbar back a moment after Start search or a full-screen app closes. And in a show, after the frame, for what came on top since without such a change, such as a menu. A suspended overlay is neither raised nor shown in the background. Windows in a band above topmost ones, such as Start, stay above.
+- **Not measured:** t2 with the background raise, and whether the overlay is above the real taskbar after it gets the focus and after a full-screen app closes; flicker, the menu and full-screen apps with the raise after the frame; a full-screen window that isn't topmost (the test failed to bring one to the front).
 
 ## D-022 · 2026-11-24 · The keyboard hook stays our own
 
