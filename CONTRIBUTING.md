@@ -53,6 +53,7 @@ bash scripts/check-spdx.sh
 
 - **Licence header:** every `.rs` file starts with `// SPDX-License-Identifier: GPL-3.0-or-later`.
 - **No `unwrap` or `expect`** outside tests. Return errors instead.
+- **`unsafe` is denied** by the workspace lints. A file that needs it says so at its top, with the reason: `#![allow(unsafe_code, reason = "...")]`. Crates without any forbid it.
 - **Every `unsafe` block** gets a `// SAFETY:` comment saying why it is sound.
 - **Clippy warnings fail CI.** The lints are set in the workspace `Cargo.toml`.
 - **Dependencies must be permissively licensed** (MIT, Apache-2.0, BSD and similar; see [deny.toml](deny.toml)). That keeps relicensing possible. A dependency that needs anything else needs an entry in `docs/DECISIONS.md` first.

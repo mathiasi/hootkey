@@ -1,27 +1,45 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Hint overlays: one pre-created, click-through, never-focused window per
-//! monitor. Spike A decides between a native DirectComposition renderer and a
-//! Tauri webview on Windows.
+//! monitor. On Windows that is the native DirectComposition renderer from
+//! Spike A, always visible (D-011).
 
 use hootkey_core::{Label, Monitor, MonitorId, PhysicalKey, Point, Rect, Timestamp};
 
+#[cfg(windows)]
+pub mod measure;
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
+#[cfg(windows)]
+pub mod win;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hint {
     pub label: Label,
-    /// Where the label is drawn, in monitor-local pixels.
+    /// What each key of `label` prints on the active keyboard layout, ready
+    /// to draw; only the first `label.keys().len()` are used.
+    pub glyphs: [char; Label::MAX_LEN],
+    /// Where the label's top-left corner goes, in monitor-local pixels: the
+    /// target's top-left corner. Backends keep the label on screen.
     pub anchor: Point,
     pub target: Rect,
 }
 
-/// When a show actually reached the screen. Backends send these on a channel
-/// given to their constructor, for the latency logs.
+impl Hint {
+    /// The text to draw: one glyph per key.
+    pub fn text(&self) -> String {
+        self.glyphs[..self.label.keys().len()].iter().collect()
+    }
+}
+
+/// When a show was handed to the compositor. Backends send these on a
+/// channel given to their constructor, for the latency logs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Presented {
     pub monitor: MonitorId,
     pub at: Timestamp,
+    /// That monitor's show count, from 1. With the measuring marker on, odd
+    /// and even shows paint it in different colours.
+    pub show: u64,
 }
 
 /// Lives on the UI thread that owns the windows, so it is not `Send`; other
@@ -30,7 +48,8 @@ pub trait OverlayRenderer {
     /// At startup and on display changes. Never called on the hotkey path.
     fn prepare(&mut self, monitors: &[Monitor]) -> Result<(), OverlayError>;
     fn show(&mut self, monitor: MonitorId, hints: &[Hint]) -> Result<(), OverlayError>;
-    /// Dims the hints that no longer match what has been typed.
+    /// Keeps only the hints whose labels start with what has been typed, and
+    /// marks the typed part.
     fn filter(&mut self, typed: &[PhysicalKey]) -> Result<(), OverlayError>;
     fn hide_all(&mut self);
 }
@@ -41,4 +60,85 @@ pub enum OverlayError {
     UnknownMonitor(MonitorId),
     #[error("overlay failed: {0}")]
     Os(String),
+}
+
+/// Where a `w` × `h` label anchored at `anchor` goes on a `monitor_w` ×
+/// `monitor_h` monitor: at the anchor, moved in just enough to stay on screen.
+pub fn label_origin(anchor: Point, w: u32, h: u32, monitor_w: u32, monitor_h: u32) -> Point {
+    let clamp = |v: i32, size: u32, limit: u32| {
+        let max = i64::from(limit).saturating_sub(i64::from(size)).max(0);
+        i64::from(v).clamp(0, max) as i32
+    };
+    Point::new(clamp(anchor.x, w, monitor_w), clamp(anchor.y, h, monitor_h))
+}
+
+/// Every label text of 1 to `max_len` glyphs from `glyphs`: whatever an
+/// invoke can draw with that alphabet, for warming a renderer's text cache.
+pub fn label_texts(glyphs: &[char], max_len: usize) -> Vec<String> {
+    let mut all = Vec::new();
+    let mut level = vec![String::new()];
+    for _ in 0..max_len {
+        level = level
+            .iter()
+            .flat_map(|prefix| glyphs.iter().map(move |g| format!("{prefix}{g}")))
+            .collect();
+        all.extend(level.iter().cloned());
+    }
+    all
+}
+
+#[cfg(test)]
+mod tests {
+    use hootkey_core::PhysicalKey::{KeyA, KeyS};
+
+    use super::*;
+
+    #[test]
+    fn label_texts_cover_every_length_up_to_the_max() {
+        let glyphs: Vec<char> = "ASDFJKLÆGH".chars().collect();
+        let texts = label_texts(&glyphs, 3);
+        assert_eq!(texts.len(), 10 + 100 + 1000);
+        assert_eq!(texts[0], "A");
+        assert!(texts.contains(&"ÆÆÆ".to_string()));
+        assert!(label_texts(&glyphs, 0).is_empty());
+    }
+
+    #[test]
+    fn labels_sit_at_the_anchor_when_they_fit() {
+        assert_eq!(
+            label_origin(Point::new(100, 50), 30, 20, 2560, 1440),
+            Point::new(100, 50)
+        );
+    }
+
+    #[test]
+    fn labels_are_pulled_back_on_screen() {
+        assert_eq!(
+            label_origin(Point::new(2550, 1435), 30, 20, 2560, 1440),
+            Point::new(2530, 1420)
+        );
+        assert_eq!(
+            label_origin(Point::new(-40, -5), 30, 20, 2560, 1440),
+            Point::new(0, 0)
+        );
+    }
+
+    #[test]
+    fn a_label_wider_than_the_monitor_starts_at_its_edge() {
+        assert_eq!(
+            label_origin(Point::new(5, 5), 900, 20, 800, 600),
+            Point::new(0, 5)
+        );
+    }
+
+    #[test]
+    fn hint_text_has_one_glyph_per_key() {
+        let hint = Hint {
+            label: Label::new(&[KeyA, KeyS]).unwrap(),
+            glyphs: ['A', 'S', '?', '?'],
+            anchor: Point::new(0, 0),
+            target: Rect::new(0, 0, 10, 10),
+        };
+        assert_eq!(hint.text(), "AS");
+    }
 }

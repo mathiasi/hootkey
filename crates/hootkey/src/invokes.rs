@@ -1,0 +1,380 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! `invokes.jsonl`: one line per invoke with the time of each step, and
+//! `hootkey report`, which turns the file into p50, p95 and max per step.
+//! The lines hold executable names and counts: never titles or text.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+use serde::{Deserialize, Serialize};
+
+/// One invoke, from the hotkey to its click or cancel. Times in ms.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct InvokeRecord {
+    /// When the hotkey was pressed, in ms since the Unix epoch.
+    pub unix_ms: u64,
+    /// The foreground app's executable name.
+    pub exe: String,
+    /// The cursor's monitor, which t1 and t2 are for, by display number.
+    pub monitor: Option<u32>,
+    pub hints: usize,
+    /// Every monitor's snapshot was complete.
+    pub complete: bool,
+    /// How old the oldest window walk in the snapshots was.
+    pub snapshot_age_ms: f64,
+    /// Hotkey to engine: the hook's channel and the message loop.
+    pub queue_ms: f64,
+    /// Reading the snapshots: listing the windows, composing, occlusion.
+    pub snapshot_ms: f64,
+    /// Ranking and labels.
+    pub labels_ms: f64,
+    /// Handing the hints to the overlays.
+    pub show_ms: f64,
+    /// Hotkey to the cursor monitor's frame reaching the compositor (t1).
+    pub t1_ms: Option<f64>,
+    /// Hotkey to the first hint seen on screen (t2): `--measure` only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub t2_ms: Option<f64>,
+    pub list_ms: Option<f64>,
+    pub compose_ms: Option<f64>,
+    pub occluded: Option<usize>,
+    pub unwalked: Option<usize>,
+    /// How it ended: click, right_click, double_click, move, cancel or error.
+    pub outcome: String,
+    /// Keys typed after the hotkey.
+    pub keys: u32,
+    /// Hotkey to the end.
+    pub total_ms: f64,
+    /// Where the action went. Hints cover every window, so this is often
+    /// not the foreground app.
+    #[serde(flatten)]
+    pub target: Target,
+}
+
+/// The window an action went to. Read after the action.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Target {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_monitor: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_exe: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_class: Option<String>,
+}
+
+impl InvokeRecord {
+    pub fn to_line(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+}
+
+type Get = fn(&InvokeRecord) -> Option<f64>;
+
+const STEPS: [(&str, Get); 7] = [
+    ("hotkey to engine", |r| Some(r.queue_ms)),
+    ("snapshots", |r| Some(r.snapshot_ms)),
+    ("  listing windows", |r| r.list_ms),
+    ("  composing", |r| r.compose_ms),
+    ("labels", |r| Some(r.labels_ms)),
+    ("show calls", |r| Some(r.show_ms)),
+    ("hotkey to compositor (t1)", |r| r.t1_ms),
+];
+
+const T2: (&str, Get) = ("hotkey to screen (t2)", |r| r.t2_ms);
+
+/// Nearest rank: the smallest value with at least `p` of them at or below.
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return f64::NAN;
+    }
+    let rank = (p * sorted.len() as f64).ceil() as usize;
+    sorted[rank.clamp(1, sorted.len()) - 1]
+}
+
+struct Row {
+    n: usize,
+    p50: f64,
+    p95: f64,
+    max: f64,
+}
+
+fn row(records: &[&InvokeRecord], get: Get) -> Option<Row> {
+    let mut v: Vec<f64> = records.iter().filter_map(|r| get(r)).collect();
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_by(f64::total_cmp);
+    Some(Row {
+        n: v.len(),
+        p50: percentile(&v, 0.5),
+        p95: percentile(&v, 0.95),
+        max: v[v.len() - 1],
+    })
+}
+
+fn push_row(out: &mut String, name: &str, r: &Row) {
+    let _ = writeln!(
+        out,
+        "  {name:<28} {:>8.1} {:>8.1} {:>8.1} {:>6}",
+        r.p50, r.p95, r.max, r.n
+    );
+}
+
+/// The actions that went to one kind of window.
+#[derive(Default)]
+struct ActedOn {
+    /// In the order of `ACTIONS`.
+    counts: [usize; 4],
+    monitors: BTreeSet<u32>,
+}
+
+const ACTIONS: [&str; 4] = ["click", "right_click", "double_click", "move"];
+
+/// The actions per window they went to, and on which monitors.
+fn push_targets(out: &mut String, shown: &[&InvokeRecord]) {
+    let mut targets: BTreeMap<(&str, &str), ActedOn> = BTreeMap::new();
+    for r in shown {
+        let Some(exe) = r.target.target_exe.as_deref() else {
+            continue;
+        };
+        let Some(action) = ACTIONS.iter().position(|a| *a == r.outcome) else {
+            continue;
+        };
+        let class = r.target.target_class.as_deref().unwrap_or("?");
+        let t = targets.entry((exe, class)).or_default();
+        t.counts[action] += 1;
+        t.monitors.extend(r.target.target_monitor);
+    }
+    if targets.is_empty() {
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "\n{:<42} {:>6} {:>6} {:>6} {:>6}  displays",
+        "Acted on", "click", "right", "double", "move"
+    );
+    for ((exe, class), t) in &targets {
+        let [click, right, double, mv] = t.counts;
+        let name = format!("{exe} {class}");
+        let monitors: Vec<String> = t.monitors.iter().map(u32::to_string).collect();
+        let _ = writeln!(
+            out,
+            "  {name:<40} {click:>6} {right:>6} {double:>6} {mv:>6}  {}",
+            monitors.join(", ")
+        );
+    }
+}
+
+/// The report for the lines of an `invokes.jsonl`.
+pub fn report(text: &str) -> String {
+    let mut records = Vec::new();
+    let mut skipped = 0;
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        match serde_json::from_str::<InvokeRecord>(line) {
+            Ok(r) => records.push(r),
+            Err(_) => skipped += 1,
+        }
+    }
+    let shown: Vec<&InvokeRecord> = records.iter().filter(|r| r.hints > 0).collect();
+
+    let mut out = String::new();
+    let _ = writeln!(out, "{} invokes with hints", shown.len());
+    if skipped > 0 {
+        let _ = writeln!(out, "({skipped} lines skipped: not invoke records)");
+    }
+    if shown.is_empty() {
+        return out;
+    }
+
+    let header = |out: &mut String, title: &str| {
+        let _ = writeln!(
+            out,
+            "\n{title:<30} {:>8} {:>8} {:>8} {:>6}",
+            "p50 ms", "p95 ms", "max ms", "n"
+        );
+    };
+    header(&mut out, "All apps");
+    for (name, get) in STEPS.iter().chain(std::iter::once(&T2)) {
+        if let Some(r) = row(&shown, *get) {
+            push_row(&mut out, name, &r);
+        }
+    }
+
+    let mut by_app: BTreeMap<&str, Vec<&InvokeRecord>> = BTreeMap::new();
+    for r in &shown {
+        by_app.entry(r.exe.as_str()).or_default().push(r);
+    }
+    let measured = shown.iter().any(|r| r.t2_ms.is_some());
+    let (first_paint, get) = if measured { T2 } else { STEPS[6] };
+    let short = if measured { "t2" } else { "t1" };
+    header(&mut out, &format!("Per app, hotkey to {short}"));
+    for (exe, rs) in &by_app {
+        if let Some(r) = row(rs, get) {
+            push_row(&mut out, exe, &r);
+        }
+    }
+
+    let mut by_monitor: BTreeMap<u32, Vec<&InvokeRecord>> = BTreeMap::new();
+    for r in &shown {
+        if let Some(m) = r.monitor {
+            by_monitor.entry(m).or_default().push(r);
+        }
+    }
+    if !by_monitor.is_empty() {
+        header(&mut out, &format!("Per monitor, hotkey to {short}"));
+        for (m, rs) in &by_monitor {
+            if let Some(r) = row(rs, get) {
+                push_row(&mut out, &format!("display {m}"), &r);
+            }
+        }
+    }
+    push_targets(&mut out, &shown);
+
+    let hints = row(&shown, |r| Some(r.hints as f64));
+    let incomplete = shown.iter().filter(|r| !r.complete).count();
+    if let Some(h) = hints {
+        let _ = writeln!(
+            out,
+            "\nHints per invoke: p50 {:.0}, max {:.0}. Incomplete snapshots: {incomplete} of {}.",
+            h.p50,
+            h.max,
+            shown.len()
+        );
+    }
+    if let Some(r) = row(&shown, get) {
+        let verdict = if r.p95 < 100.0 { "under" } else { "NOT under" };
+        let _ = writeln!(
+            out,
+            "M1's done criterion, p95 from hotkey to first painted hint under 100 ms: \
+             {first_paint} p95 is {:.1} ms, {verdict}.",
+            r.p95
+        );
+        if !measured {
+            let _ = writeln!(
+                out,
+                "t1 is when the frame reached the compositor; `hootkey --measure` logs \
+                 when it is on screen (t2)."
+            );
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(exe: &str, t1: f64, hints: usize) -> InvokeRecord {
+        InvokeRecord {
+            exe: exe.into(),
+            hints,
+            complete: true,
+            queue_ms: 0.1,
+            snapshot_ms: 1.0,
+            labels_ms: 0.2,
+            show_ms: 0.1,
+            t1_ms: Some(t1),
+            outcome: "click".into(),
+            ..InvokeRecord::default()
+        }
+    }
+
+    #[test]
+    fn records_round_trip_as_json_lines() {
+        let r = rec("chrome.exe", 3.0, 150);
+        let back: InvokeRecord = serde_json::from_str(&r.to_line()).unwrap();
+        assert_eq!(back, r);
+        assert!(!r.to_line().contains('\n'));
+        assert!(!r.to_line().contains("t2_ms"), "left out until measured");
+    }
+
+    #[test]
+    fn percentiles_use_the_nearest_rank() {
+        let v: Vec<f64> = (1..=20).map(f64::from).collect();
+        assert_eq!(percentile(&v, 0.5), 10.0);
+        assert_eq!(percentile(&v, 0.95), 19.0);
+        assert_eq!(percentile(&[7.0], 0.95), 7.0);
+    }
+
+    #[test]
+    fn the_report_has_steps_apps_and_the_verdict() {
+        let mut lines: Vec<String> = (1..=19)
+            .map(|i| rec("chrome.exe", f64::from(i), 100).to_line())
+            .collect();
+        lines.push(rec("Code.exe", 150.0, 80).to_line());
+        lines.push(rec("explorer.exe", 1.0, 0).to_line());
+        lines.push("not json".into());
+        let text = report(&lines.join("\n"));
+
+        assert!(text.starts_with("20 invokes with hints"), "{text}");
+        assert!(text.contains("1 lines skipped"));
+        assert!(text.contains("hotkey to compositor (t1)"));
+        assert!(text.contains("chrome.exe"));
+        assert!(!text.contains("explorer.exe"), "no hints, so not counted");
+        // 20 values: 1..=19 and 150, so p95 is 19.
+        assert!(text.contains("(t1) p95 is 19.0 ms, under"), "{text}");
+    }
+
+    fn acted(outcome: &str, monitor: u32, target_monitor: u32, exe: &str, class: &str) -> String {
+        InvokeRecord {
+            monitor: Some(monitor),
+            outcome: outcome.into(),
+            target: Target {
+                target_monitor: Some(target_monitor),
+                target_exe: Some(exe.into()),
+                target_class: Some(class.into()),
+            },
+            ..rec("claude.exe", f64::from(monitor), 100)
+        }
+        .to_line()
+    }
+
+    #[test]
+    fn the_report_has_monitors_and_where_actions_went() {
+        let chrome = ("chrome.exe", "Chrome_WidgetWin_1");
+        let lines = [
+            acted("click", 5, 6, chrome.0, chrome.1),
+            acted("click", 1, 1, chrome.0, chrome.1),
+            acted("right_click", 5, 5, "explorer.exe", "CabinetWClass"),
+            acted("cancel", 5, 5, "Code.exe", "Chrome_WidgetWin_1"),
+            rec("Slack.exe", 2.0, 100).to_line(),
+        ];
+        let text = report(&lines.join("\n"));
+        let line = |start: &str| {
+            let found = text.lines().find(|l| l.trim_start().starts_with(start));
+            let words: Vec<&str> = found.unwrap_or("").split_whitespace().collect();
+            words.join(" ")
+        };
+        assert_eq!(line("display 1"), "display 1 1.0 1.0 1.0 1");
+        assert_eq!(line("display 5"), "display 5 5.0 5.0 5.0 3");
+        assert_eq!(
+            line("chrome.exe Chrome"),
+            "chrome.exe Chrome_WidgetWin_1 2 0 0 0 1, 6"
+        );
+        assert_eq!(
+            line("explorer.exe Cabinet"),
+            "explorer.exe CabinetWClass 0 1 0 0 5"
+        );
+        assert!(!text.contains("Code.exe"), "a cancel acts on nothing");
+    }
+
+    #[test]
+    fn lines_from_before_monitors_were_recorded_still_parse() {
+        let old = r#"{"unix_ms":1,"exe":"chrome.exe","hints":3,"t1_ms":4.0,"outcome":"click"}"#;
+        let r: InvokeRecord = serde_json::from_str(old).unwrap();
+        assert_eq!((r.monitor, &r.target), (None, &Target::default()));
+        assert!(
+            !r.to_line().contains("target_"),
+            "left out without a target"
+        );
+        let text = report(old);
+        assert!(!text.contains("Per monitor") && !text.contains("Acted on"));
+    }
+
+    #[test]
+    fn an_empty_log_says_so() {
+        assert_eq!(report(""), "0 invokes with hints\n");
+    }
+}

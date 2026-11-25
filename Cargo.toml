@@ -13,17 +13,41 @@ publish = false
 hootkey-a11y = { path = "crates/hootkey-a11y" }
 hootkey-capture = { path = "crates/hootkey-capture" }
 hootkey-core = { path = "crates/hootkey-core" }
+hootkey-engine = { path = "crates/hootkey-engine" }
 hootkey-gaze = { path = "crates/hootkey-gaze" }
 hootkey-input = { path = "crates/hootkey-input" }
 hootkey-overlay = { path = "crates/hootkey-overlay" }
 hootkey-tilecache = { path = "crates/hootkey-tilecache" }
 hootkey-vision = { path = "crates/hootkey-vision" }
 
+embed-resource = "3.0.12"
+# Clicks on Windows (D-012). It brings windows 0.61, a duplicate that
+# deny.toml only warns about.
+enigo = "0.6.1"
+# The app-data folders on Windows (D-018).
+known-folders = "1.4.2"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 thiserror = "2.0.21"
+toml = "1.2.1"
 tracing = "0.1.44"
+tracing-appender = "0.2.5"
+tracing-subscriber = "0.3.23"
+# Windows only, so without its Linux backend (libappindicator), which pulls
+# in an MPL-2.0 crate.
+tray-icon = { version = "0.26.1", default-features = false }
+# 0.25.1's core imports `inputs::MouseButton` whatever the features, so it
+# needs `input`. `UIAutomation::new()` makes the old client without timeouts;
+# hootkey-a11y creates `CUIAutomation8` itself (D-013).
+uiautomation = { version = "=0.25.1", default-features = false, features = ["input"] }
 windows = "0.62.2"
+windows-numerics = "0.3.1"
 
 [workspace.lints.rust]
+# A file that needs `unsafe` says so, with the reason:
+# `#![allow(unsafe_code, reason = "...")]` at its top. Crates without any
+# forbid it.
+unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 missing_debug_implementations = "warn"
 

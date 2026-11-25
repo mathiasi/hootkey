@@ -5,14 +5,17 @@
 //! rect belongs to one monitor, with its origin at that monitor's top-left
 //! pixel. Only input injection uses [`GlobalPoint`], via [`Monitor::to_global`].
 
+#![forbid(unsafe_code)]
+
 mod element;
 mod geometry;
 mod keys;
 pub mod labels;
+pub mod rank;
 mod time;
 
 pub use element::{Element, Role, Source};
 pub use geometry::{GlobalPoint, Monitor, MonitorId, Point, Rect};
-pub use keys::{HOME_ROW, Modifiers, PhysicalKey};
-pub use labels::Label;
+pub use keys::{DEFAULT_ALPHABET, HOME_ROW, Modifiers, PhysicalKey};
+pub use labels::{Label, Narrowed};
 pub use time::Timestamp;

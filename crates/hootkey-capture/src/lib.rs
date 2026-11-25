@@ -5,6 +5,8 @@
 //! XShm + XDamage (X11). M0 ships the traits and a mock; Spike B decides the
 //! Windows backend.
 
+#![forbid(unsafe_code)]
+
 use std::time::Duration;
 
 use hootkey_core::{Monitor, MonitorId, Point, Rect, Timestamp};

@@ -5,8 +5,12 @@ use std::sync::mpsc::Sender;
 
 use hootkey_core::{GlobalPoint, Modifiers, PhysicalKey, Timestamp};
 
+pub mod grab;
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
+pub mod scancode;
+#[cfg(windows)]
+pub mod win;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MouseButton {
@@ -29,10 +33,22 @@ pub struct KeyEvent {
     pub at: Timestamp,
 }
 
+/// `key` with exactly `modifiers` held. With other modifiers held too, the
+/// key passes through as usual.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hotkey {
     pub modifiers: Modifiers,
     pub key: PhysicalKey,
+}
+
+impl Hotkey {
+    /// Caps Lock alone (D-014). A hotkey with Alt makes apps such as
+    /// Notepad show their menu access keys. Shift + Caps Lock still toggles
+    /// caps lock, because the hotkey matches only with no modifier held.
+    pub const DEFAULT: Self = Self {
+        modifiers: Modifiers::NONE,
+        key: PhysicalKey::CapsLock,
+    };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +69,9 @@ pub trait KeyboardGrab: Send {
 
 /// What a physical key prints on the active layout, for drawing labels.
 pub trait KeyboardLayout {
+    /// Re-reads the active layout. The engine calls it when the hotkey
+    /// fires, since the user may have switched layouts since.
+    fn refresh(&mut self) {}
     fn label(&self, key: PhysicalKey) -> Option<char>;
 }
 

@@ -6,16 +6,21 @@
 //! M1 moves the overlay behind a command channel to its UI thread, and M2
 //! merges in vision results.
 
+#![forbid(unsafe_code)]
+
 use std::fmt;
 use std::time::Duration;
 
 use hootkey_a11y::AccessibilityProvider;
-use hootkey_core::labels::{self, LabelError};
+use hootkey_core::labels::{self, LabelError, Narrowed};
 use hootkey_core::{
-    Element, GlobalPoint, HOME_ROW, Label, Monitor, MonitorId, PhysicalKey, Timestamp,
+    DEFAULT_ALPHABET, Element, GlobalPoint, Label, Modifiers, Monitor, MonitorId, PhysicalKey,
+    Point, Timestamp, rank,
 };
 use hootkey_gaze::GazeSource;
-use hootkey_input::{HookEvent, InputError, InputInjector, KeyboardGrab, MouseButton};
+use hootkey_input::{
+    HookEvent, InputError, InputInjector, KeyboardGrab, KeyboardLayout, MouseButton,
+};
 use hootkey_overlay::{Hint, OverlayError, OverlayRenderer};
 
 #[derive(Clone, Debug)]
@@ -23,15 +28,108 @@ pub struct Config {
     pub alphabet: Vec<PhysicalKey>,
     /// How long the hotkey path waits for an in-flight accessibility refresh.
     pub snapshot_budget: Duration,
+    pub actions: Actions,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            alphabet: HOME_ROW.to_vec(),
+            alphabet: DEFAULT_ALPHABET.to_vec(),
             snapshot_budget: Duration::from_millis(5),
+            actions: Actions::default(),
         }
     }
+}
+
+/// What typing a label does to its element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Action {
+    Click,
+    RightClick,
+    DoubleClick,
+    /// Only moves the cursor there.
+    Move,
+}
+
+/// A modifier held on a label's last key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ActionModifier {
+    Shift,
+    Ctrl,
+    Alt,
+    /// The Windows key, or Command.
+    Meta,
+}
+
+impl ActionModifier {
+    pub fn held_in(self, m: Modifiers) -> bool {
+        match self {
+            Self::Shift => m.shift,
+            Self::Ctrl => m.ctrl,
+            Self::Alt => m.alt,
+            Self::Meta => m.meta,
+        }
+    }
+}
+
+/// Which modifier on a label's last key picks which action (M1 plan).
+/// `None` turns an action off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Actions {
+    pub right_click: Option<ActionModifier>,
+    pub double_click: Option<ActionModifier>,
+    pub move_only: Option<ActionModifier>,
+    /// After a click, move the cursor back to where it was.
+    pub restore_cursor: bool,
+}
+
+impl Default for Actions {
+    fn default() -> Self {
+        Self {
+            right_click: Some(ActionModifier::Shift),
+            double_click: Some(ActionModifier::Ctrl),
+            move_only: Some(ActionModifier::Alt),
+            restore_cursor: false,
+        }
+    }
+}
+
+impl Actions {
+    /// The action for the modifiers held on the last key. With several
+    /// held, right click wins over double click, and both over move.
+    pub fn pick(&self, held: Modifiers) -> Action {
+        let on = |m: Option<ActionModifier>| m.is_some_and(|m| m.held_in(held));
+        if on(self.right_click) {
+            Action::RightClick
+        } else if on(self.double_click) {
+            Action::DoubleClick
+        } else if on(self.move_only) {
+            Action::Move
+        } else {
+            Action::Click
+        }
+    }
+}
+
+/// When each step of the newest invoke finished, for the latency log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvokeStats {
+    /// When the hook saw the hotkey.
+    pub at: Timestamp,
+    /// When the engine started on it.
+    pub started: Timestamp,
+    /// After every monitor's snapshot was read.
+    pub snapshots: Timestamp,
+    /// After ranking and labelling.
+    pub labelled: Timestamp,
+    /// After the last show call returned.
+    pub shown: Timestamp,
+    pub hints: usize,
+    pub target: MonitorId,
+    /// Every monitor's snapshot was complete.
+    pub complete: bool,
+    /// The oldest `taken_at` among the snapshots read.
+    pub oldest_snapshot: Timestamp,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -62,8 +160,10 @@ pub enum Outcome {
     },
     /// The key matched no label; it is dropped and the hints stay up.
     NoMatch,
+    /// A label was typed and `action` done at `at`.
     Clicked {
         at: GlobalPoint,
+        action: Action,
     },
     Cancelled,
 }
@@ -71,60 +171,89 @@ pub enum Outcome {
 enum State {
     Idle,
     Showing {
-        targets: Vec<(Label, Element)>,
+        /// `labels[i]` points at `elements[i]`, best-ranked first.
+        labels: Vec<Label>,
+        elements: Vec<Element>,
         typed: Vec<PhysicalKey>,
     },
 }
 
-pub struct Engine<A, I, O, K, G> {
-    config: Config,
-    monitors: Vec<Monitor>,
-    a11y: A,
-    injector: I,
-    overlay: O,
-    keyboard: K,
-    gaze: G,
-    state: State,
+/// The backends the engine drives.
+#[derive(Debug)]
+pub struct Parts<A, I, O, K, G, L> {
+    pub a11y: A,
+    pub injector: I,
+    pub overlay: O,
+    /// Must already be started; the engine only releases the grab.
+    pub keyboard: K,
+    pub gaze: G,
+    /// Read when the hotkey fires, to draw what each label key prints.
+    pub layout: L,
 }
 
-impl<A, I, O, K, G> Engine<A, I, O, K, G>
+pub struct Engine<A, I, O, K, G, L> {
+    config: Config,
+    monitors: Vec<Monitor>,
+    parts: Parts<A, I, O, K, G, L>,
+    state: State,
+    last_invoke: Option<InvokeStats>,
+}
+
+impl<A, I, O, K, G, L> Engine<A, I, O, K, G, L>
 where
     A: AccessibilityProvider,
     I: InputInjector,
     O: OverlayRenderer,
     K: KeyboardGrab,
     G: GazeSource,
+    L: KeyboardLayout,
 {
-    /// `keyboard` must already be started; the engine only releases the grab.
     pub fn new(
         config: Config,
         monitors: Vec<Monitor>,
-        a11y: A,
-        injector: I,
-        mut overlay: O,
-        keyboard: K,
-        gaze: G,
+        mut parts: Parts<A, I, O, K, G, L>,
     ) -> Result<Self, EngineError> {
         if monitors.is_empty() {
             return Err(EngineError::NoMonitors);
         }
-        overlay.prepare(&monitors)?;
+        parts.overlay.prepare(&monitors)?;
         Ok(Self {
             config,
             monitors,
-            a11y,
-            injector,
-            overlay,
-            keyboard,
-            gaze,
+            parts,
             state: State::Idle,
+            last_invoke: None,
         })
+    }
+
+    /// The backends, for platform calls the traits don't cover (such as
+    /// suspending an overlay under a full-screen app).
+    pub fn parts(&self) -> &Parts<A, I, O, K, G, L> {
+        &self.parts
+    }
+
+    pub fn monitors(&self) -> &[Monitor] {
+        &self.monitors
+    }
+
+    /// The step times of the newest invoke that showed hints.
+    pub fn last_invoke(&self) -> Option<InvokeStats> {
+        self.last_invoke
+    }
+
+    pub fn is_showing(&self) -> bool {
+        matches!(self.state, State::Showing { .. })
+    }
+
+    /// Hides the hints and releases the keyboard, as Esc does.
+    pub fn cancel(&mut self) {
+        self.finish();
     }
 
     pub fn handle(&mut self, event: HookEvent) -> Result<Outcome, EngineError> {
         let result = match event {
             HookEvent::Hotkey { at } => self.invoke(at),
-            HookEvent::Key(k) if k.down => self.key(k.key),
+            HookEvent::Key(k) if k.down => self.key(k.key, k.modifiers),
             HookEvent::Key(_) => Ok(Outcome::Ignored),
         };
         // A failed invoke must never leave the keyboard swallowing keys.
@@ -141,18 +270,22 @@ where
             return Ok(Outcome::Cancelled);
         }
 
+        let started = Timestamp::now();
         let target = self.target_monitor()?;
         let deadline = at.saturating_add(self.config.snapshot_budget);
 
-        // The target monitor goes first, so its elements get the first labels
-        // (in M1, the shortest ones).
+        // The target monitor is shown first, so its hints reach the screen first.
         let mut order: Vec<MonitorId> = self.monitors.iter().map(|m| m.id).collect();
         order.sort_by_key(|&id| id != target);
 
-        let mut elements = Vec::new();
+        let mut found = Vec::new();
+        let mut complete = true;
+        let mut oldest_snapshot = started;
         for &id in &order {
-            let snapshot = self.a11y.snapshot(id, deadline);
-            elements.extend(
+            let snapshot = self.parts.a11y.snapshot(id, deadline);
+            complete &= snapshot.complete;
+            oldest_snapshot = oldest_snapshot.min(snapshot.taken_at);
+            found.extend(
                 snapshot
                     .elements
                     .iter()
@@ -160,35 +293,78 @@ where
                     .copied(),
             );
         }
-        if elements.is_empty() {
+        let snapshots = Timestamp::now();
+        if found.is_empty() {
             self.finish();
             return Ok(Outcome::NothingToHint);
         }
 
+        // Best-ranked first, so they get the shortest labels.
+        let cursor = self.parts.injector.cursor().ok();
+        let elements: Vec<Element> = rank::rank(&found, &self.monitors, target, cursor)
+            .into_iter()
+            .map(|i| found[i])
+            .collect();
         let labels = labels::assign(elements.len(), &self.config.alphabet)?;
-        let targets: Vec<(Label, Element)> = labels.into_iter().zip(elements).collect();
+
+        // What each alphabet key prints right now, upper-cased for drawing.
+        self.parts.layout.refresh();
+        let printed: Vec<(PhysicalKey, char)> = self
+            .config
+            .alphabet
+            .iter()
+            .map(|&k| {
+                let c = self.parts.layout.label(k);
+                (k, c.and_then(|c| c.to_uppercase().next()).unwrap_or('?'))
+            })
+            .collect();
+        let glyphs = |label: &Label| {
+            let mut out = ['?'; Label::MAX_LEN];
+            for (slot, k) in out.iter_mut().zip(label.keys()) {
+                if let Some(&(_, c)) = printed.iter().find(|(p, _)| p == k) {
+                    *slot = c;
+                }
+            }
+            out
+        };
+        let labelled = Timestamp::now();
+
         for &id in &order {
-            let hints: Vec<Hint> = targets
+            let hints: Vec<Hint> = labels
                 .iter()
+                .zip(&elements)
                 .filter(|(_, e)| e.monitor == id)
-                .map(|&(label, e)| Hint {
-                    label,
-                    anchor: e.click_point,
+                .map(|(label, e)| Hint {
+                    label: *label,
+                    glyphs: glyphs(label),
+                    anchor: Point::new(e.bounds.x, e.bounds.y),
                     target: e.bounds,
                 })
                 .collect();
             if !hints.is_empty() {
-                self.overlay.show(id, &hints)?;
+                self.parts.overlay.show(id, &hints)?;
             }
         }
 
-        let hints = targets.len();
+        let hints = elements.len();
         self.state = State::Showing {
-            targets,
+            labels,
+            elements,
             typed: Vec::new(),
         };
-        let elapsed_us =
-            u64::try_from(Timestamp::now().duration_since(at).as_micros()).unwrap_or(u64::MAX);
+        let shown = Timestamp::now();
+        self.last_invoke = Some(InvokeStats {
+            at,
+            started,
+            snapshots,
+            labelled,
+            shown,
+            hints,
+            target,
+            complete,
+            oldest_snapshot,
+        });
+        let elapsed_us = u64::try_from(shown.duration_since(at).as_micros()).unwrap_or(u64::MAX);
         tracing::debug!(hints, monitor = target.0, elapsed_us, "hints shown");
         Ok(Outcome::Shown { hints, target })
     }
@@ -196,10 +372,10 @@ where
     /// Gaze estimate, else the monitor under the cursor, else the primary.
     fn target_monitor(&self) -> Result<MonitorId, EngineError> {
         let known = |id: MonitorId| self.monitors.iter().any(|m| m.id == id);
-        if let Some(gaze) = self.gaze.current().filter(|g| known(g.monitor)) {
+        if let Some(gaze) = self.parts.gaze.current().filter(|g| known(g.monitor)) {
             return Ok(gaze.monitor);
         }
-        if let Ok(cursor) = self.injector.cursor()
+        if let Ok(cursor) = self.parts.injector.cursor()
             && let Some(m) = self.monitors.iter().find(|m| m.to_local(cursor).is_some())
         {
             return Ok(m.id);
@@ -212,8 +388,13 @@ where
             .ok_or(EngineError::NoMonitors)
     }
 
-    fn key(&mut self, key: PhysicalKey) -> Result<Outcome, EngineError> {
-        let State::Showing { targets, typed } = &mut self.state else {
+    fn key(&mut self, key: PhysicalKey, modifiers: Modifiers) -> Result<Outcome, EngineError> {
+        let State::Showing {
+            labels,
+            elements,
+            typed,
+        } = &mut self.state
+        else {
             return Ok(Outcome::Ignored);
         };
 
@@ -225,28 +406,27 @@ where
             PhysicalKey::Backspace => {
                 typed.pop();
             }
-            _ => {
-                typed.push(key);
-                let mut matching = targets.iter().filter(|(label, _)| label.starts_with(typed));
-                let Some(&(label, element)) = matching.next() else {
-                    typed.pop();
-                    return Ok(Outcome::NoMatch);
-                };
-                if matching.next().is_none() && label.keys().len() == typed.len() {
-                    return self.click(element);
-                }
-            }
+            _ => typed.push(key),
         }
 
-        let remaining = targets
-            .iter()
-            .filter(|(label, _)| label.starts_with(typed))
-            .count();
-        self.overlay.filter(typed)?;
+        let remaining = match labels::narrow(labels, typed) {
+            Narrowed::Exact(i) => {
+                let element = elements[i];
+                let action = self.config.actions.pick(modifiers);
+                return self.act(element, action);
+            }
+            Narrowed::Nothing => {
+                // Drop the key; what was typed before still matches.
+                typed.pop();
+                return Ok(Outcome::NoMatch);
+            }
+            Narrowed::Candidates(n) => n,
+        };
+        self.parts.overlay.filter(typed)?;
         Ok(Outcome::Narrowed { remaining })
     }
 
-    fn click(&mut self, element: Element) -> Result<Outcome, EngineError> {
+    fn act(&mut self, element: Element, action: Action) -> Result<Outcome, EngineError> {
         // Hide first so the target app sees its own window, not ours.
         self.finish();
         let monitor = self
@@ -255,19 +435,30 @@ where
             .find(|m| m.id == element.monitor)
             .ok_or(EngineError::UnknownMonitor(element.monitor))?;
         let at = monitor.to_global(element.click_point);
-        self.injector.move_to(at)?;
-        self.injector.click(MouseButton::Left, 1)?;
-        Ok(Outcome::Clicked { at })
+        let back = (self.config.actions.restore_cursor && action != Action::Move)
+            .then(|| self.parts.injector.cursor().ok())
+            .flatten();
+        self.parts.injector.move_to(at)?;
+        match action {
+            Action::Click => self.parts.injector.click(MouseButton::Left, 1)?,
+            Action::RightClick => self.parts.injector.click(MouseButton::Right, 1)?,
+            Action::DoubleClick => self.parts.injector.click(MouseButton::Left, 2)?,
+            Action::Move => {}
+        }
+        if let Some(back) = back {
+            self.parts.injector.move_to(back)?;
+        }
+        Ok(Outcome::Clicked { at, action })
     }
 
     fn finish(&mut self) {
-        self.overlay.hide_all();
-        self.keyboard.set_grabbed(false);
+        self.parts.overlay.hide_all();
+        self.parts.keyboard.set_grabbed(false);
         self.state = State::Idle;
     }
 }
 
-impl<A, I, O, K, G> fmt::Debug for Engine<A, I, O, K, G> {
+impl<A, I, O, K, G, L> fmt::Debug for Engine<A, I, O, K, G, L> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Engine")
             .field("config", &self.config)

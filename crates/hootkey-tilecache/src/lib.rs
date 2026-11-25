@@ -2,6 +2,8 @@
 //! Per-monitor tile grid in logical pixels. Tile hashing, the detection cache
 //! and scroll-offset detection arrive in M2.
 
+#![forbid(unsafe_code)]
+
 use hootkey_core::Rect;
 
 /// Overlapping square tiles covering one monitor's logical area. The last

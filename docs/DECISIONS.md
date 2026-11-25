@@ -2,6 +2,219 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-023 · 2026-11-25 · The overlay is raised again when something covers it
+
+- **Context:** an overlay became topmost when it was made and was never raised again. A topmost window raised later, such as a taskbar, stayed above it until Hootkey restarted, and hid its hints. On 2026-11-25 the taskbars of two of three monitors were above their overlays. What raises one:
+  - The primary taskbar getting the focus, as when it is pressed: seen once in a z-order log of 50 minutes of normal use, and 2 of 2 times in a test. Two presses on the other monitors' taskbars didn't raise them.
+  - A full-screen window closing: the shell takes the taskbar out of the topmost windows meanwhile, and puts it back above the overlay (3 of 3).
+  - D-016's property made it show. Without it, in 2 of 2 starts, the taskbar wasn't topmost and stayed below the overlay, also with the focus. With it, it is topmost.
+- **Options:**
+  - raise on every show, before the frame is presented, or after it
+  - raise only if a visible, uncloaked window above overlaps the overlay, before the frame or after it
+  - also raise in the background, when another app comes to the front, so that the next show needn't. Doing it for every change of the z-order instead could go round in circles with another program that does the same
+- **Measurements:** raising takes 0.9–1.1 ms at p50 and 1.9–3.0 ms at p95 on the overlay thread, and the check alone 0.001 and 0.003 ms (600 shows per case, three monitors, on a desktop that is never shown). Raising on every show would cost that each time.
+
+  On the real desktop, 2026-11-25: 432 invokes, two runs per build in mirrored order, 24 per monitor and run, 680 hints. A small topmost window was kept below the overlay (free), above it but away from the marker (elsewhere), or over the marker (covered). t2 in ms, p50 / p95, and the difference from free within the same run and monitor, with its 95% interval (medians):
+
+  | | Free | Elsewhere | Covered | Elsewhere against free | Covered against free |
+  | --- | --- | --- | --- | --- | --- |
+  | bc7a724, no raise | 26.8 / 48.3 | 24.6 / 68.9 | never shown, 48 of 48 | -0.5 (-2.6 to +3.4) | |
+  | Raise before the frame | 23.3 / 56.2 | 35.8 / 67.0 | 35.5 / 59.6 | +15.6 (+11.2 to +19.1) | +13.8 (+8.5 to +17.0) |
+  | Raise after the frame | 21.7 / 37.9 | 25.9 / 53.7 | 28.0 / 54.3 | +10.3 (+5.0 to +12.8) | +5.9 (+3.2 to +12.1) |
+
+  - t1 against free, elsewhere and covered: +1.9 and +1.5 ms before, +0.2 and +0.2 after.
+  - The machine was busier in the first two runs (t1 p95 20–58 ms, against 7–17 in the rest), so compare across the row, not between builds. A show that needs no raise can't be told from no raise here.
+  - So a show that has to raise had p95 54 ms after the frame and 60–67 before it, above the 50 ms goal. That is the first show after something covers the overlay. The background raise below takes it off most of them.
+  - With the raise, the overlay was above the covering window in all 192 shows that had to raise it, and no focus change in any of the 432 shows. Do Not Disturb was off and the notification state 5 in all of them.
+  - With the raise before the frame: an open menu stayed open through three shows, with the overlay above it (its window wasn't in front); in 24 shows over a covering window the marker appeared once and stayed (sampled about 140 times a second); over a full-screen topmost window the overlay was suspended, its hints showed above it on a hotkey, and it was hidden again after the cancel.
+
+  With both raises, on the real desktop and a quieter machine (t1 p95 6–8 ms in every run), 2026-11-25: 288 invokes, four runs per build in mirrored order, 12 per monitor and run, 598 hints. "Focus" gave the square the focus over the marker, as a pressed taskbar gets it, then gave the focus back, 1.2 s before the hotkey. "Covered" raised it without a change of focus, as a menu is. t2 in ms, p50 / p95:
+
+  | | Free | Covered | Focus |
+  | --- | --- | --- | --- |
+  | bc7a724 | 18.0 / 26.0 | never shown, 48 of 48 | never shown, 48 of 48 |
+  | Both raises | 19.3 / 27.1 | 20.5 / 52.0 | 19.1 / 22.6 |
+
+  - Against free in the same run and monitor (difference of medians, 95% interval): covered +6.8 ms (+3.2 to +11.7), focus -1.4 (-2.9 to +0.1). t1 +0.3 (-0.1 to +0.7) and 0.0 (-0.3 to +0.3).
+  - The overlay was back on top before the show in 48 of 48 focus cases, and never with bc7a724.
+  - No focus change in any of the 288 shows, and no Do Not Disturb. An open menu in the focused window stayed open, and the window kept the focus, through three shows with the overlay above it. In 24 shows over a covering window the marker appeared once and stayed.
+  - The background raise, on the desktop that is never shown: it put all three overlays above a bar raised on each monitor, and neither raised nor showed them while they were suspended.
+  - The real taskbar on the primary monitor, with bc7a724: above the overlay after it got the focus, and still after the focus went back (2 of 2). With the raises: above it at first, and below it again 495 ms after it got the focus, 466 and 473 ms after a full-screen window closed, and once the focus had gone back (untimed). A first version also raised at once on the change of focus. The taskbar was above the overlay at 1 ms all the same (4 of 4 traces), so that raise came too early, and the final code doesn't have it.
+  - Full-screen windows on the primary monitor, one topmost and one not, with the raises: the overlay was suspended, its hints showed above the window at a hotkey with the window still in front, and it was hidden again after the cancel.
+- **Decision:** raise only if covered, with `SetWindowPos(HWND_TOPMOST)`, without moving, sizing or activating, on the overlay thread. Half a second after another app comes to the front, since the taskbar's place in the z-order changes only after that event (and the shell puts a taskbar back about 0.2 s after Start search closes). And in a show, after the frame, for what came on top since without such a change, such as a menu. A suspended overlay is neither raised nor shown in the background. Windows in a band above topmost ones, such as Start, stay above.
+- **Not measured:** the code without the raise at once, on the real desktop; it is otherwise the code measured.
+
+## D-022 · 2026-11-24 · The keyboard hook stays our own
+
+- **Context:** the hook swallows every key while hints show, matches keys by scan code, lets the keys it injects itself pass by their marker, and does as little as possible in its callback: Windows silently removes a hook that is too slow.
+- **Options:** our own `WH_KEYBOARD_LL` hook, or a crate. Read in their published sources: `rdev` 0.5.3, `handy-keys` 0.3.5, `win-hotkeys` 0.5.1 (all MIT), and two that came up in a search of crates.io, `inputs` 0.1.1 (MIT OR Apache-2.0) and `monio` 0.2.0 (Apache-2.0).
+- **Measurements:** none; nothing was built, since each fails on what it offers:
+
+  | | Can swallow every key | Scan codes | Injected-key markers | Added to the callback |
+  | --- | --- | --- | --- | --- |
+  | `rdev` | yes | no, virtual keys | no | a name lookup per key press, and a mouse hook it always installs |
+  | `handy-keys` | no, only registered hotkeys | no, its own key names | its own only | modifier state checks, and a mouse hook it always installs |
+  | `win-hotkeys` | key presses only, not releases | no, virtual keys | no; it passes every 0xE8 | a wait of up to 250 ms for another thread's answer |
+  | `monio` | yes | no, virtual keys | yes | two or three locks, a trait call, and a mouse hook it always installs |
+  | `inputs` | yes | as physical keys | yes | a lock, a 256-byte table copied out and back per key press, a panic guard |
+
+- **Decision:** our own hook. `inputs` is the closest, and was three months old. But a key injected by virtual key alone arrives as scan code 0, without the virtual key we look its scan code up from. It also injects by scan code only, so it couldn't send the mask key 0xE8 that D-014's release disguise needs.
+
+## D-021 · 2026-11-24 · The overlay stays on raw Direct2D and DirectComposition
+
+- **Context:** the overlay holds about half of the lines inside `unsafe` blocks. Microsoft's `windows-canvas`, `windows-composition` and `windows-window` 0.100.0 (MIT OR Apache-2.0) wrap Direct2D, Windows.UI.Composition and windows in safe calls.
+- **Options:**
+  - leave the overlay on the `windows` crate, in smaller safe functions
+  - replace it with the three crates
+  - keep our window, device and swap chain, and draw with `windows-canvas`
+- **Measurements** (Spike D, [D-canvas.md](spikes/D-canvas.md)), off screen, on the primary machine:
+  - `GpuDevice` used the NVIDIA GPU. The laptop panel is on the Intel one, and there is no way to choose.
+  - `SwapChain::present` waits for the display: 36–37 ms per frame at p50 on a swap chain nothing shows, against 1.6–1.7 ms for `Present(0)`. Nothing in `windows-composition` shows a swap chain.
+  - Colouring the typed part as a layout of its own moves the rest of the label in 357 of 2,100 cases, by up to 1.9 px at 150%.
+  - `windows-window` put the window at (0, 0) instead of where it was wanted, and activated and focused it.
+- **Decision:** leave it. D-011's latency, and not taking focus, rest on what these crates don't offer. The raw calls go into small safe functions instead. Not measured: the latency of a `CompositionDrawingSurface`, the one safe way to draw into a transparent window.
+
+## D-020 · 2026-11-24 · `--measure` keeps its own Desktop Duplication
+
+- **Context:** `measure.rs` reads one 4 × 4 patch per changed frame, on the GPU that drives each monitor, and needs the frame's dirty rects and `LastPresentTime`. D-010 already chose the `windows` crate for capture; this is whether a safe crate can replace it in `--measure`.
+- **Options:** our own calls; `dxgi-capture-rs` 1.2.2 (MIT).
+- **Measurements:** on the primary machine, with no frame captured.
+  - `dxgi-capture-rs` gives the dirty rects and `LastPresentTime`.
+  - Every one of its capture calls copies the whole frame, first to a staging texture it creates for that frame, then to memory. There is no call that copies a part.
+  - It picks an output by its index within an adapter, and takes the first adapter that has one. DXGI lists two 2560 × 1440 monitors on the NVIDIA GPU and the 2560 × 1600 panel on the Intel one. Indexes 0 and 1 gave the two NVIDIA monitors, and 2 and 3 gave nothing: the panel can't be reached.
+- **Decision:** our own calls. Two of the three conditions fail, and a whole-frame copy per frame would also change what `--measure` measures.
+
+## D-019 · 2026-11-24 · WinEvent hooks stay our own
+
+- **Context:** `hootkey-a11y` hooks two ranges of WinEvents on a thread of its own, and the app hooks foreground changes on its main thread. Two crates wrap `SetWinEventHook`.
+- **Options:**
+  - our own calls
+  - `win_event_hook` 0.4.2 (MIT): runs on the caller's thread and message loop, or on a thread of its own
+  - `wineventhook` 0.11.0 (MIT)
+- **Measurements:**
+  - `win_event_hook` next to our own hook on one thread, out of context, both ranges, with 4,000 known events from a hidden window of another process, twice: both saw all 4,000, with the same event, window, object and child ids, in the same order. Neither saw our own process's events.
+  - It handles each event under a lock, with a hash lookup. Over three runs, the thread spent 63,000, 39,000 and 48,000 cycles per event with it and 44,000, 61,000 and 36,000 without, so the cost is lost in the noise.
+  - When `SetWinEventHook` fails (tried with an empty range), `install` still returns `Ok` and `installed()` is true. Dropping that hook panics. Dropping two on the wrong thread panicked twice, which aborted the process.
+  - `with_event_range` can only widen the default range, which is every event. Setting the config's fields directly does narrow it.
+  - It adds eight packages to `Cargo.lock`, among them `rayon`, which it uses only for the thread of its own.
+  - `wineventhook` wasn't built: `tokio` is a required dependency, `hook` is an `async fn`, and each hook runs on a thread of its own. The two ranges would lose their order between them, and the app's hook has to run on the main thread.
+- **Decision:** our own calls, behind small safe functions. `win_event_hook` would hide a failed hook, which the app now reports in its tray menu as the reason hints aren't running, and stopping would then panic. Against that it saves two calls and the two callbacks; the message loops stay either way.
+
+## D-018 · 2026-11-24 · The app-data folders come from known-folders
+
+- **Context:** `paths.rs` called `SHGetKnownFolderPath` itself, in a 6-line `unsafe` block that also frees the shell's string. It was the only `unsafe` in that file.
+- **Options:**
+  - leave it
+  - `known-folders` 1.4.2 (Apache-2.0 OR MIT): the same call with the same default flags, freeing the string whether the call succeeded or not
+  - `%APPDATA%` and `%LOCALAPPDATA%`, which need no crate, but any process that starts Hootkey can change them
+- **Measurements:** none. It adds one package to `Cargo.lock`; its only dependency, `windows-sys` 0.61.2, was already there. `hootkey report` from the new build found the same log folder.
+- **Decision:** `known-folders`. A folder name that isn't valid UTF-16 is now kept as it is, where it used to be an error.
+
+## D-017 · 2026-11-24 · `unsafe` is denied outside the Windows backend files
+
+- **Context:** e4e85b1 has 74 `unsafe` blocks, in 12 of 50 files. Nothing kept them there.
+- **Options:**
+  - leave it to review
+  - deny `unsafe_code` in the workspace lints, and allow it per file with a reason
+  - the same, with `forbid` in every crate that has none
+- **Measurements:** none. Checked by adding an `unsafe` block to `hootkey-core` (forbidden), to `hootkey-a11y`'s `geom.rs` (denied) and to the app's `tray.rs`, whose parent module allows it (forbidden): each stops the build.
+- **Decision:** deny it in `[workspace.lints.rust]`. A file that needs it starts with `#![allow(unsafe_code, reason = "...")]`. Bench, capture, core, engine, gaze, tilecache and vision have none and forbid it, as do child modules of a file that allows it.
+- **After:** the raw calls that are left sit in small safe functions, nearly all one call to a block. Counted from `unsafe {` to its closing brace, in `crates/`:
+
+  | | e4e85b1 | With D-018 and the split |
+  | --- | --- | --- |
+  | Lines inside blocks | 636 of 11,646 | 197 of 12,157 |
+  | Largest block | 178 | 16 (one `CreateWindowExW`) |
+  | Blocks | 74 | 136 |
+  | Functions declared `unsafe` | 6 | 4 |
+  | Files with any | 12 of 50 | 9 of 54 |
+
+  More blocks is the price of one call to a block. The renderer, the marker observer, the accessibility worker and the app's message handling have none.
+- **Latency:** the same before and after, within the noise. Measured 2026-11-24 with `--measure`: each build twice in mirrored order, with 15 invokes on each of the three monitors per run and 520 hints in every invoke. All 180 got their t2.
+
+  | | e4e85b1 | 59f8172 | Difference, 95% interval |
+  | --- | --- | --- | --- |
+  | Hotkey to compositor (t1), p50 | 4.2 ms | 4.1 ms | -0.3 to +0.1 ms |
+  | t1, p95 | 5.7 ms | 5.5 ms | -0.8 to +0.5 ms |
+  | Hotkey to screen (t2), p50 | 18.4 ms | 19.2 ms | -2.3 to +2.5 ms |
+  | t2, p95 | 25.1 ms | 25.7 ms | -1.4 to +1.4 ms |
+
+  e4e85b1's own two runs were 3.5 ms apart at t2's p50. Both builds are above step 8's 22.1 ms at t2's p95; the setup differed, so compare only within this table.
+- **Real app, 2026-11-25:** the drawing types were also kept on the thread that made them (`gpu.rs`; they had been `Send` and `Sync`), and that build then ran M1's sign-off driver. All 39 actions (move, click, right click and double click in File Explorer, Chrome and VS Code on all three monitors) had the right effect, within 1 px. 168 invokes with 343–375 hints: hotkey to screen 16.1/23.0/34.8 ms (p50/p95/max), against 15.6/22.1/56.1 at step 8.
+
+## D-016 · 2026-11-23 · Overlays tell the shell they aren't full-screen apps
+
+- **Context:** with the app running, Windows' Do Not Disturb turned itself on. Each overlay is topmost, always visible (D-011) and exactly covers its monitor.
+- **Options:**
+  - set the `NonRudeHWND` window property before the overlay is first shown (documented in the remarks for `ITaskbarList2::MarkFullscreenWindow`)
+  - make each overlay 1 px smaller than its monitor
+  - hide the overlays between invokes, which costs the latency D-011 measured
+- **Measurements:** 2026-11-23, three monitors, Windows 11 build 26300, Chrome or an Electron app in front the whole time. For 40 s each, sampled 4 times a second, two rounds: the active Do Not Disturb profile (an undocumented WNF state) and `SHQueryUserNotificationState`. The two builds differ only in this property.
+
+  | | Samples | Do Not Disturb | Notification state |
+  | --- | --- | --- | --- |
+  | Hootkey closed | 306 | off in all | 5 (accepts notifications) |
+  | Without the property | 305 | on in all (profile 2) | 2 (busy) |
+  | With the property | 305 | off in all | 5 |
+
+- **Decision:** set `NonRudeHWND`, and remove it on `WM_NCDESTROY`. It keeps the overlays' size and the always-visible mode. Not measured: whether t1 or t2 change.
+
+## D-015 · 2026-11-14 · Details of the UI Automation provider
+
+- **Context:** M1 step 5 built D-013's provider. Some of its rules needed details that D-013 left open. Spike C's question about virtual desktops also got an answer: the windows nobody could see were most likely on monitors that had been unplugged.
+- **Options:** for each detail, D-013's rule as written, or a refinement. The refinements below have no numbers of their own. The test run measured the result as a whole.
+- **Decision:**
+  - **No virtual-desktop check.** Windows on other virtual desktops are cloaked already. Visibility is judged inside the monitors, so windows left on an unplugged monitor are skipped.
+  - **Windows the mouse clicks through** (layered and `WS_EX_TRANSPARENT`, like our overlays) are neither walked nor counted as covering others. Window rectangles are DWM's frame bounds, without the invisible resize borders. A window counts as visible when a part of at least 4 × 4 px shows.
+  - **The debounce has a ceiling:** a walk starts 150 ms after a window's last event, but no later than 1 s after the first one, so a window whose events never stop is still walked. Capture changes and caret and cursor moves don't count. A window that only moves isn't walked: its elements move with it.
+  - **Failures back off:** after a timeout, or while `IsHungAppWindow` says the app is hung, the window keeps its old snapshot, marked incomplete. It is retried after 5 s, then 10 s, doubling up to 60 s.
+  - **Click points:** each element is clipped to the part of its window that the windows above it leave visible. The click point is the centre of the largest visible piece, and `WindowFromPoint` must find that point on the element's own window.
+- **Measurements:** the `live` example on 2026-11-14, on the laptop panel alone, with 17 windows listed and 99–161 hints per invoke:
+  - Per invoke, listing the windows took 0.6–1.3 ms and composing 0.3–0.8 ms. The engine was done 1.2–2.4 ms after the key, and the first frame reached the compositor 2.2–4.5 ms after it.
+  - Warm walks, p50: Claude and Chrome 51–77 ms, Notepad 37–40 ms, the taskbar 29–153 ms. Fork's first walk took 1.2 s. No walk timed out.
+  - The user saw hints on clickable elements and none on covered parts, and the cursor landed on each element whose label was typed.
+
+## D-014 · 2026-11-10 · The default hotkey is Caps Lock
+
+- **Context:** M1's plan made Ctrl + Alt + Space the default hotkey. In the first manual test of the keyboard hook, pressing it in Notepad made Notepad show its menu access keys (the small letters on Fil, Rediger, ...). Notepad reacts to Alt going down and up, and the hook only swallows Space.
+- **Options:**
+  - keep Ctrl + Alt + Space, and hide Alt's release from the app the way AutoHotkey does: hold the release back, inject a harmless key, then release
+  - choose a default without Alt or the Windows key: Caps Lock alone, Ctrl + Shift + Space (VS Code's parameter hints), or Ctrl + Æ
+- **Measurements:** manual tests in Notepad, with the user watching the menu bar. The hook caught every press, 20–110 µs from the key to the channel.
+  - With the hook's harmless key sent right after the hotkey, Notepad still showed its access keys.
+  - With the release held back, the unassigned key 0xE8 injected before it, then the release: still shown.
+  - The same with F24 as the injected key: still shown.
+- **Decision:** the default hotkey is Caps Lock alone, chosen by the user, and configurable.
+  - Swallowing it keeps caps lock from toggling. Shift + Caps Lock doesn't match the hotkey, so it still toggles caps lock.
+  - The release disguise stays in the hook for anyone who configures a hotkey with Alt or the Windows key. It is AutoHotkey's fix for classic menus and the Start menu, though it didn't help in Notepad.
+
+## D-013 · 2026-11-10 · Cached, event-driven UI Automation; ten label keys
+
+- **Context:** M1 finds elements with UI Automation alone. Spike C measured what UIA queries cost on the primary machine, with 37 windows open, and what signals that a window's elements changed.
+- **Options:**
+  - walk windows when the hotkey fires, or keep snapshots that are walked in the background
+  - walk every window, or only the visible ones
+  - refresh on a timer, or on WinEvents
+  - eight label keys, or ten
+- **Measurements** (Spike C, [C-uia.md](spikes/C-uia.md)):
+  - One window takes 17–177 ms to walk warm, and Visual Studio and Fork (WPF) take 430–680 ms. The whole desktop takes 3.8 s warm and 6.2 s cold.
+  - 83% of the clickable elements were covered by other windows; 640 were visible.
+  - The occlusion check costs 3.3 µs per element.
+  - Chromium and Electron apps return a skeleton at the first query, and the full tree from the second.
+  - With Chrome in front, 18 of 21 changes came with WinEvents from Chrome. The events also fire often when nothing changed.
+  - Switching accessibility on cost Chrome and VS Code nothing measurable at idle.
+- **Decision:**
+  - **Never walk on the hotkey path.** The hotkey uses the newest snapshot of each window.
+  - **Background walks, on one worker thread:**
+    - It walks only windows that are at least partly visible, judged from the window rectangles in z-order. A window that becomes visible is walked then.
+    - A Chromium or Electron window is walked twice when first seen.
+    - Any WinEvent from a window, except capture start and end, schedules a walk of that window 150 ms after the last event.
+    - Each window has at most one walk in flight, and at least 500 ms between its walks.
+  - **The client** is created as `CUIAutomation8`, with a 500 ms connection timeout and a 2 s transaction timeout. A window whose walk times out keeps its old snapshot.
+  - **Occlusion is checked when the hotkey fires,** over the elements of visible windows only (about 2 ms for 640).
+  - **The default label alphabet has ten keys:** the home row, then G and H. Up to 1,000 labels fit in three keystrokes.
+- **Still open:** how File Explorer and VS Code signal changes. M1's provider logs the same data in normal use.
+
 ## D-012 · 2026-11-10 · Clicks on Windows go through enigo
 
 - **Context:** the brief assumes enigo for clicks. enigo 0.6.1 normalises absolute coordinates against the primary monitor only, without `MOUSEEVENTF_VIRTUALDESK`. The primary machine has a monitor at negative x and a 150% laptop panel.

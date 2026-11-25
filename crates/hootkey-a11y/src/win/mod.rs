@@ -1,0 +1,338 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The UI Automation provider (D-013).
+//!
+//! - A worker thread (MTA, owns no windows) keeps one snapshot per
+//!   top-level window. It lists the windows in z-order and walks only those
+//!   that can be seen at least in part. A window is walked when it is first
+//!   seen (Chromium and Electron windows twice), then again after its
+//!   WinEvents, debounced and rate-capped per window ([`Policy`]).
+//! - A listener thread hooks WinEvents out of context and tells the worker
+//!   which window each came from.
+//! - [`AccessibilityProvider::snapshot`] never walks: it composes the newest
+//!   per-window snapshots into per-monitor ones, in z-order, and drops each
+//!   element whose click point is on another window (`WindowFromPoint`).
+//!
+//! The process must be per-monitor DPI aware (v2), so every rectangle is in
+//! physical pixels. Logs and [`WalkReport`]s carry executable names, window
+//! classes, counts and times: never window titles, element names or text.
+
+mod desk;
+mod events;
+mod uia;
+mod worker;
+
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError, channel, sync_channel};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use hootkey_core::{Monitor, MonitorId, Timestamp};
+
+use crate::compose::{Composition, MonitorArea, WindowSnapshot, compose};
+use crate::schedule::{Policy, Reason};
+use crate::{A11yError, A11yEvent, A11ySnapshot, AccessibilityProvider};
+use desk::Key;
+use events::{Listener, RawEvent};
+
+/// The executable name of the foreground window's app, such as
+/// `chrome.exe`, for logs. Never the window title.
+pub fn foreground_exe() -> Option<String> {
+    desk::foreground().map(desk::exe_of)
+}
+
+/// The executable name and window class of the top-level window at a
+/// point, for logs. Never its title.
+pub fn window_at(x: i32, y: i32) -> Option<(String, String)> {
+    let k = desk::root_at(x, y);
+    (k != 0).then(|| (desk::exe_of(k), desk::class_of(k)))
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub policy: Policy,
+    /// UIA's connection timeout (`IUIAutomation2`).
+    pub connection_timeout: Duration,
+    /// UIA's transaction timeout: the longest one call into an app may take.
+    pub transaction_timeout: Duration,
+    /// The window list is re-read at least this often, in case an event was
+    /// missed.
+    pub relist_every: Duration,
+    /// Gets one report per walk, for logs.
+    pub walks: Option<Sender<WalkReport>>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            policy: Policy::default(),
+            connection_timeout: Duration::from_millis(500),
+            transaction_timeout: Duration::from_secs(2),
+            relist_every: Duration::from_secs(2),
+            walks: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WalkOutcome {
+    Ok,
+    /// UIA's timeout ran out; the window keeps its older snapshot.
+    Timeout,
+    /// The app's thread isn't taking messages, so it wasn't walked.
+    Hung,
+    /// The window closed.
+    Gone,
+    Failed,
+}
+
+/// What one walk did. No titles, names or text.
+#[derive(Clone, Debug)]
+pub struct WalkReport {
+    pub exe: Arc<str>,
+    pub class: Arc<str>,
+    pub reason: Reason,
+    /// WinEvents from the window since its previous walk started.
+    pub events: u32,
+    pub started: Timestamp,
+    pub duration: Duration,
+    pub outcome: WalkOutcome,
+    /// Control elements the query returned.
+    pub elements: usize,
+    pub clickable: usize,
+    /// Clickable elements that appeared, moved or went since the last walk.
+    pub changed: usize,
+}
+
+/// What [`WinA11y::compose_now`] found, with its cost.
+#[derive(Clone, Debug)]
+pub struct Composed {
+    pub monitors: Vec<(MonitorId, Arc<A11ySnapshot>)>,
+    pub windows: usize,
+    pub unwalked: usize,
+    pub occluded: usize,
+    /// Listing the windows, then composing (with the `WindowFromPoint` checks).
+    pub list_time: Duration,
+    pub compose_time: Duration,
+}
+
+impl Composed {
+    fn get(&self, monitor: MonitorId) -> Option<Arc<A11ySnapshot>> {
+        self.monitors
+            .iter()
+            .find(|(id, _)| *id == monitor)
+            .map(|(_, s)| s.clone())
+    }
+}
+
+enum Msg {
+    Event(RawEvent),
+    Invalidate(Option<MonitorId>),
+    /// The monitors changed: list the windows again.
+    Relist,
+    Stop,
+}
+
+#[derive(Default)]
+struct State {
+    snapshots: std::collections::HashMap<Key, Arc<WindowSnapshot>>,
+    /// The window being walked right now.
+    walking: Option<Key>,
+    monitors: Vec<MonitorArea>,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct Shared {
+    state: Mutex<State>,
+    /// Signalled whenever a walk ends.
+    walked: Condvar,
+    subscribers: Mutex<Vec<SyncSender<A11yEvent>>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Shared {
+    fn emit(&self, event: A11yEvent) {
+        lock(&self.subscribers).retain(|tx| match tx.try_send(event) {
+            Ok(()) | Err(TrySendError::Full(_)) => true,
+            Err(TrySendError::Disconnected(_)) => false,
+        });
+    }
+}
+
+pub struct WinA11y {
+    shared: Arc<Shared>,
+    tx: Sender<Msg>,
+    worker: Option<JoinHandle<()>>,
+    listener: Listener,
+    /// The engine asks once per monitor with the same deadline, so one
+    /// composition serves the whole invoke.
+    last: Mutex<Option<(Timestamp, Arc<Composed>)>>,
+}
+
+impl std::fmt::Debug for WinA11y {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = lock(&self.shared.state);
+        f.debug_struct("WinA11y")
+            .field("windows", &state.snapshots.len())
+            .field("generation", &state.generation)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WinA11y {
+    /// Starts the worker and the WinEvent listener. Only one can run per
+    /// process.
+    pub fn start(monitors: &[Monitor], config: Config) -> Result<Self, A11yError> {
+        let shared = Arc::new(Shared::default());
+        lock(&shared.state).monitors = monitors.iter().map(MonitorArea::from_monitor).collect();
+        let (tx, rx) = channel();
+        let listener = Listener::start(tx.clone())?;
+
+        let (ready_tx, ready_rx) = channel();
+        let worker_shared = shared.clone();
+        let worker = thread::Builder::new()
+            .name("hootkey-a11y".into())
+            .spawn(move || worker::run(worker_shared, rx, config, ready_tx))
+            .map_err(|e| A11yError::Os(format!("spawning the worker: {e}")))?;
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                shared,
+                tx,
+                worker: Some(worker),
+                listener,
+                last: Mutex::new(None),
+            }),
+            Ok(Err(e)) => {
+                let _ = worker.join();
+                Err(A11yError::Os(format!("UI Automation: {e}")))
+            }
+            Err(_) => {
+                let _ = worker.join();
+                Err(A11yError::Os("the worker died".into()))
+            }
+        }
+    }
+
+    /// After a display change.
+    pub fn set_monitors(&self, monitors: &[Monitor]) {
+        lock(&self.shared.state).monitors =
+            monitors.iter().map(MonitorArea::from_monitor).collect();
+        *lock(&self.last) = None;
+        let _ = self.tx.send(Msg::Relist);
+    }
+
+    /// Lists the windows and composes every monitor's snapshot now, on the
+    /// calling thread. [`AccessibilityProvider::snapshot`] uses this once
+    /// per invoke.
+    pub fn compose_now(&self) -> Composed {
+        let t = Instant::now();
+        let windows = desk::list();
+        let list_time = t.elapsed();
+        let (snapshots, monitors, generation) = {
+            let state = lock(&self.shared.state);
+            let snapshots: std::collections::HashMap<Key, Arc<WindowSnapshot>> = windows
+                .iter()
+                .filter_map(|w| state.snapshots.get(&w.key).map(|s| (w.key, s.clone())))
+                .collect();
+            (snapshots, state.monitors.clone(), state.generation)
+        };
+        let Composition {
+            monitors: per_monitor,
+            unwalked,
+            occluded,
+        } = compose(
+            &windows,
+            &snapshots,
+            &monitors,
+            generation,
+            Timestamp::now(),
+            |k, x, y| desk::root_at(x, y) == k,
+        );
+        Composed {
+            monitors: per_monitor
+                .into_iter()
+                .map(|(id, s)| (id, Arc::new(s)))
+                .collect(),
+            windows: windows.len(),
+            unwalked,
+            occluded,
+            list_time,
+            compose_time: t.elapsed().saturating_sub(list_time),
+        }
+    }
+
+    /// The composition the newest invoke used, for its log line.
+    pub fn last_composed(&self) -> Option<Arc<Composed>> {
+        lock(&self.last).as_ref().map(|(_, c)| c.clone())
+    }
+
+    /// Waits until `deadline` at most while the foreground window is being
+    /// walked, so a walk that is nearly done can still be used.
+    fn wait_for_foreground_walk(&self, deadline: Timestamp) {
+        let Some(fg) = desk::foreground() else {
+            return;
+        };
+        let mut state = lock(&self.shared.state);
+        while state.walking == Some(fg) {
+            let now = Timestamp::now();
+            if now >= deadline {
+                break;
+            }
+            state = self
+                .shared
+                .walked
+                .wait_timeout(state, deadline.duration_since(now))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+impl AccessibilityProvider for WinA11y {
+    fn snapshot(&self, monitor: MonitorId, deadline: Timestamp) -> Arc<A11ySnapshot> {
+        let cached = lock(&self.last)
+            .as_ref()
+            .filter(|(d, _)| *d == deadline)
+            .map(|(_, c)| c.clone());
+        let composed = match cached {
+            Some(c) => c,
+            None => {
+                self.wait_for_foreground_walk(deadline);
+                let c = Arc::new(self.compose_now());
+                *lock(&self.last) = Some((deadline, c.clone()));
+                c
+            }
+        };
+        composed.get(monitor).unwrap_or_else(|| {
+            Arc::new(A11ySnapshot {
+                taken_at: Timestamp::now(),
+                complete: true,
+                ..A11ySnapshot::default()
+            })
+        })
+    }
+
+    fn invalidate(&self, monitor: Option<MonitorId>) {
+        let _ = self.tx.send(Msg::Invalidate(monitor));
+    }
+
+    fn subscribe(&self) -> Receiver<A11yEvent> {
+        let (tx, rx) = sync_channel(64);
+        lock(&self.shared.subscribers).push(tx);
+        rx
+    }
+}
+
+impl Drop for WinA11y {
+    fn drop(&mut self) {
+        self.listener.stop();
+        let _ = self.tx.send(Msg::Stop);
+        if let Some(worker) = self.worker.take() {
+            // At most one UIA call long: the transaction timeout.
+            let _ = worker.join();
+        }
+    }
+}

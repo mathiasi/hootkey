@@ -10,10 +10,10 @@ use hootkey_core::{
     Element, GlobalPoint, Modifiers, Monitor, MonitorId, PhysicalKey, Point, Rect, Role, Source,
     Timestamp,
 };
-use hootkey_engine::{Config, Engine, Outcome};
+use hootkey_engine::{Action, Actions, Config, Engine, Outcome, Parts};
 use hootkey_gaze::GazeEstimate;
 use hootkey_gaze::mock::MockGaze;
-use hootkey_input::mock::{InputCall, InputLog, MockInjector, MockKeyboard};
+use hootkey_input::mock::{InputCall, InputLog, MockInjector, MockKeyboard, QwertyLayout};
 use hootkey_input::{HookEvent, Hotkey, KeyboardGrab, MouseButton};
 use hootkey_overlay::mock::{MockOverlay, OverlayCall, OverlayLog};
 
@@ -55,7 +55,7 @@ fn button(monitor: MonitorId, i: i32) -> Element {
 }
 
 struct Rig {
-    engine: Engine<MockA11y, MockInjector, MockOverlay, MockKeyboard, MockGaze>,
+    engine: Engine<MockA11y, MockInjector, MockOverlay, MockKeyboard, MockGaze, QwertyLayout>,
     keyboard: MockKeyboard,
     events: Receiver<HookEvent>,
     input: InputLog,
@@ -63,6 +63,37 @@ struct Rig {
 }
 
 fn rig(primary_buttons: i32, left_buttons: i32, gaze: Option<MonitorId>) -> Rig {
+    // On PRIMARY, nearest to its button 0, then 1, 2, ...
+    rig_at(
+        primary_buttons,
+        left_buttons,
+        gaze,
+        GlobalPoint::new(200.0, 200.0),
+    )
+}
+
+fn rig_at(
+    primary_buttons: i32,
+    left_buttons: i32,
+    gaze: Option<MonitorId>,
+    cursor: GlobalPoint,
+) -> Rig {
+    rig_full(
+        primary_buttons,
+        left_buttons,
+        gaze,
+        cursor,
+        Config::default(),
+    )
+}
+
+fn rig_full(
+    primary_buttons: i32,
+    left_buttons: i32,
+    gaze: Option<MonitorId>,
+    cursor: GlobalPoint,
+    config: Config,
+) -> Rig {
     let a11y = MockA11y::new();
     a11y.set_elements(
         PRIMARY,
@@ -70,7 +101,7 @@ fn rig(primary_buttons: i32, left_buttons: i32, gaze: Option<MonitorId>) -> Rig 
     );
     a11y.set_elements(LEFT, (0..left_buttons).map(|i| button(LEFT, i)).collect());
 
-    let injector = MockInjector::new(GlobalPoint::new(200.0, 200.0)); // on PRIMARY
+    let injector = MockInjector::new(cursor);
     let overlay = MockOverlay::new();
     let (input, overlay_log) = (injector.log(), overlay.log());
 
@@ -87,16 +118,15 @@ fn rig(primary_buttons: i32, left_buttons: i32, gaze: Option<MonitorId>) -> Rig 
     }));
 
     let monitors = vec![monitor(LEFT, -2560.0, false), monitor(PRIMARY, 0.0, true)];
-    let engine = Engine::new(
-        Config::default(),
-        monitors,
+    let parts = Parts {
         a11y,
         injector,
         overlay,
-        keyboard.clone(),
+        keyboard: keyboard.clone(),
         gaze,
-    )
-    .unwrap();
+        layout: QwertyLayout,
+    };
+    let engine = Engine::new(config, monitors, parts).unwrap();
     Rig {
         engine,
         keyboard,
@@ -158,7 +188,13 @@ fn typing_a_label_clicks_its_element_and_releases_everything() {
 
     // The cursor's monitor goes first, so "a" is PRIMARY's first button.
     let at = GlobalPoint::new(140.0, 115.0);
-    assert_eq!(rig.press(PhysicalKey::KeyA), Some(Outcome::Clicked { at }));
+    assert_eq!(
+        rig.press(PhysicalKey::KeyA),
+        Some(Outcome::Clicked {
+            at,
+            action: Action::Click
+        })
+    );
     assert_eq!(
         rig.input.calls(),
         vec![
@@ -175,11 +211,13 @@ fn clicks_on_the_left_monitor_use_negative_global_coordinates() {
     let mut rig = rig(3, 2, None);
     rig.hotkey();
 
-    // Labels a, s, d go to PRIMARY; f, j to LEFT.
+    // A, S, D go to PRIMARY. On LEFT, button 1 (x = -2220) is nearer the
+    // cursor than button 0 (x = -2420), so it gets F and button 0 gets J.
     assert_eq!(
-        rig.press(PhysicalKey::KeyF),
+        rig.press(PhysicalKey::KeyJ),
         Some(Outcome::Clicked {
-            at: GlobalPoint::new(-2420.0, 115.0)
+            at: GlobalPoint::new(-2420.0, 115.0),
+            action: Action::Click
         })
     );
 }
@@ -195,33 +233,67 @@ fn the_gazed_monitor_gets_the_first_labels() {
             target: LEFT
         })
     );
+    // LEFT's button nearest the cursor gets A.
     assert_eq!(
         rig.press(PhysicalKey::KeyA),
         Some(Outcome::Clicked {
-            at: GlobalPoint::new(-2420.0, 115.0)
+            at: GlobalPoint::new(-2220.0, 115.0),
+            action: Action::Click
+        })
+    );
+}
+
+#[test]
+fn the_element_nearest_the_cursor_gets_the_first_label() {
+    // The cursor sits on PRIMARY's button 2.
+    let mut rig = rig_at(3, 0, None, GlobalPoint::new(540.0, 115.0));
+    rig.hotkey();
+
+    assert_eq!(
+        rig.press(PhysicalKey::KeyA),
+        Some(Outcome::Clicked {
+            at: GlobalPoint::new(540.0, 115.0),
+            action: Action::Click
         })
     );
 }
 
 #[test]
 fn two_key_labels_narrow_then_click() {
-    // 12 elements with 8 home-row keys need two-key labels: aa, as, ad, ...
+    // 12 elements with the ten default keys: nine single keys (A S D F J K L
+    // ; G) for the nearest nine, then HA HS HD. PRIMARY's button 9 gets HA,
+    // and LEFT's buttons 1 and 0 get HS and HD.
     let mut rig = rig(10, 2, None);
     rig.hotkey();
 
     assert_eq!(
-        rig.press(PhysicalKey::KeyA),
-        Some(Outcome::Narrowed { remaining: 8 })
+        rig.press(PhysicalKey::KeyH),
+        Some(Outcome::Narrowed { remaining: 3 })
     );
     assert_eq!(
         rig.press(PhysicalKey::Backspace),
         Some(Outcome::Narrowed { remaining: 12 })
     );
-    rig.press(PhysicalKey::KeyA);
+    rig.press(PhysicalKey::KeyH);
     assert_eq!(
         rig.press(PhysicalKey::KeyS),
         Some(Outcome::Clicked {
-            at: GlobalPoint::new(340.0, 115.0)
+            at: GlobalPoint::new(-2220.0, 115.0),
+            action: Action::Click
+        })
+    );
+}
+
+#[test]
+fn a_single_key_label_clicks_even_when_longer_labels_exist() {
+    let mut rig = rig(10, 2, None);
+    rig.hotkey();
+
+    assert_eq!(
+        rig.press(PhysicalKey::KeyA),
+        Some(Outcome::Clicked {
+            at: GlobalPoint::new(140.0, 115.0),
+            action: Action::Click
         })
     );
 }
@@ -270,25 +342,186 @@ fn nothing_to_hint_releases_the_keyboard() {
 
 #[test]
 fn engine_needs_at_least_one_monitor() {
-    let result = Engine::new(
-        Config::default(),
-        vec![],
-        MockA11y::new(),
-        MockInjector::new(GlobalPoint::default()),
-        MockOverlay::new(),
-        MockKeyboard::new(),
-        MockGaze::default(),
-    );
-    assert!(result.is_err());
+    let parts = Parts {
+        a11y: MockA11y::new(),
+        injector: MockInjector::new(GlobalPoint::default()),
+        overlay: MockOverlay::new(),
+        keyboard: MockKeyboard::new(),
+        gaze: MockGaze::default(),
+        layout: QwertyLayout,
+    };
+    assert!(Engine::new(Config::default(), vec![], parts).is_err());
 }
 
 #[test]
-fn hint_anchors_are_element_click_points() {
+fn hints_sit_at_element_top_left_corners() {
     let mut rig = rig(1, 0, None);
     rig.hotkey();
 
     let Some(OverlayCall::Show { hints, .. }) = rig.overlay.calls().into_iter().next() else {
         panic!("no show call");
     };
-    assert_eq!(hints[0].anchor, Point::new(140, 115));
+    assert_eq!(hints[0].anchor, Point::new(100, 100));
+}
+
+#[test]
+fn hints_carry_what_their_keys_print_upper_cased() {
+    // 12 elements: PRIMARY's button 9 gets the two-key label HA.
+    let mut rig = rig(10, 2, None);
+    rig.hotkey();
+
+    let Some(OverlayCall::Show { hints, .. }) = rig.overlay.calls().into_iter().next() else {
+        panic!("no show call");
+    };
+    assert_eq!(hints[0].text(), "A");
+    assert_eq!(hints[9].text(), "HA");
+}
+
+#[test]
+fn shift_on_the_last_key_right_clicks() {
+    let mut rig = rig(3, 2, None);
+    rig.hotkey();
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::NONE
+    };
+
+    let at = GlobalPoint::new(140.0, 115.0);
+    assert_eq!(
+        rig.press_with(PhysicalKey::KeyA, shift),
+        Some(Outcome::Clicked {
+            at,
+            action: Action::RightClick
+        })
+    );
+    assert_eq!(
+        rig.input.calls(),
+        vec![
+            InputCall::MoveTo(at),
+            InputCall::Click(MouseButton::Right, 1)
+        ]
+    );
+}
+
+#[test]
+fn ctrl_double_clicks_and_alt_only_moves() {
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Modifiers::NONE
+    };
+    let alt = Modifiers {
+        alt: true,
+        ..Modifiers::NONE
+    };
+    let at = GlobalPoint::new(140.0, 115.0);
+
+    let mut doubling = rig(3, 2, None);
+    doubling.hotkey();
+    doubling.press_with(PhysicalKey::KeyA, ctrl);
+    assert_eq!(
+        doubling.input.calls(),
+        vec![
+            InputCall::MoveTo(at),
+            InputCall::Click(MouseButton::Left, 2)
+        ]
+    );
+
+    let mut moving = rig(3, 2, None);
+    moving.hotkey();
+    assert_eq!(
+        moving.press_with(PhysicalKey::KeyA, alt),
+        Some(Outcome::Clicked {
+            at,
+            action: Action::Move
+        })
+    );
+    assert_eq!(moving.input.calls(), vec![InputCall::MoveTo(at)]);
+}
+
+#[test]
+fn only_the_modifiers_on_the_last_key_count() {
+    // 12 elements: HS is a two-key label. Shift on H, nothing on S.
+    let mut rig = rig(10, 2, None);
+    rig.hotkey();
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::NONE
+    };
+    rig.press_with(PhysicalKey::KeyH, shift);
+    assert_eq!(
+        rig.press(PhysicalKey::KeyS),
+        Some(Outcome::Clicked {
+            at: GlobalPoint::new(-2220.0, 115.0),
+            action: Action::Click
+        })
+    );
+}
+
+#[test]
+fn restore_cursor_moves_back_after_a_click_but_not_after_a_move() {
+    let config = Config {
+        actions: Actions {
+            restore_cursor: true,
+            ..Actions::default()
+        },
+        ..Config::default()
+    };
+    let start = GlobalPoint::new(200.0, 200.0);
+    let at = GlobalPoint::new(140.0, 115.0);
+
+    let mut rig = rig_full(3, 0, None, start, config.clone());
+    rig.hotkey();
+    rig.press(PhysicalKey::KeyA);
+    assert_eq!(
+        rig.input.calls(),
+        vec![
+            InputCall::MoveTo(at),
+            InputCall::Click(MouseButton::Left, 1),
+            InputCall::MoveTo(start)
+        ]
+    );
+
+    let mut moving = rig_full(3, 0, None, start, config);
+    moving.hotkey();
+    let alt = Modifiers {
+        alt: true,
+        ..Modifiers::NONE
+    };
+    moving.press_with(PhysicalKey::KeyA, alt);
+    assert_eq!(moving.input.calls(), vec![InputCall::MoveTo(at)]);
+}
+
+#[test]
+fn an_action_can_be_turned_off() {
+    let actions = Actions {
+        right_click: None,
+        ..Actions::default()
+    };
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::NONE
+    };
+    assert_eq!(actions.pick(shift), Action::Click);
+    let both = Modifiers {
+        shift: true,
+        ctrl: true,
+        ..Modifiers::NONE
+    };
+    assert_eq!(Actions::default().pick(both), Action::RightClick);
+}
+
+#[test]
+fn an_invoke_records_its_step_times() {
+    let mut rig = rig(3, 2, None);
+    assert!(rig.engine.last_invoke().is_none());
+    rig.hotkey();
+
+    let stats = rig.engine.last_invoke().unwrap();
+    assert_eq!((stats.hints, stats.target), (5, PRIMARY));
+    assert!(stats.complete);
+    assert!(stats.at <= stats.started);
+    assert!(stats.started <= stats.snapshots);
+    assert!(stats.snapshots <= stats.labelled);
+    assert!(stats.labelled <= stats.shown);
+    assert!(stats.oldest_snapshot <= stats.started);
 }

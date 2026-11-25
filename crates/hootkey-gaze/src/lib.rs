@@ -2,6 +2,8 @@
 //! Which monitor the user is facing, from webcam head pose (M4). Opt-in:
 //! [`NoGaze`] is what runs when the camera is off.
 
+#![forbid(unsafe_code)]
+
 use hootkey_core::{MonitorId, Timestamp};
 
 #[cfg(any(test, feature = "mock"))]
