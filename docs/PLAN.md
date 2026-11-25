@@ -220,6 +220,16 @@ Each step ends in commits that compile and pass CI, and every run that needs you
 
 1. **Idle baseline.** Name Hootkey's own threads, measure Hootkey on a still screen for 10 minutes, and find out what wakes the driver's two threads (done, see What we know: the devices themselves, and no flag stops it). Fix `measure-run.ps1`, which measures only the cursor's monitor and closes your File Explorer windows.
    - Hands-off: 10 minutes, best while you're away.
+   - **Latency before vision**, 2026-11-25, with the rewritten `measure-run.ps1` on bab87f8: 90 invokes, 10 per window and monitor, with 643–916 hints. All 90 got their t2, and no snapshot was incomplete.
+
+     | Hotkey to screen (t2) | p50 | p95 | max | n |
+     | --- | --- | --- | --- | --- |
+     | Laptop panel, 150% | 18.8 ms | 32.1 ms | 34.2 ms | 30 |
+     | Middle monitor | 25.3 ms | 33.9 ms | 37.2 ms | 30 |
+     | Left monitor, negative x | 26.2 ms | 29.7 ms | 31.8 ms | 30 |
+     | All | 25.1 ms | 31.8 ms | 37.2 ms | 90 |
+
+     To the compositor (t1): 6.8 ms at p50, 9.6 at p95. M1's sign-off run had 15.6 and 22.1 ms to the screen, with 333–369 hints, in other windows and on another day. One run can't say whether the difference is the hints, the machine's load or the code; since then the code has had its `unsafe` confined (D-017, measured as no change), raises a covered overlay (D-023), and names its threads.
 2. **Spike F: what accessibility misses**, `spikes/gaps`. For every visible window, the share of its area that is a gap, under two or three rules for "known". It sends no input. It also has the first version of `collect`, which needs your OK (open question 3).
    - Targets: Fusion 360, Bambu Studio, Chrome, VS Code, Slack, Outlook, File Explorer, and any remote desktop or canvas app you use.
    - Result: the rule for `known`, the app for the done check, and the first corpus.
