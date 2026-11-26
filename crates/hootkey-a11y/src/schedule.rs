@@ -6,7 +6,7 @@
 //! A window whose events keep bringing walks that find nothing new, such as
 //! a page with a clock, is walked less and less often, until its events look
 //! different from those: a kind it didn't raise before, or more of them at
-//! once.
+//! once. One whose fruitless events were all renames may wait longer.
 
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -31,6 +31,11 @@ pub struct Policy {
     /// change, the gap doubles for each further one, up to `max_calm_gap`.
     pub calm_after: u32,
     pub max_calm_gap: Duration,
+    /// The same cap for a window whose fruitless events were all renames
+    /// (`EVENT_OBJECT_NAMECHANGE`), such as a page with a clock. A rename
+    /// rarely adds or moves anything that can be clicked, and any other kind
+    /// of event brings back the normal pace at once (D-026).
+    pub max_rename_gap: Duration,
 }
 
 impl Default for Policy {
@@ -43,6 +48,7 @@ impl Default for Policy {
             max_backoff: Duration::from_secs(60),
             calm_after: 3,
             max_calm_gap: Duration::from_secs(3),
+            max_rename_gap: Duration::from_secs(10),
         }
     }
 }
@@ -64,15 +70,19 @@ pub enum Reason {
 
 /// What a kind of event looks like to the scheduler, as one bit of a set. It
 /// only has to be the same for events of the same kind.
-fn kind_bit(kind: u32) -> u64 {
+const fn kind_bit(kind: u32) -> u64 {
     // The system events are 0x0003..=0x0017, the object events
     // 0x8000..=0x8018. Anything else shares the last bit of its range.
     if kind < 0x8000 {
-        1 << kind.min(30)
+        1 << if kind < 30 { kind } else { 30 }
     } else {
-        1 << (32 + (kind - 0x8000).min(30))
+        let i = kind - 0x8000;
+        1 << (32 + if i < 30 { i } else { 30 })
     }
 }
+
+/// `EVENT_OBJECT_NAMECHANGE`.
+const RENAME: u64 = kind_bit(0x800C);
 
 /// A change of size, which the listing noticed. Never taken for usual.
 const RESIZED: u64 = 1 << 63;
@@ -273,10 +283,14 @@ impl<K: Copy + Eq + Hash + Ord> Scheduler<K> {
             return self.policy.min_gap;
         }
         let doublings = (slot.calm - self.policy.calm_after + 1).min(16);
-        self.policy
-            .min_gap
-            .saturating_mul(1 << doublings)
-            .min(self.policy.max_calm_gap)
+        // Events that aren't unusual are of the usual kinds, so these are
+        // renames too.
+        let cap = if slot.usual_kinds == RENAME {
+            self.policy.max_rename_gap
+        } else {
+            self.policy.max_calm_gap
+        };
+        self.policy.min_gap.saturating_mul(1 << doublings).min(cap)
     }
 
     /// When `k` should be walked next, if it wants a walk and can have one.
@@ -590,7 +604,11 @@ mod tests {
     /// walk after that. Returns when each walk started, in ms. Nothing is
     /// pending afterwards.
     fn ticking(n: u64, kinds: &[u32]) -> (Scheduler<u32>, Vec<u64>) {
-        let mut s = sched();
+        ticking_in(sched(), n, kinds)
+    }
+
+    /// The same, with the scheduler given.
+    fn ticking_in(mut s: Scheduler<u32>, n: u64, kinds: &[u32]) -> (Scheduler<u32>, Vec<u64>) {
         walked(&mut s, 1);
         let mut walks = Vec::new();
         for i in 0.. {
@@ -628,8 +646,38 @@ mod tests {
     }
 
     #[test]
-    fn the_default_calm_gap_is_three_seconds() {
+    fn the_default_calm_gap_is_three_seconds_and_ten_for_renames() {
         assert_eq!(Policy::default().max_calm_gap, Duration::from_secs(3));
+        assert_eq!(Policy::default().max_rename_gap, Duration::from_secs(10));
+    }
+
+    /// The largest gap between two walks of a page that ticks with `kinds`,
+    /// under the default policy.
+    fn largest_default_gap(kinds: &[u32]) -> u64 {
+        let (_, walks) = ticking_in(Scheduler::new(Policy::default()), 60, kinds);
+        walks.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0)
+    }
+
+    #[test]
+    fn a_page_that_only_renames_waits_up_to_ten_seconds() {
+        assert_eq!(largest_default_gap(&[NAMECHANGE]), 10_000);
+    }
+
+    #[test]
+    fn a_page_that_renames_and_more_waits_up_to_three() {
+        assert_eq!(largest_default_gap(&[NAMECHANGE, REORDER]), 3000);
+        assert_eq!(largest_default_gap(&[REORDER]), 3000);
+    }
+
+    #[test]
+    fn another_kind_on_a_page_that_only_renames_is_walked_at_once() {
+        let policy = Policy::default();
+        let (mut s, walks) = ticking_in(Scheduler::new(policy), 60, &[NAMECHANGE]);
+        let last = walks.last().copied().unwrap_or(0);
+        s.event(1, NAMECHANGE, t(last + 2000));
+        assert_eq!(s.due_at(1), Some(t(last + 10_000)), "a rename waits");
+        s.event(1, SHOW, t(last + 2100));
+        assert_eq!(s.due_at(1), Some(t(last + 2250)));
     }
 
     #[test]

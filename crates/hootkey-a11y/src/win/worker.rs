@@ -89,6 +89,9 @@ struct Activity {
     other_time: Duration,
     /// Events per app, event kind, and whether the window was unseen.
     sources: HashMap<(Arc<str>, u32, bool), u32>,
+    /// The apps of windows that were never listed, each looked up once a
+    /// minute.
+    unlisted: HashMap<Key, Arc<str>>,
 }
 
 impl Activity {
@@ -228,10 +231,15 @@ impl Worker {
 
     fn event(&mut self, e: RawEvent) {
         let unseen = !self.sched.is_visible(e.root);
-        let exe = self
-            .windows
-            .get(&e.root)
-            .map_or_else(|| Arc::from("?"), |w| w.exe.clone());
+        let exe = match self.windows.get(&e.root) {
+            Some(w) => w.exe.clone(),
+            None => self
+                .activity
+                .unlisted
+                .entry(e.root)
+                .or_insert_with(|| desk::exe_of(e.root).into())
+                .clone(),
+        };
         self.activity.events += 1;
         self.activity.unseen_events += u32::from(unseen);
         *self
