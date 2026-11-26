@@ -249,15 +249,7 @@ impl Worker {
             self.relist_soon(e.at);
             return;
         }
-        let window_changed = e.top_level
-            && matches!(
-                e.event,
-                ev::OBJECT_SHOW
-                    | ev::OBJECT_HIDE
-                    | ev::OBJECT_LOCATIONCHANGE
-                    | ev::OBJECT_CLOAKED
-                    | ev::OBJECT_UNCLOAKED
-            );
+        let window_changed = changes_listing(&e, || self.may_be_seen(e.root));
         if window_changed
             || matches!(
                 e.event,
@@ -276,6 +268,11 @@ impl Worker {
         if !(e.top_level && e.event == ev::OBJECT_LOCATIONCHANGE) {
             self.sched.event(e.root, e.event, e.at);
         }
+    }
+
+    /// In the newest listing, or would be in the next.
+    fn may_be_seen(&self, k: Key) -> bool {
+        self.windows.get(&k).is_some_and(|w| w.listed) || desk::is_listable(k)
     }
 
     fn invalidate(&mut self, monitor: Option<MonitorId>) {
@@ -499,6 +496,22 @@ fn log(r: &WalkReport, why: &Started) {
 }
 
 /// The window keeps its older elements, marked as not current.
+/// Whether an event about a top-level window can change which windows are
+/// seen, so that the list is read again. A window that can't be seen can
+/// move as it likes: a launcher's hidden window was seen moving 30 times a
+/// second for minutes, and with a listing after each move that took 0.6%
+/// of a core (docs/PLAN.md, M2 step 1).
+fn changes_listing(e: &RawEvent, may_be_seen: impl FnOnce() -> bool) -> bool {
+    if !e.top_level {
+        return false;
+    }
+    match e.event {
+        ev::OBJECT_LOCATIONCHANGE => may_be_seen(),
+        ev::OBJECT_SHOW | ev::OBJECT_HIDE | ev::OBJECT_CLOAKED | ev::OBJECT_UNCLOAKED => true,
+        _ => false,
+    }
+}
+
 fn mark_incomplete(state: &mut State, k: Key) {
     if let Some(s) = state.snapshots.get_mut(&k)
         && s.complete
@@ -514,4 +527,50 @@ fn changed_count(old: &[Item], new: &[Item]) -> usize {
     let old: HashSet<&Item> = old.iter().collect();
     let new: HashSet<&Item> = new.iter().collect();
     old.symmetric_difference(&new).count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn top_level(event: u32) -> RawEvent {
+        RawEvent {
+            event,
+            root: 1,
+            top_level: true,
+            at: Timestamp(0),
+        }
+    }
+
+    #[test]
+    fn a_hidden_window_that_moves_is_no_reason_to_list_again() {
+        let e = top_level(ev::OBJECT_LOCATIONCHANGE);
+        assert!(!changes_listing(&e, || false));
+        assert!(changes_listing(&e, || true));
+    }
+
+    #[test]
+    fn showing_hiding_and_cloaking_always_are() {
+        for event in [
+            ev::OBJECT_SHOW,
+            ev::OBJECT_HIDE,
+            ev::OBJECT_CLOAKED,
+            ev::OBJECT_UNCLOAKED,
+        ] {
+            assert!(
+                changes_listing(&top_level(event), || panic!("not asked")),
+                "{event:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn events_inside_a_window_are_not() {
+        let e = RawEvent {
+            top_level: false,
+            ..top_level(ev::OBJECT_SHOW)
+        };
+        assert!(!changes_listing(&e, || true));
+        assert!(!changes_listing(&top_level(ev::OBJECT_FOCUS), || true));
+    }
 }
