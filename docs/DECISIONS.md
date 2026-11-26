@@ -2,6 +2,17 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-024 · 2026-11-26 · Webcam monitor selection doesn't use Qualcomm's EyeGaze
+
+- **Context:** Qualcomm AI Hub offers [EyeGaze](https://aihub.qualcomm.com/models/eyegaze) (release v0.67.0), labelled BSD-3-Clause, with ONNX downloads in float and w8a16 and 2.58M parameters. It takes a 96×160 grayscale crop of one eye and returns that eye's pitch and yaw. M4 tracks head pose instead (`BRIEF.md`, webcam monitor selection).
+- **Options:** use it in M4, beside head pose or instead of it; leave it out.
+- **Measurements:** none; read on 2026-11-26, not run:
+  - It estimates where the eyes point, not where the head points. Its source, [david-wb/gaze-estimation](https://github.com/david-wb/gaze-estimation), reports "~14% mean angular error" on MPIIGaze after training on UnityEyes alone.
+  - It needs an eye crop, so it would be a third model after the face detector and the landmark model, not a replacement for either.
+  - The BSD-3-Clause licence is Qualcomm's, on its ai-hub-models repo. The weights come from david-wb/gaze-estimation, which has no licence, and were trained on UnityEyes images, whose page gives none either. That fails the model rule in `BRIEF.md`, and `MODELS.md` would have no training-data licence to record.
+  - The hardware isn't the problem: the ONNX float export isn't tied to Snapdragon chips.
+- **Decision:** not used; M4 keeps head pose. For the face detector and landmarks, the same hub has candidates to check in M4: MediaPipe Face Detection (Apache-2.0, a port by zmurez/MediaPipePyTorch, with ONNX downloads; its page lists 6 keypoints), and Qualcomm's own Face-Det-Lite and Facial-Landmark-Detection (BSD-3-Clause weights, trained on a dataset Qualcomm hasn't released).
+
 ## D-023 · 2026-11-25 · The overlay is raised again when something covers it
 
 - **Context:** an overlay became topmost when it was made and was never raised again. A topmost window raised later, such as a taskbar, stayed above it until Hootkey restarted, and hid its hints. On 2026-11-25 the taskbars of two of three monitors were above their overlays. What raises one:
