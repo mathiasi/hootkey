@@ -70,9 +70,12 @@ $mods = $p.Modules | ForEach-Object {
     [pscustomobject]@{ Name = $_.ModuleName; Base = $base; End = $base + $_.ModuleMemorySize }
 }
 $threads = @{}
-foreach ($t in $p.Threads) {
-    $h = [HootkeyIdle.Native]::OpenThread(0x0840, $false, $t.Id) # query
-    if ($h -eq [IntPtr]::Zero) { continue }
+# Opens a thread of the process to read its cycles; a handle keeps working
+# after the thread ends, so a thread that ends before the run does is
+# counted too.
+function Add-Thread([int]$id) {
+    $h = [HootkeyIdle.Native]::OpenThread(0x0840, $false, $id) # query
+    if ($h -eq [IntPtr]::Zero) { return }
     $start = [IntPtr]::Zero
     [void][HootkeyIdle.Native]::NtQueryInformationThread($h, 9, [ref]$start, [IntPtr]::Size, [IntPtr]::Zero)
     $text = [IntPtr]::Zero
@@ -81,8 +84,10 @@ foreach ($t in $p.Threads) {
     [void][HootkeyIdle.Native]::LocalFree($text)
     $a = $start.ToInt64()
     $mod = $mods | Where-Object { $a -ge $_.Base -and $a -lt $_.End } | Select-Object -First 1
-    $threads[[int]$t.Id] = [pscustomobject]@{ H = $h; Name = $desc; Module = if ($mod) { $mod.Name } else { '?' } }
+    $threads[$id] = [pscustomobject]@{ H = $h; Name = $desc; Module = if ($mod) { $mod.Name } else { '?' } }
 }
+foreach ($t in $p.Threads) { Add-Thread $t.Id }
+$atStart = $threads.Count
 
 # System and display required, until this thread says otherwise or ends.
 if ([HootkeyIdle.Native]::SetThreadExecutionState(2147483651) -eq 0) { throw 'Windows refused to stay awake.' }
@@ -102,6 +107,10 @@ for ($i = 1; $i -le $n; $i++) {
     $until = [math]::Min($i * $SliceSeconds, $Minutes * 60)
     $wait = $until - $clock.Elapsed.TotalSeconds
     if ($wait -gt 0) { Start-Sleep -Milliseconds ([int]($wait * 1000)) }
+    # Threads started since: all their cycles count from here on, in the
+    # slice they're first seen in.
+    $p.Refresh()
+    foreach ($t in $p.Threads) { if (-not $threads.ContainsKey([int]$t.Id)) { Add-Thread $t.Id } }
     $c = @{}
     foreach ($id in $threads.Keys) {
         $v = [uint64]0
@@ -143,8 +152,9 @@ $stillCycles = ($still | Measure-Object Cycles -Sum).Sum
 
 $result = @(
     '{0:yyyy-MM-dd HH:mm}: {1} (pid {2}), {3}' -f (Get-Date), $Name, $p.Id, $p.Path
-    '{0:N1} s: {1:N3}% of a core ({2:N1} million cycles, at {3:N2} GHz); {4:N0} MB working set; {5} threads' -f
-        $seconds, (100 * $total / $hz / $seconds), ($total / 1e6), ($hz / 1e9), ($p.WorkingSet64 / 1MB), $threads.Count
+    '{0:N1} s: {1:N3}% of a core ({2:N1} million cycles, at {3:N2} GHz); {4:N0} MB working set; {5} threads, {6} of them started during the run' -f
+        $seconds, (100 * $total / $hz / $seconds), ($total / 1e6), ($hz / 1e9), ($p.WorkingSet64 / 1MB), $threads.Count,
+        ($threads.Count - $atStart)
     'By module: ' + (($rows | Group-Object Module | ForEach-Object {
         [pscustomobject]@{ N = $_.Name; P = ($_.Group | Measure-Object PercentOfCore -Sum).Sum }
     } | Where-Object P -gt 0.0005 | Sort-Object P -Descending | ForEach-Object { '{0} {1:N3}%' -f $_.N, $_.P }) -join ', ')

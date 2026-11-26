@@ -21,6 +21,7 @@ hootkey-a11y = { workspace = true, features = ["mock"] }
 hootkey-gaze = { workspace = true, features = ["mock"] }
 hootkey-input = { workspace = true, features = ["mock"] }
 hootkey-overlay = { workspace = true, features = ["mock"] }
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

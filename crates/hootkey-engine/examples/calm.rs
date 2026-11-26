@@ -9,7 +9,8 @@
 //! open and in view, in a window no other window covers. The page changes
 //! its buttons every 20 s of the wall clock, and this prints how long after
 //! each change a snapshot has it. `scripts/calm-run.ps1` does all of that,
-//! on a desktop that is never shown.
+//! on a desktop that is never shown. The provider's own log lines, among
+//! them what its worker did each minute, go to stdout too.
 //!
 //! Only executable names, counts and times: never titles, element names or
 //! text.
@@ -87,6 +88,10 @@ mod calm {
     }
 
     pub fn run() -> Result<(), String> {
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .init();
         set_dpi_aware();
         let mut args = std::env::args().skip(1);
         let calm = match args.next().as_deref() {

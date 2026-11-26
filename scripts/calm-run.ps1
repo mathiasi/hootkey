@@ -1,20 +1,26 @@
 # What the calm gap saves on a page that ticks for nothing, and how late it
 # makes a real change. Runs the calm example (crates/hootkey-engine/examples)
-# with the gap off, at its default, and at other caps, in mirrored order, and
-# reads its cycles with idle-run.ps1. Run it from PowerShell on the Windows
-# host:
+# once per case, in mirrored order, and reads its cycles with idle-run.ps1.
+# A case is `off`, `on` (the default cap) or a cap in seconds. Run it from
+# PowerShell on the Windows host:
 #
-#   .\scripts\calm-run.ps1 [-Minutes 3] [-Caps 3] [-Exe out\windows\calm.exe]
+#   .\scripts\calm-run.ps1 [-Minutes 3] [-Cases off,on,10] [-Once]
+#       [-MinimizeAfter 0] [-Exe out\windows\calm.exe]
+#
+# -Once runs each case once, in the order given. -MinimizeAfter minimizes
+# the page's window that many seconds after the calm example starts (0:
+# never), to see what a hidden page that ticks costs.
 #
 # Each run has an Edge window of its own (throwaway profile) on calm.html, on
 # a desktop of its own that is never shown. So nothing appears, no input is
-# sent, Hootkey can be running, and the machine can be in use or, in
-# principle, locked (not tried). At the end its processes are stopped and
-# the profile is deleted. While it runs it asks Windows not to sleep.
+# sent, Hootkey can be running, and the machine can be in use or locked. At
+# the end its processes are stopped and the profile is deleted. While it
+# runs it asks Windows not to sleep.
 #
 # A run's CPU depends on what else the machine is doing, so compare only
 # cycles and counts, and look at the walks per minute first.
-param([double]$Minutes = 3, [int[]]$Caps = @(3), [string]$Exe)
+param([double]$Minutes = 3, [string[]]$Cases = @('off', 'on', '10'), [switch]$Once,
+    [int]$MinimizeAfter = 0, [string]$Exe)
 $ErrorActionPreference = 'Stop'
 
 $repo = Split-Path $PSScriptRoot -Parent
@@ -47,12 +53,40 @@ public static class HootkeyDesk {
 }
 '@
 
+# Runs on the hidden desktop, where its EnumWindows sees only that desktop's
+# windows: after a while, minimizes Edge's visible top-level windows there.
+$minimizer = @'
+param([int]$After)
+Start-Sleep -Seconds $After
+Add-Type -Namespace HootkeyMin -Name W -MemberDefinition @"
+public delegate bool Each(IntPtr h, IntPtr l);
+[DllImport("user32.dll")] public static extern bool EnumWindows(Each f, IntPtr l);
+[DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+[DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassNameW(IntPtr h, System.Text.StringBuilder s, int n);
+"@
+$found = [System.Collections.Generic.List[IntPtr]]::new()
+[void][HootkeyMin.W]::EnumWindows([HootkeyMin.W+Each]{
+    param($h, $l)
+    $c = New-Object System.Text.StringBuilder 64
+    [void][HootkeyMin.W]::GetClassNameW($h, $c, 64)
+    if ($c.ToString() -eq 'Chrome_WidgetWin_1' -and [HootkeyMin.W]::IsWindowVisible($h)) { $found.Add($h) }
+    $true
+}, [IntPtr]::Zero)
+foreach ($h in $found) { [void][HootkeyMin.W]::ShowWindow($h, 6) } # SW_MINIMIZE
+Start-Sleep -Seconds 1
+'{0:HH:mm:ss}: minimized {1} of {2} windows' -f (Get-Date), @($found | Where-Object { [HootkeyMin.W]::IsIconic($_) }).Count, $found.Count
+'@
+
 # One run: mode 'off', or a cap in seconds ('' for the default).
 function Invoke-Calm([string]$mode, [string]$cap) {
     $tag = [guid]::NewGuid().ToString('N')
     $profileDir = Join-Path $env:TEMP "hootkey-calm-$tag"
     $desk = "HootkeyCalm$tag"
     $log = Join-Path $env:TEMP "hootkey-calm-$tag.txt"
+    $minScript = Join-Path $env:TEMP "hootkey-calm-$tag-min.ps1"
+    $minLog = Join-Path $env:TEMP "hootkey-calm-$tag-min.txt"
     $seconds = [int]($Minutes * 60)
     $handle = [HootkeyDesk]::CreateDesktopW($desk, [IntPtr]::Zero, [IntPtr]::Zero, 0, 0x10000000, [IntPtr]::Zero) # GENERIC_ALL
     if ($handle -eq [IntPtr]::Zero) { throw 'CreateDesktop failed.' }
@@ -64,9 +98,16 @@ function Invoke-Calm([string]$mode, [string]$cap) {
         $cmdPid = [HootkeyDesk]::Start($cmd, $desk, $env:TEMP)
         for ($i = 0; $i -lt 40 -and -not (Get-Process calm -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 250 }
         if (-not (Get-Process calm -ErrorAction SilentlyContinue)) { throw "calm didn't start: $(Get-Content $log -Raw -ErrorAction SilentlyContinue)" }
+        if ($MinimizeAfter -gt 0) {
+            $minimizer | Set-Content $minScript
+            [void][HootkeyDesk]::Start(("cmd.exe /c `"powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$minScript`" " +
+                "-After $MinimizeAfter > `"$minLog`" 2>&1`""), $desk, $env:TEMP)
+            '  calm started {0:HH:mm:ss}; its page is to be minimized {1} s later' -f (Get-Date), $MinimizeAfter
+        }
         & (Join-Path $PSScriptRoot 'idle-run.ps1') -Name calm -Minutes ($Minutes - 1) -SettleSeconds 15 |
             Select-Object -Skip 1 | ForEach-Object { "  $_" }
         Wait-Process -Id $cmdPid -Timeout ($seconds + 60) -ErrorAction SilentlyContinue
+        if ($MinimizeAfter -gt 0) { Get-Content $minLog -ErrorAction SilentlyContinue | ForEach-Object { "  $_" } }
         Get-Content $log | ForEach-Object { "  $_" }
     }
     finally {
@@ -74,15 +115,23 @@ function Invoke-Calm([string]$mode, [string]$cap) {
             ForEach-Object { Stop-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }
         Get-CimInstance Win32_Process -Filter "Name='calm.exe'" | Where-Object { $_.CommandLine -like "*$Exe*" } |
             ForEach-Object { Stop-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }
+        Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -like "*$minScript*" } |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }
         Start-Sleep -Seconds 2
         [void][HootkeyDesk]::CloseDesktop($handle)
-        Remove-Item $profileDir, $log -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item $profileDir, $log, $minScript, $minLog -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 
-$cases = @([pscustomobject]@{ Mode = 'off'; Cap = '' }, [pscustomobject]@{ Mode = 'on'; Cap = '' }) +
-    @($Caps | ForEach-Object { [pscustomobject]@{ Mode = 'on'; Cap = "$_" } })
-$order = $cases + $cases[($cases.Count - 1)..0]
+# Not $cases: PowerShell names ignore case, and -Cases holds only strings.
+$runs = @($Cases | ForEach-Object {
+    switch ($_) {
+        'off' { [pscustomobject]@{ Mode = 'off'; Cap = '' } }
+        'on' { [pscustomobject]@{ Mode = 'on'; Cap = '' } }
+        default { [pscustomobject]@{ Mode = 'on'; Cap = "$([int]$_)" } }
+    }
+})
+$order = if ($Once) { $runs } else { $runs + $runs[($runs.Count - 1)..0] }
 [void][HootkeyDesk]::SetThreadExecutionState(2147483649) # system required
 try {
     foreach ($c in $order) {
