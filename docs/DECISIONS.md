@@ -2,7 +2,7 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
-## D-024 · 2026-11-25 · Windows whose events lead to nothing are walked less often
+## D-025 · 2026-11-25 · Windows whose events lead to nothing are walked less often
 
 - **Context:** a Chrome window that raised one event a second was walked once a second, and no walk found a change. In three minutes without input that took 1.65% of a core, against M2's bar of 0.2%. Which page it was, and what raised the events, isn't known.
 - **Options:**
@@ -23,6 +23,17 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - A first version of the live test, on the visible desktop, was never run: an Edge popup over the top of the page would probably have hidden its buttons.
 - **Decision:** cap 3 s. A change that looks like a tick is seen 0.7 s late at p50 and 3 s at most, where 10 s would leave hints missing for 7.6 s. Changes that look different are as fast as before. Confirmed by the user on 2026-11-26, knowing that on a page that only ticks, 10 s would meet the idle bar (by the estimate above) and 3 s doesn't.
 - **Not measured:** how late changes are seen in the real app, hotkey latency with it, and whether a lock matters (the runs were locked, so nothing compares).
+
+## D-024 · 2026-11-26 · Webcam monitor selection doesn't use Qualcomm's EyeGaze
+
+- **Context:** Qualcomm AI Hub offers [EyeGaze](https://aihub.qualcomm.com/models/eyegaze) (release v0.67.0), labelled BSD-3-Clause, with ONNX downloads in float and w8a16 and 2.58M parameters. It takes a 96×160 grayscale crop of one eye and returns that eye's pitch and yaw. M4 tracks head pose instead (`BRIEF.md`, webcam monitor selection).
+- **Options:** use it in M4, beside head pose or instead of it; leave it out.
+- **Measurements:** none; read on 2026-11-26, not run:
+  - It estimates where the eyes point, not where the head points. Its source, [david-wb/gaze-estimation](https://github.com/david-wb/gaze-estimation), reports "~14% mean angular error" on MPIIGaze after training on UnityEyes alone.
+  - It needs an eye crop, so it would be a third model after the face detector and the landmark model, not a replacement for either.
+  - The BSD-3-Clause licence is Qualcomm's, on its ai-hub-models repo. The weights come from david-wb/gaze-estimation, which has no licence, and were trained on UnityEyes images, whose page gives none either. That fails the model rule in `BRIEF.md`, and `MODELS.md` would have no training-data licence to record.
+  - The hardware isn't the problem: the ONNX float export isn't tied to Snapdragon chips.
+- **Decision:** not used; M4 keeps head pose. For the face detector and landmarks, the same hub has candidates to check in M4: MediaPipe Face Detection (Apache-2.0, a port by zmurez/MediaPipePyTorch, with ONNX downloads; its page lists 6 keypoints), and Qualcomm's own Face-Det-Lite and Facial-Landmark-Detection (BSD-3-Clause weights, trained on a dataset Qualcomm hasn't released).
 
 ## D-023 · 2026-11-25 · The overlay is raised again when something covers it
 
