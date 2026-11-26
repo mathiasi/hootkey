@@ -2,6 +2,18 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-026 · 2026-11-26 · A window that only renames things waits up to 10 s
+
+- **Context:** with D-025's 3 s cap, a Chrome page in view that renamed something about three times a second was still walked 20 times a minute, about 75 ms each, and no walk found a change. That was 0.6–0.7% of a core in the sixth idle run (`docs/PLAN.md`, M2 step 1), against M2's bar of 0.2%. All its events were renames (`EVENT_OBJECT_NAMECHANGE`), as were the ticking page's in the third run.
+- **Options:**
+  - 3 s for every window, as in D-025
+  - 10 s for every window, which D-025 turned down: a change that looks like a tick was seen 7.6 s late
+  - 10 s only for a window whose fruitless events were all renames, and 3 s for the rest
+- **Measurements:** by the schedule, a page that only renames is walked 6 times a minute at 10 s, against 20 at 3 s. In the live tests of D-025 the page's ticks were shows, hides and reorders, so those results stand.
+  - Tried 2026-11-26 on the page that prompted it: no change, still 20 walks a minute over five minutes. Its renames had become about 12 a second, and besides them it raised a show, reorder or move inside the page about every 3 s (11 in 30 s, counted with a WinEvent hook). Those led to nothing too, so it isn't a window that only renames. The page in the third run raised only renames, one a second.
+- **Decision:** 10 s for windows whose fruitless events were all renames, chosen by the user on 2026-11-26. A rename alone rarely adds or moves anything that can be clicked, and any other kind of event (a show, a reorder, a move) still brings back the normal pace at once, so changes of that kind are as fast as before. A change made only of renames, on a page that ticks with renames, can be up to 10 s late.
+- **Not measured:** a page that only renames, live; and how late such a change is in the real app.
+
 ## D-025 · 2026-11-25 · Windows whose events lead to nothing are walked less often
 
 - **Context:** a Chrome window that raised one event a second was walked once a second, and no walk found a change. In three minutes without input that took 1.65% of a core, against M2's bar of 0.2%. Which page it was, and what raised the events, isn't known.
