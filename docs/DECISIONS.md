@@ -20,7 +20,7 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - The page resets the calm state every 20 s, so a page that only ticks is walked less often than this: 20 times a minute at a 3 s cap and 6 at 10 s, by the schedule. Not measured live.
   - The cost per walk differs by app: 57 walks a minute of the Chrome window cost 1.65% of a core. Scaled by walks, 3 s would leave about 0.6% on that page and 10 s about 0.17%. An estimate, not a measurement.
   - A first version of the live test, on the visible desktop, was never run: an Edge popup over the top of the page would probably have hidden its buttons.
-- **Decision:** cap 3 s. A change that looks like a tick is seen 0.7 s late at p50 and 3 s at most, where 10 s would leave hints missing for 7.6 s. Changes that look different are as fast as before. **To be confirmed by the user**, since 10 s meets the idle bar on such a page and 3 s doesn't.
+- **Decision:** cap 3 s. A change that looks like a tick is seen 0.7 s late at p50 and 3 s at most, where 10 s would leave hints missing for 7.6 s. Changes that look different are as fast as before. Confirmed by the user on 2026-11-26, knowing that on a page that only ticks, 10 s would meet the idle bar (by the estimate above) and 3 s doesn't.
 - **Not measured:** the real app, hotkey latency with it, and whether a lock matters (the runs were locked, so nothing compares).
 
 ## D-023 · 2026-11-25 · The overlay is raised again when something covers it
