@@ -79,6 +79,8 @@ struct Activity {
     /// Events from windows that can't be walked now: minimised, cloaked,
     /// covered, or never listed.
     unseen_events: u32,
+    /// Reported moves of top-level windows that led to no listing.
+    moves_ignored: u32,
     relists: u32,
     relist_time: Duration,
     walk_calls: u32,
@@ -108,6 +110,7 @@ impl Activity {
             timeouts = self.timeouts,
             events = self.events,
             unseen_events = self.unseen_events,
+            moves_ignored = self.moves_ignored,
             relists = self.relists,
             relist_ms = ms(self.relist_time),
             walk_calls = self.walk_calls,
@@ -249,7 +252,10 @@ impl Worker {
             self.relist_soon(e.at);
             return;
         }
-        let window_changed = changes_listing(&e, || self.may_be_seen(e.root));
+        let window_changed = changes_listing(&e, || self.move_matters(e.root));
+        if e.top_level && e.event == ev::OBJECT_LOCATIONCHANGE && !window_changed {
+            self.activity.moves_ignored += 1;
+        }
         if window_changed
             || matches!(
                 e.event,
@@ -270,9 +276,15 @@ impl Worker {
         }
     }
 
-    /// In the newest listing, or would be in the next.
-    fn may_be_seen(&self, k: Key) -> bool {
-        self.windows.get(&k).is_some_and(|w| w.listed) || desk::is_listable(k)
+    /// Whether a reported move of `k` can change the listing: it is in the
+    /// newest listing, somewhere else now, or it isn't and would be in the
+    /// next. Qt redraws a layered window with `UpdateLayeredWindow`, which
+    /// reports a move each time, also when the window stays put.
+    fn move_matters(&self, k: Key) -> bool {
+        match self.windows.get(&k) {
+            Some(w) if w.listed => desk::window_rect(k) != Some(w.rect),
+            _ => desk::is_listable(k),
+        }
     }
 
     fn invalidate(&mut self, monitor: Option<MonitorId>) {
@@ -497,16 +509,16 @@ fn log(r: &WalkReport, why: &Started) {
 
 /// The window keeps its older elements, marked as not current.
 /// Whether an event about a top-level window can change which windows are
-/// seen, so that the list is read again. A window that can't be seen can
-/// move as it likes: a launcher's hidden window was seen moving 30 times a
-/// second for minutes, and with a listing after each move that took 0.6%
-/// of a core (docs/PLAN.md, M2 step 1).
-fn changes_listing(e: &RawEvent, may_be_seen: impl FnOnce() -> bool) -> bool {
+/// seen, so that the list is read again. A reported move only can if
+/// `move_matters`: a launcher's layered window reported moves 30 times a
+/// second for minutes, and with a listing after each that took 0.6% of a
+/// core (docs/PLAN.md, M2 step 1).
+fn changes_listing(e: &RawEvent, move_matters: impl FnOnce() -> bool) -> bool {
     if !e.top_level {
         return false;
     }
     match e.event {
-        ev::OBJECT_LOCATIONCHANGE => may_be_seen(),
+        ev::OBJECT_LOCATIONCHANGE => move_matters(),
         ev::OBJECT_SHOW | ev::OBJECT_HIDE | ev::OBJECT_CLOAKED | ev::OBJECT_UNCLOAKED => true,
         _ => false,
     }
@@ -543,7 +555,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hidden_window_that_moves_is_no_reason_to_list_again() {
+    fn a_move_that_changes_nothing_is_no_reason_to_list_again() {
         let e = top_level(ev::OBJECT_LOCATIONCHANGE);
         assert!(!changes_listing(&e, || false));
         assert!(changes_listing(&e, || true));
