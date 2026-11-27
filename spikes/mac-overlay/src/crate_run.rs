@@ -217,3 +217,20 @@ pub fn run(
     }
     Ok(())
 }
+
+/// M3 step 4's full-screen check: the crate's empty panels on every display
+/// for `seconds`, as Hootkey keeps them between invokes, then gone.
+pub fn idle(seconds: u64) -> Result<(), String> {
+    stage::on_main(|mtm| {
+        let mut overlay = MacOverlay::new(mtm, Style::default(), None);
+        let monitors = monitors(mtm);
+        let result = overlay.prepare(&monitors).map_err(|e| e.to_string());
+        OVERLAY.with_borrow_mut(|o| *o = Some(overlay));
+        result
+    })??;
+    println!("empty panels up for {seconds} s");
+    sleep(Duration::from_secs(seconds));
+    stage::on_main(|_| OVERLAY.with_borrow_mut(|o| *o = None))?;
+    println!("panels gone");
+    Ok(())
+}

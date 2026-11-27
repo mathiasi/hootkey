@@ -60,7 +60,8 @@ const USAGE: &str = "usage: mac-overlay check  [--prompt]
        mac-overlay idle   --kind layers|metal
        mac-overlay cold   --kind layers|metal [--minutes N]
        mac-overlay show   --kind layers|metal --mode always|order [--seconds N]
-       mac-overlay crate-run [--hints N] [--triggers N] [--only DISPLAY] [--log FILE]";
+       mac-overlay crate-run [--hints N] [--triggers N] [--only DISPLAY] [--log FILE]
+       mac-overlay crate-idle [--seconds N]";
 
 #[cfg(target_os = "macos")]
 fn main() -> ExitCode {
@@ -167,6 +168,7 @@ fn parse(args: &[String]) -> Result<run::Options, String> {
         "cold",
         "show",
         "crate-run",
+        "crate-idle",
     ];
     if !COMMANDS.contains(&o.command.as_str()) {
         return Err(USAGE.into());
