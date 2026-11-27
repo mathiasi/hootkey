@@ -26,6 +26,12 @@ embed-resource = "3.0.12"
 enigo = "0.6.1"
 # The app-data folders on Windows (D-018).
 known-folders = "1.4.2"
+# The Mac's backends (M3), as Spikes H, I and J pinned them. Without their
+# default features, which bind every header and pull in Metal, IOSurface,
+# Security and CoreServices; each crate adds the ones it uses.
+objc2-application-services = { version = "0.3.2", default-features = false, features = ["std", "HIServices"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2.0.21"

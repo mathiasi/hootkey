@@ -1,0 +1,595 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! macOS backends (D-032): the event tap around [`GrabState`], and keyboard
+//! layouts through `UCKeyTranslate`. Clicks come with M3 step 3.
+//!
+//! - The tap is active, at the session level, at the head, on a thread of
+//!   its own with its own run loop, and needs Accessibility only. Its
+//!   callback does what M1's hook does and no more: about 0.2 ms in Spike I,
+//!   where macOS switched a tap off when one key held it for 1.7 s.
+//! - Key codes become `grab.rs`'s scan codes through [`mackeys`], by each
+//!   event's own keyboard type.
+//! - The hotkey's ⌘ and ⌥ releases go through. `grab.rs` asks for its
+//!   Windows disguise there, and nothing on the Mac needs one; swallowing the
+//!   release would leave ⌘ stuck.
+//! - When macOS switches the tap off, for a slow callback or for user input,
+//!   it is switched on again at once.
+//! - Once a second, the tap's thread checks that Hootkey is still allowed
+//!   under Accessibility, and removes the tap as soon as it isn't. Input is
+//!   reported to freeze system-wide when Accessibility is revoked while an
+//!   active tap runs. Whether a second is soon enough isn't known: that
+//!   freeze isn't tested, as agreed in the spike plan.
+//! - Carbon's keyboard calls abort the process off the main thread (Spike
+//!   I), so [`MacKeyboard::new`] and [`MacLayout`] check that they're on it.
+//!
+//! With secure input on (a password field has the keyboard), macOS shows a
+//! tap almost no keys, so the hotkey can't work; [`secure_input`] says when.
+
+#![allow(
+    unsafe_code,
+    reason = "the event tap, Carbon's keyboard layout calls and the run loop"
+)]
+
+use std::cell::{OnceCell, RefCell};
+use std::ffi::c_void;
+use std::ptr::{self, NonNull};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
+use std::sync::mpsc::{Sender, channel};
+use std::thread::{self, JoinHandle};
+
+use hootkey_core::{PhysicalKey, Timestamp};
+use objc2_application_services::AXIsProcessTrusted;
+use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, kCFRunLoopDefaultMode};
+use objc2_core_graphics::{
+    CGEvent, CGEventField, CGEventMask, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
+    CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
+};
+
+use crate::grab::{GrabState, RawKey};
+use crate::mackeys::{self, KeyboardKind, KindTable};
+use crate::scancode::ModifierKey;
+use crate::{HookEvent, Hotkey, InputError, KeyboardGrab, KeyboardLayout};
+
+#[link(name = "Carbon", kind = "framework")]
+unsafe extern "C" {
+    fn TISCopyCurrentKeyboardLayoutInputSource() -> *const c_void;
+    fn TISGetInputSourceProperty(source: *const c_void, key: *const c_void) -> *const c_void;
+    static kTISPropertyUnicodeKeyLayoutData: *const c_void;
+    fn UCKeyTranslate(
+        layout: *const c_void,
+        code: u16,
+        action: u16,
+        modifiers: u32,
+        keyboard_type: u32,
+        options: u32,
+        dead_key_state: *mut u32,
+        max_length: usize,
+        actual_length: *mut usize,
+        unicode: *mut u16,
+    ) -> i32;
+    fn LMGetKbdType() -> u8;
+    fn KBGetLayoutType(keyboard_type: i16) -> u32;
+    fn IsSecureEventInputEnabled() -> u8;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFDataGetBytePtr(data: *const c_void) -> *const u8;
+    fn CFRelease(object: *const c_void);
+}
+
+/// `kUCKeyActionDisplay`: what a key shows, not what it types.
+const DISPLAY: u16 = 3;
+/// `kUCKeyTranslateNoDeadKeysMask`.
+const NO_DEAD_KEYS: u32 = 1;
+
+/// Whether Hootkey is allowed under Privacy & Security, Accessibility.
+pub fn accessibility_trusted() -> bool {
+    // SAFETY: takes nothing and reads a permission.
+    unsafe { AXIsProcessTrusted() }
+}
+
+/// Whether secure input is on: a password field (or an app that asked for
+/// it) has the keyboard, and taps see almost no keys.
+pub fn secure_input() -> bool {
+    // SAFETY: takes nothing and reads a flag.
+    unsafe { IsSecureEventInputEnabled() != 0 }
+}
+
+/// The Mac key codes the system counts as down, of the ones a keyboard has.
+/// For checking that nothing is left stuck.
+pub fn keys_down() -> Vec<u16> {
+    (0..0x80u16)
+        .filter(|&c| CGEventSource::key_state(CGEventSourceStateID::HIDSystemState, c))
+        .collect()
+}
+
+fn on_main_thread() -> bool {
+    match (CFRunLoop::main(), CFRunLoop::current()) {
+        (Some(main), Some(this)) => CFRetained::as_ptr(&main) == CFRetained::as_ptr(&this),
+        _ => false,
+    }
+}
+
+/// The keyboard type of the keyboard last typed on, from any source.
+fn last_keyboard_type() -> u8 {
+    // SAFETY: takes nothing and returns a plain value.
+    unsafe { LMGetKbdType() }
+}
+
+fn kind_of(keyboard_type: u8) -> KeyboardKind {
+    // SAFETY: takes and returns plain values.
+    KeyboardKind::from_layout_type(unsafe { KBGetLayoutType(i16::from(keyboard_type)) })
+}
+
+/// Where the tap is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TapState {
+    /// Not started, or stopped.
+    Off,
+    Running,
+    /// Removed because Hootkey was no longer allowed under Accessibility.
+    LostAccess,
+}
+
+impl TapState {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Running,
+            2 => Self::LostAccess,
+            _ => Self::Off,
+        }
+    }
+
+    fn to_u8(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::Running => 1,
+            Self::LostAccess => 2,
+        }
+    }
+}
+
+/// What the tap's thread and the rest share.
+#[derive(Debug)]
+struct Status {
+    state: AtomicU8,
+    /// Times macOS switched the tap off and it was switched on again.
+    reenabled: AtomicU64,
+    /// The keyboard type of the newest key event, or -1 before the first.
+    keyboard_type: AtomicI64,
+    stop: AtomicBool,
+}
+
+impl Status {
+    fn set(&self, state: TapState) {
+        self.state.store(state.to_u8(), Ordering::Release);
+    }
+}
+
+/// The tap thread's run loop, so another thread can stop it.
+struct RunLoopRef(CFRetained<CFRunLoop>);
+
+// SAFETY: other threads only call `CFRunLoopStop` through it, which Core
+// Foundation allows from any thread.
+unsafe impl Send for RunLoopRef {}
+
+type Waker = Arc<dyn Fn() + Send + Sync>;
+
+/// What the tap's callback works with. It lives on the tap's thread only.
+struct TapContext {
+    grab: RefCell<GrabState>,
+    grabbed: Arc<AtomicBool>,
+    events: Sender<HookEvent>,
+    waker: Option<Waker>,
+    kinds: Arc<KindTable>,
+    status: Arc<Status>,
+    /// The tap itself, to switch it on again from its callback.
+    port: OnceCell<CFRetained<CFMachPort>>,
+}
+
+/// The global keyboard hook on macOS: an event tap on a thread of its own.
+pub struct MacKeyboard {
+    grabbed: Arc<AtomicBool>,
+    waker: Option<Waker>,
+    kinds: Arc<KindTable>,
+    status: Arc<Status>,
+    thread: Option<(RunLoopRef, JoinHandle<()>)>,
+}
+
+impl std::fmt::Debug for MacKeyboard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MacKeyboard")
+            .field("grabbed", &self.grabbed.load(Ordering::Acquire))
+            .field("state", &self.state())
+            .finish_non_exhaustive()
+    }
+}
+
+impl MacKeyboard {
+    /// On the main thread only: it asks Carbon what kind each keyboard type
+    /// is, once, for the tap to look up.
+    pub fn new() -> Result<Self, InputError> {
+        if !on_main_thread() {
+            return Err(InputError::Os(
+                "the keyboard is set up on the main thread only".into(),
+            ));
+        }
+        Ok(Self {
+            grabbed: Arc::new(AtomicBool::new(false)),
+            waker: None,
+            kinds: Arc::new(KindTable::new(kind_of)),
+            status: Arc::new(Status {
+                state: AtomicU8::new(TapState::Off.to_u8()),
+                reenabled: AtomicU64::new(0),
+                keyboard_type: AtomicI64::new(-1),
+                stop: AtomicBool::new(false),
+            }),
+            thread: None,
+        })
+    }
+
+    /// `waker` runs on the tap's thread after each event is sent, for
+    /// example to wake the main thread's run loop. It must be quick.
+    pub fn with_waker(waker: impl Fn() + Send + Sync + 'static) -> Result<Self, InputError> {
+        let mut keyboard = Self::new()?;
+        keyboard.waker = Some(Arc::new(waker));
+        Ok(keyboard)
+    }
+
+    pub fn state(&self) -> TapState {
+        TapState::from_u8(self.status.state.load(Ordering::Acquire))
+    }
+
+    /// Times macOS switched the tap off and it was switched on again.
+    pub fn reenabled(&self) -> u64 {
+        self.status.reenabled.load(Ordering::Relaxed)
+    }
+
+    /// Which keyboard the tap saw last, for a [`MacLayout`].
+    pub fn last_keyboard(&self) -> LastKeyboard {
+        LastKeyboard {
+            status: self.status.clone(),
+            kinds: self.kinds.clone(),
+        }
+    }
+}
+
+/// Which keyboard a tap saw last: its keyboard type and kind. A layout
+/// translates for that keyboard, so the key left of 1 shows what it does on
+/// the keyboard the hotkey came from.
+#[derive(Clone, Debug)]
+pub struct LastKeyboard {
+    status: Arc<Status>,
+    kinds: Arc<KindTable>,
+}
+
+impl KeyboardGrab for MacKeyboard {
+    fn start(&mut self, hotkey: Hotkey, events: Sender<HookEvent>) -> Result<(), InputError> {
+        if self.thread.is_some() {
+            return Err(InputError::AlreadyStarted);
+        }
+        if !accessibility_trusted() {
+            return Err(InputError::NotAllowed);
+        }
+        self.status.stop.store(false, Ordering::Release);
+        let grab = GrabState::new(hotkey, self.grabbed.clone());
+        let grabbed = self.grabbed.clone();
+        let waker = self.waker.clone();
+        let kinds = self.kinds.clone();
+        let status = self.status.clone();
+        let (ready_tx, ready_rx) = channel();
+        let spawned = thread::Builder::new()
+            .name("hootkey-keys".into())
+            .spawn(move || {
+                let ctx = TapContext {
+                    grab: RefCell::new(grab),
+                    grabbed,
+                    events,
+                    waker,
+                    kinds,
+                    status,
+                    port: OnceCell::new(),
+                };
+                run_tap(&ctx, &ready_tx);
+            })
+            .map_err(|e| InputError::Os(format!("spawning the tap thread: {e}")))?;
+        match ready_rx.recv() {
+            Ok(Ok(run_loop)) => {
+                self.thread = Some((run_loop, spawned));
+                Ok(())
+            }
+            Ok(Err(e)) => {
+                let _ = spawned.join();
+                Err(e)
+            }
+            Err(_) => {
+                let _ = spawned.join();
+                Err(InputError::Os("the tap thread died".into()))
+            }
+        }
+    }
+
+    fn set_grabbed(&self, grabbed: bool) {
+        self.grabbed.store(grabbed, Ordering::Release);
+    }
+
+    fn stop(&mut self) {
+        if let Some((run_loop, handle)) = self.thread.take() {
+            self.status.stop.store(true, Ordering::Release);
+            run_loop.0.stop();
+            let _ = handle.join();
+        }
+        self.grabbed.store(false, Ordering::Release);
+    }
+}
+
+impl Drop for MacKeyboard {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// The tap's thread: makes the tap, runs it until it is stopped or
+/// Accessibility goes, then removes it.
+fn run_tap(ctx: &TapContext, ready: &Sender<Result<RunLoopRef, InputError>>) {
+    let mask: CGEventMask = (1 << CGEventType::KeyDown.0)
+        | (1 << CGEventType::KeyUp.0)
+        | (1 << CGEventType::FlagsChanged.0);
+    let info = ptr::from_ref(ctx).cast_mut().cast::<c_void>();
+    // SAFETY: the callback has the tap callback's type, and `info` points at
+    // `ctx`, which outlives the tap: the tap is gone before this returns.
+    let port = unsafe {
+        CGEvent::tap_create(
+            CGEventTapLocation::SessionEventTap,
+            CGEventTapPlacement::HeadInsertEventTap,
+            CGEventTapOptions::Default,
+            mask,
+            Some(callback),
+            info,
+        )
+    };
+    let Some(port) = port else {
+        let _ = ready.send(Err(InputError::NotAllowed));
+        return;
+    };
+    let (Some(source), Some(run_loop)) = (
+        CFMachPort::new_run_loop_source(None, Some(&port), 0),
+        CFRunLoop::current(),
+    ) else {
+        port.invalidate();
+        let _ = ready.send(Err(InputError::Os("no run loop for the tap".into())));
+        return;
+    };
+    // SAFETY: a constant of Core Foundation's.
+    let mode = unsafe { kCFRunLoopDefaultMode };
+    run_loop.add_source(Some(&source), mode);
+    let _ = ctx.port.set(port.clone());
+    CGEvent::tap_enable(&port, true);
+    ctx.status.set(TapState::Running);
+    if ready.send(Ok(RunLoopRef(run_loop.clone()))).is_ok() {
+        while !ctx.status.stop.load(Ordering::Acquire) {
+            CFRunLoop::run_in_mode(mode, 1.0, false);
+            if !accessibility_trusted() {
+                CGEvent::tap_enable(&port, false);
+                ctx.grabbed.store(false, Ordering::Release);
+                ctx.status.set(TapState::LostAccess);
+                break;
+            }
+        }
+    }
+    CGEvent::tap_enable(&port, false);
+    run_loop.remove_source(Some(&source), mode);
+    port.invalidate();
+    if ctx.status.state.load(Ordering::Acquire) == TapState::Running.to_u8() {
+        ctx.status.set(TapState::Off);
+    }
+}
+
+unsafe extern "C-unwind" fn callback(
+    _proxy: CGEventTapProxy,
+    kind: CGEventType,
+    event: NonNull<CGEvent>,
+    info: *mut c_void,
+) -> *mut CGEvent {
+    // SAFETY: `info` is the TapContext the tap was made with. It is alive
+    // until the tap is gone, and only this thread uses it.
+    let ctx = unsafe { &*info.cast::<TapContext>() };
+    let pass = event.as_ptr();
+    if kind == CGEventType::TapDisabledByTimeout || kind == CGEventType::TapDisabledByUserInput {
+        ctx.status.reenabled.fetch_add(1, Ordering::Relaxed);
+        if let Some(port) = ctx.port.get() {
+            CGEvent::tap_enable(port, true);
+        }
+        return pass;
+    }
+    // SAFETY: the event is valid for the length of the call.
+    let e = unsafe { event.as_ref() };
+    if ctx.swallow(kind, e) {
+        ptr::null_mut()
+    } else {
+        pass
+    }
+}
+
+impl TapContext {
+    /// Runs one key event through `grab.rs`; true if it is swallowed.
+    fn swallow(&self, kind: CGEventType, e: &CGEvent) -> bool {
+        let at = Timestamp::now();
+        let code = CGEvent::integer_value_field(Some(e), CGEventField::KeyboardEventKeycode);
+        let code = u16::try_from(code).unwrap_or(u16::MAX);
+        let keyboard_type =
+            CGEvent::integer_value_field(Some(e), CGEventField::KeyboardEventKeyboardType);
+        self.status
+            .keyboard_type
+            .store(keyboard_type, Ordering::Relaxed);
+        let key = if kind == CGEventType::FlagsChanged {
+            // Only the eight modifiers. Caps Lock and fn change the flags
+            // too, and pass: macOS toggles caps lock whatever a tap does.
+            let Some(m) = mackeys::modifier(code) else {
+                return false;
+            };
+            let down = CGEvent::flags(Some(e)).0 & m.device_flag != 0;
+            RawKey {
+                scan: m.scan,
+                down,
+                at,
+            }
+        } else if kind == CGEventType::KeyDown || kind == CGEventType::KeyUp {
+            RawKey {
+                scan: mackeys::to_scan(code, self.kinds.get(keyboard_type)),
+                down: kind == CGEventType::KeyDown,
+                at,
+            }
+        } else {
+            return false;
+        };
+        let Ok(mut grab) = self.grab.try_borrow_mut() else {
+            return false;
+        };
+        let decision = grab.on_key(key, is_down);
+        drop(grab);
+        if let Some(event) = decision.report {
+            // A closed channel means nobody listens any more; the key is
+            // still ours.
+            let _ = self.events.send(event);
+            if let Some(wake) = &self.waker {
+                wake();
+            }
+        }
+        // `grab.rs` wants the hotkey's own ⌘ or ⌥ release disguised, as
+        // Windows needs; the Mac lets it through.
+        decision.swallow && !decision.disguise_release
+    }
+}
+
+/// Whether the system itself sees a modifier as down. It also knows about
+/// the ones released where the tap didn't see them.
+fn is_down(m: ModifierKey) -> bool {
+    CGEventSource::key_state(
+        CGEventSourceStateID::HIDSystemState,
+        mackeys::modifier_code(m),
+    )
+}
+
+/// The keyboard layout in use, read when the hotkey fires and then used to
+/// draw every label. On the main thread only.
+pub struct MacLayout {
+    /// The input source (`TISInputSourceRef`), retained, or null.
+    source: *const c_void,
+    /// Its `'uchr'` layout data, which belongs to the source.
+    data: *const c_void,
+    /// The keyboard type to translate for, and its kind.
+    keyboard_type: u8,
+    kind: KeyboardKind,
+    last: LastKeyboard,
+}
+
+impl std::fmt::Debug for MacLayout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MacLayout")
+            .field("keyboard_type", &self.keyboard_type)
+            .field("kind", &self.kind)
+            .field("has_layout", &!self.data.is_null())
+            .finish_non_exhaustive()
+    }
+}
+
+impl MacLayout {
+    /// The current layout, for the keyboard a tap saw last
+    /// ([`MacKeyboard::last_keyboard`]).
+    pub fn new(last: LastKeyboard) -> Result<Self, InputError> {
+        if !on_main_thread() {
+            return Err(InputError::Os(
+                "the keyboard layout can be read on the main thread only".into(),
+            ));
+        }
+        let mut layout = Self {
+            source: ptr::null(),
+            data: ptr::null(),
+            keyboard_type: 0,
+            kind: KeyboardKind::Ansi,
+            last,
+        };
+        layout.read();
+        if layout.data.is_null() {
+            return Err(InputError::Os("no keyboard layout".into()));
+        }
+        Ok(layout)
+    }
+
+    /// Callers are on the main thread.
+    fn read(&mut self) {
+        self.release();
+        // SAFETY: on the main thread, where the input source calls work.
+        // The copy is released in `release`.
+        let source = unsafe { TISCopyCurrentKeyboardLayoutInputSource() };
+        if !source.is_null() {
+            // SAFETY: a property of a live input source, which lives as long
+            // as the source; the key is Carbon's constant.
+            self.data =
+                unsafe { TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) };
+        }
+        self.source = source;
+        // The keyboard of the newest key event: the hotkey's, at an invoke.
+        let newest = self.last.status.keyboard_type.load(Ordering::Relaxed);
+        self.keyboard_type = u8::try_from(newest).unwrap_or_else(|_| last_keyboard_type());
+        self.kind = self.last.kinds.get(i64::from(self.keyboard_type));
+    }
+
+    fn release(&mut self) {
+        if !self.source.is_null() {
+            // SAFETY: copied in `read` and released once.
+            unsafe { CFRelease(self.source) };
+        }
+        self.source = ptr::null();
+        self.data = ptr::null();
+    }
+}
+
+impl KeyboardLayout for MacLayout {
+    fn refresh(&mut self) {
+        if on_main_thread() {
+            self.read();
+        }
+    }
+
+    fn label(&self, key: PhysicalKey) -> Option<char> {
+        if self.data.is_null() {
+            return None;
+        }
+        let code = mackeys::code_of(key, self.kind)?;
+        let mut dead = 0u32;
+        let mut length = 0usize;
+        let mut text = [0u16; 4];
+        // SAFETY: `data` is the source's layout data, alive while the source
+        // is, and the buffers have the lengths passed.
+        let status = unsafe {
+            UCKeyTranslate(
+                CFDataGetBytePtr(self.data).cast(),
+                code,
+                DISPLAY,
+                0,
+                u32::from(self.keyboard_type),
+                NO_DEAD_KEYS,
+                &raw mut dead,
+                text.len(),
+                &raw mut length,
+                text.as_mut_ptr(),
+            )
+        };
+        if status != 0 {
+            return None;
+        }
+        char::decode_utf16(text[..length.min(text.len())].iter().copied())
+            .next()?
+            .ok()
+            .filter(|c| !c.is_control())
+    }
+}
+
+impl Drop for MacLayout {
+    fn drop(&mut self) {
+        self.release();
+    }
+}

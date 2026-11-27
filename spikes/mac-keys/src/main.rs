@@ -15,6 +15,8 @@
 //!   mac-keys swap                 which codes the key left of 1 and the
 //!                                 key left of Z send (ISO or ANSI)
 //!   mac-keys clicks               enigo and CGEvent clicks on targets
+//!   mac-keys crate-grab           hootkey-input's own tap, by hand (M3)
+//!   mac-keys crate-inject         inject, with hootkey-input's own tap
 //!
 //! **Safety.** Every command with an active tap ends it after at most
 //! `--seconds` (55 at most), and starts a second process that kills this one
@@ -57,7 +59,8 @@ const USAGE: &str = "usage: mac-keys check [--prompt] | taps | layout
        mac-keys slow   [--seconds N]
        mac-keys secure [--seconds N]
        mac-keys swap   [--seconds N]
-       mac-keys clicks";
+       mac-keys clicks
+       mac-keys crate-grab [--seconds N] | crate-inject [--count N]";
 
 #[cfg(target_os = "macos")]
 #[derive(Clone, Debug)]

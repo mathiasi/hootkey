@@ -150,6 +150,9 @@ version = "0.0.0"
 dependencies = [
  "enigo",
  "hootkey-core",
+ "objc2-application-services",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
  "thiserror",
  "windows 0.62.2",
 ]

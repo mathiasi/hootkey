@@ -192,6 +192,14 @@ pub fn modifier(code: u16) -> Option<MacModifier> {
     MODIFIERS.iter().find(|m| m.code == code).copied()
 }
 
+/// The Mac code of a modifier key, for asking the system whether it is down.
+pub fn modifier_code(key: ModifierKey) -> u16 {
+    MODIFIERS
+        .iter()
+        .find(|m| m.key == key)
+        .map_or(0, |m| m.code)
+}
+
 /// The scan code [`crate::grab`] gets for Mac code `code` from a keyboard
 /// of `kind`. Codes it has no name for become [`OTHER`] plus the code.
 pub fn to_scan(code: u16, kind: KeyboardKind) -> u32 {
@@ -316,6 +324,7 @@ mod tests {
             assert_eq!(scancode::modifier(m.scan), Some(m.key), "{m:?}");
             assert_eq!(to_scan(m.code, Iso), m.scan);
             assert_eq!(code_of(PhysicalKey::Other(m.scan), Ansi), Some(m.code));
+            assert_eq!(modifier_code(m.key), m.code);
             assert_eq!(m.device_flag.count_ones(), 1, "{m:?}");
             for n in &MODIFIERS[i + 1..] {
                 assert!(n.code != m.code && n.key != m.key, "{m:?} {n:?}");

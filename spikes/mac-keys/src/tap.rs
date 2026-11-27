@@ -180,7 +180,7 @@ fn executable(pid: i32) -> String {
     String::from_utf8_lossy(&buffer[..len.max(0) as usize]).into_owned()
 }
 
-fn spawn_watchdog(seconds: u64) -> Result<(), String> {
+pub fn spawn_watchdog(seconds: u64) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     Command::new(exe)
         .args([

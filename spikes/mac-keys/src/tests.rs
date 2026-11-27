@@ -33,6 +33,8 @@ pub fn dispatch(o: &Options) -> Result<(), String> {
         "slow" => slow(o.seconds),
         "secure" => secure(o.seconds),
         "swap" => swap(o.seconds),
+        "crate-grab" => crate_grab(o.seconds),
+        "crate-inject" => crate_inject(o.count),
         "clicks" => {
             needs_trust()?;
             clicks::run()
@@ -546,5 +548,175 @@ fn swap(seconds: u64) -> Result<(), String> {
         "other key-downs, Esc included: {} (not recorded)",
         log.other_downs
     );
+    Ok(())
+}
+
+/// M3 step 2: hootkey-input's own tap (`hootkey_input::mac`), by hand, with
+/// ⌘⇧Space. Two label keys or Esc end a grab, as the engine would. Records
+/// what kind each event was, never which key.
+fn crate_grab(seconds: u64) -> Result<(), String> {
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+
+    use hootkey_core::{DEFAULT_ALPHABET, PhysicalKey, Timestamp};
+    use hootkey_input::mac::{self, MacKeyboard, MacLayout};
+    use hootkey_input::{HookEvent, Hotkey, KeyboardGrab, KeyboardLayout};
+
+    needs_trust()?;
+    let seconds = seconds.clamp(1, tap::MOST_SECONDS);
+    tap::spawn_watchdog(seconds)?;
+    let mut keyboard = ui::on_main(|_| MacKeyboard::new())?.map_err(|e| e.to_string())?;
+    let (tx, rx) = channel();
+    keyboard
+        .start(Hotkey::CMD_SHIFT_SPACE, tx)
+        .map_err(|e| e.to_string())?;
+    println!("hootkey-input's tap, for {seconds} s: press ⌘⇧Space, then two letters or Esc");
+    let start = Instant::now();
+    let mut timeline: Vec<(f64, String)> = Vec::new();
+    let mut hotkey_us = Vec::new();
+    let mut labels_in_grab = 0;
+    let mut glyphs = None;
+    let mut secure = mac::secure_input();
+    while start.elapsed() < Duration::from_secs(seconds) {
+        let event = rx.recv_timeout(Duration::from_millis(100));
+        let t = start.elapsed().as_secs_f64();
+        match event {
+            Ok(HookEvent::Hotkey { at }) => {
+                hotkey_us.push(Timestamp::now().duration_since(at).as_secs_f64() * 1e6);
+                labels_in_grab = 0;
+                timeline.push((t, "HOTKEY, grabbed".into()));
+                if glyphs.is_none() {
+                    let last = keyboard.last_keyboard();
+                    glyphs = Some(ui::on_main(move |_| {
+                        MacLayout::new(last).map(|mut layout| {
+                            layout.refresh();
+                            let shown: String = DEFAULT_ALPHABET
+                                .iter()
+                                .map(|&k| layout.label(k).unwrap_or('?'))
+                                .flat_map(char::to_uppercase)
+                                .collect();
+                            format!("{shown} ({layout:?})")
+                        })
+                    })?);
+                }
+            }
+            Ok(HookEvent::Key(k)) => {
+                labels_in_grab += 1;
+                let what = if k.key == PhysicalKey::Escape {
+                    "Esc"
+                } else {
+                    "label key"
+                };
+                timeline.push((t, format!("{what}, modifiers {:?}", k.modifiers)));
+                if k.key == PhysicalKey::Escape || labels_in_grab == 2 {
+                    keyboard.set_grabbed(false);
+                    timeline.push((t, "released".into()));
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if mac::secure_input() != secure {
+            secure = !secure;
+            timeline.push((
+                t,
+                format!("secure input {}", if secure { "on" } else { "off" }),
+            ));
+        }
+    }
+    let state = keyboard.state();
+    let reenabled = keyboard.reenabled();
+    keyboard.stop();
+    sleep(Duration::from_millis(200));
+    println!("timeline (no key identities):");
+    for (t, what) in &timeline {
+        println!("  {t:7.3} s  {what}");
+    }
+    let hotkeys = timeline
+        .iter()
+        .filter(|(_, w)| w.starts_with("HOTKEY"))
+        .count();
+    println!("hotkeys {hotkeys}; hotkey to here, µs: {hotkey_us:.0?}");
+    match glyphs {
+        Some(Ok(g)) => println!("the alphabet shows {g}"),
+        Some(Err(e)) => println!("layout: {e}"),
+        None => println!("layout: not read, no hotkey"),
+    }
+    println!("tap: {state:?} before stopping, switched on again {reenabled} times");
+    println!(
+        "keys still down by the system's count: {:?}",
+        mac::keys_down()
+    );
+    Ok(())
+}
+
+/// M3 step 2: `inject` again with hootkey-input's own tap, grabbed from the
+/// start: `count` injected keys, then 20 with the grab off as the control.
+fn crate_inject(count: usize) -> Result<(), String> {
+    use std::sync::mpsc::channel;
+
+    use hootkey_input::mac::{self, MacKeyboard};
+    use hootkey_input::{Hotkey, KeyboardGrab};
+
+    needs_trust()?;
+    tap::spawn_watchdog(50)?;
+    ui::on_main(ui::open_text)?;
+    sleep(Duration::from_millis(800));
+    if !ui::on_main(ui::text_has_keyboard)? {
+        ui::on_main(ui::close_text)?;
+        return Err("our text window didn't get the keyboard, so nothing was injected".into());
+    }
+    let mut keyboard = ui::on_main(|_| MacKeyboard::new())?.map_err(|e| e.to_string())?;
+    let (tx, rx) = channel();
+    keyboard
+        .start(Hotkey::CMD_SHIFT_SPACE, tx)
+        .map_err(|e| e.to_string())?;
+    keyboard.set_grabbed(true);
+    let start = Instant::now();
+    let mut sent = 0;
+    while sent < count && start.elapsed() < Duration::from_secs(40) {
+        if !ui::on_main(ui::text_has_keyboard)? {
+            println!("our window lost the keyboard after {sent} keys; stopped");
+            break;
+        }
+        let batch = 50.min(count - sent);
+        press(batch);
+        sent += batch;
+        sleep(Duration::from_millis(30));
+        // If nothing is swallowed, stop before many keys go anywhere.
+        if sent == batch && ui::on_main(ui::text_length)? > 0 {
+            println!("keys reached the window after the first {batch}; stopped");
+            break;
+        }
+    }
+    sleep(Duration::from_millis(300));
+    let leaked = ui::on_main(ui::text_length)?;
+    let reported = rx.try_iter().count();
+    println!(
+        "grabbed: {sent} keys injected in {:.1} s, {leaked} characters reached the window, \
+         {reported} key-downs reported",
+        start.elapsed().as_secs_f64()
+    );
+    keyboard.set_grabbed(false);
+    let control = 20;
+    if ui::on_main(ui::text_has_keyboard)? {
+        press(control);
+        sleep(Duration::from_millis(300));
+        let got = ui::on_main(ui::text_length)? - leaked;
+        println!("not grabbed: {control} keys injected, {got} characters reached the window");
+    } else {
+        println!("not grabbed: skipped, our window had lost the keyboard");
+    }
+    let state = keyboard.state();
+    keyboard.stop();
+    sleep(Duration::from_millis(200));
+    println!(
+        "tap: {state:?} before stopping, switched on again {} times",
+        keyboard.reenabled()
+    );
+    println!(
+        "keys still down by the system's count: {:?}",
+        mac::keys_down()
+    );
+    ui::on_main(ui::close_text)?;
     Ok(())
 }
