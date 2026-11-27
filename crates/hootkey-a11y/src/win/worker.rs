@@ -77,7 +77,8 @@ struct Activity {
     timeouts: u32,
     events: u32,
     /// Events from windows that can't be walked now: minimised, cloaked,
-    /// covered, or never listed.
+    /// covered, or never listed. Most of their content events are held back
+    /// before they get here; the log line counts those as `held`.
     unseen_events: u32,
     /// Reported moves of top-level windows that led to no listing.
     moves_ignored: u32,
@@ -113,6 +114,7 @@ impl Activity {
             timeouts = self.timeouts,
             events = self.events,
             unseen_events = self.unseen_events,
+            held = ev::take_held(),
             moves_ignored = self.moves_ignored,
             relists = self.relists,
             relist_ms = ms(self.relist_time),
@@ -327,6 +329,13 @@ impl Worker {
         for w in self.windows.values_mut() {
             w.listed = false;
         }
+        let seen: HashSet<Key> = listed
+            .iter()
+            .zip(&visible)
+            .filter(|&(_, &v)| v)
+            .map(|(w, _)| w.key)
+            .collect();
+        ev::set_seen(seen);
         for (w, visible) in listed.iter().zip(visible) {
             if let Some(known) = self.windows.get_mut(&w.key) {
                 if !known.rect.same_size(&w.rect) {

@@ -6,6 +6,8 @@
     reason = "the app window, its message loop and a few Win32 calls"
 )]
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::Path;
 
 use windows::Win32::Foundation::{
@@ -15,15 +17,15 @@ use windows::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, FindWindowW,
-    GetMessageW, KillTimer, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNORMAL,
-    SetTimer, TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW,
-    WS_POPUP,
+    CWPSTRUCT, CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW,
+    EVENT_SYSTEM_FOREGROUND, FindWindowW, GetMessageW, HHOOK, KillTimer, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassW, SW_SHOWNORMAL, SetTimer, SetWindowsHookExW, TranslateMessage,
+    WH_CALLWNDPROC, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_ENDSESSION, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{HSTRING, Owned, PCWSTR, h, w};
 
@@ -145,11 +147,61 @@ impl AppWindow {
     }
 }
 
+/// What reached this thread's windows: for the idle cost, since another
+/// app's events can wake this thread (docs/PLAN.md, M2 step 1).
+#[derive(Debug, Default)]
+pub struct Traffic {
+    /// Messages from this thread's queue, by message.
+    pub posted: HashMap<u32, u32>,
+    /// Messages other threads sent to this thread's windows, by message.
+    pub sent: HashMap<u32, u32>,
+    /// Foreground changes from [`watch_foreground`].
+    pub foreground: u32,
+}
+
+thread_local! {
+    static TRAFFIC: RefCell<Traffic> = RefCell::new(Traffic::default());
+}
+
+fn note(f: impl FnOnce(&mut Traffic)) {
+    TRAFFIC.with(|t| f(&mut t.borrow_mut()));
+}
+
+/// What reached this thread's windows since the last call.
+pub fn take_traffic() -> Traffic {
+    TRAFFIC.with(|t| std::mem::take(&mut *t.borrow_mut()))
+}
+
+unsafe extern "system" fn on_sent(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // wparam is nonzero when this thread sent it.
+    if code >= 0 && wparam.0 == 0 {
+        // SAFETY: for WH_CALLWNDPROC with code >= 0, lparam points at a
+        // CWPSTRUCT that is valid for this call.
+        let message = unsafe { &*(lparam.0 as *const CWPSTRUCT) }.message;
+        note(|t| *t.sent.entry(message).or_default() += 1);
+    }
+    // SAFETY: passing the message on unchanged.
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+/// Counts in [`Traffic`] what other threads send this thread's windows,
+/// until it is dropped, on this thread.
+pub fn watch_sent() -> Option<Owned<HHOOK>> {
+    // SAFETY: plain query.
+    let thread = unsafe { GetCurrentThreadId() };
+    // SAFETY: a hook on this thread only, whose procedure is in this
+    // program and lives as long as it.
+    let hook = unsafe { SetWindowsHookExW(WH_CALLWNDPROC, Some(on_sent), None, thread) }.ok()?;
+    // SAFETY: the hook just installed, which nothing else removes.
+    Some(unsafe { Owned::new(hook) })
+}
+
 /// This thread's message loop, until [`end_message_loop`].
 pub fn message_loop() {
     let mut msg = MSG::default();
     // SAFETY: a valid out-pointer.
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+        note(|t| *t.posted.entry(msg.message).or_default() += 1);
         // SAFETY: the message GetMessageW just gave.
         let _ = unsafe { TranslateMessage(&msg) };
         // SAFETY: as above.
@@ -172,6 +224,7 @@ extern "system" fn on_foreground(
     _thread: u32,
     _time: u32,
 ) {
+    note(|t| t.foreground += 1);
     super::on_foreground();
 }
 
