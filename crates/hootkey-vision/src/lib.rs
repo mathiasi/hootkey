@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Finds clickable elements and word boxes in one screen tile.
 //!
-//! Model plan: a classical baseline (M2), UI-DETR-1 as teacher, then a small
-//! student model through `ort` (M5).
+//! Model plan: a classical baseline (M2, [`classic`]), UI-DETR-1 as
+//! teacher, then a small student model through `ort` (M5).
 
 #![forbid(unsafe_code)]
 
 use hootkey_core::{Point, Rect};
 
+pub mod classic;
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
+
+pub use classic::ClassicDetector;
 
 /// One tile in logical pixels, BGRA.
 #[derive(Clone, Copy, Debug)]
