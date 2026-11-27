@@ -41,35 +41,7 @@ fn wide(s: &[u16]) -> String {
     String::from_utf16_lossy(&s[..end])
 }
 
-/// How hints look. Sizes are in logical pixels and scaled per monitor.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Style {
-    pub font_size: f32,
-    pub pad_x: f32,
-    pub pad_y: f32,
-    pub radius: f32,
-    /// Straight (not premultiplied) RGBA.
-    pub fill: [f32; 4],
-    pub border: [f32; 4],
-    pub ink: [f32; 4],
-    /// The part of a label that has already been typed.
-    pub typed_ink: [f32; 4],
-}
-
-impl Default for Style {
-    fn default() -> Self {
-        Self {
-            font_size: 13.0,
-            pad_x: 4.0,
-            pad_y: 1.0,
-            radius: 3.0,
-            fill: [1.0, 0.85, 0.1, 1.0],
-            border: [0.55, 0.42, 0.0, 1.0],
-            ink: [0.1, 0.1, 0.1, 1.0],
-            typed_ink: [0.55, 0.42, 0.0, 1.0],
-        }
-    }
-}
+pub use crate::Style;
 
 /// The measuring marker (`hootkey --measure`): a 4 × 4 patch at (8, 8) in
 /// monitor pixels. Its colour alternates between shows, so an observer can

@@ -36,9 +36,62 @@ windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-app-kit = { workspace = true, features = [
+    "NSColor",
+    "NSGraphics",
+    "NSPanel",
+    "NSResponder",
+    "NSScreen",
+    "NSView",
+    "NSWindow",
+    "objc2-core-foundation",
+    "objc2-quartz-core",
+] }
+objc2-core-foundation = { workspace = true, features = [
+    "CFAttributedString",
+    "CFCGTypes",
+    "CFDictionary",
+    "CFString",
+] }
+objc2-core-graphics = { workspace = true, features = [
+    "CGBitmapContext",
+    "CGColor",
+    "CGColorSpace",
+    "CGContext",
+    "CGImage",
+    "objc2",
+] }
+objc2-core-text = { workspace = true, features = [
+    "CTFont",
+    "CTLine",
+    "CTStringAttributes",
+    "objc2-core-graphics",
+] }
+objc2-foundation = { workspace = true, features = [
+    "NSArray",
+    "NSDictionary",
+    "NSEnumerator",
+    "NSString",
+    "NSValue",
+] }
+objc2-quartz-core = { workspace = true, features = [
+    "CALayer",
+    "CATransaction",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+] }
+
 # The `hints` example labels its hints with the real keyboard layout.
 [target.'cfg(windows)'.dev-dependencies]
 hootkey-input.workspace = true
+
+# On the Mac it also runs an app and its run loop.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+hootkey-input.workspace = true
+objc2-app-kit = { workspace = true, features = ["NSApplication", "NSRunningApplication"] }
+objc2-core-foundation = { workspace = true, features = ["CFDate", "CFRunLoop", "CFString"] }
 
 [lints]
 workspace = true

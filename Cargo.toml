@@ -29,9 +29,14 @@ known-folders = "1.4.2"
 # The Mac's backends (M3), as Spikes H, I and J pinned them. Without their
 # default features, which bind every header and pull in Metal, IOSurface,
 # Security and CoreServices; each crate adds the ones it uses.
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std"] }
 objc2-application-services = { version = "0.3.2", default-features = false, features = ["std", "HIServices"] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std"] }
+objc2-core-text = { version = "0.3.2", default-features = false, features = ["std"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std"] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2.0.21"

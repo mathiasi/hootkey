@@ -24,6 +24,8 @@ pub struct Options {
     pub prompt: bool,
     pub log: Option<String>,
     pub extra: Extra,
+    /// `crate-run`: show on this display only.
+    pub only: Option<usize>,
 }
 
 pub fn dispatch(o: &Options) -> Result<(), String> {
@@ -51,6 +53,8 @@ pub fn dispatch(o: &Options) -> Result<(), String> {
             };
             run(v, &mut log)
         }
+        "crate-run" => crate::crate_run::run(o.hints, o.triggers, o.only, &mut log),
+        "crate-idle" => crate::crate_run::idle(o.seconds),
         "suite" => suite(&mut log),
         "tune" => tune(&mut log),
         "checks" => checks::checks(),
@@ -69,7 +73,7 @@ impl Log {
             .map(Self)
     }
 
-    fn line(&mut self, fields: &str) {
+    pub fn line(&mut self, fields: &str) {
         if let Some(f) = &mut self.0 {
             // A spike's log: a full disk shows up as a short log.
             let _ = writeln!(f, "{{{fields}}}");
