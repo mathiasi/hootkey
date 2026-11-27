@@ -89,7 +89,7 @@ Accepted on 2026-11-26; the default hotkey was chosen on 2026-11-27. It is D-032
 
 - **The Mac's keyboard hook is an active event tap** at the session level, at the head, on its own thread with its own run loop, needing Accessibility only. It runs M1's `grab.rs` unchanged on Mac key codes translated to scan codes.
 - **The hotkey's ⌘ and ⌥ releases go through.** The Windows release disguise is off on the Mac.
-- **The Mac's default hotkey is ⌘⇧Space,** not Caps Lock. It is Homerow's default too, so the two shouldn't run at once with their defaults; Homerow is installed here but wasn't running.
+- **The Mac's default hotkey is ⌘⇧Space,** not Caps Lock.
 - **The tap re-enables itself** when macOS reports a timeout or user input, and its callback does no more than M1's hook: about 0.2 ms here, against a limit somewhere between 1.1 and 1.7 s.
 - **Secure input is shown,** not mistaken for a broken hotkey: Hootkey checks `IsSecureEventInputEnabled` when the hotkey seems to do nothing, and says so in the tray.
 - **Clicks go through enigo 0.6.1,** as on Windows (D-012).
