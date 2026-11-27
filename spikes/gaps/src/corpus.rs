@@ -5,7 +5,7 @@
 //! runs `collect`; pixels are never logged.
 
 use std::fs::{self, File};
-use std::io::BufWriter;
+use std::io::{BufReader, BufWriter};
 use std::path::Path;
 
 use hootkey_a11y::geom::ScreenRect;
@@ -215,25 +215,78 @@ pub fn coco(run: &Run, a: &Analysis, files: &[String]) -> Value {
     })
 }
 
+fn image_file(i: usize) -> String {
+    format!("m{i}.png")
+}
+
 /// Writes the images, overlays and annotations of one run into `dir`.
 /// `shots` are each monitor's BGRA pixels, in the run's monitor order.
 pub fn write(dir: &Path, run: &Run, a: &Analysis, shots: &[Vec<u8>]) -> Result<(), String> {
-    fs::create_dir_all(dir.join("overlays")).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let mut files = Vec::new();
+    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut images = Vec::new();
     for (i, (m, bgra)) in a.masks.iter().zip(shots).enumerate() {
         let rgb = bgra_to_rgb(bgra);
-        let file = format!("m{i}.png");
-        write_rgb(&dir.join(&file), m.w, m.h, &rgb)?;
-        files.push(file);
+        write_rgb(&dir.join(image_file(i)), m.w, m.h, &rgb)?;
+        images.push(rgb);
+    }
+    annotate(dir, run, a, &images)
+}
+
+/// Draws the overlays and writes the annotations again from the saved
+/// images, after the rules changed.
+pub fn redraw(dir: &Path, run: &Run, a: &Analysis) -> Result<(), String> {
+    let mut images = Vec::new();
+    for (i, m) in a.masks.iter().enumerate() {
+        let (w, h, rgb) = read_rgb(&dir.join(image_file(i)))?;
+        if (w, h) != (m.w, m.h) {
+            return Err(format!(
+                "{}: {w}×{h}, not the monitor's {}×{}",
+                image_file(i),
+                m.w,
+                m.h
+            ));
+        }
+        images.push(rgb);
+    }
+    annotate(dir, run, a, &images)
+}
+
+fn annotate(dir: &Path, run: &Run, a: &Analysis, images: &[Vec<u8>]) -> Result<(), String> {
+    let overlays = dir.join("overlays");
+    fs::create_dir_all(&overlays).map_err(|e| format!("{}: {e}", overlays.display()))?;
+    for (i, (m, rgb)) in a.masks.iter().zip(images).enumerate() {
         for rule in RULES.iter().skip(1) {
-            let o = overlay(&rgb, m, rule.index(), a);
-            let name = format!("overlays/m{i}-{}.png", rule.key());
-            write_rgb(&dir.join(name), m.w, m.h, &o)?;
+            let o = overlay(rgb, m, rule.index(), a);
+            write_rgb(
+                &overlays.join(format!("m{i}-{}.png", rule.key())),
+                m.w,
+                m.h,
+                &o,
+            )?;
         }
     }
+    let files: Vec<String> = (0..images.len()).map(image_file).collect();
     let path = dir.join("annotations.json");
     let text = serde_json::to_string(&coco(run, a, &files)).map_err(|e| e.to_string())?;
     fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
     debug_assert_eq!(N, RULES.len());
     Ok(())
+}
+
+fn read_rgb(path: &Path) -> Result<(usize, usize, Vec<u8>), String> {
+    let err = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    let file = File::open(path).map_err(|e| err(&e))?;
+    let mut reader = png::Decoder::new(BufReader::new(file))
+        .read_info()
+        .map_err(|e| err(&e))?;
+    let size = reader
+        .output_buffer_size()
+        .ok_or_else(|| err(&"too large"))?;
+    let mut buf = vec![0; size];
+    let info = reader.next_frame(&mut buf).map_err(|e| err(&e))?;
+    if info.color_type != png::ColorType::Rgb || info.bit_depth != png::BitDepth::Eight {
+        return Err(err(&"not 8-bit RGB"));
+    }
+    buf.truncate(info.buffer_size());
+    Ok((info.width as usize, info.height as usize, buf))
 }

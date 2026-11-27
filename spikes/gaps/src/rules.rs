@@ -22,8 +22,10 @@ pub enum Rule {
     Leaf,
     /// B: every element under a quarter of the window, containers too.
     Any,
-    /// C: A, plus text of any size with nothing inside it (Text, Edit and
-    /// Document leaves): a large editor or reading pane is known.
+    /// C: A, plus text of any size: Text and Edit elements whatever is
+    /// inside them (VS Code's editor is one Text with its input field and
+    /// find box inside), and Document leaves. A Document with elements
+    /// inside is a page, which may hold a canvas, so it doesn't count.
     Text,
 }
 
@@ -72,8 +74,13 @@ pub fn is_clickable(e: &RawElement) -> bool {
     e.enabled && (interactive_role(e.control_type).is_some() || e.has_pattern)
 }
 
-fn is_text(control_type: i32) -> bool {
-    matches!(control_type, ct::TEXT | ct::EDIT | DOCUMENT)
+/// Text of any size, under rule C.
+fn is_text(e: &Prepared) -> bool {
+    match e.control_type {
+        ct::TEXT | ct::EDIT => true,
+        DOCUMENT => e.leaf,
+        _ => false,
+    }
 }
 
 fn inside(inner: &ScreenRect, outer: &ScreenRect) -> bool {
@@ -121,7 +128,7 @@ pub fn counts(rule: Rule, e: &Prepared) -> bool {
         Rule::Clickable => e.clickable,
         Rule::Leaf => a,
         Rule::Any => e.small,
-        Rule::Text => a || (e.leaf && is_text(e.control_type)),
+        Rule::Text => a || is_text(e),
     }
 }
 
@@ -247,6 +254,25 @@ mod tests {
         let got = rules_of(&editor);
         assert_eq!(got[0], [false, false, false, true]);
         assert_eq!(got[1], [true, false, false, true]);
+    }
+
+    #[test]
+    fn a_large_text_with_elements_inside_counts_under_c() {
+        // VS Code's editor: one Text, with its input field inside.
+        let editor = [
+            el(ct::TEXT, 0, 50, 1000, 800),
+            el(ct::EDIT, 100, 100, 101, 120),
+        ];
+        assert_eq!(rules_of(&editor)[0], [false, false, false, true]);
+    }
+
+    #[test]
+    fn a_page_with_a_canvas_in_it_does_not_count_under_c() {
+        let page = [
+            el(DOCUMENT, 0, 50, 1000, 800),
+            el(IMAGE, 100, 100, 900, 700),
+        ];
+        assert_eq!(rules_of(&page)[0], [false, false, false, false]);
     }
 
     #[test]

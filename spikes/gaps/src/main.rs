@@ -4,6 +4,7 @@
 //!   gaps measure [--label NAME] [--timeout-ms 2000] [--walks 2] [--delay-s 0]
 //!   gaps collect [--label NAME] [--timeout-ms 2000] [--walks 2] [--delay-s 0] [--corpus corpus/local]
 //!   gaps report LOG.json...
+//!   gaps redraw LOG.json CORPUS_RUN_DIR
 //!
 //! `measure` waits `--delay-s`, so the window to have in front can be
 //! clicked, then walks every visible window with Hootkey's query, as many
@@ -18,6 +19,8 @@
 //! git-ignored, and its own `.gitignore` ignores everything in it.
 //!
 //! `report` prints the tables again from logs, and one per app over all.
+//! `redraw` draws a collected run's gap pictures and writes its annotations
+//! again from its saved screenshots, after the rules changed.
 //!
 //! Logs and tables carry executable names, window classes, rectangles,
 //! control types, counts and times: never titles, element names or text.
@@ -41,7 +44,8 @@ use model::Run;
 
 const USAGE: &str = "usage: gaps measure [--label NAME] [--timeout-ms N] [--walks N] [--delay-s N]
        gaps collect [--label NAME] [--timeout-ms N] [--walks N] [--delay-s N] [--corpus DIR]
-       gaps report LOG.json...";
+       gaps report LOG.json...
+       gaps redraw LOG.json CORPUS_RUN_DIR";
 
 const LOGS: &str = "spikes/gaps/logs";
 
@@ -59,6 +63,13 @@ fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("report") => report(&args[1..]),
+        Some("redraw") => match &args[1..] {
+            [log, dir] => {
+                let run = load(Path::new(log))?;
+                corpus::redraw(Path::new(dir), &run, &analyse::analyse(&run))
+            }
+            _ => Err(USAGE.into()),
+        },
         Some(cmd @ ("measure" | "collect")) => take(cmd == "collect", &args[1..]),
         _ => Err(USAGE.into()),
     }
