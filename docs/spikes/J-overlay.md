@@ -41,11 +41,25 @@ No misses, no stale colours and no change of the front app in these 500 triggers
 
 **"Kept busy" did keep it busy:** with the animated square up, WindowServer used 49–53% of a core instead of 7% (`idle`, below). The capture only counts changes under the marker, which is why it saw no more frames. So the Dell's extra frame isn't a display or window server waking up, and keeping it awake would cost far too much anyway.
 
+### The Dell, scaled and not
+
+2026-11-27, `quiet-run.sh` (which refuses a busy desktop), layers, always visible, 300 hints, 100 triggers each, the first left out. You were hands off; you set the Dell's mode in between. WindowServer used 4% of a core in the 10 s before each run and 8% after; load average 1.8–2.3. Counted with `t2.py`, which gives `tune`'s figures above from its log.
+
+| The Dell | Drawn | Dell t2, p50 / p95 / max | Over two frames | Built-in t2, p50 / p95 / max | Over two frames |
+| --- | --- | --- | --- | --- | --- |
+| looks like 3008×1692 | 6016×3384, scaled to 3840×2160 | 34.0 / 50.8 / 52.0 | 51 of 99 | 25.9 / 35.0 / 38.4 | 13 of 99 |
+| looks like 1920×1080 | 3840×2160, not scaled | 33.3 / 51.4 / 52.4 | 49 of 99 | 29.6 / 50.3 / 51.7 | 29 of 99 |
+
+- **The scaled mode isn't the reason.** Without scaling, the Dell added a frame as often as before.
+- **The first run repeats `tune`** two days later: the Dell's p95 50.8 against 51.8 ms, 51 against 47 of 99 over two frames.
+- **The built-in display got worse in the second run,** though nothing about it changed: p95 50.3 against 35.0 ms, 29 against 13 of 99. Changing the Dell's mode changed something that both displays' timing depends on. That could be how the two displays' refreshes line up with each other: each show goes to both at once. That's a guess from one run of each; it isn't tested.
+- No trigger was missed and none showed a stale colour, in 396 shows.
+
 ## What it shows
 
 1. **Ordering panels in and out costs a frame or more.** Always visible is the only mode worth keeping, as on Windows (D-011).
 2. **At 60 Hz the rule leaves almost no room.** A commit waits 0–17 ms for the next refresh, and one more frame passes before it is displayed. That alone gives 17–33 ms, so p95 is about 32 ms before anything goes wrong. On Windows, Spike A's always-visible overlay had 14–23 ms.
-3. **The Dell adds a frame to many triggers:** 47 of 99 over 33 ms with plain layers and 28 of 99 with plain Metal. Keeping it awake didn't help, so waking isn't the reason. Its scaled mode (6016×3384 drawn, then scaled to the panel's 3840×2160) is the likeliest one left; it wasn't tested.
+3. **The Dell adds a frame to many triggers:** 47 of 99 over 33 ms with plain layers and 28 of 99 with plain Metal. Keeping it awake didn't help, so waking isn't the reason. Its scaled mode (6016×3384 drawn, then scaled to the panel's 3840×2160) was the likeliest one left; tested on 2026-11-27, it isn't the reason either (see "The Dell, scaled and not").
 4. **Metal is no faster than layers as they are,** and is better with 1,000 hints on the Dell (p95 44 against 94 ms).
 5. **Letting Metal not wait for the display** cut t2 by 5–10 ms at p50 on both displays, and is the only variant under 33 ms on the Dell. But its own `presentedTime` is 27–39 ms after t2, where it is one frame with the display's clock. One of the two clocks is wrong there, so I don't trust that gain.
 6. **Metal's `presentedTime` is one frame after t2 in most runs.** So t2 is early compared with the light leaving the panel. Which clock is right for this mode isn't known without filming the screen.
@@ -103,4 +117,4 @@ Accepted on 2026-11-26. It is D-031 in [DECISIONS.md](../DECISIONS.md).
 - **Always visible,** as on Windows (D-011): a hide empties it, and nothing is ordered in or out.
 - **Latency is measured against the brief:** under 100 ms from hotkey to first hint at p95, aiming under 50. The plan's 33 ms for the overlay alone is about what a 60 Hz display allows at best, and nothing met it on both displays. At p95, layers measured 31–35 ms on the built-in display and 42–52 ms on the Dell, over a busy and a quiet desktop.
 - **A watchdog outside the overlay's thread takes the labels down** if the overlay stops answering.
-- **Open:** why the Dell, in its scaled mode, adds a frame to many shows, and what a 120 Hz display gives.
+- **Open:** why the Dell adds a frame to many shows (not its scaled mode: tested 2026-11-27, and the built-in display did the same after the Dell's mode changed), and what a 120 Hz display gives.
