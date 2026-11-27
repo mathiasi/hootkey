@@ -2,6 +2,76 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-027 · 2026-11-27 · What accessibility knows: small leaves, clickables and text; the done check is Bambu Studio
+
+- **Context:** in M2, vision runs only in a window's gaps: its visible area that no `known` element covers (`docs/PLAN.md`, "Gaps"). Which elements count as known was left to Spike F ([F-gaps.md](spikes/F-gaps.md)), and so was the app with a poor tree for M2's done check (open question 1).
+- **Options**, each decided from what a walk already caches, with no extra UI Automation call:
+  - A, the plan's starting rule: an element under a quarter of its window that is clickable or has no smaller element inside it
+  - B: every element under a quarter of its window, containers too
+  - C: A, plus Text and Edit elements of any size, whatever is inside them, and Document elements of any size with nothing inside
+- **Measurements:** Spike F, 2026-11-27: three runs, seven apps, n = 1 or 2 arrangements each. Gap as a share of each window's visible area, under A / B / C:
+
+  | App | A | B | C | What the gap is |
+  | --- | --- | --- | --- | --- |
+  | Bambu Studio | 82–88% | 63–71% | 82–88% | the 3D plate, the tab bar, the toolbars around the plate, the settings panel's labels and icons |
+  | Fusion 360 | 69% | 68% | 69% | the 3D view, with the ViewCube and the view toolbar in it |
+  | VS Code | 93% | 90% | 6% | under A and B, the editor's text |
+  | File Explorer | 63% | 39% | 63% | empty space beside the file list |
+  | Chrome, a page | 34–48% | 23–41% | 34–48% | background between the page's elements |
+  | Outlook | 14% | 5% | 14% | margins |
+  | Slack | 13% | 6% | 13% | margins |
+
+  - VS Code reports its editor as one Text element over 87% of the window, with its input field and find box inside, so A and B leave it as a gap, and vision would hint the code's words.
+  - B covers Bambu Studio's settings panel as one container, and hides the icons in it that the app doesn't report.
+  - Two elements were reported far larger than what is drawn. One made 0.27 MP of Bambu Studio's plate count as known: an owned dialog's elements come in the owner's walk too.
+- **Decision:** C, chosen by the user on 2026-11-27. It is A where A works, and the only rule of the three that keeps vision off a large text area. What B adds is mostly background, which costs vision little, and in Bambu Studio it hides controls. **The done check is Bambu Studio,** chosen the same day: its tree leaves real buttons out, where Fusion 360's gap is mostly the 3D model.
+- **Not measured:** what vision finds in the gaps, and how many wrong hints that gives (step 3); other states of the apps; a remote desktop or canvas app; how Chrome reports a page's `<canvas>`; whether one `FindAll` returns elements in tree order, which dropping an owned dialog's elements from the owner's walk needs.
+
+## D-026 · 2026-11-26 · A window that only renames things waits up to 10 s
+
+- **Context:** with D-025's 3 s cap, a Chrome page in view that renamed something about three times a second was still walked 20 times a minute, about 75 ms each, and no walk found a change. That was 0.6–0.7% of a core in the sixth idle run (`docs/PLAN.md`, M2 step 1), against M2's bar of 0.2%. All its events were renames (`EVENT_OBJECT_NAMECHANGE`), as were the ticking page's in the third run.
+- **Options:**
+  - 3 s for every window, as in D-025
+  - 10 s for every window, which D-025 turned down: a change that looks like a tick was seen 7.6 s late
+  - 10 s only for a window whose fruitless events were all renames, and 3 s for the rest
+- **Measurements:** by the schedule, a page that only renames is walked 6 times a minute at 10 s, against 20 at 3 s. In the live tests of D-025 the page's ticks were shows, hides and reorders, so those results stand.
+  - Tried 2026-11-26 on the page that prompted it: no change, still 20 walks a minute over five minutes. Its renames had become about 12 a second, and besides them it raised a show, reorder or move inside the page about every 3 s (11 in 30 s, counted with a WinEvent hook). Those led to nothing too, so it isn't a window that only renames. The page in the third run raised only renames, one a second.
+- **Decision:** 10 s for windows whose fruitless events were all renames, chosen by the user on 2026-11-26. A rename alone rarely adds or moves anything that can be clicked, and any other kind of event (a show, a reorder, a move) still brings back the normal pace at once, so changes of that kind are as fast as before. A change made only of renames, on a page that ticks with renames, can be up to 10 s late. Kept by the user after the trial, the same day, though it didn't help that page.
+- **Not measured:** a page that only renames, live; and how late such a change is in the real app.
+
+## D-025 · 2026-11-25 · Windows whose events lead to nothing are walked less often
+
+- **Context:** a Chrome window that raised one event a second was walked once a second, and no walk found a change. In three minutes without input that took 1.65% of a core, against M2's bar of 0.2%. Which page it was, and what raised the events, isn't known.
+- **Options:**
+  - walk as before
+  - double the gap between walks after three in a row that followed events and found nothing, up to a cap of 3 s or 10 s, and walk at the normal pace again when an event of a kind that hadn't led to nothing comes, when more events come at once than usual, when the window is resized, or when a change is found
+- **Measurements:** `scripts/calm-run.ps1`, 2026-11-25, with the machine locked for nearly all of it, on a hidden desktop: a page that ticks every second and changes its buttons every 20 s, 3 minutes per run, two runs per case in mirrored order. Times to the snapshot that has the change.
+
+  | | Walks a minute | % of a core | One button changed: p50 (max) | About thirty changed: p50 (max) |
+  | --- | --- | --- | --- | --- |
+  | Off | 64, 64 | 0.91, 0.75 | 204 ms (1341), 193 (194) | 202 (216), 188 (198) |
+  | Cap 3 s | 32, 32 | 0.36, 0.39 | 669 ms (2996), 657 (2625) | 186 (214), 189 (193) |
+  | Cap 10 s | 26, 25 | 0.30, 0.28 | 7629 ms (7647), 7636 (7637) | 44 (201), 42 (47) |
+
+  - Nothing was missed in any run: 4 or 5 changes of each kind per run, 9 of each per case. With n this small, only the large differences count.
+  - The page resets the calm state every 20 s, so a page that only ticks is walked less often than this: 20 times a minute at a 3 s cap and 6 at 10 s, by the schedule. Not measured live.
+  - The cost per walk differs by app: 57 walks a minute of the Chrome window cost 1.65% of a core. Scaled by walks, 3 s would leave about 0.6% on that page and 10 s about 0.17%. An estimate, not a measurement.
+  - Measured afterwards, 2026-11-26, in the real app with the same Chrome page, 540 s without input: 20 walks a minute, 0.89% of a core in the accessibility worker and 1.03% in all. The estimate of 0.6% was low.
+  - A first version of the live test, on the visible desktop, was never run: an Edge popup over the top of the page would probably have hidden its buttons.
+- **Decision:** cap 3 s. A change that looks like a tick is seen 0.7 s late at p50 and 3 s at most, where 10 s would leave hints missing for 7.6 s. Changes that look different are as fast as before. Confirmed by the user on 2026-11-26, knowing that on a page that only ticks, 10 s would meet the idle bar (by the estimate above) and 3 s doesn't.
+- **Not measured:** how late changes are seen in the real app, hotkey latency with it, and whether a lock matters (the runs were locked, so nothing compares).
+
+## D-024 · 2026-11-26 · Webcam monitor selection doesn't use Qualcomm's EyeGaze
+
+- **Context:** Qualcomm AI Hub offers [EyeGaze](https://aihub.qualcomm.com/models/eyegaze) (release v0.67.0), labelled BSD-3-Clause, with ONNX downloads in float and w8a16 and 2.58M parameters. It takes a 96×160 grayscale crop of one eye and returns that eye's pitch and yaw. M4 tracks head pose instead (`BRIEF.md`, webcam monitor selection).
+- **Options:** use it in M4, beside head pose or instead of it; leave it out.
+- **Measurements:** none; read on 2026-11-26, not run:
+  - It estimates where the eyes point, not where the head points. Its source, [david-wb/gaze-estimation](https://github.com/david-wb/gaze-estimation), reports "~14% mean angular error" on MPIIGaze after training on UnityEyes alone.
+  - It needs an eye crop, so it would be a third model after the face detector and the landmark model, not a replacement for either.
+  - The BSD-3-Clause licence is Qualcomm's, on its ai-hub-models repo. The weights come from david-wb/gaze-estimation, which has no licence, and were trained on UnityEyes images, whose page gives none either. That fails the model rule in `BRIEF.md`, and `MODELS.md` would have no training-data licence to record.
+  - The hardware isn't the problem: the ONNX float export isn't tied to Snapdragon chips.
+- **Decision:** not used; M4 keeps head pose. For the face detector and landmarks, the same hub has candidates to check in M4: MediaPipe Face Detection (Apache-2.0, a port by zmurez/MediaPipePyTorch, with ONNX downloads; its page lists 6 keypoints), and Qualcomm's own Face-Det-Lite and Facial-Landmark-Detection (BSD-3-Clause weights, trained on a dataset Qualcomm hasn't released).
+
 ## D-023 · 2026-11-25 · The overlay is raised again when something covers it
 
 - **Context:** an overlay became topmost when it was made and was never raised again. A topmost window raised later, such as a taskbar, stayed above it until Hootkey restarted, and hid its hints. On 2026-11-25 the taskbars of two of three monitors were above their overlays. What raises one:

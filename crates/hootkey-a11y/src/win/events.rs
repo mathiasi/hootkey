@@ -5,9 +5,13 @@
 
 #![allow(unsafe_code, reason = "the WinEvent hooks and their message loop")]
 
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use hootkey_core::Timestamp;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -66,6 +70,55 @@ pub struct RawEvent {
 /// Where the callback sends events; it has no context pointer of its own.
 static SINK: Mutex<Option<Sender<Msg>>> = Mutex::new(None);
 
+/// The windows that can be walked now, from the newest listing; `None`
+/// before the first.
+static SEEN: Mutex<Option<HashSet<Key>>> = Mutex::new(None);
+/// Events held back since [`take_held`].
+static HELD: AtomicU32 = AtomicU32::new(0);
+/// How often a window that can't be seen gets one of its content events
+/// through: enough for a walk when it shows again. A minimized Task Manager
+/// raised 150 a second, and passing each one on cost 0.4% of a core.
+const UNSEEN_EVERY: Duration = Duration::from_secs(1);
+
+thread_local! {
+    /// When each unseen window last got an event through.
+    static PASSED: RefCell<HashMap<Key, Timestamp>> = RefCell::new(HashMap::new());
+}
+
+/// The windows the newest listing found can be walked.
+pub fn set_seen(seen: HashSet<Key>) {
+    *SEEN.lock().unwrap_or_else(PoisonError::into_inner) = Some(seen);
+}
+
+/// How many events were held back since the last call.
+pub fn take_held() -> u32 {
+    HELD.swap(0, Ordering::Relaxed)
+}
+
+/// Whether to hold `e` back: an event about something inside a window that
+/// can't be seen, which already got one through less than [`UNSEEN_EVERY`]
+/// ago. System events, and events about a top-level window itself, can
+/// change what can be seen, so they always go through.
+fn hold_back(
+    e: &RawEvent,
+    seen: Option<&HashSet<Key>>,
+    passed: &mut HashMap<Key, Timestamp>,
+) -> bool {
+    if e.top_level || e.event < 0x8000 || seen.is_none_or(|s| s.contains(&e.root)) {
+        return false;
+    }
+    if passed.len() > 4096 {
+        passed.clear();
+    }
+    match passed.get(&e.root) {
+        Some(&t) if e.at < t.saturating_add(UNSEEN_EVERY) => true,
+        _ => {
+            passed.insert(e.root, e.at);
+            false
+        }
+    }
+}
+
 extern "system" fn on_event(
     _hook: HWINEVENTHOOK,
     event: u32,
@@ -91,6 +144,14 @@ extern "system" fn on_event(
         top_level: root == hwnd && id_object == OBJID_WINDOW && id_child == CHILDID_SELF,
         at: Timestamp::now(),
     };
+    let held = {
+        let seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+        PASSED.with(|p| hold_back(&e, seen.as_ref(), &mut p.borrow_mut()))
+    };
+    if held {
+        HELD.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     if let Some(tx) = SINK.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
         let _ = tx.send(Msg::Event(e));
     }
@@ -148,16 +209,25 @@ impl Listener {
             *sink = Some(tx);
         }
         let (ready_tx, ready_rx) = channel();
-        let handle = thread::spawn(move || {
-            // Removed when the loop ends, or at once if one of them fails.
-            let hooks: Option<Vec<_>> = RANGES.into_iter().map(hook).collect();
-            let Some(_hooks) = hooks else {
-                let _ = ready_tx.send(Err(()));
-                return;
-            };
-            let _ = ready_tx.send(Ok(thread_id()));
-            message_loop();
-        });
+        let spawned = thread::Builder::new()
+            .name("hootkey-events".into())
+            .spawn(move || {
+                // Removed when the loop ends, or at once if one of them fails.
+                let hooks: Option<Vec<_>> = RANGES.into_iter().map(hook).collect();
+                let Some(_hooks) = hooks else {
+                    let _ = ready_tx.send(Err(()));
+                    return;
+                };
+                let _ = ready_tx.send(Ok(thread_id()));
+                message_loop();
+            });
+        let handle = match spawned {
+            Ok(handle) => handle,
+            Err(e) => {
+                clear_sink();
+                return Err(A11yError::Os(format!("spawning the listener: {e}")));
+            }
+        };
         match ready_rx.recv() {
             Ok(Ok(tid)) => Ok(Self {
                 tid,
@@ -189,4 +259,80 @@ impl Drop for Listener {
 
 fn clear_sink() {
     *SINK.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    *SEEN.lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: u64 = 1_000_000;
+
+    fn event(event: u32, root: Key, top_level: bool, ms: u64) -> RawEvent {
+        RawEvent {
+            event,
+            root,
+            top_level,
+            at: Timestamp(ms * MS),
+        }
+    }
+
+    #[test]
+    fn an_unseen_window_gets_one_content_event_through_a_second() {
+        let seen: HashSet<Key> = [1].into();
+        let mut passed = HashMap::new();
+        let held: Vec<bool> = [0, 10, 500, 999, 1000, 1500, 2000]
+            .iter()
+            .map(|&ms| hold_back(&event(0x800C, 2, false, ms), Some(&seen), &mut passed))
+            .collect();
+        assert_eq!(held, [false, true, true, true, false, true, false]);
+    }
+
+    #[test]
+    fn a_seen_window_gets_everything_through() {
+        let seen: HashSet<Key> = [1].into();
+        let mut passed = HashMap::new();
+        for ms in 0..100 {
+            assert!(!hold_back(
+                &event(0x800C, 1, false, ms),
+                Some(&seen),
+                &mut passed
+            ));
+        }
+    }
+
+    #[test]
+    fn what_can_change_what_is_seen_always_gets_through() {
+        let seen: HashSet<Key> = [1].into();
+        let mut passed = HashMap::new();
+        assert!(!hold_back(
+            &event(0x800C, 2, false, 0),
+            Some(&seen),
+            &mut passed
+        ));
+        // A show of the window itself, and a system event.
+        assert!(!hold_back(
+            &event(OBJECT_SHOW, 2, true, 1),
+            Some(&seen),
+            &mut passed
+        ));
+        assert!(!hold_back(
+            &event(SYSTEM_MINIMIZEEND, 2, false, 2),
+            Some(&seen),
+            &mut passed
+        ));
+        assert!(hold_back(
+            &event(OBJECT_SHOW, 2, false, 3),
+            Some(&seen),
+            &mut passed
+        ));
+    }
+
+    #[test]
+    fn before_the_first_listing_everything_gets_through() {
+        let mut passed = HashMap::new();
+        for ms in 0..100 {
+            assert!(!hold_back(&event(0x800C, 2, false, ms), None, &mut passed));
+        }
+    }
 }

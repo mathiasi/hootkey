@@ -118,18 +118,27 @@ impl KeyboardGrab for WinKeyboard {
         drop(hook);
 
         let (ready_tx, ready_rx) = channel();
-        let handle = thread::spawn(move || {
-            // Removed when the loop, which keeps it running, ends.
-            let _hook = match install_hook() {
-                Ok(h) => h,
-                Err(e) => {
-                    let _ = ready_tx.send(Err(e.to_string()));
-                    return;
-                }
-            };
-            let _ = ready_tx.send(Ok(thread_id()));
-            message_loop();
-        });
+        let spawned = thread::Builder::new()
+            .name("hootkey-keys".into())
+            .spawn(move || {
+                // Removed when the loop, which keeps it running, ends.
+                let _hook = match install_hook() {
+                    Ok(h) => h,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e.to_string()));
+                        return;
+                    }
+                };
+                let _ = ready_tx.send(Ok(thread_id()));
+                message_loop();
+            });
+        let handle = match spawned {
+            Ok(handle) => handle,
+            Err(e) => {
+                clear_hook();
+                return Err(InputError::Os(format!("spawning the hook thread: {e}")));
+            }
+        };
         match ready_rx.recv() {
             Ok(Ok(tid)) => {
                 self.thread = Some((tid, handle));

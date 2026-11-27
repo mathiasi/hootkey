@@ -109,15 +109,9 @@ fn all_windows() -> Vec<HWND> {
 /// `WS_EX_TRANSPARENT`, as our own overlays are).
 pub fn list() -> Vec<WindowNow<Key>> {
     let own = std::process::id();
-    let click_through = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
     let mut out = Vec::new();
     for h in all_windows() {
-        if !is_shown(h)
-            || is_minimised(h)
-            || pid_of(h) == own
-            || ex_style(h) & click_through == click_through
-            || cloaked(h)
-        {
+        if !listable(h, own) {
             continue;
         }
         if let Some(rect) = frame(h) {
@@ -125,6 +119,21 @@ pub fn list() -> Vec<WindowNow<Key>> {
         }
     }
     out
+}
+
+/// What [`list`] asks of a window, but its area.
+fn listable(h: HWND, own: u32) -> bool {
+    let click_through = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
+    is_shown(h)
+        && !is_minimised(h)
+        && pid_of(h) != own
+        && ex_style(h) & click_through != click_through
+        && !cloaked(h)
+}
+
+/// Whether the next [`list`] would take this window, area aside.
+pub fn is_listable(k: Key) -> bool {
+    listable(hwnd(k), std::process::id())
 }
 
 /// The top-level window under a point (`WindowFromPoint`, which skips

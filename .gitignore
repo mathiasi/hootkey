@@ -20,3 +20,6 @@ __pycache__/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Screenshots of real apps from `collect` (docs/PLAN.md): never committed
+/corpus/local/

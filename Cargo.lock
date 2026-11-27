@@ -367,6 +367,7 @@ dependencies = [
  "hootkey-overlay",
  "thiserror",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
