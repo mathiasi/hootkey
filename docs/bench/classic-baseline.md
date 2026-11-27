@@ -1,0 +1,132 @@
+# The classical detector, measured
+
+Status, 2026-11-27: M2's step 3 is built and measured. What to do about what it finds is the user's choice, before step 4 ([PLAN.md](../PLAN.md), step 3).
+
+## What was built
+
+- **`hootkey-vision::classic`**, our own loops on plain slices, no model, tested on all three OSes:
+  1. Luma, and an edge wherever a pixel differs from its right or lower neighbour by at least 12 (10 on tiles downscaled from 150%). Only the size of the difference counts, so a dark theme gives the same edges as a light one; a unit test inverts a tile and gets the same detections.
+  2. Edges to 8-connected components, labelled by runs, each with its box. An **outline** is a component that reaches all four sides of its box and has almost nothing inside: a button, a field, a check box, or a panel if it is larger than 480 × 64 logical px.
+  3. **Text:** the other components up to 40 px tall, merged sideways into words (gaps up to a fifth of the height), and words into lines (up to three quarters).
+  4. **Rules** by size, aspect and nesting, one confidence each, so the bench can tell which rule made a hint:
+
+     | Rule | Confidence |
+     | --- | --- |
+     | Outline of a control's size with text or an icon inside: its contents get no hint of their own | 0.85 |
+     | Empty square outline up to 24 px: a check box | 0.7 |
+     | One compact shape on its own, or short bars stacked (a menu or list icon): an icon | 0.6 |
+     | Empty outline twice as wide as tall: a field | 0.55 |
+     | Short line of text on its own or in a list: a label, menu entry, tab or link | 0.5 |
+     | Other empty outline | 0.4 |
+     | Long line on its own | 0.35 |
+     | Long lines above each other: prose | 0.2 |
+
+     An outline that holds lines above each other, other outlines, or three things in a row (two if a tile's edge cuts it) is a panel or a toolbar: its contents get the hints. Words are returned too, at 0.3, and aren't hints in M2.
+- **`hootkey-tilecache`:** `pixels::downscale` (area average from physical to logical pixels; a plain copy at 100%), `pixels::hash` (xxh3), and `seams::join`, which joins an element found twice in the overlap, and one cut in two by a tile edge.
+- **`hootkey-core::merge::keep_vision`**, the plan's merge rule: a box is dropped below the threshold, if its click point is in no gap or on a known area, or at an IoU of 0.5 with a known area; the rest most confident first, at most 200 per monitor. Step 8 wires it in.
+- **`hootkey-a11y::win::inspect`:** the provider's own window list and walk, public, so `collect` uses Hootkey's query instead of a copy.
+- **`hootkey-bench`:**
+  - `run` puts every image of the fixtures or the corpus through what Hootkey will do (per tile: downscale, hash, search; then seams and merge), times each stage, and scores it. `--draw` writes pictures; for the corpus they go into the git-ignored `corpus/local/`.
+  - `gate`, for CI: the base commit's bench and this one, built on the same runner and run in turns (5 each). It fails if searching a tile, or all tiles of a monitor, is more than 20% slower at p50, or if one target fewer is found.
+  - `collect`, moved here from Spike F's tool with its rules (A, B, C and "clickable" flags per box): only when you run it, into `corpus/local/`, which has its own `.gitignore`. It never commits pixels.
+  - `fixtures`, which turns the fixture pages' own truth into COCO with the same rules.
+- **Fixtures**, committed: two pages of our own, light and dark, at 100% and 150%, rendered in headless Chrome by `scripts/fixtures.ps1`: 8 images, 0.9 MB.
+  - `elements.html`, drawn as normal elements: 71 targets (links, tabs, a toolbar, a form, buttons, cards).
+  - `canvas.html`, drawn on one canvas, the done check's page: 100 buttons in ten styles (filled, outlined, flat, tabs, framed and flat icons, icon and text, pills, check boxes, a segmented strip), row captions, prose, and a shaded "3D view" with nothing to click. Its window is marked blind, so nothing on it is known.
+  - The truth is each page's own layout, the boxes Chrome hands its accessibility tree, not a UI Automation walk of the page. A check box or radio is its whole label, as native apps report one.
+- **Golden files** in `crates/hootkey-bench/fixtures/golden/`: every detection on every fixture, and its score. `HOOTKEY_UPDATE_GOLDEN=1 cargo test -p hootkey-bench` writes them again.
+- **CI:** a `bench` job prints the fixtures' report into the run's summary on every push, and runs the gate on every pull request. This pull request's base has no bench, so its gate is skipped; the first comparison comes with the next one.
+
+## How it is scored
+
+From the plan: **recall** is the share of accessibility's targets with a detection's click point inside, and **extras** are detections whose click point is in no element. A target is an element M1 hints, smaller than a quarter of its window, at least half of it showing, and at least 6 logical px each way. An element is a target, or anything rule C counts as known. The threshold for showing a hint is 0.5.
+
+Inside a gap, accessibility has no truth: rule C makes a gap of everything it knows nothing about. So the corpus gets two numbers per app:
+- **Recall as if blind:** the detector over whole windows, scored against what accessibility does report there. It says how much of an app's drawn controls these rules find, not what they find in its gaps.
+- **Hints in gaps:** what the merge keeps under rule C, the hints vision would add. Every one of them is an extra by the definition above, right or wrong, so only a look tells which are right.
+
+## Results
+
+### Fixtures, 10 rounds
+
+| Page | Images | Targets per image | Found | Extras | Hints vision adds |
+| --- | --- | --- | --- | --- | --- |
+| Canvas | 4 | 100 | 100 on each | 0, 3, 0, 0 | 119–122 each: every button has at least one; 0–3 are on nothing, the rest are second hints on a button or on the page's own text |
+| Elements | 4 | 71 | 69 on each | 0 | none: accessibility knows the whole page |
+
+- The two misses on the elements page are links inside prose: the detector sees one line of text and can't tell the link's colour.
+- **The rules were tuned on these pages while they were written**: the first version found 91 of the canvas page's 100 buttons with 69–241 extras per image, and 82% on the elements page. So the fixtures flatter the detector; the corpus is the fair test.
+
+### The local corpus: Spike F's 3 runs, 9 monitor images
+
+Per app, over every window of it in the 3 runs. Hints in gaps by the rule that made them.
+
+| App | Windows | Targets | Found as if blind | Hints in gaps | Of them labels | Icons | Outlines |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **Bambu Studio** | 3 | 106 | 78 (74%) | **173** | 113 | 48 | 12 |
+| Fusion 360 | 3 | 63 | 41 (65%) | 34 | 12 | 22 | 0 |
+| Chrome | 2 | 489 | 271 (55%) | 12 | 8 | 4 | 0 |
+| File Explorer, taskbars included | 10 | 473 | 368 (78%) | 11 | 6 | 4 | 1 |
+| Outlook | 1 | 118 | 97 (82%) | 5 | 3 | 2 | 0 |
+| VS Code | 1 | 87 | 62 (71%) | 2 | 1 | 1 | 0 |
+| Slack | 1 | 217 | 143 (66%) | 1 | 0 | 1 | 0 |
+| All | 21 | 1,553 | 1,060 (68%) | 238 | 143 | 82 | 13 |
+
+Bambu Studio's 173 are 86 on the middle monitor in run 1 (the main window and its update dialog) and 87 on the laptop panel in run 3.
+
+Found as if blind, by kind of control: list items 89 of 99 (90%), tree items 77 of 91 (85%), tabs 35 of 36, buttons 435 of 611 (71%), fields 145 of 212 (68%), links 90 of 139 (65%), menu items 16 of 26, other clickables 171 of 334 (51%).
+
+By threshold, all 9 images:
+
+| Threshold | Found as if blind | Hints in gaps |
+| --- | --- | --- |
+| 0.5, labels shown | 1,060 of 1,553 (68%) | 238 |
+| 0.55, no labels | 527 (34%) | 95 |
+| 0.7, filled outlines and check boxes only | 103 (7%) | 7 |
+
+What this says:
+- **Outside Bambu Studio and Fusion 360, vision adds few hints:** 31 over 15 windows. Spike F found by eye that those apps' gaps are background, so these are most likely wrong, but they weren't looked at.
+- **In Bambu Studio it adds 173**, 113 of them on lines of text. Spike F saw unreported tabs, toolbars, an icon column, and the settings panel's labels and section icons in its gaps. Tabs are text and get a hint that way; the settings panel's labels can't be clicked, and the rules can't tell them apart. Which of the 173 are right isn't known yet: the pictures are ready for a look (below).
+- **Half of what the detector finds is text.** Without labels it finds 34% of real controls, not 68%. Words in a line say nothing about whether the line is clickable.
+- Chrome's recall is the lowest (55%): its pages are mostly text, links inside text, and controls without frames.
+
+### Stages, on the corpus, 10 rounds
+
+Release build, one thread, on this machine while it was in use.
+
+| Stage | Per | p50 | p95 | n |
+| --- | --- | --- | --- | --- |
+| downscale | tile | 11 µs (100%: a copy) | 419 µs (150%) | 6,240 |
+| hash | tile | 8 µs | 10 µs | 6,240 |
+| search | tile | 123 µs | 210 µs | 6,240 |
+| seams | monitor | 277 µs | 564 µs | 90 |
+| merge | monitor | 17 µs | 67 µs | 90 |
+
+**Open question 4, a whole monitor's tiles on one core:** 10.0–16.0 ms for the six 2560 × 1440 images at 100% (84 tiles each), and 21.2–23.2 ms for the three laptop-panel images at 150% (40 tiles, each downscaled from 384 × 384 px), p50 over 10 rounds each. The p95 over all 90 runs is 24.0 ms. That is under the 50 ms bar, so scroll offsets stay out of M2. At 150% most of the time is the downscale: about 0.4 ms of each tile's 0.55 ms.
+
+Downscaling, hashing and searching 3 tiles at the hotkey takes under 2 ms at p95; the rest of the 10 ms budget is for reading them, which Spike G measures.
+
+### Seams and tile size
+
+Searched as one image, the 9 monitors have 1,637 elements; 108 of them (6.6%) have no match at an IoU of 0.5 among the tiles' joined results. That counts rules that decide differently on a part, not only cuts. The tile size is step 6's to pick; on this corpus, 5 rounds each:
+
+| Tile / overlap, logical px | Found as if blind | Hints in gaps | Lost at seams | All tiles, 100% | All tiles, 150% | Search per tile, p50 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 192 / 32 | 1,058 | 250 | 206 | 9.8–16.0 ms | 24.8–25.8 ms | 68 µs |
+| 256 / 32, now | 1,060 | 238 | 108 | 10.2–16.8 ms | 22.1–24.2 ms | 126 µs |
+| 256 / 64 | 1,046 | 268 | 128 | 12.5–20.6 ms | 28.9–30.0 ms | 124 µs |
+| 320 / 32 | 1,084 | 216 | 90 | 8.9–14.1 ms | 20.2–21.7 ms | 200 µs |
+| 384 / 48 | 1,063 | 197 | 97 | 11.3–17.1 ms | 23.5–25.7 ms | 280 µs |
+| 512 / 64 | 1,091 | 206 | 49 | 11.7–19.7 ms | 26.3–27.9 ms | 517 µs |
+
+320 / 32 is a little better than today's 256 / 32 on everything but the time per tile. The differences are small on 9 images.
+
+## Not measured
+
+- **Whether the hints in gaps are right.** Pictures for a look are in `D:\private\hootkey\corpus\local\detections\<run>\m0–m2.png` (git-ignored, not opened yet): gaps tinted magenta, accessibility's targets green if found and red if not, detections thin blue, the hints in gaps thick orange with a dot on the click point.
+- **Recall inside real gaps:** there is no truth there without labelling by hand.
+- Reading tiles from the GPU (Spike G), hot tiles, the deadline at the hotkey.
+- Other states and apps, as in Spike F; a remote desktop; a canvas in a real app (only our page).
+- Timing on another machine, or on macOS and Linux: there, only the unit and golden tests run, in CI. One run of 10 rounds here, with other apps running.
+- How accessibility reports the fixture pages: their truth is their own layout.
+- Words: returned, not scored.
