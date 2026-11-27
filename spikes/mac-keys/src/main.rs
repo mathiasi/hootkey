@@ -12,6 +12,8 @@
 //!   mac-keys inject               1,000 injected keys while grabbed
 //!   mac-keys slow                 how slow a callback may be
 //!   mac-keys secure               what a tap sees in a password field
+//!   mac-keys swap                 which codes the key left of 1 and the
+//!                                 key left of Z send (ISO or ANSI)
 //!   mac-keys clicks               enigo and CGEvent clicks on targets
 //!
 //! **Safety.** Every command with an active tap ends it after at most
@@ -21,7 +23,8 @@
 //! never change Accessibility while this runs.
 //!
 //! No typed key is printed or written: only counts, times, and which events
-//! Caps Lock and the modifiers send.
+//! Caps Lock and the modifiers send. `swap` keeps the code of two keys
+//! only, `kVK_ISO_Section` and `kVK_ANSI_Grave`, and counts the rest.
 
 use std::process::ExitCode;
 
@@ -53,6 +56,7 @@ const USAGE: &str = "usage: mac-keys check [--prompt] | taps | layout
        mac-keys inject [--count N]
        mac-keys slow   [--seconds N]
        mac-keys secure [--seconds N]
+       mac-keys swap   [--seconds N]
        mac-keys clicks";
 
 #[cfg(target_os = "macos")]

@@ -47,6 +47,9 @@ pub enum Mode {
     Slow,
     /// Passes everything; counts what arrives with secure input on.
     Secure,
+    /// Passes everything. Keeps the key code of a key-down only for the two
+    /// keys ISO and ANSI keyboards swap, and counts the rest. Esc ends it.
+    Swap,
 }
 
 #[derive(Clone, Debug)]
@@ -86,6 +89,14 @@ pub struct Log {
     /// Events seen with secure input on, and off.
     pub secure_on: usize,
     pub secure_off: usize,
+    /// In swap mode: when each key-down of [`keymap::ISO_SECTION`] or
+    /// [`keymap::ANSI_GRAVE`] came, its code and the keyboard type in the
+    /// event. No other key's code is kept.
+    pub swap: Vec<(u64, u16, i64)>,
+    /// In swap mode: key-downs of every other key, counted only.
+    pub other_downs: usize,
+    /// In swap mode: the keyboard type in each key-down, and how many.
+    pub keyboard_types: Vec<(i64, usize)>,
     /// In grab mode: when each event came, what kind it was and whether it
     /// was swallowed. No key identities.
     pub timeline: Vec<(u64, &'static str, bool)>,
@@ -441,6 +452,30 @@ unsafe extern "C-unwind" fn callback(
             if dropped {
                 log.swallowed += 1;
                 return ptr::null_mut();
+            }
+            pass
+        }
+        Mode::Swap => {
+            if kind == CGEventType::KeyDown && !repeat {
+                let keyboard =
+                    CGEvent::integer_value_field(Some(e), CGEventField::KeyboardEventKeyboardType);
+                match log.keyboard_types.iter_mut().find(|(k, _)| *k == keyboard) {
+                    Some((_, n)) => *n += 1,
+                    None => log.keyboard_types.push((keyboard, 1)),
+                }
+                if code == keymap::ISO_SECTION || code == keymap::ANSI_GRAVE {
+                    log.swap.push((clock::now_ns(), code, keyboard));
+                } else {
+                    log.other_downs += 1;
+                }
+                if code == ESCAPE {
+                    let run_loop = shared.run_loop.load(Ordering::Acquire);
+                    // SAFETY: this callback runs on the tap's run loop, which
+                    // is alive while it does.
+                    if let Some(run_loop) = unsafe { run_loop.as_ref() } {
+                        run_loop.stop();
+                    }
+                }
             }
             pass
         }

@@ -14,6 +14,12 @@ pub const ANSI_GRAVE: u16 = 0x32;
 /// On ANSI keyboards `kVK_ANSI_Grave` is left of 1. On ISO keyboards the key
 /// left of 1 reports `kVK_ISO_Section`, and the extra key left of Z reports
 /// `kVK_ANSI_Grave`: the two swap. `iso` picks which.
+///
+/// Checked by pressing them on 2026-11-27 (I-keys.md): this Mac's Danish
+/// keyboard sends ISO's codes, and each of its key events says ISO
+/// (`kCGKeyboardEventKeyboardType` 92). But `iso` must come from that field
+/// of each event: the spike's commands take it from `LMGetKbdType`, which
+/// follows the last key event from any source and read ANSI the same day.
 pub fn table(iso: bool) -> Vec<(PhysicalKey, u16)> {
     use PhysicalKey::*;
     let mut t = vec![
