@@ -39,6 +39,10 @@ pub fn dispatch(o: &Options) -> Result<(), String> {
             needs_trust()?;
             clicks::run()
         }
+        "crate-clicks" => {
+            needs_trust()?;
+            clicks::crate_run()
+        }
         other => Err(format!("unknown command {other}")),
     }
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! macOS backends (D-032): the event tap around [`GrabState`], and keyboard
-//! layouts through `UCKeyTranslate`. Clicks come with M3 step 3.
+//! macOS backends (D-032): the event tap around [`GrabState`], keyboard
+//! layouts through `UCKeyTranslate`, and mouse input through enigo
+//! ([`MacInjector`]).
 //!
 //! - The tap is active, at the session level, at the head, on a thread of
 //!   its own with its own run loop, and needs Accessibility only. Its
@@ -37,7 +38,8 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::thread::{self, JoinHandle};
 
-use hootkey_core::{PhysicalKey, Timestamp};
+use enigo::{Button, Coordinate, Direction, Enigo, Mouse, NewConError, Settings};
+use hootkey_core::{GlobalPoint, PhysicalKey, Timestamp};
 use objc2_application_services::AXIsProcessTrusted;
 use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, kCFRunLoopDefaultMode};
 use objc2_core_graphics::{
@@ -48,7 +50,9 @@ use objc2_core_graphics::{
 use crate::grab::{GrabState, RawKey};
 use crate::mackeys::{self, KeyboardKind, KindTable};
 use crate::scancode::ModifierKey;
-use crate::{HookEvent, Hotkey, InputError, KeyboardGrab, KeyboardLayout};
+use crate::{
+    HookEvent, Hotkey, InputError, InputInjector, KeyboardGrab, KeyboardLayout, MouseButton,
+};
 
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" {
@@ -591,5 +595,85 @@ impl KeyboardLayout for MacLayout {
 impl Drop for MacLayout {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+/// Mouse input through enigo 0.6.1, as on Windows (D-012, D-032), in global
+/// points: the space the accessibility tree uses too. Spike I clicked 40 of
+/// 40 targets on two displays with it, 0 points off.
+///
+/// enigo counts a click as the second of a double click whenever it comes
+/// within the double-click interval of the one before, wherever it lands.
+/// macOS counts only clicks close together, so a click somewhere new starts
+/// a fresh enigo, and with it a fresh count.
+pub struct MacInjector {
+    enigo: Enigo,
+    /// Where the newest click went, in whole points.
+    last_click: Option<(i32, i32)>,
+}
+
+impl std::fmt::Debug for MacInjector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MacInjector")
+            .field("last_click", &self.last_click)
+            .finish_non_exhaustive()
+    }
+}
+
+fn new_enigo() -> Result<Enigo, InputError> {
+    let settings = Settings {
+        // Hootkey explains Accessibility itself before asking for it.
+        open_prompt_to_get_permissions: false,
+        ..Settings::default()
+    };
+    Enigo::new(&settings).map_err(|e| match e {
+        NewConError::NoPermission => InputError::NotAllowed,
+        other => InputError::Os(other.to_string()),
+    })
+}
+
+fn input_error<E: std::fmt::Display>(e: E) -> InputError {
+    InputError::Os(e.to_string())
+}
+
+impl MacInjector {
+    pub fn new() -> Result<Self, InputError> {
+        Ok(Self {
+            enigo: new_enigo()?,
+            last_click: None,
+        })
+    }
+}
+
+impl InputInjector for MacInjector {
+    fn cursor(&self) -> Result<GlobalPoint, InputError> {
+        let (x, y) = self.enigo.location().map_err(input_error)?;
+        Ok(GlobalPoint::new(f64::from(x), f64::from(y)))
+    }
+
+    fn move_to(&mut self, to: GlobalPoint) -> Result<(), InputError> {
+        let (x, y) = (to.x.round() as i32, to.y.round() as i32);
+        self.enigo
+            .move_mouse(x, y, Coordinate::Abs)
+            .map_err(input_error)
+    }
+
+    fn click(&mut self, button: MouseButton, count: u8) -> Result<(), InputError> {
+        let here = self.enigo.location().map_err(input_error)?;
+        if self.last_click.is_some_and(|before| before != here) {
+            self.enigo = new_enigo()?;
+        }
+        self.last_click = Some(here);
+        let button = match button {
+            MouseButton::Left => Button::Left,
+            MouseButton::Right => Button::Right,
+            MouseButton::Middle => Button::Middle,
+        };
+        for _ in 0..count {
+            self.enigo
+                .button(button, Direction::Click)
+                .map_err(input_error)?;
+        }
+        Ok(())
     }
 }

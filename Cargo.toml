@@ -21,8 +21,8 @@ hootkey-tilecache = { path = "crates/hootkey-tilecache" }
 hootkey-vision = { path = "crates/hootkey-vision" }
 
 embed-resource = "3.0.12"
-# Clicks on Windows (D-012). It brings windows 0.61, a duplicate that
-# deny.toml only warns about.
+# Clicks on Windows (D-012) and the Mac (D-032). On Windows it brings
+# windows 0.61, a duplicate that deny.toml only warns about.
 enigo = "0.6.1"
 # The app-data folders on Windows (D-018).
 known-folders = "1.4.2"
