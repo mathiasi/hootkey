@@ -96,7 +96,7 @@ Hootkey must not depend on the overlay's own thread to take its labels down. A w
 
 ## The decision
 
-Accepted on 2026-11-26. It goes into `DECISIONS.md` under the next free number when this branch merges, so that it doesn't clash with the Windows branch's.
+Accepted on 2026-11-26. It is D-031 in [DECISIONS.md](../DECISIONS.md).
 
 - **The macOS overlay is one borderless, non-activating `NSPanel` per display,** above everything (`NSScreenSaverWindowLevel`), ignoring the mouse, on every Space and beside full-screen apps.
 - **It draws with Core Animation layers:** one layer per hint and per glyph, with the glyph images made once. Not Metal: 13 MB against 240, nothing measurable when empty, no cold cost, and as fast on the built-in display. Metal was about a frame better at p95 on the Dell, and with 1,000 hints on one display.

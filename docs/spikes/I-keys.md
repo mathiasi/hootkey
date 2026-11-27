@@ -1,6 +1,6 @@
 # Spike I: the keyboard and clicks on macOS
 
-Status, 2026-11-26: **done, decision accepted** (see "The decision"). Caps Lock is out as the Mac's hotkey, by your choice after runs 1–3; which key replaces it is still open.
+Status, 2026-11-26: **done, decision accepted** (see "The decision"). Caps Lock is out as the Mac's hotkey, by your choice after runs 1–3; on 2026-11-27 you chose ⌘⇧Space instead.
 
 The plan is [M3-spikes.md](../plans/M3-spikes.md), and the tool is [spikes/mac-keys](../../spikes/mac-keys/src/main.rs). Each run's output is in its git-ignored `logs/`. No typed key was recorded: only counts, times, event kinds, and what Caps Lock and the modifiers send.
 
@@ -85,11 +85,11 @@ With Accessibility switched on, `CGPreflightListenEventAccess` (Input Monitoring
 
 ## The decision
 
-Accepted on 2026-11-26, with the default hotkey left open. It goes into `DECISIONS.md` under the next free number when this branch merges, so that it doesn't clash with the Windows branch's.
+Accepted on 2026-11-26; the default hotkey was chosen on 2026-11-27. It is D-032 in [DECISIONS.md](../DECISIONS.md).
 
 - **The Mac's keyboard hook is an active event tap** at the session level, at the head, on its own thread with its own run loop, needing Accessibility only. It runs M1's `grab.rs` unchanged on Mac key codes translated to scan codes.
 - **The hotkey's ⌘ and ⌥ releases go through.** The Windows release disguise is off on the Mac.
-- **Not Caps Lock by default on the Mac.** The default is still to choose (open below).
+- **The Mac's default hotkey is ⌘⇧Space,** not Caps Lock. It is Homerow's default too, so the two shouldn't run at once with their defaults; Homerow is installed here but wasn't running.
 - **The tap re-enables itself** when macOS reports a timeout or user input, and its callback does no more than M1's hook: about 0.2 ms here, against a limit somewhere between 1.1 and 1.7 s.
 - **Secure input is shown,** not mistaken for a broken hotkey: Hootkey checks `IsSecureEventInputEnabled` when the hotkey seems to do nothing, and says so in the tray.
 - **Clicks go through enigo 0.6.1,** as on Windows (D-012).
@@ -97,6 +97,5 @@ Accepted on 2026-11-26, with the default hotkey left open. It goes into `DECISIO
 
 ## Open
 
-- **The default hotkey on the Mac.** ⌘⇧Space worked in the test, but it is Homerow's default too, and Homerow is installed here. Other choices: ⌃⌥Space, a key such as F18 for keyboards that have one, or Caps Lock remapped at the HID level (plan question 3).
 - Whether the hook needs a watchdog of its own, given the freeze reported when Accessibility is revoked with an active tap (not tested, as agreed).
 - The ISO and ANSI swap, by pressing the two keys.

@@ -109,7 +109,7 @@ One run per app, on the windows open, with the attributes put back after each.
 
 ## The decision
 
-Accepted on 2026-11-25. It goes into `DECISIONS.md` under the next free number when this branch merges, so that it doesn't clash with the Windows branch's.
+Accepted on 2026-11-25. It is D-030 in [DECISIONS.md](../DECISIONS.md).
 
 - **The walk asks for visible elements only:** `AXVisibleRows` and `AXHeader` of tables and outlines, `AXVisibleChildren` of lists, and nothing below what is scrolled off or a leaf. D-013's other rules stay: background walks, never on the hotkey path, at most one in flight per window, at least 500 ms between two.
 - **Several attributes per message.** One per message is 2 to 4 times slower.

@@ -1,6 +1,6 @@
 # M3 spikes: what hints cost on macOS
 
-Status: **done 2026-11-26.** Approved 2026-11-25 with the answers to its open questions at the end; all three spikes have numbers and an accepted decision, which go into `DECISIONS.md` when this branch merges. The current milestone is still M2 ([PLAN.md](../PLAN.md)); this plan runs beside it and changes none of its steps.
+Status: **done 2026-11-26.** Approved 2026-11-25 with the answers to its open questions at the end; all three spikes have numbers and an accepted decision: D-030 to D-032 in [DECISIONS.md](../DECISIONS.md), with the Mac's dev setup as D-028 and D-029. The current milestone is still M2 ([PLAN.md](../PLAN.md)); this plan runs beside it and changes none of its steps.
 
 ## Goal
 
@@ -142,7 +142,7 @@ The public calls named here are in the Command Line Tools' macOS 27 SDK headers.
 2. **Spike J.** **Done 2026-11-26:** [J-overlay.md](../spikes/J-overlay.md).
 3. **Spike I**, last, because of the freeze. **Done 2026-11-26:** [I-keys.md](../spikes/I-keys.md).
 
-**Beside the Windows work:** only new files, under `spikes/mac-*`, `docs/spikes/` and this plan. `DECISIONS.md` is the one file both sides append to; Mac decisions get their numbers when they are merged. The Mac SDK mount and the development certificate (2026-11-14) still need entries too.
+**Beside the Windows work:** only new files, under `spikes/mac-*`, `docs/spikes/` and this plan. `DECISIONS.md` is the one file both sides append to; the Mac's decisions got their numbers after the Windows branch's D-024 to D-027.
 
 ## Risks
 
