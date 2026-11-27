@@ -47,8 +47,19 @@ pub fn secure_input() -> bool {
 
 /// `"ISO "`, `"ANSI"` or `"JIS "`, for the keyboard last typed on.
 pub fn keyboard_kind() -> String {
-    // SAFETY: both take and return plain values.
-    let kind = unsafe { KBGetLayoutType(i16::from(LMGetKbdType())) };
+    layout_kind(i16::from(keyboard_type()))
+}
+
+/// The keyboard type of the keyboard last typed on (`LMGetKbdType`).
+pub fn keyboard_type() -> u8 {
+    // SAFETY: takes nothing and returns a plain value.
+    unsafe { LMGetKbdType() }
+}
+
+/// `"ISO "`, `"ANSI"` or `"JIS "` for a keyboard type.
+pub fn layout_kind(keyboard_type: i16) -> String {
+    // SAFETY: takes and returns plain values.
+    let kind = unsafe { KBGetLayoutType(keyboard_type) };
     String::from_utf8_lossy(&kind.to_be_bytes()).into_owned()
 }
 

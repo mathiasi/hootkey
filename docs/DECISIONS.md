@@ -34,7 +34,7 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - In 1,780 timed triggers, none was missed, none showed stale hints, and the front app never changed. Menus stayed open, clicks went through, and Spaces, Mission Control, Stage Manager, full screen and unplugging a display worked.
   - A hung overlay left its labels on screen.
 - **Decision:** layers in always-visible panels at `NSScreenSaverWindowLevel`, ignoring the mouse, on every Space. Latency is measured against the brief, under 100 ms from hotkey to first hint at p95, since nothing met 33 ms on both displays. A watchdog outside the overlay's thread takes the labels down. Accepted by the user on 2026-11-26.
-- **Not measured:** why the Dell's scaled mode adds a frame to many shows; a 120 Hz display; when the light leaves the panel (Metal's own timestamp is about a frame after t2).
+- **Not measured:** why the Dell adds a frame to many shows (not its scaled mode, measured 2026-11-27 in [J-overlay.md](spikes/J-overlay.md)); a 120 Hz display; when the light leaves the panel (Metal's own timestamp is about a frame after t2).
 
 ## D-030 · 2026-11-25 · On macOS, accessibility walks only what can be seen
 

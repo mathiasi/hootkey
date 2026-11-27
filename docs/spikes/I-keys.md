@@ -68,6 +68,33 @@ The latency figures in that list are garbage for most taps (up to 2×10¹¹ µs)
 
 The keyboard reported itself as **ANSI**, though Danish Mac keyboards are ISO. On ISO keyboards the key left of 1 and the one left of Z swap key codes (`kVK_ISO_Section` and `kVK_ANSI_Grave`). It only matters for keys outside the alphabet, and wasn't checked by pressing them.
 
+**The swap, checked by pressing the keys, 2026-11-27:** the keyboard is ISO, and sends ISO's codes. `mac-keys swap`, two runs, one key each, typed by you into the spike's own window:
+
+| Key | Presses | Code | Shows | Keyboard type in each event |
+| --- | --- | --- | --- | --- |
+| Left of 1 | 3 | `0x0A`, `kVK_ISO_Section` | `$` | 92, ISO |
+| Left of Z | 5 | `0x32`, `kVK_ANSI_Grave` | `<` | 92, ISO |
+
+So `keymap.rs`'s table is right for this keyboard with `iso` true: `Backquote`, the key left of 1, is `0x0A`. What is wrong is where `iso` came from.
+
+**`LMGetKbdType` can't say which keyboard this is.** It follows the last key event, from any source:
+- Spike I read ANSI.
+- Three runs of `layout`, after more than an hour without input, read ISO.
+- The first `swap` run read ISO before and after.
+- The second read **ANSI (type 40) before** and ISO after your presses. Between the two runs, something sent key events marked ANSI; what, isn't known. The spike's own injected keys may also explain Spike I's reading.
+
+Each event's own keyboard type (`kCGKeyboardEventKeyboardType`) said ISO for all of your keys. So the backend decides per event, from that field, which code is which key.
+
+**What reading the layout costs**, 2026-11-27, `layout`, three runs of 200 rounds on the main thread: the current input source, then what the alphabet's 10 keys show.
+
+| | p50 | p95 | max |
+| --- | --- | --- | --- |
+| The input source | 0.8–1.0 µs | 0.9–1.0 µs | 3.1 µs |
+| The 10 glyphs | 0.6–0.8 µs | 0.7–0.8 µs | 1.5 µs |
+| Both | 1.4–1.8 µs | 1.6–2.0 µs | 4.8 µs |
+
+So the engine can read the layout at every hotkey, as on Windows. These are warm reads: `layout` had read the layout once before the rounds.
+
 ## Clicks
 
 Run 7, on faint panels of the spike's own over both displays, 20 points per display (5 × 4, 8 points in from the edges, away from hot corners), each method once:
@@ -98,4 +125,5 @@ Accepted on 2026-11-26; the default hotkey was chosen on 2026-11-27. It is D-032
 ## Open
 
 - Whether the hook needs a watchdog of its own, given the freeze reported when Accessibility is revoked with an active tap (not tested, as agreed).
-- The ISO and ANSI swap, by pressing the two keys.
+- ~~The ISO and ANSI swap, by pressing the two keys.~~ Done 2026-11-27 (Labels): ISO's codes, and the keyboard type comes from each event.
+- What sent the key events marked ANSI on 2026-11-27, and what type a real ANSI keyboard's events carry (none here).

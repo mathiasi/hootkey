@@ -32,6 +32,7 @@ pub fn dispatch(o: &Options) -> Result<(), String> {
         "inject" => inject(o.count),
         "slow" => slow(o.seconds),
         "secure" => secure(o.seconds),
+        "swap" => swap(o.seconds),
         "clicks" => {
             needs_trust()?;
             clicks::run()
@@ -133,7 +134,48 @@ fn layout() -> Result<(), String> {
     // The input source calls abort off the main thread.
     let text = ui::on_main(|_| layout_text())??;
     print!("{text}");
+    let (source, glyphs, both) = ui::on_main(|_| layout_cost(200))??;
+    let us = |v: &[f64]| {
+        format!(
+            "p50 {:.1} / p95 {:.1} / max {:.1} µs",
+            clock::pct(v, 50.0) * 1e3,
+            clock::pct(v, 95.0) * 1e3,
+            clock::pct(v, 100.0) * 1e3
+        )
+    };
+    println!("what an invoke would read, 200 times on the main thread:");
+    println!("  the current input source: {}", us(&source));
+    println!("  the alphabet's 10 glyphs: {}", us(&glyphs));
+    println!("  both:                     {}", us(&both));
     Ok(())
+}
+
+/// How long reading the layout takes, as the engine would at each hotkey:
+/// the current input source, then what each key of the alphabet shows.
+fn layout_cost(rounds: usize) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>), String> {
+    let iso = carbon::keyboard_kind().starts_with("ISO");
+    let codes: Vec<u16> = hootkey_core::DEFAULT_ALPHABET
+        .iter()
+        .filter_map(|key| {
+            keymap::table(iso)
+                .into_iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, c)| c)
+        })
+        .collect();
+    let ms = |from: Instant| from.elapsed().as_secs_f64() * 1e3;
+    let (mut source, mut glyphs, mut both) = (Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..rounds {
+        let start = Instant::now();
+        let layout = Layout::current().ok_or("no keyboard layout")?;
+        source.push(ms(start));
+        let read = Instant::now();
+        let shown: usize = codes.iter().map(|&c| layout.glyph(c).len()).sum();
+        std::hint::black_box(shown);
+        glyphs.push(ms(read));
+        both.push(ms(start));
+    }
+    Ok((source, glyphs, both))
 }
 
 fn layout_text() -> Result<String, String> {
@@ -427,6 +469,82 @@ fn secure(seconds: u64) -> Result<(), String> {
     println!(
         "events with secure input on: {}, off: {}",
         log.secure_on, log.secure_off
+    );
+    Ok(())
+}
+
+/// Which codes the two keys that ISO and ANSI keyboards swap send. The keys
+/// go to a text window of ours, and a passing tap keeps the code of those
+/// two keys only; every other key is counted, never recorded.
+fn swap(seconds: u64) -> Result<(), String> {
+    needs_trust()?;
+    let before = ui::on_main(|_| (carbon::keyboard_type(), carbon::keyboard_kind()))?;
+    ui::on_main(ui::open_text)?;
+    sleep(Duration::from_millis(800));
+    if !ui::on_main(ui::text_has_keyboard)? {
+        println!("note: our text window doesn't have the keyboard; click into it first");
+    }
+    let start = clock::now_ns();
+    println!(
+        "listening for {} s: press the key left of 1 a few times, then the key left of Z \
+         a few times, then Esc",
+        seconds.clamp(1, tap::MOST_SECONDS)
+    );
+    let shared = tap::start(Mode::Swap, seconds, false)?.join()?;
+    ui::on_main(ui::close_text)?;
+    let log = shared
+        .log
+        .lock()
+        .map_err(|_| "the log is poisoned")?
+        .clone();
+    let types: Vec<i64> = log.keyboard_types.iter().map(|(k, _)| *k).collect();
+    // The input source calls abort off the main thread.
+    let (after, glyphs, kinds) = ui::on_main(move |_| {
+        let glyphs =
+            Layout::current().map(|l| (l.glyph(keymap::ISO_SECTION), l.glyph(keymap::ANSI_GRAVE)));
+        let kinds: Vec<(i64, String)> = types
+            .iter()
+            .map(|&t| (t, carbon::layout_kind(t as i16)))
+            .collect();
+        (
+            (carbon::keyboard_type(), carbon::keyboard_kind()),
+            glyphs,
+            kinds,
+        )
+    })?;
+    println!(
+        "keyboard last typed on (LMGetKbdType), before: type {} ({:?}); after: type {} ({:?})",
+        before.0, before.1, after.0, after.1
+    );
+    for (t, n) in &log.keyboard_types {
+        let kind = kinds
+            .iter()
+            .find(|(k, _)| k == t)
+            .map_or("?", |(_, s)| s.as_str());
+        println!("key-downs whose event says keyboard type {t} ({kind:?}): {n}");
+    }
+    let (section, grave) = glyphs.unwrap_or_default();
+    let name = |code: u16| {
+        if code == keymap::ISO_SECTION {
+            format!("0x0A kVK_ISO_Section, which shows {section:?}")
+        } else {
+            format!("0x32 kVK_ANSI_Grave, which shows {grave:?}")
+        }
+    };
+    println!("\nthe two keys, in the order pressed:");
+    for (at, code, keyboard) in &log.swap {
+        println!(
+            "  {:6.2} s  {}  (keyboard type {keyboard})",
+            at.saturating_sub(start) as f64 / 1e9,
+            name(*code)
+        );
+    }
+    if log.swap.is_empty() {
+        println!("  none");
+    }
+    println!(
+        "other key-downs, Esc included: {} (not recorded)",
+        log.other_downs
     );
     Ok(())
 }

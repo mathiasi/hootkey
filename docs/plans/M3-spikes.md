@@ -6,7 +6,7 @@ Status: **done 2026-11-26.** Approved 2026-11-25 with the answers to its open qu
 
 Measure what M1's three platform parts cost on a Mac, the way Spikes A and C did on Windows, and decide how each is built: the accessibility walk, the keyboard and the overlay.
 
-**Done when** each spike has numbers in `docs/spikes/`, a decision in `DECISIONS.md`, and you have seen both. No app code is written here. The Mac backends get a plan of their own, based on these numbers.
+**Done when** each spike has numbers in `docs/spikes/`, a decision in `DECISIONS.md`, and you have seen both. No app code is written here. The Mac backends get a plan of their own, based on these numbers: [M3.md](M3.md).
 
 Not here:
 - **capture and vision on the Mac.** M2 step 5 redesigns the capture traits, and step 8 adds gaps and merge.
@@ -157,6 +157,7 @@ Answered on 2026-11-25 by approving the plan as drafted.
 
 1. **Is it OK to run these spikes while M2 is in progress?** I suggest yes: spikes only, and no Mac backend before M2 step 8.
    - **Answer:** yes.
+   - **Changed 2026-11-27** by [M3.md](M3.md)'s question 2: its steps 1–4 (key codes, keyboard, clicks, overlay) may start before M2 step 8, on their own branch. The accessibility provider and the app still wait for it.
 2. **Install VS Code for Spike H?** Claude and Obsidian can stand in for Electron, but M1's done check names VS Code.
    - **Left to you;** Spike H runs without it.
 3. **May Hootkey remap Caps Lock while it runs,** if a tap can't swallow it? The alternative is another default hotkey on the Mac.
