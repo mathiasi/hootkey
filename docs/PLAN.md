@@ -1,6 +1,6 @@
 # M2 plan: vision where accessibility is blind
 
-Status: **approved 2026-11-25**, with the answers to its open questions at the end. Step 1 done 2026-11-27: 0.17% of a core idle, under the bar. M1's plan, done and signed off on 2026-11-24, is in [plans/M1.md](plans/M1.md), and M0's is in [plans/M0.md](plans/M0.md). Their core types, threads and pinned versions still hold unless this plan says otherwise.
+Status: **approved 2026-11-25**, with the answers to its open questions at the end. Step 1 done 2026-11-27: 0.17% of a core idle, under the bar. Step 2 done 2026-11-27: `known` is rule C, and the done check's app is Bambu Studio (D-027). M1's plan, done and signed off on 2026-11-24, is in [plans/M1.md](plans/M1.md), and M0's is in [plans/M0.md](plans/M0.md). Their core types, threads and pinned versions still hold unless this plan says otherwise.
 
 ## Goal
 
@@ -10,7 +10,7 @@ From the brief: capture backend, tile cache, classical detector, background loop
 
 | The brief | Measured as |
 | --- | --- |
-| Hints appear in an app with a poor accessibility tree | A test page drawn on a canvas: at least 95 of its 100 buttons get a hint that clicks them, on all three monitors. And an app of yours (open question 1), judged by you. |
+| Hints appear in an app with a poor accessibility tree | A test page drawn on a canvas: at least 95 of its 100 buttons get a hint that clicks them, on all three monitors. And Bambu Studio (open question 1, D-027), judged by you. |
 | The bench reports per-stage p50 and p95 | `hootkey-bench run`, on the committed fixtures, in CI |
 | Idle background CPU is near zero | On a screen where nothing changes, over 10 minutes: at most 0.2% of a core, in cycles, for all of Hootkey, and at most 0.05 points more with vision on than off (open question 5) |
 | Hotkey to first painted hint, p95 under 100 ms | The same, with vision on; the aim stays under 50 ms. M1 measured 22.1 ms. |
@@ -64,7 +64,7 @@ Not in M2:
 - `known`: the bounds of what accessibility accounts for, plain text included. That an element is there and *isn't* clickable is worth as much as that one is: without it, every word on a web page would get a hint.
 - `gaps`: the visible area of each window, less `known`.
 
-Which elements count as known is Spike F's question. The starting rule: an element with no other element inside it, smaller than a quarter of its window. A large one is a container or a canvas, and says nothing about what's drawn in it. Deciding it costs no extra UI Automation calls.
+Which elements count as known, from Spike F (D-027): an element smaller than a quarter of its window that is clickable or has no smaller element inside it, and a Text or Edit element of any size, or a Document of any size with nothing inside. A large container says nothing about what's drawn in it, but large text does: VS Code reports its whole editor as one Text. "Inside" is by bounds, so deciding it costs no extra UI Automation calls.
 
 Blank areas are gaps too, and cost little: they rarely change, and nothing is found in them.
 
@@ -251,6 +251,13 @@ Each step ends in commits that compile and pass CI, and every run that needs you
 2. **Spike F: what accessibility misses**, `spikes/gaps`. For every visible window, the share of its area that is a gap, under two or three rules for "known". It sends no input. It also has the first version of `collect`, which needs your OK (open question 3).
    - Targets: Fusion 360, Bambu Studio, Chrome, VS Code, Slack, Outlook, File Explorer, and any remote desktop or canvas app you use.
    - Result: the rule for `known`, the app for the done check, and the first corpus.
+   - **Done 2026-11-27** ([spikes/F-gaps.md](spikes/F-gaps.md), D-027). Three runs, the seven apps in one or two arrangements each; no remote desktop or canvas app is in use. No walk timed out, Fusion 360's included (85 ms).
+     - **`known` is rule C**, chosen by the user: small leaves and clickable elements, and text of any size. Gap under C: Bambu Studio 82–88%, Fusion 360 69% (its 3D view), File Explorer 63%, Chrome 34–48%, Outlook 14%, Slack 13%, VS Code 6%. Outside Bambu Studio and Fusion 360's 3D view, the gaps are background. Under the plan's starting rule (A), VS Code was 93% gap, its whole editor included, so vision would have hinted its code.
+     - **The done check is Bambu Studio**, chosen by the user: its tabs, the toolbars around the plate and the settings panel's icons aren't reported. 41–67 clickable elements per window.
+     - **Gaps spare few tiles:** 50–91% of all tiles hold a gap cell, since background counts. Gaps cut what vision may hint, not what the background loop reads.
+     - **Bounds can be wrong:** an owned dialog's elements come in the owner's walk too, and one of them made 0.27 MP of Bambu Studio's plate count as known. Step 8 should drop them, if `FindAll`'s order allows it (not checked).
+     - **First corpus:** 9 monitor images, 2,956 boxes (1,584 clickable) as COCO JSON, in the main checkout's `corpus/local/`, git-ignored. `collect` is in `spikes/gaps` until step 3 moves it into `hootkey-bench`.
+     - **Not explained:** a Chrome window, not in front, that reported nothing of its page (124 elements, its page area all gap), where another Chrome window not in front reported its page.
 3. **Bench and detector**, on the fixtures and the local corpus.
    - **Then stop and look together.** If it finds too little or too much in the real apps, the choices are: more rules, vision only in apps you list, or M5's model earlier. That is decided here, before capture is built.
 4. **Spike G: pixels on demand**, `spikes/shadow-copy`. The shadow copy's cost while scrolling, and the time from asking for 1, 4, 16 and all tiles to having them, on both GPUs, while a capture thread waits. Also the time from opening a duplication to having its first frame, for full-screen apps.
@@ -294,6 +301,7 @@ Answered on 2026-11-25 by approving the plan as drafted. Two are left for later.
 
 1. **Which app is the done check?** I suggest Fusion 360 or Bambu Studio, whichever you use more, once Spike F says what its tree misses. Or name another, such as a remote desktop.
    - **Left until Spike F** shows what each tree misses.
+   - **Answer, 2026-11-27, after Spike F:** Bambu Studio (D-027).
 2. **Vision only where accessibility is blind,** as planned, or everywhere? I suggest only there. And on by default, since pixels never leave memory?
    - **Answer:** only there, and on by default.
 3. **May `collect` save screenshots of your real apps** into a git-ignored folder, only when you run it, for the local corpus? Without it, the detector is tuned on our own pages alone.

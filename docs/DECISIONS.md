@@ -2,6 +2,31 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-027 · 2026-11-27 · What accessibility knows: small leaves, clickables and text; the done check is Bambu Studio
+
+- **Context:** in M2, vision runs only in a window's gaps: its visible area that no `known` element covers (`docs/PLAN.md`, "Gaps"). Which elements count as known was left to Spike F ([F-gaps.md](spikes/F-gaps.md)), and so was the app with a poor tree for M2's done check (open question 1).
+- **Options**, each decided from what a walk already caches, with no extra UI Automation call:
+  - A, the plan's starting rule: an element under a quarter of its window that is clickable or has no smaller element inside it
+  - B: every element under a quarter of its window, containers too
+  - C: A, plus Text and Edit elements of any size, whatever is inside them, and Document elements of any size with nothing inside
+- **Measurements:** Spike F, 2026-11-27: three runs, seven apps, n = 1 or 2 arrangements each. Gap as a share of each window's visible area, under A / B / C:
+
+  | App | A | B | C | What the gap is |
+  | --- | --- | --- | --- | --- |
+  | Bambu Studio | 82–88% | 63–71% | 82–88% | the 3D plate, the tab bar, the toolbars around the plate, the settings panel's labels and icons |
+  | Fusion 360 | 69% | 68% | 69% | the 3D view, with the ViewCube and the view toolbar in it |
+  | VS Code | 93% | 90% | 6% | under A and B, the editor's text |
+  | File Explorer | 63% | 39% | 63% | empty space beside the file list |
+  | Chrome, a page | 34–48% | 23–41% | 34–48% | background between the page's elements |
+  | Outlook | 14% | 5% | 14% | margins |
+  | Slack | 13% | 6% | 13% | margins |
+
+  - VS Code reports its editor as one Text element over 87% of the window, with its input field and find box inside, so A and B leave it as a gap, and vision would hint the code's words.
+  - B covers Bambu Studio's settings panel as one container, and hides the icons in it that the app doesn't report.
+  - Two elements were reported far larger than what is drawn. One made 0.27 MP of Bambu Studio's plate count as known: an owned dialog's elements come in the owner's walk too.
+- **Decision:** C, chosen by the user on 2026-11-27. It is A where A works, and the only rule of the three that keeps vision off a large text area. What B adds is mostly background, which costs vision little, and in Bambu Studio it hides controls. **The done check is Bambu Studio,** chosen the same day: its tree leaves real buttons out, where Fusion 360's gap is mostly the 3D model.
+- **Not measured:** what vision finds in the gaps, and how many wrong hints that gives (step 3); other states of the apps; a remote desktop or canvas app; how Chrome reports a page's `<canvas>`; whether one `FindAll` returns elements in tree order, which dropping an owned dialog's elements from the owner's walk needs.
+
 ## D-026 · 2026-11-26 · A window that only renames things waits up to 10 s
 
 - **Context:** with D-025's 3 s cap, a Chrome page in view that renamed something about three times a second was still walked 20 times a minute, about 75 ms each, and no walk found a change. That was 0.6–0.7% of a core in the sixth idle run (`docs/PLAN.md`, M2 step 1), against M2's bar of 0.2%. All its events were renames (`EVENT_OBJECT_NAMECHANGE`), as were the ticking page's in the third run.
