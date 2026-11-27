@@ -11,14 +11,62 @@ use hootkey_engine::{ActionModifier, Actions};
 use hootkey_input::Hotkey;
 use serde::Deserialize;
 
+/// What the default file says differently on the Mac: its hotkey (D-032),
+/// its menu, and the Mac's names for the modifiers.
+#[cfg(target_os = "macos")]
+macro_rules! by_platform {
+    (title) => {
+        "# Hootkey settings. After editing, choose \"Reload config\" in the menu of\n\
+         # Hootkey's icon in the menu bar."
+    };
+    (hotkey_help) => {
+        "# The hotkey: a key, with modifiers (Cmd, Ctrl, Option, Shift) joined by \"+\"\n\
+         # if you want them, such as \"Ctrl+Option+Space\". Keys go by their W3C names:\n\
+         # KeyA, Digit1, Semicolon, Space, F5 and so on."
+    };
+    (hotkey) => {
+        "Cmd+Shift+Space"
+    };
+    (modifiers_help) => {
+        "# The modifier held on a label's last key: \"Shift\", \"Ctrl\", \"Option\", \"Cmd\",\n\
+         # or \"\" to turn the action off."
+    };
+    (alt) => {
+        "Option"
+    };
+}
+
+#[cfg(not(target_os = "macos"))]
+macro_rules! by_platform {
+    (title) => {
+        "# Hootkey settings. After editing, choose \"Reload config\" in the tray menu."
+    };
+    (hotkey_help) => {
+        "# The hotkey: a key, with modifiers joined by \"+\" if you want them, such as\n\
+         # \"Ctrl+Alt+Space\". Keys go by their W3C names: KeyA, Digit1, Semicolon,\n\
+         # Space, F5 and so on."
+    };
+    (hotkey) => {
+        "CapsLock"
+    };
+    (modifiers_help) => {
+        "# The modifier held on a label's last key: \"Shift\", \"Ctrl\", \"Alt\", \"Win\",\n\
+         # or \"\" to turn the action off."
+    };
+    (alt) => {
+        "Alt"
+    };
+}
+
 /// Written on first start. Its values are the defaults (a test checks).
-pub const DEFAULT_FILE: &str = r##"# Hootkey settings. After editing, choose "Reload config" in the tray menu.
-
-# The hotkey: a key, with modifiers joined by "+" if you want them, such as
-# "Ctrl+Alt+Space". Keys go by their W3C names: KeyA, Digit1, Semicolon,
-# Space, F5 and so on.
-hotkey = "CapsLock"
-
+pub const DEFAULT_FILE: &str = concat!(
+    by_platform!(title),
+    "\n\n",
+    by_platform!(hotkey_help),
+    "\nhotkey = \"",
+    by_platform!(hotkey),
+    "\"\n",
+    r##"
 # The label keys, by position: "Semicolon" is the key right of L on any
 # layout (Æ on a Danish keyboard). The first keys go to the elements nearest
 # the cursor.
@@ -33,12 +81,12 @@ snapshot_budget_ms = 5
 log = "info"
 
 [actions]
-# The modifier held on a label's last key: "Shift", "Ctrl", "Alt", "Win",
-# or "" to turn the action off.
-right_click = "Shift"
-double_click = "Ctrl"
-move_only = "Alt"
-# Move the cursor back to where it was after a click.
+"##,
+    by_platform!(modifiers_help),
+    "\nright_click = \"Shift\"\ndouble_click = \"Ctrl\"\nmove_only = \"",
+    by_platform!(alt),
+    "\"\n",
+    r##"# Move the cursor back to where it was after a click.
 restore_cursor = false
 
 [style]
@@ -51,7 +99,8 @@ fill = "#FFD91A"
 border = "#8C6B00"
 ink = "#1A1A1A"
 typed_ink = "#8C6B00"
-"##;
+"##,
+);
 
 /// The file as written. Missing fields take their defaults.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -68,7 +117,7 @@ pub struct File {
 impl Default for File {
     fn default() -> Self {
         Self {
-            hotkey: "CapsLock".into(),
+            hotkey: by_platform!(hotkey).into(),
             alphabet: [
                 "KeyA",
                 "KeyS",
@@ -105,7 +154,7 @@ impl Default for ActionsFile {
         Self {
             right_click: "Shift".into(),
             double_click: "Ctrl".into(),
-            move_only: "Alt".into(),
+            move_only: by_platform!(alt).into(),
             restore_cursor: false,
         }
     }
@@ -168,7 +217,7 @@ impl Default for Settings {
     }
 }
 
-/// `Ctrl+Alt+Space`, `CapsLock`, ...
+/// `Ctrl+Alt+Space`, `Cmd+Shift+Space`, `CapsLock`, ...
 pub fn parse_hotkey(s: &str) -> Result<Hotkey, String> {
     let mut parts: Vec<&str> = s.split('+').map(str::trim).collect();
     let key_name = parts.pop().unwrap_or_default();
@@ -176,24 +225,26 @@ pub fn parse_hotkey(s: &str) -> Result<Hotkey, String> {
         PhysicalKey::from_name(key_name).ok_or_else(|| format!("unknown key {key_name:?}"))?;
     let mut modifiers = Modifiers::NONE;
     for m in parts {
-        match m.to_ascii_lowercase().as_str() {
-            "ctrl" | "control" => modifiers.ctrl = true,
-            "alt" => modifiers.alt = true,
-            "shift" => modifiers.shift = true,
-            "win" | "meta" | "super" => modifiers.meta = true,
-            _ => return Err(format!("unknown modifier {m:?}")),
+        match parse_modifier(m)? {
+            Some(ActionModifier::Ctrl) => modifiers.ctrl = true,
+            Some(ActionModifier::Alt) => modifiers.alt = true,
+            Some(ActionModifier::Shift) => modifiers.shift = true,
+            Some(ActionModifier::Meta) => modifiers.meta = true,
+            None => return Err(format!("an empty modifier in {s:?}")),
         }
     }
     Ok(Hotkey { modifiers, key })
 }
 
+/// A modifier's name, ignoring case. The Mac's names are taken on every
+/// platform: Option is Alt, and Cmd or Command is the Windows key.
 fn parse_modifier(s: &str) -> Result<Option<ActionModifier>, String> {
     Ok(Some(match s.trim().to_ascii_lowercase().as_str() {
         "" => return Ok(None),
         "shift" => ActionModifier::Shift,
         "ctrl" | "control" => ActionModifier::Ctrl,
-        "alt" => ActionModifier::Alt,
-        "win" | "meta" | "super" => ActionModifier::Meta,
+        "alt" | "option" | "opt" => ActionModifier::Alt,
+        "win" | "meta" | "super" | "cmd" | "command" => ActionModifier::Meta,
         other => return Err(format!("unknown modifier {other:?}")),
     }))
 }
@@ -431,8 +482,38 @@ mod tests {
     }
 
     #[test]
+    fn the_macs_modifier_names_parse_on_every_platform() {
+        assert_eq!(parse_hotkey("Cmd+Shift+Space"), Ok(Hotkey::CMD_SHIFT_SPACE));
+        assert_eq!(
+            parse_hotkey("command + shift + space"),
+            Ok(Hotkey::CMD_SHIFT_SPACE)
+        );
+        let h = parse_hotkey("Ctrl+Option+Space").unwrap();
+        assert!(h.modifiers.ctrl && h.modifiers.alt && !h.modifiers.meta);
+        assert_eq!(parse_modifier("Opt"), Ok(Some(ActionModifier::Alt)));
+        assert_eq!(parse_modifier("CMD"), Ok(Some(ActionModifier::Meta)));
+        assert!(parse_hotkey("Ctrl++Space").is_err());
+    }
+
+    #[test]
+    fn the_default_hotkey_is_this_platforms() {
+        let file: File = toml::from_str(DEFAULT_FILE).unwrap();
+        if cfg!(target_os = "macos") {
+            // D-032: a tap can't make Caps Lock a hotkey on the Mac.
+            assert_eq!(file.hotkey, "Cmd+Shift+Space");
+            assert_eq!(file.actions.move_only, "Option");
+            assert_eq!(Hotkey::DEFAULT, Hotkey::CMD_SHIFT_SPACE);
+        } else {
+            assert_eq!(file.hotkey, "CapsLock");
+            assert_eq!(file.actions.move_only, "Alt");
+            assert_eq!(Hotkey::DEFAULT, Hotkey::CAPS_LOCK);
+        }
+        assert_eq!(parse_hotkey(&file.hotkey), Ok(Hotkey::DEFAULT));
+    }
+
+    #[test]
     fn the_alphabet_cannot_hold_the_hotkey_escape_or_repeats() {
-        let hotkey = Hotkey::DEFAULT;
+        let hotkey = Hotkey::CAPS_LOCK;
         let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert!(parse_alphabet(&names(&["KeyA", "CapsLock"]), &hotkey).is_err());
         assert!(parse_alphabet(&names(&["KeyA", "Escape"]), &hotkey).is_err());

@@ -478,7 +478,7 @@ mod tests {
 
     #[test]
     fn caps_lock_alone_grabs_and_is_swallowed_both_ways() {
-        let mut s = GrabState::new(Hotkey::DEFAULT, Arc::new(AtomicBool::new(false)));
+        let mut s = GrabState::new(Hotkey::CAPS_LOCK, Arc::new(AtomicBool::new(false)));
         let d = down(&mut s, CAPS);
         assert!(d.swallow && matches!(d.report, Some(HookEvent::Hotkey { .. })));
         assert!(!d.disguise_release);
@@ -490,7 +490,7 @@ mod tests {
 
     #[test]
     fn shift_caps_lock_still_toggles_caps_lock() {
-        let mut s = GrabState::new(Hotkey::DEFAULT, Arc::new(AtomicBool::new(false)));
+        let mut s = GrabState::new(Hotkey::CAPS_LOCK, Arc::new(AtomicBool::new(false)));
         down(&mut s, SHIFT);
         assert_eq!(down(&mut s, CAPS), Decision::PASS);
         assert_eq!(up(&mut s, CAPS), Decision::PASS);
@@ -499,7 +499,7 @@ mod tests {
 
     #[test]
     fn caps_lock_again_while_grabbed_is_the_hotkey() {
-        let mut s = GrabState::new(Hotkey::DEFAULT, Arc::new(AtomicBool::new(false)));
+        let mut s = GrabState::new(Hotkey::CAPS_LOCK, Arc::new(AtomicBool::new(false)));
         down(&mut s, CAPS);
         up(&mut s, CAPS);
         assert!(matches!(
@@ -509,7 +509,7 @@ mod tests {
     }
 
     fn caps_state() -> GrabState {
-        GrabState::new(Hotkey::DEFAULT, Arc::new(AtomicBool::new(false)))
+        GrabState::new(Hotkey::CAPS_LOCK, Arc::new(AtomicBool::new(false)))
     }
 
     #[test]
