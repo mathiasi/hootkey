@@ -95,8 +95,34 @@ pub fn close_text(_mtm: MainThreadMarker) {
     });
 }
 
-/// Where clicks landed, in the window server's points (top left at 0, 0).
-pub type Clicks = Arc<Mutex<Vec<(f64, f64)>>>;
+/// One mouse-down on a target.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Click {
+    /// Where it landed, in the window server's points (top left at 0, 0).
+    pub x: f64,
+    pub y: f64,
+    pub right: bool,
+    /// The click count macOS gave it: 2 for a double click's second.
+    pub count: isize,
+    /// Its modifier flags (`NSEventModifierFlags`), device bits left out.
+    pub flags: usize,
+}
+
+/// The mouse-downs the targets saw.
+pub type Clicks = Arc<Mutex<Vec<Click>>>;
+
+fn note(clicks: &Clicks, main_height: f64, event: &NSEvent, right: bool) {
+    let at = NSEvent::mouseLocation();
+    if let Ok(mut c) = clicks.lock() {
+        c.push(Click {
+            x: at.x,
+            y: main_height - at.y,
+            right,
+            count: event.clickCount(),
+            flags: event.modifierFlags().0 & 0xFFFF_0000,
+        });
+    }
+}
 
 struct TargetIvars {
     clicks: Clicks,
@@ -118,12 +144,14 @@ define_class!(
     impl Target {
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
-            let at = NSEvent::mouseLocation();
-            let _ = event;
             let ivars = self.ivars();
-            if let Ok(mut clicks) = ivars.clicks.lock() {
-                clicks.push((at.x, ivars.main_height - at.y));
-            }
+            note(&ivars.clicks, ivars.main_height, event, false);
+        }
+
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, event: &NSEvent) {
+            let ivars = self.ivars();
+            note(&ivars.clicks, ivars.main_height, event, true);
         }
 
         #[unsafe(method(acceptsFirstMouse:))]
