@@ -2,7 +2,6 @@
 //! Spike F: what accessibility misses (docs/PLAN.md, M2 step 2).
 //!
 //!   gaps measure [--label NAME] [--timeout-ms 2000] [--walks 2] [--delay-s 0]
-//!   gaps collect [--label NAME] [--timeout-ms 2000] [--walks 2] [--delay-s 0] [--corpus corpus/local]
 //!   gaps report LOG.json...
 //!   gaps redraw LOG.json CORPUS_RUN_DIR
 //!
@@ -13,10 +12,9 @@
 //! known. It writes the run to `spikes/gaps/logs/` and prints its tables.
 //! It sends no input and changes no window.
 //!
-//! `collect` does the same, then reads each monitor's pixels, and saves
-//! them as PNG with every element's box as COCO JSON, and pictures of the
-//! gaps under each rule, into a new folder of `--corpus`. That folder is
-//! git-ignored, and its own `.gitignore` ignores everything in it.
+//! `collect`, which also saved each monitor's pixels with every element's
+//! box as COCO JSON, moved to `hootkey-bench collect` in M2's step 3. The
+//! corpus Spike F collected stays readable by both.
 //!
 //! `report` prints the tables again from logs, and one per app over all.
 //! `redraw` draws a collected run's gap pictures and writes its annotations
@@ -43,7 +41,6 @@ use std::process::ExitCode;
 use model::Run;
 
 const USAGE: &str = "usage: gaps measure [--label NAME] [--timeout-ms N] [--walks N] [--delay-s N]
-       gaps collect [--label NAME] [--timeout-ms N] [--walks N] [--delay-s N] [--corpus DIR]
        gaps report LOG.json...
        gaps redraw LOG.json CORPUS_RUN_DIR";
 
@@ -70,7 +67,7 @@ fn run() -> Result<(), String> {
             }
             _ => Err(USAGE.into()),
         },
-        Some(cmd @ ("measure" | "collect")) => take(cmd == "collect", &args[1..]),
+        Some("measure") => take(&args[1..]),
         _ => Err(USAGE.into()),
     }
 }
@@ -121,19 +118,17 @@ fn clean(label: &str) -> String {
 }
 
 #[cfg(not(windows))]
-fn take(_collect: bool, _args: &[String]) -> Result<(), String> {
-    Err("measure and collect need Windows; report runs anywhere".into())
+fn take(_args: &[String]) -> Result<(), String> {
+    Err("measure needs Windows; report runs anywhere".into())
 }
 
 #[cfg(windows)]
-fn take(collect: bool, args: &[String]) -> Result<(), String> {
+fn take(args: &[String]) -> Result<(), String> {
     let mut opts = win::Options {
         label: "run".into(),
         timeout_ms: 2000,
         walks: 2,
-        screenshots: collect,
     };
-    let mut corpus_root = std::path::PathBuf::from("corpus/local");
     let mut delay_s = 0;
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -144,7 +139,6 @@ fn take(collect: bool, args: &[String]) -> Result<(), String> {
             "--timeout-ms" => opts.timeout_ms = num()?,
             "--walks" => opts.walks = num()? as usize,
             "--delay-s" => delay_s = num()?,
-            "--corpus" if collect => corpus_root = v.into(),
             _ => return Err(format!("bad option {a}\n{USAGE}")),
         }
     }
@@ -152,7 +146,7 @@ fn take(collect: bool, args: &[String]) -> Result<(), String> {
         eprintln!("starting in {delay_s} s");
         std::thread::sleep(std::time::Duration::from_secs(delay_s));
     }
-    let (run, shots) = win::take(&opts)?;
+    let run = win::take(&opts)?;
 
     let logs = Path::new(LOGS);
     fs::create_dir_all(logs).map_err(|e| format!("{}: {e}", logs.display()))?;
@@ -162,12 +156,6 @@ fn take(collect: bool, args: &[String]) -> Result<(), String> {
     fs::write(&log, text).map_err(|e| format!("{}: {e}", log.display()))?;
 
     let a = analyse::analyse(&run);
-    if collect {
-        corpus::ensure_ignored(&corpus_root)?;
-        let dir = corpus_root.join(&name);
-        corpus::write(&dir, &run, &a, &shots)?;
-        eprintln!("corpus: {}", dir.display());
-    }
     println!("{}", report::run_tables(&run, &a));
     let mut apps = report::Apps::default();
     apps.add(&run, &a);
