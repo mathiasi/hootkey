@@ -31,6 +31,8 @@ mod checks;
 #[cfg(target_os = "macos")]
 mod clock;
 #[cfg(target_os = "macos")]
+mod crate_run;
+#[cfg(target_os = "macos")]
 mod hints;
 #[cfg(target_os = "macos")]
 mod layers;
@@ -57,7 +59,8 @@ const USAGE: &str = "usage: mac-overlay check  [--prompt]
        mac-overlay checks
        mac-overlay idle   --kind layers|metal
        mac-overlay cold   --kind layers|metal [--minutes N]
-       mac-overlay show   --kind layers|metal --mode always|order [--seconds N]";
+       mac-overlay show   --kind layers|metal --mode always|order [--seconds N]
+       mac-overlay crate-run [--hints N] [--triggers N] [--only DISPLAY] [--log FILE]";
 
 #[cfg(target_os = "macos")]
 fn main() -> ExitCode {
@@ -109,6 +112,7 @@ fn parse(args: &[String]) -> Result<run::Options, String> {
         prompt: false,
         log: None,
         extra: stage::Extra::default(),
+        only: None,
     };
     let mut it = args[1..].iter();
     while let Some(a) = it.next() {
@@ -149,11 +153,20 @@ fn parse(args: &[String]) -> Result<run::Options, String> {
             "--minutes" => o.minutes = number()?,
             "--seconds" => o.seconds = number()?,
             "--log" => o.log = Some(v.clone()),
+            "--only" => o.only = Some(number()? as usize),
             _ => return Err(format!("bad option {a}\n{USAGE}")),
         }
     }
     const COMMANDS: &[&str] = &[
-        "check", "run", "suite", "tune", "checks", "idle", "cold", "show",
+        "check",
+        "run",
+        "suite",
+        "tune",
+        "checks",
+        "idle",
+        "cold",
+        "show",
+        "crate-run",
     ];
     if !COMMANDS.contains(&o.command.as_str()) {
         return Err(USAGE.into());

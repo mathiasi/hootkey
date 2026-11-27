@@ -4,6 +4,9 @@
 #
 #   spikes/mac-overlay/quiet-run.sh NAME [DELAY_S] -- RUN_ARGS...
 #   spikes/mac-overlay/quiet-run.sh dell-3008 30 -- --kind layers --mode always --triggers 100
+#   spikes/mac-overlay/quiet-run.sh crate-300 0 -- crate-run --hints 300 --triggers 100
+#
+# RUN_ARGS go to `mac-overlay run`, unless the first names another command.
 #
 # 1. Refuses if the screen is locked or a display is asleep: nothing reaches
 #    a sleeping display, so t2 would mean nothing.
@@ -88,8 +91,13 @@ scratch="$(mktemp -d "${TMPDIR:-/tmp}/quiet-run.XXXXXX")"
 } >"$scratch/$name.load"
 
 status=0
+command=run
+if [[ $# -gt 0 && "$1" != --* ]]; then
+    command="$1"
+    shift
+fi
 open -g -W -n --stdout "$scratch/$name.out" --stderr "$scratch/$name.err" "$app" \
-    --args run "$@" --log "$scratch/$name.jsonl" || status=$?
+    --args "$command" "$@" --log "$scratch/$name.jsonl" || status=$?
 
 {
     echo "ended $(date '+%Y-%m-%d %H:%M:%S'), open exited $status"
