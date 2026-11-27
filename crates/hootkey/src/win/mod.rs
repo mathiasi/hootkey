@@ -498,6 +498,7 @@ impl App {
     /// Once a minute: the walk summary, and that this run is still alive.
     fn minute(&mut self) {
         self.log_walks();
+        log_traffic(&sys::take_traffic());
         if let Some(run) = &mut self.run_file
             && let Err(e) = run.alive(exits::unix_ms())
         {
@@ -512,6 +513,34 @@ impl App {
             tracing::warn!("can't update run.json: {e}");
         }
     }
+}
+
+/// What reached the main thread's windows in the last minute: messages by
+/// number (`WM_TIMER` is 0x0113, `WM_APP` 0x8000 on, registered ones 0xC000
+/// on), the most frequent first.
+fn log_traffic(t: &sys::Traffic) {
+    let top = |m: &std::collections::HashMap<u32, u32>| {
+        let mut all: Vec<_> = m.iter().map(|(&msg, &n)| (n, msg)).collect();
+        all.sort_unstable_by(|a, b| b.cmp(a));
+        let total: u32 = all.iter().map(|&(n, _)| n).sum();
+        let top = all
+            .iter()
+            .take(5)
+            .map(|(n, msg)| format!("0x{msg:04X} x{n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        (total, top)
+    };
+    let (posted, posted_top) = top(&t.posted);
+    let (sent, sent_top) = top(&t.sent);
+    tracing::info!(
+        posted,
+        posted_top = %posted_top,
+        sent,
+        sent_top = %sent_top,
+        foreground = t.foreground,
+        "main thread in the last minute"
+    );
 }
 
 /// Logs when the main thread stops handling messages, and when it resumes.
@@ -732,8 +761,13 @@ pub fn run(measure: bool) -> ExitCode {
     window.set_timer(TIMER_TICK, 1000);
     window.set_timer(TIMER_WALKS, 60_000);
     let foreground = sys::watch_foreground();
+    let sent = sys::watch_sent();
+    if sent.is_none() {
+        tracing::warn!("can't count the messages sent to the main thread");
+    }
     watch_main_thread(exits_path);
     sys::message_loop();
+    drop(sent);
     drop(foreground);
 
     if let Some(mut app) = APP.with(|a| a.borrow_mut().take()) {

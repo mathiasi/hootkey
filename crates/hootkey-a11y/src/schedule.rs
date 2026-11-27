@@ -2,6 +2,11 @@
 //! When to walk which window (D-013): a walk follows a window's events
 //! after a short quiet time, with at least a minimum gap between two walks
 //! of the same window, and only while the window can be seen.
+//!
+//! A window whose events keep bringing walks that find nothing new, such as
+//! a page with a clock, is walked less and less often, until its events look
+//! different from those: a kind it didn't raise before, or more of them at
+//! once. One whose fruitless events were all renames may wait longer.
 
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -22,6 +27,15 @@ pub struct Policy {
     /// for each further failure in a row, up to `max_backoff`.
     pub backoff: Duration,
     pub max_backoff: Duration,
+    /// After this many walks in a row that followed events and found no
+    /// change, the gap doubles for each further one, up to `max_calm_gap`.
+    pub calm_after: u32,
+    pub max_calm_gap: Duration,
+    /// The same cap for a window whose fruitless events were all renames
+    /// (`EVENT_OBJECT_NAMECHANGE`), such as a page with a clock. A rename
+    /// rarely adds or moves anything that can be clicked, and any other kind
+    /// of event brings back the normal pace at once (D-026).
+    pub max_rename_gap: Duration,
 }
 
 impl Default for Policy {
@@ -32,6 +46,9 @@ impl Default for Policy {
             min_gap: Duration::from_millis(500),
             backoff: Duration::from_secs(5),
             max_backoff: Duration::from_secs(60),
+            calm_after: 3,
+            max_calm_gap: Duration::from_secs(3),
+            max_rename_gap: Duration::from_secs(10),
         }
     }
 }
@@ -51,12 +68,49 @@ pub enum Reason {
     Retry,
 }
 
+/// What a kind of event looks like to the scheduler, as one bit of a set. It
+/// only has to be the same for events of the same kind.
+const fn kind_bit(kind: u32) -> u64 {
+    // The system events are 0x0003..=0x0017, the object events
+    // 0x8000..=0x8018. Anything else shares the last bit of its range.
+    if kind < 0x8000 {
+        1 << if kind < 30 { kind } else { 30 }
+    } else {
+        let i = kind - 0x8000;
+        1 << (32 + if i < 30 { i } else { 30 })
+    }
+}
+
+/// `EVENT_OBJECT_NAMECHANGE`.
+const RENAME: u64 = kind_bit(0x800C);
+
+/// A change of size, which the listing noticed. Never taken for usual.
+const RESIZED: u64 = 1 << 63;
+
+/// What counts as a usual burst grows no further than this, so a large
+/// burst is always worth a walk.
+const USUAL_BURST_MAX: u32 = 8;
+
+/// What a walk was for, and what its events looked like.
+#[derive(Clone, Copy, Debug, Default)]
+struct Cause {
+    from_events: bool,
+    kinds: u64,
+    burst: u32,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Pending {
     reason: Reason,
     first: Timestamp,
     last: Timestamp,
     events: u32,
+    /// The kinds of those events.
+    kinds: u64,
+    /// The events of the newest burst, and the most in any burst: events
+    /// that are each at most a debounce apart.
+    run: u32,
+    burst: u32,
     /// Walk as soon as the gap allows, without the debounce.
     urgent: bool,
 }
@@ -69,6 +123,24 @@ struct Slot {
     last_start: Option<Timestamp>,
     failures: u32,
     repeats: u8,
+    /// What the walk under way was for.
+    cause: Cause,
+    /// Walks in a row that followed events and found no change...
+    calm: u32,
+    /// ...the kinds of event that led to them, and the largest burst.
+    usual_kinds: u64,
+    usual_burst: u32,
+}
+
+/// How a walk ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Walked {
+    /// It found something new, moved or gone.
+    Changed,
+    /// It found the same as the walk before.
+    Same,
+    /// It failed: a timeout, a hung app.
+    Failed,
 }
 
 /// What a started walk is for: the reason and how many events led to it.
@@ -113,7 +185,7 @@ impl<K: Copy + Eq + Hash + Ord> Scheduler<K> {
             ..Slot::default()
         };
         self.slots.insert(k, slot);
-        self.want(k, now, Reason::New, true);
+        self.want(k, now, Reason::New, true, 0);
     }
 
     pub fn remove(&mut self, k: K) {
@@ -144,17 +216,24 @@ impl<K: Copy + Eq + Hash + Ord> Scheduler<K> {
         self.slots.get(&k).is_some_and(|s| s.walking)
     }
 
-    /// A WinEvent from `k`'s window at `at`.
-    pub fn event(&mut self, k: K, at: Timestamp) {
-        self.want(k, at, Reason::Events, false);
+    /// A WinEvent of `kind` from `k`'s window at `at`.
+    pub fn event(&mut self, k: K, kind: u32, at: Timestamp) {
+        self.want(k, at, Reason::Events, false, kind_bit(kind));
+    }
+
+    /// `k`'s window changed size. Walked after the debounce, as for events,
+    /// however calm the window was.
+    pub fn resized(&mut self, k: K, at: Timestamp) {
+        self.want(k, at, Reason::Events, false, RESIZED);
     }
 
     /// Walk `k` as soon as its gap allows.
     pub fn request(&mut self, k: K, now: Timestamp) {
-        self.want(k, now, Reason::Requested, true);
+        self.want(k, now, Reason::Requested, true, 0);
     }
 
-    fn want(&mut self, k: K, at: Timestamp, reason: Reason, urgent: bool) {
+    fn want(&mut self, k: K, at: Timestamp, reason: Reason, urgent: bool, kinds: u64) {
+        let debounce = self.policy.debounce;
         let Some(slot) = self.slots.get_mut(&k) else {
             return;
         };
@@ -165,27 +244,53 @@ impl<K: Copy + Eq + Hash + Ord> Scheduler<K> {
                 first: at,
                 last: at,
                 events,
+                kinds,
+                run: events,
+                burst: events,
                 urgent,
             },
-            Some(p) => Pending {
-                reason: p.reason,
-                first: p.first.min(at),
-                last: p.last.max(at),
-                events: p.events.saturating_add(events),
-                urgent: p.urgent || urgent,
-            },
+            Some(p) => {
+                let run = if at <= p.last.saturating_add(debounce) {
+                    p.run.saturating_add(events)
+                } else {
+                    events
+                };
+                Pending {
+                    reason: p.reason,
+                    first: p.first.min(at),
+                    last: p.last.max(at),
+                    events: p.events.saturating_add(events),
+                    kinds: p.kinds | kinds,
+                    run,
+                    burst: p.burst.max(run),
+                    urgent: p.urgent || urgent,
+                }
+            }
         });
     }
 
-    fn gap(&self, slot: &Slot) -> Duration {
-        if slot.failures == 0 {
+    /// The least time from the start of `slot`'s last walk to the next.
+    fn gap(&self, slot: &Slot, p: &Pending) -> Duration {
+        if slot.failures > 0 {
+            let doublings = (slot.failures - 1).min(16);
+            return self
+                .policy
+                .backoff
+                .saturating_mul(1 << doublings)
+                .min(self.policy.max_backoff);
+        }
+        if p.urgent || slot.calm < self.policy.calm_after || slot.unusual(p) {
             return self.policy.min_gap;
         }
-        let doublings = (slot.failures - 1).min(16);
-        self.policy
-            .backoff
-            .saturating_mul(1 << doublings)
-            .min(self.policy.max_backoff)
+        let doublings = (slot.calm - self.policy.calm_after + 1).min(16);
+        // Events that aren't unusual are of the usual kinds, so these are
+        // renames too.
+        let cap = if slot.usual_kinds == RENAME {
+            self.policy.max_rename_gap
+        } else {
+            self.policy.max_calm_gap
+        };
+        self.policy.min_gap.saturating_mul(1 << doublings).min(cap)
     }
 
     /// When `k` should be walked next, if it wants a walk and can have one.
@@ -208,7 +313,7 @@ impl<K: Copy + Eq + Hash + Ord> Scheduler<K> {
         };
         let allowed = slot
             .last_start
-            .map_or(Timestamp(0), |s| s.saturating_add(self.gap(slot)));
+            .map_or(Timestamp(0), |s| s.saturating_add(self.gap(slot, &p)));
         Some(wanted.max(allowed))
     }
 
@@ -239,6 +344,11 @@ impl<K: Copy + Eq + Hash + Ord> Scheduler<K> {
         let p = slot.pending.take();
         slot.walking = true;
         slot.last_start = Some(now);
+        slot.cause = p.map_or_else(Cause::default, |p| Cause {
+            from_events: p.events > 0,
+            kinds: p.kinds,
+            burst: p.burst,
+        });
         Some(Started {
             reason: p.map_or(Reason::Requested, |p| p.reason),
             events: p.map_or(0, |p| p.events),
@@ -247,22 +357,49 @@ impl<K: Copy + Eq + Hash + Ord> Scheduler<K> {
 
     /// The walk of `k` ended. A failed walk is retried after the backoff;
     /// a successful one is repeated if the window asked for repeats.
-    pub fn finished(&mut self, k: K, ok: bool) {
+    pub fn finished(&mut self, k: K, how: Walked) {
         let Some(slot) = self.slots.get_mut(&k) else {
             return;
         };
         slot.walking = false;
         let start = slot.last_start.unwrap_or_default();
-        if ok {
-            slot.failures = 0;
-            if slot.repeats > 0 {
-                slot.repeats -= 1;
-                self.want(k, start, Reason::Repeat, true);
+        match how {
+            Walked::Failed => {
+                slot.failures = slot.failures.saturating_add(1);
+                self.want(k, start, Reason::Retry, true, 0);
+                return;
             }
-        } else {
-            slot.failures = slot.failures.saturating_add(1);
-            self.want(k, start, Reason::Retry, true);
+            Walked::Changed => slot.stir(),
+            Walked::Same if slot.cause.from_events => slot.settle(),
+            Walked::Same => {}
         }
+        slot.failures = 0;
+        if slot.repeats > 0 {
+            slot.repeats -= 1;
+            self.want(k, start, Reason::Repeat, true, 0);
+        }
+    }
+}
+
+impl Slot {
+    /// Events that don't look like those that led to nothing: of a kind
+    /// that didn't, or clearly more at once.
+    fn unusual(&self, p: &Pending) -> bool {
+        p.kinds & !self.usual_kinds != 0 || p.burst > 2 * self.usual_burst + 1
+    }
+
+    /// A walk after events found nothing new.
+    fn settle(&mut self) {
+        self.calm = self.calm.saturating_add(1);
+        self.usual_kinds |= self.cause.kinds & !RESIZED;
+        self.usual_burst = self.usual_burst.max(self.cause.burst).min(USUAL_BURST_MAX);
+    }
+
+    /// Something changed: every event counts again.
+    fn stir(&mut self) {
+        self.calm = 0;
+        self.usual_kinds = 0;
+        self.usual_burst = 0;
     }
 }
 
@@ -271,6 +408,10 @@ mod tests {
     use super::*;
 
     const MS: u64 = 1_000_000;
+    const SHOW: u32 = 0x8002;
+    const REORDER: u32 = 0x8004;
+    const FOCUS: u32 = 0x8005;
+    const NAMECHANGE: u32 = 0x800C;
 
     fn t(ms: u64) -> Timestamp {
         Timestamp(ms * MS)
@@ -281,11 +422,15 @@ mod tests {
         s.add(k, t(0), 0);
         s.set_visible(k, true);
         s.started(k, t(0));
-        s.finished(k, true);
+        s.finished(k, Walked::Changed);
     }
 
+    /// The policy, with a longer calm gap so that the steps up to it show.
     fn sched() -> Scheduler<u32> {
-        Scheduler::new(Policy::default())
+        Scheduler::new(Policy {
+            max_calm_gap: Duration::from_secs(10),
+            ..Policy::default()
+        })
     }
 
     #[test]
@@ -302,8 +447,8 @@ mod tests {
     fn events_are_debounced() {
         let mut s = sched();
         walked(&mut s, 1);
-        s.event(1, t(1000));
-        s.event(1, t(1100));
+        s.event(1, REORDER, t(1000));
+        s.event(1, REORDER, t(1100));
         assert_eq!(s.due_at(1), Some(t(1250)));
         assert_eq!(s.next(t(1249)), None);
         assert_eq!(s.next(t(1250)), Some(1));
@@ -322,7 +467,7 @@ mod tests {
         let mut s = sched();
         walked(&mut s, 1);
         for ms in (1000..3000).step_by(50) {
-            s.event(1, t(ms));
+            s.event(1, REORDER, t(ms));
         }
         assert_eq!(s.due_at(1), Some(t(2000)));
     }
@@ -331,7 +476,7 @@ mod tests {
     fn walks_of_one_window_are_at_least_the_gap_apart() {
         let mut s = sched();
         walked(&mut s, 1);
-        s.event(1, t(10));
+        s.event(1, REORDER, t(10));
         assert_eq!(s.due_at(1), Some(t(500)), "160 ms is inside the gap");
     }
 
@@ -339,11 +484,11 @@ mod tests {
     fn one_walk_at_a_time_per_window_and_events_during_it_count() {
         let mut s = sched();
         walked(&mut s, 1);
-        s.event(1, t(1000));
+        s.event(1, REORDER, t(1000));
         s.started(1, t(1150));
-        s.event(1, t(1300));
+        s.event(1, REORDER, t(1300));
         assert_eq!(s.due_at(1), None, "still walking");
-        s.finished(1, true);
+        s.finished(1, Walked::Changed);
         assert_eq!(s.due_at(1), Some(t(1650)), "1150 + the 500 ms gap");
     }
 
@@ -360,10 +505,10 @@ mod tests {
         s.add(1, t(0), 1);
         s.set_visible(1, true);
         s.started(1, t(0));
-        s.finished(1, true);
+        s.finished(1, Walked::Changed);
         assert_eq!(s.due_at(1), Some(t(500)));
         assert_eq!(s.started(1, t(500)).map(|w| w.reason), Some(Reason::Repeat));
-        s.finished(1, true);
+        s.finished(1, Walked::Changed);
         assert_eq!(s.due_at(1), None);
     }
 
@@ -371,15 +516,15 @@ mod tests {
     fn failures_back_off_and_double() {
         let mut s = sched();
         walked(&mut s, 1);
-        s.event(1, t(1000));
+        s.event(1, REORDER, t(1000));
         s.started(1, t(1150));
-        s.finished(1, false);
+        s.finished(1, Walked::Failed);
         assert_eq!(s.due_at(1), Some(t(6150)), "5 s after the failed start");
         s.started(1, t(6150));
-        s.finished(1, false);
+        s.finished(1, Walked::Failed);
         assert_eq!(s.due_at(1), Some(t(16150)), "then 10 s");
         s.started(1, t(16150));
-        s.finished(1, true);
+        s.finished(1, Walked::Changed);
         assert_eq!(s.due_at(1), None, "a success clears it");
     }
 
@@ -392,7 +537,7 @@ mod tests {
             s.request(1, t(at));
             at = s.due_at(1).map_or(0, |d| d.0 / MS);
             s.started(1, t(at));
-            s.finished(1, false);
+            s.finished(1, Walked::Failed);
         }
         let due = s.due_at(1).map_or(0, |d| d.0 / MS);
         assert_eq!(due - at, 60_000);
@@ -403,7 +548,7 @@ mod tests {
         let mut s = sched();
         walked(&mut s, 1);
         s.set_visible(1, false);
-        s.event(1, t(1000));
+        s.event(1, REORDER, t(1000));
         assert_eq!(s.next(t(5000)), None);
         s.set_visible(1, true);
         assert_eq!(s.next(t(5000)), Some(1));
@@ -414,8 +559,8 @@ mod tests {
         let mut s = sched();
         walked(&mut s, 1);
         walked(&mut s, 2);
-        s.event(1, t(1000));
-        s.event(2, t(1100));
+        s.event(1, REORDER, t(1000));
+        s.event(2, REORDER, t(1100));
         assert_eq!(s.next(t(2000)), Some(1), "due longest");
         s.set_foreground(Some(2));
         assert_eq!(s.next(t(2000)), Some(2));
@@ -428,7 +573,7 @@ mod tests {
         s.request(1, t(200));
         assert_eq!(s.due_at(1), Some(t(500)));
         s.started(1, t(500));
-        s.finished(1, true);
+        s.finished(1, Walked::Changed);
         s.request(1, t(2000));
         assert_eq!(s.due_at(1), Some(t(2000)));
     }
@@ -438,8 +583,8 @@ mod tests {
         let mut s = sched();
         walked(&mut s, 1);
         walked(&mut s, 2);
-        s.event(1, t(3000));
-        s.event(2, t(2000));
+        s.event(1, REORDER, t(3000));
+        s.event(2, REORDER, t(2000));
         assert_eq!(s.next_wake(), Some(t(2150)));
     }
 
@@ -449,8 +594,187 @@ mod tests {
         walked(&mut s, 1);
         s.set_foreground(Some(1));
         s.remove(1);
-        s.event(1, t(1000));
+        s.event(1, REORDER, t(1000));
         assert!(!s.contains(1));
         assert_eq!(s.next_wake(), None);
+    }
+
+    /// A window that raises `kinds` once a second from 10 s on, with every
+    /// walk it is due finding nothing new: at least `n` ticks, and up to the
+    /// walk after that. Returns when each walk started, in ms. Nothing is
+    /// pending afterwards.
+    fn ticking(n: u64, kinds: &[u32]) -> (Scheduler<u32>, Vec<u64>) {
+        ticking_in(sched(), n, kinds)
+    }
+
+    /// The same, with the scheduler given.
+    fn ticking_in(mut s: Scheduler<u32>, n: u64, kinds: &[u32]) -> (Scheduler<u32>, Vec<u64>) {
+        walked(&mut s, 1);
+        let mut walks = Vec::new();
+        for i in 0.. {
+            let at = 10_000 + i * 1000;
+            for &kind in kinds {
+                s.event(1, kind, t(at));
+            }
+            let due = s.due_at(1).map_or(u64::MAX, |d| d.0 / MS);
+            // A later one is still due after the next tick.
+            if due < at + 1000 {
+                s.started(1, t(due));
+                s.finished(1, Walked::Same);
+                walks.push(due);
+                if i + 1 >= n {
+                    break;
+                }
+            }
+        }
+        (s, walks)
+    }
+
+    /// The same, and when its last walk started.
+    fn ticked(n: u64, kinds: &[u32]) -> (Scheduler<u32>, u64) {
+        let (s, walks) = ticking(n, kinds);
+        (s, walks.last().copied().unwrap_or(0))
+    }
+
+    #[test]
+    fn a_page_that_ticks_for_nothing_is_walked_less_and_less() {
+        let (_, walks) = ticking(60, &[NAMECHANGE]);
+        assert!(walks.len() <= 13, "{walks:?}");
+        let gaps: Vec<u64> = walks.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(gaps.is_sorted(), "{gaps:?}");
+        assert_eq!(gaps.last(), Some(&10_000), "{gaps:?}");
+    }
+
+    #[test]
+    fn the_default_calm_gap_is_three_seconds_and_ten_for_renames() {
+        assert_eq!(Policy::default().max_calm_gap, Duration::from_secs(3));
+        assert_eq!(Policy::default().max_rename_gap, Duration::from_secs(10));
+    }
+
+    /// The largest gap between two walks of a page that ticks with `kinds`,
+    /// under the default policy.
+    fn largest_default_gap(kinds: &[u32]) -> u64 {
+        let (_, walks) = ticking_in(Scheduler::new(Policy::default()), 60, kinds);
+        walks.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0)
+    }
+
+    #[test]
+    fn a_page_that_only_renames_waits_up_to_ten_seconds() {
+        assert_eq!(largest_default_gap(&[NAMECHANGE]), 10_000);
+    }
+
+    #[test]
+    fn a_page_that_renames_and_more_waits_up_to_three() {
+        assert_eq!(largest_default_gap(&[NAMECHANGE, REORDER]), 3000);
+        assert_eq!(largest_default_gap(&[REORDER]), 3000);
+    }
+
+    #[test]
+    fn another_kind_on_a_page_that_only_renames_is_walked_at_once() {
+        let policy = Policy::default();
+        let (mut s, walks) = ticking_in(Scheduler::new(policy), 60, &[NAMECHANGE]);
+        let last = walks.last().copied().unwrap_or(0);
+        s.event(1, NAMECHANGE, t(last + 2000));
+        assert_eq!(s.due_at(1), Some(t(last + 10_000)), "a rename waits");
+        s.event(1, SHOW, t(last + 2100));
+        assert_eq!(s.due_at(1), Some(t(last + 2250)));
+    }
+
+    #[test]
+    fn its_first_walks_are_at_the_normal_pace() {
+        let (_, walks) = ticking(4, &[NAMECHANGE]);
+        assert_eq!(walks, [10_150, 11_150, 12_150, 13_150]);
+    }
+
+    #[test]
+    fn another_kind_of_event_is_walked_at_the_normal_pace() {
+        let (mut s, last) = ticked(60, &[NAMECHANGE]);
+        s.event(1, NAMECHANGE, t(last + 2000));
+        assert_eq!(s.due_at(1), Some(t(last + 10_000)), "a tick waits");
+        s.event(1, FOCUS, t(last + 2100));
+        assert_eq!(s.due_at(1), Some(t(last + 2250)));
+    }
+
+    #[test]
+    fn a_burst_of_the_usual_kinds_is_walked_at_the_normal_pace() {
+        let (mut s, last) = ticked(60, &[NAMECHANGE, REORDER, SHOW]);
+        for _ in 0..7 {
+            s.event(1, REORDER, t(last + 2000));
+        }
+        assert_eq!(s.due_at(1), Some(t(last + 10_000)), "7 isn't, after 3");
+        s.event(1, REORDER, t(last + 2010));
+        assert_eq!(s.due_at(1), Some(t(last + 2160)), "8 is");
+    }
+
+    #[test]
+    fn events_spread_out_are_no_burst() {
+        let (mut s, last) = ticked(60, &[NAMECHANGE]);
+        for i in 0..6 {
+            s.event(1, NAMECHANGE, t(last + 1000 + i * 400));
+        }
+        assert_eq!(s.due_at(1), Some(t(last + 10_000)));
+    }
+
+    #[test]
+    fn a_large_burst_is_always_worth_a_walk() {
+        // Forty events at once that led to nothing don't make 40 usual.
+        let (mut s, last) = ticked(30, &[REORDER; 40]);
+        for _ in 0..20 {
+            s.event(1, REORDER, t(last + 1000));
+        }
+        assert_eq!(s.due_at(1), Some(t(last + 1150)));
+    }
+
+    #[test]
+    fn a_change_brings_back_the_normal_pace() {
+        let (mut s, last) = ticked(60, &[NAMECHANGE]);
+        s.event(1, NAMECHANGE, t(last + 1000));
+        s.started(1, t(last + 10_000));
+        s.finished(1, Walked::Changed);
+        s.event(1, NAMECHANGE, t(last + 11_000));
+        assert_eq!(s.due_at(1), Some(t(last + 11_150)));
+    }
+
+    #[test]
+    fn a_change_that_looks_like_a_tick_waits_no_longer_than_the_cap() {
+        let (mut s, last) = ticked(600, &[NAMECHANGE]);
+        s.event(1, NAMECHANGE, t(last + 1));
+        assert_eq!(s.due_at(1), Some(t(last + 10_000)));
+    }
+
+    #[test]
+    fn a_change_of_size_is_never_usual() {
+        let (mut s, mut last) = ticked(60, &[NAMECHANGE]);
+        for _ in 0..5 {
+            s.resized(1, t(last + 1000));
+            assert_eq!(s.due_at(1), Some(t(last + 1150)));
+            s.started(1, t(last + 1150));
+            s.finished(1, Walked::Same);
+            last += 1150;
+        }
+    }
+
+    #[test]
+    fn a_request_doesnt_wait_for_a_calm_window() {
+        let (mut s, last) = ticked(60, &[NAMECHANGE]);
+        s.event(1, NAMECHANGE, t(last + 1000));
+        s.request(1, t(last + 1200));
+        assert_eq!(s.due_at(1), Some(t(last + 1000)));
+    }
+
+    #[test]
+    fn walks_without_events_dont_calm_a_window() {
+        let mut s = sched();
+        walked(&mut s, 1);
+        for i in 1..10 {
+            s.request(1, t(i * 1000));
+            s.started(1, t(i * 1000));
+            s.finished(1, Walked::Same);
+        }
+        s.event(1, NAMECHANGE, t(11_000));
+        s.started(1, t(11_150));
+        s.finished(1, Walked::Same);
+        s.event(1, NAMECHANGE, t(11_200));
+        assert_eq!(s.due_at(1), Some(t(11_650)), "the usual gap");
     }
 }
