@@ -6,6 +6,8 @@ use std::sync::mpsc::Sender;
 use hootkey_core::{GlobalPoint, Modifiers, PhysicalKey, Timestamp};
 
 pub mod grab;
+#[cfg(target_os = "macos")]
+pub mod mac;
 pub mod mackeys;
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
@@ -101,6 +103,10 @@ pub enum InputError {
     /// Windows UIPI: the target runs elevated and we don't have uiAccess.
     #[error("input blocked by a higher-privilege window")]
     Blocked,
+    /// macOS: Hootkey isn't switched on under Accessibility, so it may not
+    /// see keys or send clicks.
+    #[error("Hootkey isn't allowed under Privacy & Security, Accessibility")]
+    NotAllowed,
     #[error("the keyboard hook is already running")]
     AlreadyStarted,
     #[error("input failed: {0}")]
