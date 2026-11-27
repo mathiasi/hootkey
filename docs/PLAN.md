@@ -247,6 +247,7 @@ Each step ends in commits that compile and pass CI, and every run that needs you
      | All | 25.1 ms | 31.8 ms | 37.2 ms | 90 |
 
      To the compositor (t1): 6.8 ms at p50, 9.6 at p95. M1's sign-off run had 15.6 and 22.1 ms to the screen, with 333–369 hints, in other windows and on another day. One run can't say whether the difference is the hints, the machine's load or the code; since then the code has had its `unsafe` confined (D-017, measured as no change), raises a covered overlay (D-023), and names its threads.
+   - **Latency after step 1**, 2026-11-27, the same run on the build with everything above: 90 invokes, 795 hints at p50 (943 at most), none incomplete. To the screen (t2): 18.9 ms at p50, 31.6 at p95, 71.5 at most; to the compositor (t1): 6.1 and 9.6. So p95 is as before. Two invokes in File Explorer on the left monitor took 55.9 and 71.5 ms, where before that monitor's slowest was 31.8; one run can't say whether that is the code or the machine, and both are well under 100 ms.
 2. **Spike F: what accessibility misses**, `spikes/gaps`. For every visible window, the share of its area that is a gap, under two or three rules for "known". It sends no input. It also has the first version of `collect`, which needs your OK (open question 3).
    - Targets: Fusion 360, Bambu Studio, Chrome, VS Code, Slack, Outlook, File Explorer, and any remote desktop or canvas app you use.
    - Result: the rule for `known`, the app for the done check, and the first corpus.
