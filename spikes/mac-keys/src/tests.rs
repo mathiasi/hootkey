@@ -1,0 +1,432 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The commands. Each prints what it measured; none prints a typed key.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, sleep};
+use std::time::{Duration, Instant};
+
+use objc2_application_services::{AXIsProcessTrustedWithOptions, kAXTrustedCheckOptionPrompt};
+use objc2_core_foundation::{CFBoolean, CFDictionary, CFString};
+use objc2_core_graphics::{
+    CGEvent, CGEventTapInformation, CGEventTapLocation, CGGetEventTapList,
+    CGPreflightListenEventAccess, CGPreflightPostEventAccess, CGRequestListenEventAccess,
+    CGRequestPostEventAccess,
+};
+
+use crate::Options;
+use crate::carbon::{self, Layout};
+use crate::clicks;
+use crate::clock::{self, row};
+use crate::keymap;
+use crate::tap::{self, Log, Mode};
+use crate::ui;
+
+pub fn dispatch(o: &Options) -> Result<(), String> {
+    match o.command.as_str() {
+        "check" => check(o.prompt),
+        "taps" => taps(),
+        "layout" => layout(),
+        "caps" => caps(o.seconds, o.swallow),
+        "grab" => grab(o.seconds, o.rest.first().map_or("caps", String::as_str)),
+        "inject" => inject(o.count),
+        "slow" => slow(o.seconds),
+        "secure" => secure(o.seconds),
+        "clicks" => {
+            needs_trust()?;
+            clicks::run()
+        }
+        other => Err(format!("unknown command {other}")),
+    }
+}
+
+fn trusted(prompt: bool) -> bool {
+    // SAFETY: the key is a constant CFString and the value a CFBoolean, as
+    // the call documents.
+    unsafe {
+        let options = CFDictionary::<CFString, CFBoolean>::from_slices(
+            &[kAXTrustedCheckOptionPrompt],
+            &[CFBoolean::new(prompt)],
+        );
+        AXIsProcessTrustedWithOptions(Some(options.as_opaque()))
+    }
+}
+
+fn needs_trust() -> Result<(), String> {
+    if trusted(false) {
+        Ok(())
+    } else {
+        Err("not trusted for Accessibility; run: mac-keys check --prompt".into())
+    }
+}
+
+fn yes(b: bool) -> &'static str {
+    if b { "yes" } else { "no" }
+}
+
+fn check(prompt: bool) -> Result<(), String> {
+    if prompt {
+        trusted(true);
+        CGRequestPostEventAccess();
+        CGRequestListenEventAccess();
+    }
+    println!("accessibility trusted: {}", yes(trusted(false)));
+    println!(
+        "may post events (Accessibility): {}",
+        yes(CGPreflightPostEventAccess())
+    );
+    println!(
+        "may listen to events (Input Monitoring): {}",
+        yes(CGPreflightListenEventAccess())
+    );
+    Ok(())
+}
+
+fn executable(pid: i32) -> String {
+    let mut buffer = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: the buffer is as long as the length passed.
+    let len = unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
+    let path = String::from_utf8_lossy(&buffer[..len.max(0) as usize]).into_owned();
+    match path.rsplit('/').next() {
+        Some(n) if !n.is_empty() => n.to_owned(),
+        _ => format!("pid {pid}"),
+    }
+}
+
+fn taps() -> Result<(), String> {
+    let mut count = 0u32;
+    // SAFETY: asks only for the count.
+    unsafe { CGGetEventTapList(0, std::ptr::null_mut(), &raw mut count) };
+    // SAFETY: plain data, for which zeroes are valid.
+    let mut list: Vec<CGEventTapInformation> = vec![unsafe { std::mem::zeroed() }; count as usize];
+    // SAFETY: there is room for `count` entries.
+    unsafe { CGGetEventTapList(count, list.as_mut_ptr(), &raw mut count) };
+    list.truncate(count as usize);
+    println!("{} event taps", list.len());
+    for t in &list {
+        let keys = t.eventsOfInterest & (1 << 10) != 0;
+        println!(
+            "  {:24} {:12} {:11} {:8} keys: {:3}  latency min/avg/max {:.0}/{:.0}/{:.0} us",
+            executable(t.tappingProcess),
+            match t.tapPoint.0 {
+                0 => "HID",
+                1 => "session",
+                2 => "annotated",
+                _ => "other",
+            },
+            if t.options.0 == 1 {
+                "listen only"
+            } else {
+                "active"
+            },
+            if t.enabled { "enabled" } else { "disabled" },
+            yes(keys),
+            t.minUsecLatency,
+            t.avgUsecLatency,
+            t.maxUsecLatency
+        );
+    }
+    Ok(())
+}
+
+fn layout() -> Result<(), String> {
+    // The input source calls abort off the main thread.
+    let text = ui::on_main(|_| layout_text())??;
+    print!("{text}");
+    Ok(())
+}
+
+fn layout_text() -> Result<String, String> {
+    use std::fmt::Write;
+    let kind = carbon::keyboard_kind();
+    let iso = kind.starts_with("ISO");
+    let layout = Layout::current().ok_or("no keyboard layout")?;
+    let mut out = String::new();
+    let _ = writeln!(out, "keyboard: {kind:?}; layout: {}", layout.id);
+    for (key, code) in keymap::table(iso) {
+        let _ = writeln!(
+            out,
+            "  {key:?}: kVK 0x{code:02X}, shows {:?}",
+            layout.glyph(code)
+        );
+    }
+    let _ = writeln!(
+        out,
+        "  the two keys ISO swaps: 0x0A (kVK_ISO_Section) shows {:?}, 0x32 (kVK_ANSI_Grave) shows {:?}",
+        layout.glyph(keymap::ISO_SECTION),
+        layout.glyph(keymap::ANSI_GRAVE)
+    );
+    let _ = writeln!(out, "  the default alphabet shows:");
+    for key in hootkey_core::DEFAULT_ALPHABET {
+        let code = keymap::table(iso)
+            .into_iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, c)| c);
+        let _ = writeln!(
+            out,
+            "    {key:?}: {:?}",
+            code.map_or("?".into(), |c| layout.glyph(c).to_uppercase())
+        );
+    }
+    Ok(out)
+}
+
+/// Caps lock's own state, sampled every 5 ms, while `f` runs.
+/// When caps lock changed, and to what: as the HID system and the session
+/// see it.
+type CapsChanges = Vec<(u64, (bool, bool))>;
+
+fn watch_caps<T>(f: impl FnOnce() -> T) -> (T, CapsChanges) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let inner = stop.clone();
+    let poller = thread::spawn(move || {
+        let mut changes = vec![(clock::now_ns(), tap::caps_on())];
+        while !inner.load(Ordering::Acquire) {
+            let on = tap::caps_on();
+            if changes.last().is_some_and(|c| c.1 != on) {
+                changes.push((clock::now_ns(), on));
+            }
+            sleep(Duration::from_millis(5));
+        }
+        changes
+    });
+    let out = f();
+    stop.store(true, Ordering::Release);
+    (out, poller.join().unwrap_or_default())
+}
+
+fn iso() -> bool {
+    ui::on_main(|_| carbon::keyboard_kind()).is_ok_and(|kind| kind.starts_with("ISO"))
+}
+
+fn summary(log: &Log) {
+    println!(
+        "events {}: {} key-downs, {} repeats, {} key-ups, {} modifier changes, {} media; \
+         {} swallowed",
+        log.events, log.downs, log.repeats, log.ups, log.flags, log.system, log.swallowed
+    );
+    println!(
+        "event to callback ({}): {}",
+        log.unit.unwrap_or("unknown unit"),
+        row(&log.latency_ms)
+    );
+    for (why, delay) in &log.disabled {
+        println!("macOS disabled the tap ({why}), with the delay at {delay} ms");
+    }
+}
+
+fn caps(seconds: u64, swallow: bool) -> Result<(), String> {
+    needs_trust()?;
+    let mode = if swallow {
+        Mode::SwallowCaps
+    } else {
+        Mode::Observe
+    };
+    let (shared, changes) = watch_caps(|| tap::start(mode, seconds, iso()).and_then(|r| r.join()));
+    let shared = shared?;
+    let log = shared
+        .log
+        .lock()
+        .map_err(|_| "the log is poisoned")?
+        .clone();
+    summary(&log);
+    println!(
+        "\nCaps Lock events{}:",
+        if swallow { ", all dropped" } else { "" }
+    );
+    let start = changes.first().map_or(0, |c| c.0);
+    let t = |ns: u64| (ns.saturating_sub(start)) as f64 / 1e9;
+    for c in &log.caps {
+        // Did the system's own state change within 300 ms of the event?
+        let toggled = changes
+            .iter()
+            .skip(1)
+            .any(|(at, _)| *at + 50_000_000 >= c.at_ns && *at <= c.at_ns + 300_000_000);
+        let system = c
+            .system
+            .map_or(String::new(), |(subtype, key, down, data)| {
+                if subtype == 8 {
+                    let state = if down { "down" } else { "up" };
+                    format!(" (subtype 8, key type {key}, {state})")
+                } else {
+                    format!(" (subtype {subtype}, data1 0x{data:08X})")
+                }
+            });
+        println!(
+            "  {:6.2} s: type {}{system}{}, caps lock {} in the event, {} ms old; system state changed: {}",
+            t(c.at_ns),
+            c.kind,
+            if c.dropped { " (dropped)" } else { "" },
+            if c.on { "on" } else { "off" },
+            c.latency_ms.map_or("?".into(), |l| format!("{l:.1}")),
+            yes(toggled)
+        );
+    }
+    println!(
+        "system caps lock state changes: {}",
+        changes.len().saturating_sub(1)
+    );
+    let word = |b: bool| if b { "on" } else { "off" };
+    if let Some((_, (hid, session))) = changes.first() {
+        println!(
+            "  at the start: HID {}, session {}",
+            word(*hid),
+            word(*session)
+        );
+    }
+    for (at, (hid, session)) in changes.iter().skip(1) {
+        println!(
+            "  {:6.2} s: HID {}, session {}",
+            t(*at),
+            word(*hid),
+            word(*session)
+        );
+    }
+    let caps_latency: Vec<f64> = log.caps.iter().filter_map(|c| c.latency_ms).collect();
+    println!("Caps Lock event to callback: {}", row(&caps_latency));
+    Ok(())
+}
+
+fn grab(seconds: u64, hotkey: &str) -> Result<(), String> {
+    needs_trust()?;
+    let hotkey = tap::hotkey(hotkey)?;
+    println!("hotkey: {hotkey:?}");
+    let iso = iso();
+    let (shared, changes) =
+        watch_caps(|| tap::start_with(Mode::Grab, seconds, iso, hotkey).and_then(|r| r.join()));
+    let shared = shared?;
+    let log = shared
+        .log
+        .lock()
+        .map_err(|_| "the log is poisoned")?
+        .clone();
+    summary(&log);
+    println!(
+        "hotkeys {}, label keys reported {}, Alt/Cmd releases disguised {}",
+        log.hotkeys, log.reports, log.disguises
+    );
+    println!("hotkey event to callback: {}", row(&log.hotkey_latency_ms));
+    println!("\ntimeline (no key identities):");
+    let start = log.timeline.first().map_or(0, |e| e.0);
+    for (at, what, swallowed) in &log.timeline {
+        println!(
+            "  {:8.3} s  {what}{}",
+            (at - start) as f64 / 1e9,
+            if *swallowed { "  [swallowed]" } else { "" }
+        );
+    }
+    println!(
+        "system caps lock state changed {} times",
+        changes.len().saturating_sub(1)
+    );
+    sleep(Duration::from_millis(200));
+    println!("keys still down by the system's count: {:?}", tap::stuck());
+    Ok(())
+}
+
+/// Presses `n` keys of the home row at the HID level.
+fn press(n: usize) {
+    for i in 0..n {
+        let code = [0x00, 0x01, 0x02, 0x03][i % 4];
+        for down in [true, false] {
+            if let Some(e) = CGEvent::new_keyboard_event(None, code, down) {
+                CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&e));
+            }
+        }
+        sleep(Duration::from_millis(2));
+    }
+}
+
+fn inject(count: usize) -> Result<(), String> {
+    needs_trust()?;
+    ui::on_main(ui::open_text)?;
+    sleep(Duration::from_millis(800));
+    if !ui::on_main(ui::text_has_keyboard)? {
+        ui::on_main(ui::close_text)?;
+        return Err("our text window didn't get the keyboard, so nothing was injected".into());
+    }
+    let running = tap::start(Mode::Forced, 50, iso())?;
+    let start = Instant::now();
+    let mut sent = 0;
+    while sent < count {
+        if !ui::on_main(ui::text_has_keyboard)? {
+            println!("our window lost the keyboard after {sent} keys; stopped");
+            break;
+        }
+        let batch = 50.min(count - sent);
+        press(batch);
+        sent += batch;
+        sleep(Duration::from_millis(30));
+        // If the tap isn't swallowing, stop before many keys go anywhere.
+        let swallowed = running.shared.log.lock().map(|l| l.swallowed).unwrap_or(0);
+        if sent == batch && swallowed == 0 {
+            println!("nothing swallowed after the first {batch} keys; stopped");
+            break;
+        }
+    }
+    sleep(Duration::from_millis(300));
+    let leaked = ui::on_main(ui::text_length)?;
+    println!(
+        "grabbed: {sent} keys injected in {:.1} s, {leaked} characters reached the window",
+        start.elapsed().as_secs_f64()
+    );
+    // The control: the same with the grab over.
+    running.shared.grabbed.store(false, Ordering::Release);
+    let control = 20;
+    if ui::on_main(ui::text_has_keyboard)? {
+        press(control);
+        sleep(Duration::from_millis(300));
+        let got = ui::on_main(ui::text_length)? - leaked;
+        println!("not grabbed: {control} keys injected, {got} characters reached the window");
+    } else {
+        println!("not grabbed: skipped, our window had lost the keyboard");
+    }
+    running.stop();
+    let shared = running.join()?;
+    let log = shared
+        .log
+        .lock()
+        .map_err(|_| "the log is poisoned")?
+        .clone();
+    summary(&log);
+    sleep(Duration::from_millis(200));
+    println!("keys still down by the system's count: {:?}", tap::stuck());
+    ui::on_main(ui::close_text)?;
+    Ok(())
+}
+
+fn slow(seconds: u64) -> Result<(), String> {
+    needs_trust()?;
+    let shared = tap::start(Mode::Slow, seconds, iso())?.join()?;
+    let log = shared
+        .log
+        .lock()
+        .map_err(|_| "the log is poisoned")?
+        .clone();
+    summary(&log);
+    if log.disabled.is_empty() {
+        println!("macOS never disabled the tap");
+    } else {
+        println!(
+            "after switching it on again: {} events arrived",
+            log.after_enable
+        );
+    }
+    Ok(())
+}
+
+fn secure(seconds: u64) -> Result<(), String> {
+    needs_trust()?;
+    let shared = tap::start(Mode::Secure, seconds, iso())?.join()?;
+    let log = shared
+        .log
+        .lock()
+        .map_err(|_| "the log is poisoned")?
+        .clone();
+    summary(&log);
+    println!(
+        "events with secure input on: {}, off: {}",
+        log.secure_on, log.secure_off
+    );
+    Ok(())
+}

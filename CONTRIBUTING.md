@@ -18,12 +18,58 @@ If your contribution includes material you don't own the copyright to, see "Mate
 
 ## Development setup
 
-Everything is built inside a devcontainer ([.devcontainer/](.devcontainer/)), so nothing needs to be installed on your own machine except Docker.
+Everything is built inside a devcontainer ([.devcontainer/](.devcontainer/)), so nothing needs to be installed on your own machine except Docker, or Apple's container on a Mac.
 
 - **VS Code:** open the folder and choose "Reopen in Container".
 - **Any editor:** `npx @devcontainers/cli up --workspace-folder .`, then run commands inside the container.
+- **macOS with Apple's [container](https://github.com/apple/container):** see below.
 
 The container pins the toolchain from [rust-toolchain.toml](rust-toolchain.toml), plus cargo-deny and cargo-xwin.
+
+### macOS with Apple's container
+
+The devcontainers CLI and VS Code don't support Apple's container, so [scripts/mac-dev.sh](scripts/mac-dev.sh) runs the same image, volumes and setup with the `container` CLI. The image adds a Mac layer, [.devcontainer/mac.Dockerfile](.devcontainer/mac.Dockerfile), for building macOS binaries (see below). Start the container once:
+
+```bash
+scripts/mac-dev.sh up
+```
+
+Then run commands in it from anywhere in the checkout, including worktrees:
+
+```bash
+scripts/mac-dev.sh exec cargo test --workspace
+```
+
+- `scripts/mac-dev.sh shell` opens a shell in the container, and `down` stops it.
+- `rebuild` recreates the container, and builds a new image first if either Dockerfile changed. Run it when `up` warns that the container is out of date. It removes the images it built from older Dockerfiles.
+- If the `container` service isn't running, start it with `container system start`.
+- The container gets every core and 8 GB of memory, because `container`'s defaults are too small for Rust. `HOOTKEY_DEV_CPUS` and `HOOTKEY_DEV_MEMORY` change that.
+- Building the image takes about 7 minutes and peaks at about 17 GB of disk, so the script refuses to start with less than 19 GB free. The builder is deleted afterwards. Once built, the image takes about 7 GB, and the build output grows from there in the `hootkey-target` volume.
+
+### macOS binaries
+
+macOS binaries are cross-compiled in the same container and run on the Mac:
+
+```bash
+scripts/mac-dev.sh exec bash scripts/mac-build.sh --release
+```
+
+It signs each executable it builds and copies it to `out/macos/`.
+
+- To lint Mac-only code, add `--target aarch64-apple-darwin` to the clippy check below. That needs no SDK.
+- Linking needs Apple's macOS SDK. `scripts/mac-dev.sh` mounts the SDKs from your Mac's Command Line Tools (`xcode-select --install`) read-only into the container. They are never copied into the image or the repository.
+- The Mac layer adds LLVM 23 from apt.llvm.org, whose linker reads the newest SDK; Debian's LLVM 19 can't read the macOS 27 SDK. LLVM 19 stays the default for the Windows build. The build uses the newest SDK in your Command Line Tools, and `MACOS_SDK` picks another one, such as `MACOS_SDK=MacOSX26.sdk`.
+
+**Signing.** Executables are signed with `rcodesign` and a self-signed development certificate, which is created on first use and kept in the `hootkey-signing` volume. The identifier is `dev.hootkey.<name>`, without a `hootkey-` prefix, so `hootkey-bench` becomes `dev.hootkey.bench`. The signature's designated requirement, the identifier plus that certificate, is the same for every build. That means a permission such as Accessibility, once granted, survives rebuilds; the linker's ad hoc signatures are new each time. [spikes/mac-permission-check](spikes/mac-permission-check/src/main.rs) checked this on macOS 27.0.1 and 27.2.1. Delete the certificate and every grant has to be given again.
+
+**Apps.** A bare binary started from a terminal asks for permissions as that terminal. `--bundle` instead wraps each executable in a minimal `out/macos/<name>.app` with no Dock icon, which asks for them as itself:
+
+```bash
+scripts/mac-dev.sh exec bash scripts/mac-build.sh --bundle -p hootkey-bench
+open -W -n --stdout "$(tty)" --stderr "$(tty)" out/macos/hootkey-bench.app --args ...
+```
+
+**Tests.** `scripts/mac-test.sh` builds the tests for macOS in the container, then runs each test binary on the Mac in its package's folder, as `cargo test` would. Arguments before `--` go to cargo and the rest to the test binaries, as in `scripts/mac-test.sh -p hootkey-core -- labels`. Doc tests only run in the container's `cargo test`.
 
 ### Windows binaries
 

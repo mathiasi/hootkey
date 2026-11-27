@@ -2,6 +2,70 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-032 · 2026-11-26 · On macOS, keys come from an event tap; the hotkey is ⌘⇧Space
+
+- **Context:** M3 needs a Mac version of M1's keyboard hook (D-014, D-022). Spike I ([I-keys.md](spikes/I-keys.md)) asked whether an event tap can do what the Windows hook does, and whether Caps Lock can stay the hotkey.
+- **Options:** an active event tap at the session level running M1's `grab.rs`; Caps Lock as the hotkey through that tap, or remapped to F18 at the HID level, or another key.
+- **Measurements:** Spike I, 2026-11-26, MacBook Air M1, macOS 27.2.1, built-in keyboard, Danish layout:
+  - **Caps Lock:** quick taps don't switch caps lock and send no caps lock event; switching it on comes about 80 ms after the press. With all 18 of its events dropped, caps lock still switched on all 11 presses. With Caps Lock as the hotkey, the letters after it reached the app.
+  - **The grab, with ⌘⇧Space:** 7 hotkeys, 13 label keys reported, 44 events swallowed; held keys' repeats swallowed (29 of 32; the rest came outside a grab); media keys passed; no key stuck. Confirmed by eye.
+  - **Injected:** 1,000 keys while grabbed, 0 characters reached the window; 20 of 20 with the grab off.
+  - **Latency** from an event's timestamp to the callback: 0.11–0.31 ms at p50, at most 8.7 ms.
+  - **A slow callback:** macOS switched the tap off when one key held it 1.70 s, not at 1.14 s. Switching it back on was enough.
+  - **Password fields:** with secure input on, the tap saw 2 events of about 20 typed.
+  - **Clicks:** enigo 0.6.1 and plain CGEvents, 40 of 40 each on two displays, 0 points off.
+- **Decision:** an active session-level event tap at the head, on its own thread, needing Accessibility only, running `grab.rs` unchanged on Mac key codes translated to scan codes. The hotkey's ⌘ and ⌥ releases go through: the Windows release disguise is off. The tap re-enables itself when macOS switches it off. When secure input blocks it, Hootkey says so. Clicks go through enigo, as on Windows (D-012). Labels are read on the main thread. **The default hotkey is ⌘⇧Space,** chosen by the user on 2026-11-27, after dropping Caps Lock on 2026-11-26. Accepted by the user on 2026-11-26.
+- **Not measured:** the freeze reported when Accessibility is revoked with an active tap (not tested, as agreed); the Caps Lock remap; whether FluidVoice's tap still saw the keys ours swallowed; the ISO and ANSI key swap.
+
+## D-031 · 2026-11-26 · On macOS, hints are drawn with Core Animation layers
+
+- **Context:** the Mac needs its own overlay (D-011 on Windows). Spike J ([J-overlay.md](spikes/J-overlay.md)) asked Spike A's question: 300 hints on screen within 2 frames (33 ms at 60 Hz), on both displays, without taking focus.
+- **Options:** one borderless, non-activating `NSPanel` per display, drawn with one `CALayer` per hint and glyph, or with one `CAMetalLayer`; each always visible, or ordered in and out.
+- **Measurements:** Spike J, 2026-11-25 and 26, the Dell U2720Q (3008×1692 points at 2×) and the built-in display, both 60 Hz. t2 is the display time of the first captured frame with the marker; p95 with 300 hints on a quiet desktop (100 triggers each):
+
+  | Variant | Dell | Built-in |
+  | --- | --- | --- |
+  | layers, always visible | 52 ms | 35 ms |
+  | Metal, always visible | 37 ms | 40 ms |
+
+  - Ordered in and out costs a frame or more (p95 59–76 ms, on a busy desktop). Hand-off takes about 1 ms or less.
+  - A commit waits up to a frame for the next refresh and one more passes before it is shown, so 33 ms at p95 is about the floor at 60 Hz.
+  - Empty and always visible, either costs nothing measurable in CPU or in WindowServer. Layers use 13 MB, Metal 240 MB. A cold first show after 10 minutes: layers 19 and 27 ms, Metal 58 and 33 ms (one sample each).
+  - In 1,780 timed triggers, none was missed, none showed stale hints, and the front app never changed. Menus stayed open, clicks went through, and Spaces, Mission Control, Stage Manager, full screen and unplugging a display worked.
+  - A hung overlay left its labels on screen.
+- **Decision:** layers in always-visible panels at `NSScreenSaverWindowLevel`, ignoring the mouse, on every Space. Latency is measured against the brief, under 100 ms from hotkey to first hint at p95, since nothing met 33 ms on both displays. A watchdog outside the overlay's thread takes the labels down. Accepted by the user on 2026-11-26.
+- **Not measured:** why the Dell's scaled mode adds a frame to many shows; a 120 Hz display; when the light leaves the panel (Metal's own timestamp is about a frame after t2).
+
+## D-030 · 2026-11-25 · On macOS, accessibility walks only what can be seen
+
+- **Context:** D-013 walks visible windows in the background and never on the hotkey path, and M2 needs a walk that also returns what isn't clickable (D-027). macOS has no call that fetches a subtree. Spike H ([H-ax.md](spikes/H-ax.md)) measured whether D-013 holds there.
+- **Options:** every element, one attribute or several per message; one thread per app; visible elements only (`AXVisibleRows` and `AXHeader` of tables, `AXVisibleChildren` of lists, nothing below what is scrolled off).
+- **Measurements:** Spike H, 2026-11-25, 13–16 windows of 8–11 apps, five runs on one thread:
+  - Every element, several attributes per message: p95 632–2,661 ms, against D-013's 500 ms. Notes took 632 ms and Activity Monitor 563 ms alone, so one thread per app doesn't help. One attribute per message is 2–4 times slower.
+  - Visible elements only: p95 52–134 ms. It left out nothing on screen: 1,380 clickable elements and 1,541 others, apart from table columns, which only hold cells it does return, and one text.
+  - The app being walked pays: its CPU time was about 70–97% of the walk's.
+  - Notifications came with 80% of changes (67 of 84), against 86% for WinEvents in Spike C, and are noisy.
+  - Chrome's pages and Obsidian's tree appear only after a private attribute switches them on, after 1–3 s; Spotify didn't respond. Writing back a `false` that an attribute read switched Claude's tree off.
+  - The window order agreed with asking for the element at each point, for every point in four of five runs; in the other, the front window changed during the run.
+- **Decision:** visible elements only, several attributes per message; M2's `known` (D-027) from the same walk. Notifications schedule walks as D-013's WinEvents do, and the front window is walked again after 2 s without one. Occlusion by window order. Windows matched by process, bounds and order, without `_AXUIElementGetWindow`. Trees that are off are switched on when an app comes up, only where no web area is in the tree, and never written back. Accepted by the user on 2026-11-25.
+- **Not measured:** change signals in Chrome's pages; windows on other Spaces; Photoshop and Lightroom; effects of the private attributes on animations.
+
+## D-029 · 2026-11-14 · Mac builds are signed with one self-signed certificate
+
+- **Context:** macOS ties permissions such as Accessibility to an app's code signature. The linker's ad hoc signatures change with every build, so every rebuild would need the permissions granted again.
+- **Options:** ad hoc signatures; a self-signed certificate kept in a container volume, applied with `rcodesign`; an Apple-issued development certificate.
+- **Measurements:** `spikes/mac-permission-check`, macOS 27.0.1 and 27.2.1: a rebuild with different code under the same certificate stayed trusted; the same build signed ad hoc was refused.
+- **Decision:** a self-signed certificate, created on first use in the `hootkey-signing` volume; identifiers `dev.hootkey.<name>`; `--bundle` wraps a program in a minimal `.app`, so macOS asks for permissions as the app and not as the terminal. Notarisation waits for distribution.
+- **Not measured:** whether a macOS update keeps a grant.
+
+## D-028 · 2026-11-14 · The Mac's devcontainer runs under Apple's container, with the host's SDK
+
+- **Context:** nothing is installed on the Mac host, as on Windows (D-005), and the devcontainers CLI doesn't support Apple's `container`. Linking for macOS needs Apple's SDK, which can't go into the image or the repository.
+- **Options:** a macOS VM; the Linux devcontainer with the Mac's Command Line Tools SDKs mounted read-only.
+- **Measurements:** LLVM 19 can't read the macOS 27 SDK; LLVM 23.1.6 from apt.llvm.org can. An image build takes about 7 minutes and peaks at about 17 GB of disk.
+- **Decision:** `scripts/mac-dev.sh` runs the devcontainer image with a Mac layer (`.devcontainer/mac.Dockerfile`: LLVM 23, the Mac target, `rcodesign`) under Apple's `container`, with the host's SDKs mounted read-only; Windows keeps LLVM 19. Binaries are built in the container and run on the Mac, and `scripts/mac-test.sh` runs the tests there. Chosen by the user on 2026-11-14, after being told that Apple's SDK licence may limit its use to Apple-branded computers.
+- **Not measured:** a macOS VM, which needed about 50 GB of disk that wasn't there.
+
 ## D-027 · 2026-11-27 · What accessibility knows: small leaves, clickables and text; the done check is Bambu Studio
 
 - **Context:** in M2, vision runs only in a window's gaps: its visible area that no `known` element covers (`docs/PLAN.md`, "Gaps"). Which elements count as known was left to Spike F ([F-gaps.md](spikes/F-gaps.md)), and so was the app with a poor tree for M2's done check (open question 1).
