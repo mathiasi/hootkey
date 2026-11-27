@@ -1,0 +1,37 @@
+[package]
+name = "gaps"
+description = "Spike F: what accessibility misses, per window and per rule for `known`, and the first `collect`."
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+# A throwaway spike: its own workspace, not built in CI (DECISIONS.md D-003).
+[workspace]
+
+[dependencies]
+# The same "clickable" rule and rectangles as Hootkey, and the tile grid.
+hootkey-a11y = { path = "../../crates/hootkey-a11y" }
+hootkey-core = { path = "../../crates/hootkey-core" }
+hootkey-tilecache = { path = "../../crates/hootkey-tilecache" }
+# Pinned in docs/PLAN.md for fixtures.
+png = "=0.18.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+
+[target.'cfg(windows)'.dependencies]
+# 0.25.1's core imports `inputs::MouseButton` unconditionally, so it needs `input`.
+uiautomation = { version = "=0.25.1", default-features = false, features = ["input"] }
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+    "Win32_UI_Accessibility",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+debug = "line-tables-only"
