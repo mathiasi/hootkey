@@ -17,18 +17,17 @@
 mod config;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod exits;
-// `instance`, `mac` and `watchdog` are the Mac app's parts that M3 step 6
-// could do before M2 step 8. Only `hootkey quit` uses them so far.
+// Only the Mac uses it, though it is tested on Linux too.
 #[cfg(unix)]
-#[allow(dead_code)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod instance;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod invokes;
 #[cfg(target_os = "macos")]
-#[allow(dead_code)]
 mod mac;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod paths;
+// The Mac app's, once it has the engine (M3 step 6, after M2 step 8).
 #[allow(dead_code)]
 mod watchdog;
 #[cfg(windows)]
@@ -132,7 +131,12 @@ fn run(measure: bool) -> ExitCode {
     win::run(measure)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn run(measure: bool) -> ExitCode {
+    mac::run(measure)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn run(_measure: bool) -> ExitCode {
     out("Hootkey runs on Windows only for now (M1).");
     ExitCode::FAILURE

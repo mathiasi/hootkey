@@ -40,8 +40,12 @@ use std::thread::{self, JoinHandle};
 
 use enigo::{Button, Coordinate, Direction, Enigo, Mouse, NewConError, Settings};
 use hootkey_core::{GlobalPoint, PhysicalKey, Timestamp};
-use objc2_application_services::AXIsProcessTrusted;
-use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, kCFRunLoopDefaultMode};
+use objc2_application_services::{
+    AXIsProcessTrusted, AXIsProcessTrustedWithOptions, kAXTrustedCheckOptionPrompt,
+};
+use objc2_core_foundation::{
+    CFBoolean, CFDictionary, CFMachPort, CFRetained, CFRunLoop, CFString, kCFRunLoopDefaultMode,
+};
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventMask, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
     CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
@@ -91,6 +95,18 @@ const NO_DEAD_KEYS: u32 = 1;
 pub fn accessibility_trusted() -> bool {
     // SAFETY: takes nothing and reads a permission.
     unsafe { AXIsProcessTrusted() }
+}
+
+/// Like [`accessibility_trusted`], but when Hootkey isn't allowed, macOS
+/// lists it under Accessibility, switched off, and may show its own alert.
+pub fn ask_for_accessibility() -> bool {
+    // SAFETY: a CFString constant that lives as long as the process.
+    let prompt: &CFString = unsafe { kAXTrustedCheckOptionPrompt };
+    let options =
+        CFDictionary::<CFString, CFBoolean>::from_slices(&[prompt], &[CFBoolean::new(true)]);
+    // SAFETY: the options hold what the call reads: the prompt key, with a
+    // CFBoolean.
+    unsafe { AXIsProcessTrustedWithOptions(Some(options.as_opaque())) }
 }
 
 /// Whether secure input is on: a password field (or an app that asked for

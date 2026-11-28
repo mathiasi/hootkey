@@ -30,7 +30,9 @@ objc2-application-services = { workspace = true, features = ["AXUIElement"] }
 objc2-core-foundation = { workspace = true, features = [
     "CFBase",
     "CFDate",
+    "CFDictionary",
     "CFMachPort",
+    "CFNumber",
     "CFRunLoop",
     "CFString",
 ] }
