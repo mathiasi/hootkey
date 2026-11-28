@@ -72,6 +72,14 @@ cleanup() {
     if [[ -n "$scratch" ]]; then rm -rf "$scratch"; fi
 }
 
+# Where container keeps its images: its app root, which may be a link to
+# another disk. container's own default if it doesn't say.
+container_store() {
+    local root
+    root="$(container system status 2>/dev/null | sed -n 's/^paths\.appRoot[[:space:]]*//p')" || true
+    echo "${root:-$HOME/Library/Application Support/com.apple.container}"
+}
+
 build() {
     # The builder's cache, the image and its unpacked copy all exist at once
     # near the end of a build; a build of the shared Dockerfile alone ran out
@@ -79,11 +87,17 @@ build() {
     # after deleting the builder would avoid that, but container 1.5.0 never
     # writes the file for --output type=oci,dest=..., and type=tar is a plain
     # filesystem that image load rejects.
-    local free_gb
-    free_gb=$(($(df -k "$HOME" | awk 'NR == 2 { print $4 }') / 1024 / 1024))
+    local store free_kb free_gb
+    store="$(container_store)"
+    free_kb="$(df -k "$store/" 2>/dev/null | awk 'NR == 2 { print $4 }')" || true
+    if [[ -z "$free_kb" ]]; then
+        store="$HOME"
+        free_kb="$(df -k "$store" | awk 'NR == 2 { print $4 }')"
+    fi
+    free_gb=$((free_kb / 1024 / 1024))
     if ((free_gb < need_gb)); then
         echo "mac-dev: building the image needs about $need_gb GB free;" \
-            "only $free_gb GB is" >&2
+            "only $free_gb GB is, on the disk with $store" >&2
         exit 1
     fi
     if container ls --quiet | grep -qx buildkit; then
