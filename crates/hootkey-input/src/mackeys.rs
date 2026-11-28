@@ -1,0 +1,410 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Mac virtual key codes (`kVK_*` in HIToolbox's `Events.h`) ↔ the PC scan
+//! codes [`crate::grab`] works on, so the Mac's event tap runs M1's grab
+//! unchanged (D-032). No platform code, so it is tested on every OS.
+//!
+//! **ISO and ANSI keyboards swap two codes.** On ANSI keyboards
+//! `kVK_ANSI_Grave` is the key left of 1. On ISO keyboards the key left of 1
+//! sends `kVK_ISO_Section`, and the extra key left of Z sends
+//! `kVK_ANSI_Grave`. Checked by pressing them on a Danish ISO keyboard on
+//! 2026-11-27 (docs/spikes/I-keys.md): left of 1 sent `0x0A`, left of Z
+//! `0x32`, and each event said keyboard type 92, ISO.
+//!
+//! Which kind a keyboard is comes from each key event's own keyboard type
+//! (`kCGKeyboardEventKeyboardType`), through a [`KindTable`]. Not from
+//! `LMGetKbdType`: it follows the last key event from any source, and read
+//! ANSI just before that check, on the same keyboard.
+
+use hootkey_core::PhysicalKey;
+
+use crate::scancode::{self, ModifierKey};
+
+/// `kVK_ISO_Section`: left of 1 on ISO keyboards.
+pub const ISO_SECTION: u16 = 0x0A;
+/// `kVK_ANSI_Grave`: left of 1 on ANSI keyboards, left of Z on ISO ones.
+pub const ANSI_GRAVE: u16 = 0x32;
+/// `kVK_Escape`.
+pub const ESCAPE: u16 = 0x35;
+/// `kVK_Space`.
+pub const SPACE: u16 = 0x31;
+
+/// Mac codes without a PC scan code here sit above every PC scan code
+/// (0xE0xx at most), so `PhysicalKey::Other` keeps them apart.
+pub const OTHER: u32 = 0x1_0000;
+const _: () = assert!(OTHER > scancode::EXTENDED + 0xFF);
+
+/// The PC scan code of the key left of 1.
+const BACKQUOTE_SCAN: u32 = 0x29;
+/// The PC scan code of ISO's extra key, between left Shift and Z.
+const ISO_EXTRA_SCAN: u32 = 0x56;
+
+/// What `KBGetLayoutType` says a keyboard type is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum KeyboardKind {
+    #[default]
+    Ansi,
+    Iso,
+    /// Taken as ANSI for the two swapped keys; no JIS keyboard was tried.
+    Jis,
+}
+
+impl KeyboardKind {
+    /// From `KBGetLayoutType`'s four-character code: `'ANSI'`, `'ISO '` or
+    /// `'JIS '`. Anything else is taken as ANSI, Apple's default.
+    pub fn from_layout_type(code: u32) -> Self {
+        match &code.to_be_bytes() {
+            b"ISO " => Self::Iso,
+            b"JIS " => Self::Jis,
+            _ => Self::Ansi,
+        }
+    }
+}
+
+/// Each keyboard type's kind. Carbon's keyboard calls may abort the process
+/// off the main thread (Spike I), so the table is made there once and the
+/// tap only looks types up.
+#[derive(Clone, Debug)]
+pub struct KindTable([KeyboardKind; 256]);
+
+impl KindTable {
+    /// Asks `kind_of` about every keyboard type, 0 to 255.
+    pub fn new(mut kind_of: impl FnMut(u8) -> KeyboardKind) -> Self {
+        Self(std::array::from_fn(|i| {
+            kind_of(u8::try_from(i).unwrap_or(u8::MAX))
+        }))
+    }
+
+    /// The kind for an event's keyboard type; ANSI outside 0 to 255.
+    pub fn get(&self, keyboard_type: i64) -> KeyboardKind {
+        u8::try_from(keyboard_type).map_or(KeyboardKind::Ansi, |t| self.0[usize::from(t)])
+    }
+}
+
+/// Every named key's Mac code, except the key left of 1, which depends on
+/// the keyboard ([`to_scan`], [`code_of`]).
+const TABLE: &[(PhysicalKey, u16)] = {
+    use PhysicalKey::*;
+    &[
+        (KeyA, 0x00),
+        (KeyS, 0x01),
+        (KeyD, 0x02),
+        (KeyF, 0x03),
+        (KeyH, 0x04),
+        (KeyG, 0x05),
+        (KeyZ, 0x06),
+        (KeyX, 0x07),
+        (KeyC, 0x08),
+        (KeyV, 0x09),
+        (KeyB, 0x0B),
+        (KeyQ, 0x0C),
+        (KeyW, 0x0D),
+        (KeyE, 0x0E),
+        (KeyR, 0x0F),
+        (KeyY, 0x10),
+        (KeyT, 0x11),
+        (Digit1, 0x12),
+        (Digit2, 0x13),
+        (Digit3, 0x14),
+        (Digit4, 0x15),
+        (Digit6, 0x16),
+        (Digit5, 0x17),
+        (Equal, 0x18),
+        (Digit9, 0x19),
+        (Digit7, 0x1A),
+        (Minus, 0x1B),
+        (Digit8, 0x1C),
+        (Digit0, 0x1D),
+        (BracketRight, 0x1E),
+        (KeyO, 0x1F),
+        (KeyU, 0x20),
+        (BracketLeft, 0x21),
+        (KeyI, 0x22),
+        (KeyP, 0x23),
+        (Enter, 0x24),
+        (KeyL, 0x25),
+        (KeyJ, 0x26),
+        (Quote, 0x27),
+        (KeyK, 0x28),
+        (Semicolon, 0x29),
+        (Backslash, 0x2A),
+        (Comma, 0x2B),
+        (Slash, 0x2C),
+        (KeyN, 0x2D),
+        (KeyM, 0x2E),
+        (Period, 0x2F),
+        (Tab, 0x30),
+        (Space, SPACE),
+        (Backspace, 0x33),
+        (Escape, ESCAPE),
+        (CapsLock, 0x39),
+        (F1, 0x7A),
+        (F2, 0x78),
+        (F3, 0x63),
+        (F4, 0x76),
+        (F5, 0x60),
+        (F6, 0x61),
+        (F7, 0x62),
+        (F8, 0x64),
+        (F9, 0x65),
+        (F10, 0x6D),
+        (F11, 0x67),
+        (F12, 0x6F),
+    ]
+};
+
+/// A modifier key as the tap sees it: a modifier change with this code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MacModifier {
+    pub code: u16,
+    pub key: ModifierKey,
+    /// What [`crate::grab`] calls it.
+    pub scan: u32,
+    /// Its bit in the event's device flags (`NX_DEVICE*KEYMASK`), set while
+    /// it is down, so left and right are told apart.
+    pub device_flag: u64,
+}
+
+const MODIFIERS: &[MacModifier] = {
+    use ModifierKey::*;
+    const fn m(code: u16, key: ModifierKey, scan: u32, device_flag: u64) -> MacModifier {
+        MacModifier {
+            code,
+            key,
+            scan,
+            device_flag,
+        }
+    }
+    &[
+        m(0x3B, LeftCtrl, 0x1D, 0x0000_0001),
+        m(0x3E, RightCtrl, 0xE01D, 0x0000_2000),
+        m(0x38, LeftShift, 0x2A, 0x0000_0002),
+        m(0x3C, RightShift, 0x36, 0x0000_0004),
+        m(0x3A, LeftAlt, 0x38, 0x0000_0020),
+        m(0x3D, RightAlt, 0xE038, 0x0000_0040),
+        m(0x37, LeftMeta, 0xE05B, 0x0000_0008),
+        m(0x36, RightMeta, 0xE05C, 0x0000_0010),
+    ]
+};
+
+/// The modifier with Mac code `code`: Control, Shift, Option or Command,
+/// left or right.
+pub fn modifier(code: u16) -> Option<MacModifier> {
+    MODIFIERS.iter().find(|m| m.code == code).copied()
+}
+
+/// The Mac code of a modifier key, for asking the system whether it is down.
+pub fn modifier_code(key: ModifierKey) -> u16 {
+    MODIFIERS
+        .iter()
+        .find(|m| m.key == key)
+        .map_or(0, |m| m.code)
+}
+
+/// The scan code [`crate::grab`] gets for Mac code `code` from a keyboard
+/// of `kind`. Codes it has no name for become [`OTHER`] plus the code.
+pub fn to_scan(code: u16, kind: KeyboardKind) -> u32 {
+    if let Some(m) = modifier(code) {
+        return m.scan;
+    }
+    match code {
+        ISO_SECTION => BACKQUOTE_SCAN,
+        ANSI_GRAVE if kind == KeyboardKind::Iso => ISO_EXTRA_SCAN,
+        ANSI_GRAVE => BACKQUOTE_SCAN,
+        _ => TABLE
+            .iter()
+            .find(|&&(_, c)| c == code)
+            .and_then(|&(k, _)| scancode::from_physical(k))
+            .unwrap_or(OTHER | u32::from(code)),
+    }
+}
+
+/// The key at Mac code `code` on a keyboard of `kind`.
+pub fn to_physical(code: u16, kind: KeyboardKind) -> PhysicalKey {
+    scancode::to_physical(to_scan(code, kind))
+}
+
+/// The Mac code of `key` on a keyboard of `kind`, for asking the layout
+/// what the key shows. `None` for a key the Mac has no code for here, such
+/// as ISO's extra key on an ANSI keyboard.
+pub fn code_of(key: PhysicalKey, kind: KeyboardKind) -> Option<u16> {
+    match key {
+        PhysicalKey::Backquote if kind == KeyboardKind::Iso => Some(ISO_SECTION),
+        PhysicalKey::Backquote => Some(ANSI_GRAVE),
+        PhysicalKey::Other(ISO_EXTRA_SCAN) if kind == KeyboardKind::Iso => Some(ANSI_GRAVE),
+        PhysicalKey::Other(scan) if scan & !0xFFFF == OTHER => u16::try_from(scan & 0xFFFF).ok(),
+        PhysicalKey::Other(scan) => MODIFIERS.iter().find(|m| m.scan == scan).map(|m| m.code),
+        _ => TABLE.iter().find(|&&(k, _)| k == key).map(|&(_, c)| c),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use hootkey_core::{DEFAULT_ALPHABET, Modifiers, Timestamp};
+
+    use super::KeyboardKind::{Ansi, Iso, Jis};
+    use super::*;
+    use crate::grab::{GrabState, RawKey};
+    use crate::{HookEvent, Hotkey};
+
+    const KINDS: [KeyboardKind; 3] = [Ansi, Iso, Jis];
+
+    #[test]
+    fn every_named_key_round_trips_on_every_kind() {
+        for kind in KINDS {
+            for &(key, code) in TABLE {
+                assert_eq!(to_physical(code, kind), key, "{key:?} on {kind:?}");
+                assert_eq!(code_of(key, kind), Some(code), "{key:?} on {kind:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn codes_and_keys_are_unique() {
+        for (i, a) in TABLE.iter().enumerate() {
+            assert!(
+                TABLE[i + 1..].iter().all(|b| b.0 != a.0 && b.1 != a.1),
+                "{a:?}"
+            );
+            assert!(a.1 != ISO_SECTION && a.1 != ANSI_GRAVE, "{a:?}");
+        }
+        assert!(TABLE.iter().all(|&(_, c)| modifier(c).is_none()));
+    }
+
+    #[test]
+    fn the_key_left_of_1_is_backquote_on_every_kind() {
+        // Pressed on 2026-11-27: left of 1 sent 0x0A, and the events said ISO.
+        assert_eq!(to_physical(ISO_SECTION, Iso), PhysicalKey::Backquote);
+        assert_eq!(to_physical(ANSI_GRAVE, Ansi), PhysicalKey::Backquote);
+        assert_eq!(code_of(PhysicalKey::Backquote, Iso), Some(ISO_SECTION));
+        assert_eq!(code_of(PhysicalKey::Backquote, Ansi), Some(ANSI_GRAVE));
+        assert_eq!(
+            BACKQUOTE_SCAN,
+            scancode::from_physical(PhysicalKey::Backquote).unwrap()
+        );
+    }
+
+    #[test]
+    fn the_key_left_of_z_on_iso_is_the_pc_iso_key() {
+        // Pressed on 2026-11-27: left of Z sent 0x32.
+        let key = to_physical(ANSI_GRAVE, Iso);
+        assert_eq!(key, PhysicalKey::Other(ISO_EXTRA_SCAN));
+        assert_eq!(
+            key,
+            scancode::to_physical(0x56),
+            "the same key as on Windows"
+        );
+        assert_eq!(code_of(key, Iso), Some(ANSI_GRAVE));
+        assert_eq!(code_of(key, Ansi), None, "ANSI keyboards don't have it");
+    }
+
+    #[test]
+    fn jis_is_taken_as_ansi_for_the_swapped_keys() {
+        assert_eq!(to_physical(ANSI_GRAVE, Jis), PhysicalKey::Backquote);
+        assert_eq!(code_of(PhysicalKey::Backquote, Jis), Some(ANSI_GRAVE));
+    }
+
+    #[test]
+    fn the_default_alphabet_has_its_mac_codes() {
+        let codes: Vec<_> = DEFAULT_ALPHABET
+            .iter()
+            .filter_map(|&k| code_of(k, Iso))
+            .collect();
+        assert_eq!(
+            codes,
+            vec![0x00, 0x01, 0x02, 0x03, 0x26, 0x28, 0x25, 0x29, 0x05, 0x04]
+        );
+    }
+
+    #[test]
+    fn modifiers_agree_with_grab_rs_and_are_told_apart() {
+        for (i, m) in MODIFIERS.iter().enumerate() {
+            assert_eq!(scancode::modifier(m.scan), Some(m.key), "{m:?}");
+            assert_eq!(to_scan(m.code, Iso), m.scan);
+            assert_eq!(code_of(PhysicalKey::Other(m.scan), Ansi), Some(m.code));
+            assert_eq!(modifier_code(m.key), m.code);
+            assert_eq!(m.device_flag.count_ones(), 1, "{m:?}");
+            for n in &MODIFIERS[i + 1..] {
+                assert!(n.code != m.code && n.key != m.key, "{m:?} {n:?}");
+                assert_eq!(n.device_flag & m.device_flag, 0, "{m:?} {n:?}");
+            }
+        }
+        assert_eq!(MODIFIERS.len(), 8);
+    }
+
+    #[test]
+    fn unnamed_codes_stay_apart_from_pc_scan_codes() {
+        // kVK_LeftArrow and kVK_F13 have no PhysicalKey name.
+        for code in [0x7B, 0x69] {
+            let key = to_physical(code, Iso);
+            assert_eq!(key, PhysicalKey::Other(OTHER | u32::from(code)));
+            assert_eq!(code_of(key, Iso), Some(code));
+        }
+    }
+
+    #[test]
+    fn layout_types_read_as_their_kind() {
+        let fourcc = |s: &[u8; 4]| u32::from_be_bytes(*s);
+        assert_eq!(KeyboardKind::from_layout_type(fourcc(b"ISO ")), Iso);
+        assert_eq!(KeyboardKind::from_layout_type(fourcc(b"ANSI")), Ansi);
+        assert_eq!(KeyboardKind::from_layout_type(fourcc(b"JIS ")), Jis);
+        assert_eq!(KeyboardKind::from_layout_type(0), Ansi);
+    }
+
+    #[test]
+    fn the_kind_table_looks_types_up_and_defaults_to_ansi() {
+        // As seen on 2026-11-27: 92 from the keyboard, 40 from injected keys.
+        let mut asked = 0;
+        let table = KindTable::new(|t| {
+            asked += 1;
+            if t == 92 { Iso } else { Ansi }
+        });
+        assert_eq!(asked, 256);
+        assert_eq!(table.get(92), Iso);
+        assert_eq!(table.get(40), Ansi);
+        assert_eq!(table.get(-1), Ansi);
+        assert_eq!(table.get(300), Ansi);
+    }
+
+    #[test]
+    fn grab_rs_runs_on_mac_codes_with_cmd_shift_space() {
+        // What Spike I did by hand: the hotkey grabs, a label key is reported
+        // as its PhysicalKey, and Command's release asks for the Windows
+        // disguise, which the Mac's tap turns into letting it through.
+        const LEFT_COMMAND: u16 = 0x37;
+        const LEFT_SHIFT: u16 = 0x38;
+        let grabbed = Arc::new(AtomicBool::new(false));
+        let mut s = GrabState::new(Hotkey::CMD_SHIFT_SPACE, grabbed.clone());
+        let mut press = |code: u16, down: bool| {
+            let key = RawKey {
+                scan: to_scan(code, Iso),
+                down,
+                at: Timestamp(0),
+            };
+            s.on_key(key, |_| true)
+        };
+
+        assert!(!press(LEFT_COMMAND, true).swallow);
+        assert!(!press(LEFT_SHIFT, true).swallow);
+        let hotkey = press(SPACE, true);
+        assert!(hotkey.swallow);
+        assert!(matches!(hotkey.report, Some(HookEvent::Hotkey { .. })));
+        assert!(grabbed.load(Ordering::Acquire));
+        assert!(press(SPACE, false).swallow);
+        assert!(!press(LEFT_SHIFT, false).swallow);
+        assert!(press(LEFT_COMMAND, false).disguise_release);
+
+        // Semicolon's code: Æ on the Danish layout.
+        let label = press(0x29, true);
+        assert!(label.swallow);
+        match label.report {
+            Some(HookEvent::Key(k)) => {
+                assert_eq!(k.key, PhysicalKey::Semicolon);
+                assert_eq!(k.modifiers, Modifiers::NONE);
+            }
+            other => panic!("expected a label key, got {other:?}"),
+        }
+    }
+}

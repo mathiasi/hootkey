@@ -24,6 +24,25 @@ windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+enigo.workspace = true
+objc2-application-services = { workspace = true, features = ["AXUIElement"] }
+objc2-core-foundation = { workspace = true, features = [
+    "CFBase",
+    "CFDate",
+    "CFDictionary",
+    "CFMachPort",
+    "CFNumber",
+    "CFRunLoop",
+    "CFString",
+] }
+objc2-core-graphics = { workspace = true, features = [
+    "CGEvent",
+    "CGEventSource",
+    "CGEventTypes",
+    "CGRemoteOperation",
+] }
+
 # The `hook` example beeps when the grab starts and ends.
 [target.'cfg(windows)'.dev-dependencies]
 windows = { workspace = true, features = [

@@ -16,6 +16,37 @@ serde_json.workspace = true
 toml.workspace = true
 tracing.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2.workspace = true
+objc2.workspace = true
+objc2-app-kit = { workspace = true, features = [
+    "NSApplication",
+    "NSButton",
+    "NSControl",
+    "NSEvent",
+    "NSFont",
+    "NSGraphics",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSText",
+    "NSTextField",
+    "NSView",
+    "NSWindow",
+    "NSWorkspace",
+] }
+objc2-foundation = { workspace = true, features = [
+    "NSGeometry",
+    "NSObject",
+    "NSString",
+    "NSURL",
+] }
+tracing-appender.workspace = true
+tracing-subscriber.workspace = true
+tray-icon.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 hootkey-a11y.workspace = true
 hootkey-gaze.workspace = true

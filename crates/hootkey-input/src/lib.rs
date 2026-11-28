@@ -6,6 +6,9 @@ use std::sync::mpsc::Sender;
 use hootkey_core::{GlobalPoint, Modifiers, PhysicalKey, Timestamp};
 
 pub mod grab;
+#[cfg(target_os = "macos")]
+pub mod mac;
+pub mod mackeys;
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
 pub mod scancode;
@@ -42,13 +45,33 @@ pub struct Hotkey {
 }
 
 impl Hotkey {
-    /// Caps Lock alone (D-014). A hotkey with Alt makes apps such as
-    /// Notepad show their menu access keys. Shift + Caps Lock still toggles
-    /// caps lock, because the hotkey matches only with no modifier held.
-    pub const DEFAULT: Self = Self {
+    /// Caps Lock alone, the default on Windows (D-014). A hotkey with Alt
+    /// makes apps such as Notepad show their menu access keys. Shift + Caps
+    /// Lock still toggles caps lock, because the hotkey matches only with no
+    /// modifier held.
+    pub const CAPS_LOCK: Self = Self {
         modifiers: Modifiers::NONE,
         key: PhysicalKey::CapsLock,
     };
+
+    /// ⌘⇧Space, the default on the Mac (D-032). An event tap can't make
+    /// Caps Lock a hotkey there: macOS switches caps lock on even when its
+    /// events are dropped.
+    pub const CMD_SHIFT_SPACE: Self = Self {
+        modifiers: Modifiers {
+            shift: true,
+            meta: true,
+            ..Modifiers::NONE
+        },
+        key: PhysicalKey::Space,
+    };
+
+    /// This platform's default.
+    #[cfg(target_os = "macos")]
+    pub const DEFAULT: Self = Self::CMD_SHIFT_SPACE;
+    /// This platform's default.
+    #[cfg(not(target_os = "macos"))]
+    pub const DEFAULT: Self = Self::CAPS_LOCK;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +103,10 @@ pub enum InputError {
     /// Windows UIPI: the target runs elevated and we don't have uiAccess.
     #[error("input blocked by a higher-privilege window")]
     Blocked,
+    /// macOS: Hootkey isn't switched on under Accessibility, so it may not
+    /// see keys or send clicks.
+    #[error("Hootkey isn't allowed under Privacy & Security, Accessibility")]
+    NotAllowed,
     #[error("the keyboard hook is already running")]
     AlreadyStarted,
     #[error("input failed: {0}")]

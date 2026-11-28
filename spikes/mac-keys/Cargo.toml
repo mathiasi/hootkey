@@ -1,0 +1,27 @@
+[package]
+name = "mac-keys"
+description = "Spike I: whether a macOS event tap can do what M1's keyboard hook does."
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+# A throwaway spike: its own workspace, not built in CI (DECISIONS.md D-003).
+[workspace]
+
+[dependencies]
+# M1's platform-free hook logic, run unchanged on real events.
+hootkey-core = { path = "../../crates/hootkey-core" }
+hootkey-input = { path = "../../crates/hootkey-input" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "=0.6.2"
+dispatch2 = "=0.3.1"
+enigo = "=0.6.1"
+libc = "=0.2.191"
+objc2 = "=0.6.5"
+objc2-app-kit = "=0.3.2"
+objc2-application-services = "=0.3.2"
+objc2-core-foundation = "=0.3.2"
+objc2-core-graphics = "=0.3.2"
+objc2-foundation = "=0.3.2"
