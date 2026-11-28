@@ -14,9 +14,10 @@
 # which the linker's ad hoc signatures, new with every build, don't allow.
 #
 # --bundle wraps each executable in out/macos/<name>.app, a minimal agent app
-# with no Dock icon. macOS charges permissions such as Accessibility to the
-# app a binary runs in: for a bare binary started from a terminal, that's the
-# terminal. A bundle started with open gets its own.
+# with no Dock icon; the app's own is Hootkey.app. macOS charges permissions
+# such as Accessibility to the app a binary runs in: for a bare binary
+# started from a terminal, that's the terminal. A bundle started with open
+# gets its own.
 #
 # --test-binaries builds the tests instead, for scripts/mac-test.sh: it copies
 # them to out/macos/tests/ and lists each one with the folder to run it in.
@@ -105,7 +106,11 @@ sign_executable() {
 
 make_bundle() {
     local exe="$1" name="$2" id="$3"
-    local app="$out/$name.app" tmp="$out/.$name.app.tmp"
+    # The app itself is Hootkey.app, the name System Settings lists it by.
+    # Spikes and examples keep their executable's name.
+    local title="$name"
+    [[ "$name" == hootkey ]] && title=Hootkey
+    local app="$out/$title.app" tmp="$out/.$title.app.tmp"
     rm -rf "$tmp"
     mkdir -p "$tmp/Contents/MacOS"
     cp "$exe" "$tmp/Contents/MacOS/$name"
@@ -117,7 +122,7 @@ make_bundle() {
     <key>CFBundleIdentifier</key>
     <string>$id</string>
     <key>CFBundleName</key>
-    <string>$name</string>
+    <string>$title</string>
     <key>CFBundleExecutable</key>
     <string>$name</string>
     <key>CFBundlePackageType</key>
