@@ -257,6 +257,27 @@ impl MacKeyboard {
             kinds: self.kinds.clone(),
         }
     }
+
+    /// For another thread to end a grab: the app's watchdog, when the main
+    /// thread stops answering.
+    pub fn grab_release(&self) -> GrabRelease {
+        GrabRelease(self.grabbed.clone())
+    }
+}
+
+/// Ends a [`MacKeyboard`]'s grab from any thread, as `set_grabbed(false)`
+/// does. The tap then lets keys through again.
+#[derive(Clone, Debug)]
+pub struct GrabRelease(Arc<AtomicBool>);
+
+impl GrabRelease {
+    pub fn is_grabbed(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub fn release(&self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 /// Which keyboard a tap saw last: its keyboard type and kind. A layout

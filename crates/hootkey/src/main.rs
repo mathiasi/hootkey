@@ -17,8 +17,8 @@
 mod config;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod exits;
-// `instance` and `mac` are the Mac app's parts that M3 step 6 could do
-// before M2 step 8. Only `hootkey quit` uses them so far.
+// `instance`, `mac` and `watchdog` are the Mac app's parts that M3 step 6
+// could do before M2 step 8. Only `hootkey quit` uses them so far.
 #[cfg(unix)]
 #[allow(dead_code)]
 mod instance;
@@ -29,6 +29,8 @@ mod invokes;
 mod mac;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod paths;
+#[allow(dead_code)]
+mod watchdog;
 #[cfg(windows)]
 mod win;
 
