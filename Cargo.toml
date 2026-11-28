@@ -20,12 +20,16 @@ hootkey-overlay = { path = "crates/hootkey-overlay" }
 hootkey-tilecache = { path = "crates/hootkey-tilecache" }
 hootkey-vision = { path = "crates/hootkey-vision" }
 
+# The main queue and the quit signals' source on the Mac (M3).
+dispatch2 = { version = "0.3.1", default-features = false, features = ["std"] }
 embed-resource = "3.0.12"
 # Clicks on Windows (D-012) and the Mac (D-032). On Windows it brings
 # windows 0.61, a duplicate that deny.toml only warns about.
 enigo = "0.6.1"
 # The app-data folders on Windows (D-018).
 known-folders = "1.4.2"
+# The instance lock and signals on the Mac (M3).
+libc = "0.2.191"
 # The Mac's backends (M3), as Spikes H, I and J pinned them. Without their
 # default features, which bind every header and pull in Metal, IOSurface,
 # Security and CoreServices; each crate adds the ones it uses.

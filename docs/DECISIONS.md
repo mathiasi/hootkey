@@ -2,6 +2,14 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-033 · 2026-11-27 · On macOS, the watchdog releases any grab the main thread stops answering in
+
+- **Context:** the event tap has a thread of its own, so a hung main thread during a grab swallows every key (M3.md, Risks). The plan had the watchdog release the grab only while hints are up, and end the process after 3 s. But the tap grabs at the hotkey, before the main thread has shown anything, so a hang there would leave the keyboard grabbed with nothing on screen.
+- **Options:** release the grab only while hints are up; release it whenever it's grabbed; end the process in either case.
+- **Measurements:** none of a real hang, and the times are still a first guess. The watchdog's tests, 2026-11-27, on Linux and the Mac: a main thread that answers is left alone; a hung one with the keyboard grabbed and hints up is logged `stuck` after 3 checks, released after 4 and ended after 12; a grab that starts while the watchdog sleeps its idle pace wakes it.
+- **Decision:** after 4 checks at 250 ms without an answer (1 s), the grab is released whenever it's held, and again at each check if the hotkey grabs again during the hang. After 12 (3 s) with hints up, the process ends through `_exit`: a normal exit runs cleanup that might wait on the hung main thread, and an abort may bring up macOS's crash dialog. Idle, a stall is only logged, after 3 checks at 5 s, as on Windows. Checks are counted, not timed, so standby doesn't look like a hang. The tap's waker wakes the watchdog when a grab starts. Chosen by the user on 2026-11-27.
+- **Not measured:** a real hang; whether 1 s and 3 s feel right in use. Windows has the same risk, since its hook has a thread of its own too; left until M2 ends.
+
 ## D-032 · 2026-11-26 · On macOS, keys come from an event tap; the hotkey is ⌘⇧Space
 
 - **Context:** M3 needs a Mac version of M1's keyboard hook (D-014, D-022). Spike I ([I-keys.md](spikes/I-keys.md)) asked whether an event tap can do what the Windows hook does, and whether Caps Lock can stay the hotkey.
