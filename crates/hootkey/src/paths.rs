@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Where Hootkey keeps its files: `%APPDATA%\Hootkey\config.toml` and
-//! `%LOCALAPPDATA%\Hootkey\logs\` on Windows. Logs are never sent anywhere.
+//! Where Hootkey keeps its files. Logs are never sent anywhere.
+//!
+//! | OS | Config | Logs |
+//! | --- | --- | --- |
+//! | Windows | `%APPDATA%\Hootkey\config.toml` | `%LOCALAPPDATA%\Hootkey\logs\` |
+//! | macOS | `~/Library/Application Support/Hootkey/config.toml` | `~/Library/Logs/Hootkey/` |
+//! | others | XDG's config folder | XDG's data folder, for `hootkey report` |
 //!
 //! The `directories` crate would do this, but it pulls in `option-ext`,
 //! which is MPL-2.0, and `deny.toml` allows only permissive licences.
@@ -15,10 +20,10 @@ pub struct Paths {
 
 impl Paths {
     pub fn new() -> Option<Self> {
-        let (config_dir, data_dir) = base_dirs()?;
+        let (app, logs) = folders()?;
         Some(Self {
-            config: config_dir.join("Hootkey").join("config.toml"),
-            logs: data_dir.join("Hootkey").join("logs"),
+            config: app.join("config.toml"),
+            logs,
         })
     }
 
@@ -35,31 +40,121 @@ impl Paths {
     pub fn exits(&self) -> PathBuf {
         self.logs.join("exits.jsonl")
     }
+
+    /// Locked while a Hootkey runs, and holds its process ID. Beside the
+    /// config file. Only Unix uses it; Windows has a named mutex.
+    #[cfg(any(unix, test))]
+    pub fn instance(&self) -> PathBuf {
+        self.config.with_file_name("hootkey.pid")
+    }
 }
 
-/// The roaming app-data and local app-data folders.
+/// Hootkey's own folder for the config, and the log folder.
 #[cfg(windows)]
-fn base_dirs() -> Option<(PathBuf, PathBuf)> {
+fn folders() -> Option<(PathBuf, PathBuf)> {
     use known_folders::{KnownFolder, get_known_folder_path};
 
     Some((
-        get_known_folder_path(KnownFolder::RoamingAppData)?,
-        get_known_folder_path(KnownFolder::LocalAppData)?,
+        get_known_folder_path(KnownFolder::RoamingAppData)?.join("Hootkey"),
+        get_known_folder_path(KnownFolder::LocalAppData)?
+            .join("Hootkey")
+            .join("logs"),
     ))
 }
 
-/// XDG's config and data folders, for `hootkey report` elsewhere.
-#[cfg(not(windows))]
-fn base_dirs() -> Option<(PathBuf, PathBuf)> {
+#[cfg(target_os = "macos")]
+fn folders() -> Option<(PathBuf, PathBuf)> {
+    Some(mac_folders(&std::env::home_dir()?))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn folders() -> Option<(PathBuf, PathBuf)> {
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
-    let xdg = |var: &str, fallback: &str| {
-        std::env::var_os(var)
+    Some(xdg_folders(&home, |var| std::env::var_os(var)))
+}
+
+/// macOS's folders for an app's support files and its logs.
+#[cfg(any(target_os = "macos", test))]
+fn mac_folders(home: &std::path::Path) -> (PathBuf, PathBuf) {
+    let library = home.join("Library");
+    (
+        library.join("Application Support").join("Hootkey"),
+        library.join("Logs").join("Hootkey"),
+    )
+}
+
+/// XDG's config and data folders. A variable that isn't an absolute path
+/// is ignored, as the XDG spec says.
+#[cfg(any(not(any(windows, target_os = "macos")), test))]
+fn xdg_folders(
+    home: &std::path::Path,
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> (PathBuf, PathBuf) {
+    let xdg = |name: &str, fallback: &str| {
+        var(name)
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .unwrap_or_else(|| home.join(fallback))
     };
-    Some((
-        xdg("XDG_CONFIG_HOME", ".config"),
-        xdg("XDG_DATA_HOME", ".local/share"),
-    ))
+    (
+        xdg("XDG_CONFIG_HOME", ".config").join("Hootkey"),
+        xdg("XDG_DATA_HOME", ".local/share")
+            .join("Hootkey")
+            .join("logs"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    #[test]
+    fn mac_folders_are_in_the_library() {
+        let (app, logs) = mac_folders(Path::new("/Users/someone"));
+        assert_eq!(
+            app,
+            Path::new("/Users/someone/Library/Application Support/Hootkey")
+        );
+        assert_eq!(logs, Path::new("/Users/someone/Library/Logs/Hootkey"));
+    }
+
+    #[test]
+    fn the_instance_file_is_beside_the_config() {
+        let (app, logs) = mac_folders(Path::new("/Users/someone"));
+        let paths = Paths {
+            config: app.join("config.toml"),
+            logs,
+        };
+        assert_eq!(
+            paths.instance(),
+            Path::new("/Users/someone/Library/Application Support/Hootkey/hootkey.pid")
+        );
+        assert_eq!(
+            paths.exits(),
+            Path::new("/Users/someone/Library/Logs/Hootkey/exits.jsonl")
+        );
+    }
+
+    #[test]
+    fn xdg_folders_fall_back_to_the_home_folder() {
+        let (app, logs) = xdg_folders(Path::new("/home/someone"), |_| None);
+        assert_eq!(app, Path::new("/home/someone/.config/Hootkey"));
+        assert_eq!(logs, Path::new("/home/someone/.local/share/Hootkey/logs"));
+    }
+
+    /// `/etc/cfg` isn't absolute on Windows, which has drive letters.
+    #[cfg(unix)]
+    #[test]
+    fn xdg_folders_take_absolute_variables_only() {
+        let var = |name: &str| match name {
+            "XDG_CONFIG_HOME" => Some("/etc/cfg".into()),
+            "XDG_DATA_HOME" => Some("relative/data".into()),
+            _ => None,
+        };
+        let (app, logs) = xdg_folders(Path::new("/home/someone"), var);
+        assert_eq!(app, Path::new("/etc/cfg/Hootkey"));
+        assert_eq!(logs, Path::new("/home/someone/.local/share/Hootkey/logs"));
+    }
 }
