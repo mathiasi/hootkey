@@ -70,7 +70,9 @@ export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="-C link-arg=--target=arm64-a
 # Fields of cargo's JSON messages, one message per line.
 re_executable='"executable":"([^"]*)"'
 re_manifest='"manifest_path":"([^"]*)"'
-re_test='"test":true'
+# A test binary's profile says test; a target's own "test":true only says
+# that cargo test builds it, as it does a program its tests run.
+re_test='"profile":[{][^}]*"test":true'
 
 # Runs a command, showing its output only if it fails.
 quiet() {
