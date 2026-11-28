@@ -17,8 +17,16 @@
 mod config;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod exits;
+// `instance` and `mac` are the Mac app's parts that M3 step 6 could do
+// before M2 step 8. Only `hootkey quit` uses them so far.
+#[cfg(unix)]
+#[allow(dead_code)]
+mod instance;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod invokes;
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+mod mac;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod paths;
 #[cfg(windows)]
@@ -78,7 +86,40 @@ fn quit() -> ExitCode {
     }
 }
 
-#[cfg(not(windows))]
+/// How long `hootkey quit` waits for the running Hootkey to end.
+#[cfg(target_os = "macos")]
+const QUIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(target_os = "macos")]
+fn quit() -> ExitCode {
+    use instance::Quit;
+
+    let Some(paths) = Paths::new() else {
+        out("no home folder, so no Hootkey to find");
+        return ExitCode::FAILURE;
+    };
+    let path = paths.instance();
+    match instance::quit_running(&path, QUIT_WAIT) {
+        Ok(Quit::Ended(_)) => ExitCode::SUCCESS,
+        Ok(Quit::NotRunning) => {
+            out("Hootkey isn't running.");
+            ExitCode::FAILURE
+        }
+        Ok(Quit::StillRunning(pid)) => {
+            out(&format!(
+                "Hootkey (process {pid}) was asked to quit, and still runs after {} s.",
+                QUIT_WAIT.as_secs()
+            ));
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            out(&format!("{}: {e}", path.display()));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn quit() -> ExitCode {
     out("Hootkey runs on Windows only for now (M1).");
     ExitCode::FAILURE
