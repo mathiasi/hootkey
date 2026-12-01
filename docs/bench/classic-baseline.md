@@ -1,13 +1,13 @@
 # The classical detector, measured
 
-Status, 2026-11-27: M2's step 3 is built and measured. What to do about what it finds is the user's choice, before step 4 ([PLAN.md](../PLAN.md), step 3).
+Status, 2026-12-01: M2's step 3 is built and measured, looked at by eye in Bambu Studio, and given two more rules, which the user chose after the look (below, "Two more rules"). Whether to go on to step 4 is the user's choice ([PLAN.md](../PLAN.md), step 3). The results before "Two more rules" are the first version's.
 
 ## What was built
 
 - **`hootkey-vision::classic`**, our own loops on plain slices, no model, tested on all three OSes:
   1. Luma, and an edge wherever a pixel differs from its right or lower neighbour by at least 12 (10 on tiles downscaled from 150%). Only the size of the difference counts, so a dark theme gives the same edges as a light one; a unit test inverts a tile and gets the same detections.
   2. Edges to 8-connected components, labelled by runs, each with its box. An **outline** is a component that reaches all four sides of its box and has almost nothing inside: a button, a field, a check box, or a panel if it is larger than 480 × 64 logical px.
-  3. **Text:** the other components up to 40 px tall, merged sideways into words (gaps up to a fifth of the height), and words into lines (up to three quarters).
+  3. **Text:** the other components up to 40 px tall, merged sideways into words (gaps up to a fifth of the height), and words into lines (up to three quarters). Since 2026-12-01, two icon-sized shapes join only when nearly touching, and a line that is mostly icon-sized shapes is a toolbar, split into its icons.
   4. **Rules** by size, aspect and nesting, one confidence each, so the bench can tell which rule made a hint:
 
      | Rule | Confidence |
@@ -16,7 +16,7 @@ Status, 2026-11-27: M2's step 3 is built and measured. What to do about what it 
      | Empty square outline up to 24 px: a check box | 0.7 |
      | One compact shape on its own, or short bars stacked (a menu or list icon): an icon | 0.6 |
      | Empty outline twice as wide as tall: a field | 0.55 |
-     | Short line of text on its own or in a list: a label, menu entry, tab or link | 0.5 |
+     | Short line of text on its own or in a list: a label, menu entry, tab or link; since 2026-12-01 not if every word of it is taller than 24 px | 0.5 |
      | Other empty outline | 0.4 |
      | Long line on its own | 0.35 |
      | Long lines above each other: prose | 0.2 |
@@ -104,6 +104,34 @@ With the user's OK, I looked at both Bambu Studio images (run 1's middle monitor
 - **By rule:** labels 25 right of 113, icons 19 of 48, filled outlines 4 of 6, fields 0 of 6.
 - **What it finds of what accessibility misses:** of about 68 unreported controls I could pick out over the two images (the toolbar above the plate, the plate's icon column, its name and thumbnail icons, the view cube, its fit button, a notification's close button, a small icon by the tabs), 34 have a hint's click point on them. The plate's icon column: 9 of 10. The view cube and the buttons near it: all. **The toolbar above the plate: 12 of 44 icons**, because icons 10–20 px apart join into one long line of text, and that line gets one hint in its middle. Of the 48 right hints, 41 are on those 34 controls (7 of them a second hint on one), and 7 are on other controls: a dialog's scroll bar, units inside fields, a spin button.
 - So in the done check's app, **the classical rules put about 2.4 wrong hints on screen for each right one, and miss about half of what's missing.** Two causes account for most of it: the 3D scene, and toolbars joined into lines.
+
+### Two more rules, 2026-12-01
+
+Chosen by the user after the look: one rule for each cause, then the same measurement.
+
+1. **Toolbars:** two icon-sized shapes (at least 14 px tall, at most 1.5 times as wide) join into one word only when they nearly touch (a tenth of their height), and a line whose icon-sized words cover at least half its width is split into its icons. A text line keeps its short words.
+2. **The 3D scene:** the plan was to keep text and icon hints out of areas shaded like a rendered scene. Measured on the hints judged by eye, it doesn't work here: the share of pixels a little different from a neighbour, around each hint, is 0.01–0.28 for right ones and 0.00–0.58 for those on the model, half of them under 0.10, since Bambu Studio draws its model flat; pixels with no difference at all overlap as much. Thin slivers don't tell them apart either (15 wrong, 14 right). What does: the model's lettering is 23–88 px tall, a control's text 13–17 px. So the rule is **no label for a line whose every word is taller than 24 px** (headings and lettering), and an icon with a short label beside it keeps its hint.
+
+Bambu Studio's two images, judged as before: hints that didn't change keep their verdict (an IoU of at least 0.8 with one judged before), and the 47 new ones were judged on new sheets.
+
+| Bambu Studio, 2 images | First version | With the two rules |
+| --- | --- | --- |
+| Hints in gaps | 173 | 182 |
+| On a control, or part of one | 48 (28%) | **73 (40%)** |
+| On nothing that clicks | 116 (67%) | **100 (55%)** |
+| of them on the 3D model, bed and axes | 80 | 65 |
+| of them on settings labels | 31 | 31 |
+| of them elsewhere | 5 | 4 |
+| Can't tell | 9 | 9 |
+| Unreported controls with a hint, of about 68 | 34 | **58** |
+| of them toolbar icons, of 44 | 12 | **36** |
+| Wrong hints per right one | 2.4 | 1.4 |
+
+- The 8 toolbar icons still missed: one in both images that shares its hint with the icon beside it, a stack-of-bars icon in both, and 4 others once each, one of them greyed out.
+- All other apps over the corpus, as if blind: 1,108 of 1,553 targets (71%, was 68%); buttons 487 of 611 (80%, was 71%). Hints in gaps: 245 (was 238): Bambu Studio 182, Fusion 360 35, and 28 in the other five apps (was 31).
+- Fixtures: no detection changed; the golden files are the same.
+- Time: the same. In turns on the corpus, 4 rounds each: search per tile 132 µs before and after, all tiles of a monitor 14.7 and 14.5 ms at p50. In turns on the fixtures, 7 each: search 1.02 times the first version.
+- **What's left in Bambu Studio:** 65 hints on the model and bed, which no rule here tells from icons, and 31 on settings labels, which look like any clickable text. The labels each sit left of a field accessibility knows, in the same row, which only the merge can see (step 8).
 - Chrome's recall is the lowest (55%): its pages are mostly text, links inside text, and controls without frames.
 
 ### Stages, on the corpus, 10 rounds
