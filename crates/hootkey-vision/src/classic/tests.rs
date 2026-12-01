@@ -180,6 +180,51 @@ fn a_compact_shape_alone_is_an_icon() {
     assert_eq!(got[0].1, confidence::ICON);
 }
 
+fn diamond(c: &mut Canvas, x: usize, y: usize, size: usize) {
+    let r = size / 2;
+    for dy in 0..size {
+        let half = r - dy.abs_diff(r).min(r);
+        c.fill(x + r - half, y + dy, 2 * half + 1, 1, INK);
+    }
+}
+
+#[test]
+fn a_toolbar_row_is_split_into_its_icons() {
+    // Five 25 px icons 12 px apart: close enough to join as words of text.
+    let mut c = Canvas::new(256, 64, WHITE);
+    for k in 0..5 {
+        diamond(&mut c, 10 + k * 37, 20, 25);
+    }
+    let got = elements(&c.detect());
+    assert_eq!(got.len(), 5);
+    assert!(got.iter().all(|(_, conf)| *conf == confidence::ICON));
+}
+
+#[test]
+fn a_line_with_short_words_stays_one_label() {
+    // Words of 4, 2, 2 and 5 letters: the short ones are about as wide as
+    // tall, but the line is mostly not icons.
+    let mut c = Canvas::new(256, 64, WHITE);
+    c.line(10, 20, &[4, 2, 2, 5], INK);
+    let got = elements(&c.detect());
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].1, confidence::LABEL);
+}
+
+#[test]
+fn lettering_taller_than_text_is_no_label() {
+    // Two words of 30 px letters, as on a 3D model or in a heading: each
+    // letter an L, so it isn't an outline.
+    let mut c = Canvas::new(256, 80, WHITE);
+    for (x, n) in [(10, 4), (110, 3)] {
+        for i in 0..n {
+            c.fill(x + i * 22, 20, 5, 30, INK);
+            c.fill(x + i * 22, 45, 18, 5, INK);
+        }
+    }
+    assert!(elements(&c.detect()).is_empty());
+}
+
 #[test]
 fn a_smooth_gradient_has_nothing_in_it() {
     let mut c = Canvas::new(256, 256, WHITE);

@@ -8,12 +8,14 @@
 //!    that runs along all four sides of its box and has nothing inside is
 //!    an outline: a button, a field, a check box, or a panel if it's large.
 //! 3. **Text:** the other small components, merged sideways into words, and
-//!    words into lines.
+//!    words into lines. A line that is mostly icons is a toolbar, and is
+//!    split into its icons.
 //! 4. **Rules** by size, aspect and nesting give each box a confidence:
 //!    an outline of a control's size with text or an icon inside is a
 //!    control, and its contents aren't hinted again. A short line on its
-//!    own is a label, a menu entry or a link; long lines above each other
-//!    are prose. A compact shape on its own is an icon.
+//!    own is a label, a menu entry or a link, unless all its words are
+//!    taller than a control's text; long lines above each other are prose. A compact
+//!    shape on its own is an icon.
 //!
 //! Sizes are in logical pixels, as tiles are.
 
@@ -109,9 +111,12 @@ const BAR: u32 = 12;
 /// diagonal, a texture or a picture.
 const LONE_MIN_W: u32 = 5;
 const LONE_MIN_H: u32 = 6;
+/// A line whose words are all taller than this isn't a control's label:
+/// it is a heading, or lettering in a picture or on a 3D model.
+const LABEL_MAX_H: u32 = 24;
 /// Short bars, as in a menu, list or alignment icon.
 const SHORT_BAR_MIN: u32 = 9;
-const SHORT_BAR_MAX: u32 = 24;
+const SHORT_BAR_MAX: u32 = 32;
 
 /// The classical detector. It keeps its buffers between tiles.
 #[derive(Debug, Default)]
@@ -121,6 +126,8 @@ pub struct ClassicDetector {
     pieces: Vec<Piece>,
     words: Vec<Piece>,
     lines: Vec<Piece>,
+    /// Per line, the height of its shortest word.
+    line_low: Vec<u32>,
     boxes: Vec<Outline>,
     blobs: Vec<Bx>,
     bars: Vec<Bx>,
@@ -312,7 +319,7 @@ impl ClassicDetector {
         let max_word = text::word_gap(TEXT_MAX_H);
         text::join(
             &self.pieces,
-            text::word_gap,
+            text::words,
             max_word,
             &mut self.parent,
             &mut self.of,
@@ -321,12 +328,65 @@ impl ClassicDetector {
         let max_line = text::line_gap(TEXT_MAX_H);
         text::join(
             &self.words,
-            text::line_gap,
+            text::lines,
             max_line,
             &mut self.parent,
             &mut self.of,
             &mut self.lines,
         );
+        self.split_icon_rows();
+    }
+
+    /// A line that is mostly icons is a toolbar, not text: its words are
+    /// joined again only where they nearly touch, as one icon's parts do,
+    /// so each icon is a line of its own. Also notes, per line, the height
+    /// of its shortest word.
+    fn split_icon_rows(&mut self) {
+        let mut members: Vec<Vec<usize>> = vec![Vec::new(); self.lines.len()];
+        for (w, &l) in self.of.iter().enumerate() {
+            members[l as usize].push(w);
+        }
+        let mut lines = Vec::with_capacity(self.lines.len());
+        self.line_low.clear();
+        for (line, words) in self.lines.iter().zip(&members) {
+            let lowest = |ws: &[usize]| {
+                ws.iter()
+                    .map(|&w| &self.words[w])
+                    .filter(|p| p.core > 0)
+                    .map(|p| p.b.h())
+                    .min()
+                    .unwrap_or(0)
+            };
+            let icons: u32 = words
+                .iter()
+                .map(|&w| &self.words[w])
+                .filter(|p| text::icon_like(p))
+                .map(|p| p.b.w())
+                .sum();
+            if words.len() < 2 || 2 * icons < line.b.w() {
+                lines.push(*line);
+                self.line_low.push(lowest(words));
+                continue;
+            }
+            // Words are sorted by x0, so a row is regrouped left to right.
+            let gap = text::icon_gap(line.core);
+            let mut start = 0;
+            while start < words.len() {
+                let mut group = self.words[words[start]];
+                let mut end = start + 1;
+                while end < words.len() && self.words[words[end]].b.x0 <= group.b.x1 + gap + 1 {
+                    let p = self.words[words[end]];
+                    group.b = group.b.union(&p.b);
+                    group.core = group.core.max(p.core);
+                    group.parts += p.parts;
+                    end += 1;
+                }
+                lines.push(group);
+                self.line_low.push(lowest(&words[start..end]));
+                start = end;
+            }
+        }
+        self.lines = lines;
     }
 
     /// Lines and shapes inside a control-sized outline belong to its
@@ -399,6 +459,15 @@ impl ClassicDetector {
             return None;
         }
         let h = l.b.h().max(1);
+        // One compact shape, or several that make an icon's height.
+        if compact(&l.b) && (l.parts == 1 || h >= text::ICON_LIKE_MIN) {
+            return Some(confidence::ICON);
+        }
+        // Every word taller than a control's text: a heading, or lettering
+        // in a picture or on a 3D model.
+        if self.line_low[i] > LABEL_MAX_H {
+            return None;
+        }
         let cut = |p: &Piece| p.b.x0 == 0 || p.b.x1 + 1 == w;
         let wide = |p: &Piece| {
             let need = if cut(p) { WIDE / 2 } else { WIDE };
@@ -416,8 +485,6 @@ impl ClassicDetector {
             confidence::PROSE
         } else if l.b.w() >= LONG * h {
             confidence::LONG_LINE
-        } else if l.parts == 1 && compact(&l.b) {
-            confidence::ICON
         } else {
             confidence::LABEL
         })

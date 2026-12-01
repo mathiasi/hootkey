@@ -80,16 +80,18 @@ pub(crate) struct Piece {
 }
 
 /// Whether two pieces, `a` left of or level with `b`, belong together, for
-/// a gap allowed of `gap(height)`.
-fn belong(a: &Piece, b: &Piece, gap: fn(u32) -> u32) -> bool {
-    let core = a.core.max(b.core);
-    if a.b.h_gap(&b.b) > gap(core) {
+/// a gap allowed of `gap(a, b)`.
+fn belong(a: &Piece, b: &Piece, gap: fn(&Piece, &Piece) -> u32) -> bool {
+    if a.b.h_gap(&b.b) > gap(a, b) {
         return false;
     }
-    // Text runs side by side; a piece inside another is a label in a
-    // frame, not part of the same word.
-    if a.b.holds(&b.b) || b.b.holds(&a.b) {
-        return false;
+    // A piece inside a large one is a label in a frame, not part of the
+    // same word; inside a small one it is a hole or a detail of a letter or
+    // an icon.
+    let inside = |outer: &Bx, inner: &Bx| outer.holds(inner);
+    let small = |o: &Bx| o.w() <= ICON_LIKE_MAX && o.h() <= ICON_LIKE_MAX;
+    if inside(&a.b, &b.b) || inside(&b.b, &a.b) {
+        return (inside(&a.b, &b.b) && small(&a.b)) || (inside(&b.b, &a.b) && small(&b.b));
     }
     match (a.core, b.core) {
         // Two dots or dashes: only when they touch, as in "...".
@@ -124,7 +126,7 @@ fn find(parent: &mut [u32], mut i: u32) -> u32 {
 /// by `b.x0`. `of[i]` is set to the group piece `i` went into.
 pub(crate) fn join(
     pieces: &[Piece],
-    gap: fn(u32) -> u32,
+    gap: fn(&Piece, &Piece) -> u32,
     max_gap: u32,
     parent: &mut Vec<u32>,
     of: &mut Vec<u32>,
@@ -180,6 +182,35 @@ pub(crate) fn line_gap(core: u32) -> u32 {
     (core * 3 / 4).max(3)
 }
 
+/// A word at least as tall as an icon and about as wide as tall: an icon,
+/// or a short word of large text. Words of a control's text are wider.
+pub(crate) fn icon_like(p: &Piece) -> bool {
+    p.core >= ICON_LIKE_MIN && 2 * p.b.w() <= 3 * p.b.h()
+}
+
+/// Icons are this tall and up; a shape larger than the largest is no icon.
+pub(crate) const ICON_LIKE_MIN: u32 = 14;
+pub(crate) const ICON_LIKE_MAX: u32 = 64;
+
+/// Two icon-sized shapes join only when nearly touching, as the letters
+/// of large text do; icons in a toolbar sit farther apart.
+pub(crate) fn icon_gap(core: u32) -> u32 {
+    (core / 10).max(2)
+}
+
+pub(crate) fn words(a: &Piece, b: &Piece) -> u32 {
+    let core = a.core.max(b.core);
+    if icon_like(a) && icon_like(b) {
+        icon_gap(core)
+    } else {
+        word_gap(core)
+    }
+}
+
+pub(crate) fn lines(a: &Piece, b: &Piece) -> u32 {
+    line_gap(a.core.max(b.core))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,7 +221,7 @@ mod tests {
         Piece { b, core, parts: 1 }
     }
 
-    fn groups(pieces: &[Piece], gap: fn(u32) -> u32) -> Vec<Bx> {
+    fn groups(pieces: &[Piece], gap: fn(&Piece, &Piece) -> u32) -> Vec<Bx> {
         let mut sorted = pieces.to_vec();
         sorted.sort_by_key(|p| p.b.x0);
         let (mut parent, mut of, mut out) = (Vec::new(), Vec::new(), Vec::new());
@@ -210,7 +241,7 @@ mod tests {
             p(35, 0, 40, 9),
             p(43, 0, 48, 9),
         ];
-        let words = groups(&letters, word_gap);
+        let words = groups(&letters, words);
         assert_eq!(
             words,
             vec![
@@ -233,7 +264,7 @@ mod tests {
     #[test]
     fn words_join_into_a_line_and_menu_entries_stay_apart() {
         let words = [p(0, 0, 30, 11), p(36, 0, 70, 11), p(95, 0, 130, 11)];
-        let lines = groups(&words, line_gap);
+        let lines = groups(&words, lines);
         assert_eq!(lines.len(), 2);
         assert_eq!(
             lines[0],
@@ -250,7 +281,7 @@ mod tests {
     fn a_dot_joins_the_letter_below_it() {
         // An "i": its dot 2 px above the stem.
         let i = [p(4, 0, 5, 1), p(4, 4, 5, 13), p(8, 4, 14, 13)];
-        let words = groups(&i, word_gap);
+        let words = groups(&i, words);
         assert_eq!(
             words,
             vec![Bx {
@@ -265,12 +296,20 @@ mod tests {
     #[test]
     fn lines_above_each_other_stay_apart() {
         let rows = [p(0, 0, 40, 11), p(0, 16, 40, 27)];
-        assert_eq!(groups(&rows, line_gap).len(), 2);
+        assert_eq!(groups(&rows, lines).len(), 2);
+    }
+
+    #[test]
+    fn a_hole_joins_its_letter_and_a_label_in_a_frame_stays_apart() {
+        let hole = [p(0, 0, 39, 39), p(12, 12, 27, 27)];
+        assert_eq!(groups(&hole, words).len(), 1);
+        let framed = [p(0, 0, 199, 29), p(20, 8, 60, 20)];
+        assert_eq!(groups(&framed, words).len(), 2);
     }
 
     #[test]
     fn a_tall_shape_does_not_join_small_text() {
         let pieces = [p(0, 0, 30, 39), p(33, 14, 60, 23)];
-        assert_eq!(groups(&pieces, line_gap).len(), 2);
+        assert_eq!(groups(&pieces, lines).len(), 2);
     }
 }
