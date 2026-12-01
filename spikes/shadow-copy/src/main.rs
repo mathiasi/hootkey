@@ -74,6 +74,9 @@ mod windows_main {
     use std::process::Command;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+    use windows::Win32::System::Power::{
+        ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+    };
     use windows::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
     };
@@ -99,6 +102,8 @@ mod windows_main {
         log: Option<PathBuf>,
         page: PathBuf,
         case: Option<String>,
+        /// `run`'s parts: cases, reads, scroll, open.
+        parts: Vec<String>,
     }
 
     fn parse() -> Result<Args, String> {
@@ -117,6 +122,9 @@ mod windows_main {
             log: None,
             page: PathBuf::from("spikes/capture-dirty-rects/scenarios/scenario.html"),
             case: None,
+            parts: ["cases", "reads", "scroll", "open"]
+                .map(String::from)
+                .to_vec(),
         };
         while let Some(arg) = it.next() {
             let mut value = || it.next().ok_or(format!("{arg} needs a value"));
@@ -135,6 +143,7 @@ mod windows_main {
                 "--quick" => a.quick = true,
                 "--log" => a.log = Some(PathBuf::from(value()?)),
                 "--page" => a.page = PathBuf::from(value()?),
+                "--parts" => a.parts = value()?.split(',').map(String::from).collect(),
                 other if !other.starts_with("--") && a.case.is_none() => {
                     a.case = Some(other.to_string());
                 }
@@ -183,6 +192,12 @@ mod windows_main {
             unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }
         {
             eprintln!("warning: per-monitor DPI awareness v2: {e}");
+        }
+        // Keep the display on and the machine out of standby while this
+        // process runs, as scripts/idle-run.ps1 does; no setting changes.
+        // SAFETY: plain call; the request ends with the process.
+        unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
         }
         let a = parse()?;
         let all = gpu::outputs().map_err(|e| format!("outputs: {e}"))?;
@@ -278,13 +293,14 @@ mod windows_main {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let started = std::time::Instant::now();
         let elapsed = || format!("{:.1} min", started.elapsed().as_secs_f32() / 60.0);
+        let part = |p: &str| a.parts.iter().any(|x| x == p);
 
         println!(
             "\n## Devices and driver threads, still screen ({})",
             elapsed()
         );
         for case in devices::CASES {
-            if q && case != "capture-own-reader-on-overlay" {
+            if !part("cases") || (q && case != "capture-own-reader-on-overlay") {
                 continue;
             }
             let status = Command::new(&exe)
@@ -311,7 +327,7 @@ mod windows_main {
                 log.write(&serde_json::json!({ "kind": "failed", "what": what, "error": e }));
             }
         };
-        for o in all {
+        for o in all.iter().filter(|_| part("reads")) {
             report(
                 "reads",
                 reads::reads(
@@ -324,7 +340,7 @@ mod windows_main {
             );
         }
 
-        if !q {
+        if !q && part("scroll") {
             let nvidia = all
                 .iter()
                 .filter(|o| o.vendor == "nvidia")
@@ -348,7 +364,7 @@ mod windows_main {
         }
 
         println!("\n## Opening a duplication ({})", elapsed());
-        for o in all {
+        for o in all.iter().filter(|_| part("open")) {
             report("open", open::open(log, o, false, if q { 3 } else { 15 }));
             if !q {
                 report("open full-screen", open::open(log, o, true, 15));

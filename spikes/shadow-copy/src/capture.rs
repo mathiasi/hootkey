@@ -269,7 +269,14 @@ pub fn start(s: Setup) -> Result<(Capture, Reader)> {
     };
     // The first frame comes at once, with the whole screen.
     let until = Instant::now() + Duration::from_secs(3);
-    while capture.state.image_frames.load(Ordering::Acquire) == 0 && Instant::now() < until {
+    while capture.state.image_frames.load(Ordering::Acquire) == 0 {
+        if Instant::now() > until {
+            // A display that is off, or another desktop, gives no frame.
+            return Err(Error::new(
+                DXGI_ERROR_WAIT_TIMEOUT,
+                "no first frame within 3 s",
+            ));
+        }
         thread::sleep(Duration::from_millis(5));
     }
     Ok((capture, reader))
