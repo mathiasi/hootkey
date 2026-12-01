@@ -33,7 +33,7 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **When most of a monitor's tiles are wanted, the whole frame is read.**
   - **Capture may close while a full-screen app is in front**, keeping its device, and open again at the hotkey.
 
-  Proposed on 2026-12-01, for the user to accept before step 5.
+  Accepted by the user on 2026-12-01.
 - **Not decided: the idle bar.** On NVIDIA this means four devices, the overlay's two and capture's two. That is two more waking threads than today, about 0.06 points by single samples, against 0.028 left. Ways to make room, none measured:
   - the overlay on one device per GPU (0.03 points saved in one sample)
   - capture closing its devices after a while with no input and no change, and opening them again on the next input (about 120 ms on NVIDIA)

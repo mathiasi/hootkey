@@ -1,6 +1,6 @@
 # M2 plan: vision where accessibility is blind
 
-Status: **approved 2026-11-25**, with the answers to its open questions at the end. Step 1 done 2026-11-27: 0.17% of a core idle, under the bar. Step 2 done 2026-11-27: `known` is rule C, and the done check's app is Bambu Studio (D-027). Step 4 done 2026-12-01: a shadow copy on a capture device per monitor, read through a shared texture (D-034, proposed); it leaves the idle bar to step 7. M1's plan, done and signed off on 2026-11-24, is in [plans/M1.md](plans/M1.md), and M0's is in [plans/M0.md](plans/M0.md). Their core types, threads and pinned versions still hold unless this plan says otherwise.
+Status: **approved 2026-11-25**, with the answers to its open questions at the end. Step 1 done 2026-11-27: 0.17% of a core idle, under the bar. Step 2 done 2026-11-27: `known` is rule C, and the done check's app is Bambu Studio (D-027). Step 4 done 2026-12-01: a shadow copy on a capture device per monitor, read through a shared texture (D-034); it leaves the idle bar to step 7. M1's plan, done and signed off on 2026-11-24, is in [plans/M1.md](plans/M1.md), and M0's is in [plans/M0.md](plans/M0.md). Their core types, threads and pinned versions still hold unless this plan says otherwise.
 
 ## Goal
 
@@ -265,7 +265,7 @@ Each step ends in commits that compile and pass CI, and every run that needs you
 4. **Spike G: pixels on demand**, `spikes/shadow-copy`. The shadow copy's cost while scrolling, and the time from asking for 1, 4, 16 and all tiles to having them, on both GPUs, while a capture thread waits. Also the time from opening a duplication to having its first frame, for full-screen apps.
    - Hands-off: about 15 minutes, with Spike B's scenario windows.
    - Result: a decision on the shadow copy and on who reads.
-   - **Done 2026-12-01** ([spikes/G-shadow-copy.md](spikes/G-shadow-copy.md), D-034, proposed). Four hands-off runs; the first full run was cut short by Modern Standby after the display's 5-minute timeout, and the spike now keeps the display on while it runs.
+   - **Done 2026-12-01** ([spikes/G-shadow-copy.md](spikes/G-shadow-copy.md), D-034, accepted by the user the same day). Four hands-off runs; the first full run was cut short by Modern Standby after the display's 5-minute timeout, and the spike now keeps the display on while it runs.
      - **A shadow copy, yes.** Without one, none of 14 reads on a still screen was served within 1.5 s. With one, a tile takes about 1 ms.
      - **The reader can't share the capture device,** and two monitors can't share one: `AcquireNextFrame` holds the device's lock while it waits. Reads there took 1.9–24 s on quiet monitors. So capture gets a device per monitor, and the reader uses the overlay's device through a shared texture.
      - **Idle:** that's two NVIDIA devices more than today, about 0.06 points by single samples, more than the 0.028 left. Left to step 7.
