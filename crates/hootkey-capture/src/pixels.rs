@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Pixels read from a monitor.
+
+#![forbid(unsafe_code)]
+
+use hootkey_core::Rect;
+
+/// Areas of one monitor's image, BGRA, each packed row after row. A
+/// reader clears it and fills it, so one buffer can be used for every read.
+#[derive(Clone, Debug, Default)]
+pub struct PixelBuffer {
+    bytes: Vec<u8>,
+    parts: Vec<Part>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Part {
+    area: Rect,
+    offset: usize,
+}
+
+/// One area's pixels, in its monitor's physical pixels.
+#[derive(Clone, Copy, Debug)]
+pub struct AreaPixels<'a> {
+    pub area: Rect,
+    /// `area.h` rows of `stride` bytes.
+    pub bgra: &'a [u8],
+    pub stride: usize,
+}
+
+impl PixelBuffer {
+    pub fn clear(&mut self) {
+        self.bytes.clear();
+        self.parts.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.parts.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.parts.is_empty()
+    }
+
+    pub fn get(&self, i: usize) -> Option<AreaPixels<'_>> {
+        let part = self.parts.get(i)?;
+        let stride = part.area.w as usize * 4;
+        let len = stride * part.area.h as usize;
+        Some(AreaPixels {
+            area: part.area,
+            bgra: self.bytes.get(part.offset..part.offset + len)?,
+            stride,
+        })
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = AreaPixels<'_>> {
+        (0..self.len()).filter_map(|i| self.get(i))
+    }
+
+    /// For backends: adds `area` and returns its bytes, zeroed, to fill
+    /// row after row.
+    pub fn push(&mut self, area: Rect) -> &mut [u8] {
+        let offset = self.bytes.len();
+        let len = area.w as usize * 4 * area.h as usize;
+        self.bytes.resize(offset + len, 0);
+        self.parts.push(Part { area, offset });
+        &mut self.bytes[offset..]
+    }
+
+    /// Bytes held, for the log.
+    pub fn bytes(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn areas_come_back_in_order_with_their_rows() {
+        let mut buf = PixelBuffer::default();
+        buf.push(Rect::new(0, 0, 2, 1)).copy_from_slice(&[1; 8]);
+        buf.push(Rect::new(5, 5, 1, 2)).copy_from_slice(&[2; 8]);
+        assert_eq!(buf.len(), 2);
+        let b = buf.get(1).unwrap();
+        assert_eq!(b.area, Rect::new(5, 5, 1, 2));
+        assert_eq!(b.stride, 4);
+        assert_eq!(b.bgra, &[2; 8]);
+        assert_eq!(buf.iter().count(), 2);
+        assert_eq!(buf.bytes(), 16);
+    }
+
+    #[test]
+    fn clearing_keeps_nothing() {
+        let mut buf = PixelBuffer::default();
+        buf.push(Rect::new(0, 0, 3, 3));
+        buf.clear();
+        assert!(buf.is_empty());
+        assert!(buf.get(0).is_none());
+        assert_eq!(buf.bytes(), 0);
+    }
+}

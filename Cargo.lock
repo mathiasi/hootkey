@@ -310,6 +310,7 @@ dependencies = [
  "dispatch2",
  "embed-resource",
  "hootkey-a11y",
+ "hootkey-capture",
  "hootkey-core",
  "hootkey-engine",
  "hootkey-gaze",
@@ -350,7 +351,9 @@ name = "hootkey-capture"
 version = "0.0.0"
 dependencies = [
  "hootkey-core",
+ "hootkey-overlay",
  "thiserror",
+ "tracing",
  "windows 0.62.2",
 ]
 

@@ -1,6 +1,6 @@
 [package]
 name = "hootkey-capture"
-description = "Screen capture with dirty and move rects, one stream per monitor."
+description = "Screen capture: what changed on each monitor, and its pixels on demand."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,9 +13,24 @@ mock = []
 [dependencies]
 hootkey-core.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = ["Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common"] }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Performance",
+] }
+
+# `overlay_reads`, the open check of D-034: reads against the overlay's drawing.
+[target.'cfg(windows)'.dev-dependencies]
+hootkey-overlay.workspace = true
+windows = { workspace = true, features = ["Win32_System_Power"] }
 
 [lints]
 workspace = true

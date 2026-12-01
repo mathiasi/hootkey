@@ -1,19 +1,40 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Replays scripted frames.
+//! Replays scripted frames, and reads their images from memory.
+
+#![forbid(unsafe_code)]
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use hootkey_core::{Monitor, MonitorId, Rect, Timestamp};
 
-use crate::{CaptureError, Frame, MonitorStream, MoveRect, Pixels, ScreenCapture};
+use crate::rects::clip;
+use crate::{CaptureError, Frame, MonitorStream, PixelBuffer, PixelReader, ScreenCapture, Switch};
 
+/// One scripted frame.
 #[derive(Clone, Debug, Default)]
 pub struct MockFrame {
-    pub moves: Vec<MoveRect>,
+    /// As the stream reports it, move rects included.
     pub dirty: Vec<Rect>,
-    pub bgra: Vec<u8>,
-    pub stride: usize,
+    /// The whole screen after this frame, BGRA, row after row; `None`
+    /// leaves the image as it was.
+    pub image: Option<Vec<u8>>,
+}
+
+impl MockFrame {
+    pub fn dirty(dirty: Vec<Rect>) -> Self {
+        Self { dirty, image: None }
+    }
+
+    /// The whole screen in one colour, all of it dirty.
+    pub fn filled(size: (u32, u32), bgra: [u8; 4]) -> Self {
+        let px = size.0 as usize * size.1 as usize;
+        Self {
+            dirty: vec![Rect::new(0, 0, size.0, size.1)],
+            image: Some(bgra.repeat(px)),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -58,9 +79,14 @@ impl ScreenCapture for MockCapture {
                 .unwrap_or_default()
                 .into(),
             current: None,
+            image: Arc::default(),
+            switch: Switch::new(),
         }))
     }
 }
+
+/// The newest image and when it came.
+type Shared = Arc<Mutex<Option<(Vec<u8>, Timestamp)>>>;
 
 #[derive(Debug)]
 struct MockStream {
@@ -68,22 +94,73 @@ struct MockStream {
     size_px: (u32, u32),
     queue: VecDeque<MockFrame>,
     current: Option<MockFrame>,
+    image: Shared,
+    switch: Switch,
 }
 
 impl MonitorStream for MockStream {
-    fn next_frame(&mut self, _timeout: Duration) -> Result<Option<Frame<'_>>, CaptureError> {
+    fn monitor(&self) -> MonitorId {
+        self.monitor
+    }
+
+    fn next_frame(&mut self, timeout: Duration) -> Result<Option<Frame<'_>>, CaptureError> {
+        if !self.switch.wait_open(timeout) {
+            return Ok(None);
+        }
         self.current = self.queue.pop_front();
-        Ok(self.current.as_ref().map(|f| Frame {
+        let Some(f) = &mut self.current else {
+            // Nothing changes: wait as a real stream would.
+            self.switch.pause(timeout);
+            return Ok(None);
+        };
+        let presented_at = Timestamp::now();
+        if let Some(image) = f.image.take() {
+            *self.image.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some((image, presented_at));
+        }
+        Ok(Some(Frame {
             monitor: self.monitor,
-            presented_at: Timestamp::now(),
+            presented_at,
             size_px: self.size_px,
-            moves: &f.moves,
             dirty: &f.dirty,
-            pixels: Pixels::Cpu {
-                bgra: &f.bgra,
-                stride: f.stride,
-            },
         }))
+    }
+
+    fn reader(&self) -> Result<Box<dyn PixelReader>, CaptureError> {
+        Ok(Box::new(MockReader {
+            size: self.size_px,
+            image: self.image.clone(),
+        }))
+    }
+
+    fn switch(&self) -> Switch {
+        self.switch.clone()
+    }
+}
+
+#[derive(Debug)]
+struct MockReader {
+    size: (u32, u32),
+    image: Shared,
+}
+
+impl PixelReader for MockReader {
+    fn read(&mut self, areas: &[Rect], out: &mut PixelBuffer) -> Result<Timestamp, CaptureError> {
+        out.clear();
+        let image = self.image.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some((bgra, at)) = image.as_ref() else {
+            return Err(CaptureError::NoImage);
+        };
+        let pitch = self.size.0 as usize * 4;
+        for area in areas.iter().filter_map(|a| clip(a, self.size)) {
+            let (x, w) = (area.x as usize * 4, area.w as usize * 4);
+            let dst = out.push(area);
+            for (row, y) in dst.chunks_exact_mut(w).zip(area.y as usize..) {
+                let from = y * pitch + x;
+                row.copy_from_slice(&bgra[from..from + w]);
+            }
+        }
+        Ok(*at)
     }
 }
 
@@ -97,7 +174,7 @@ mod tests {
         Monitor {
             id: MonitorId(id),
             name: format!("mock {id}"),
-            size_px: (64, 32),
+            size_px: (4, 2),
             scale: 1.0,
             origin: GlobalPoint::default(),
             px_per_global: 1.0,
@@ -107,18 +184,14 @@ mod tests {
 
     #[test]
     fn stream_replays_frames_then_reports_no_change() {
-        let dirty = Rect::new(1, 2, 3, 4);
-        let capture = MockCapture::new(vec![monitor(1)]).with_frames(
-            MonitorId(1),
-            vec![MockFrame {
-                dirty: vec![dirty],
-                ..MockFrame::default()
-            }],
-        );
+        let dirty = Rect::new(1, 0, 2, 1);
+        let capture = MockCapture::new(vec![monitor(1)])
+            .with_frames(MonitorId(1), vec![MockFrame::dirty(vec![dirty])]);
         let mut stream = capture.open(MonitorId(1)).unwrap();
 
         let frame = stream.next_frame(Duration::ZERO).unwrap().unwrap();
         assert_eq!(frame.dirty, &[dirty]);
+        assert_eq!(frame.size_px, (4, 2));
         assert!(stream.next_frame(Duration::ZERO).unwrap().is_none());
     }
 
@@ -129,5 +202,53 @@ mod tests {
             capture.open(MonitorId(7)),
             Err(CaptureError::UnknownMonitor(MonitorId(7)))
         ));
+    }
+
+    #[test]
+    fn a_reader_sees_the_newest_image_and_when_it_came() {
+        let mut second = MockFrame::filled((4, 2), [9, 9, 9, 255]);
+        if let Some(image) = &mut second.image {
+            // The pixel at (2, 1).
+            image[(4 + 2) * 4..(4 + 3) * 4].copy_from_slice(&[1, 2, 3, 4]);
+        }
+        let capture = MockCapture::new(vec![monitor(1)]).with_frames(
+            MonitorId(1),
+            vec![MockFrame::filled((4, 2), [0, 0, 0, 255]), second],
+        );
+        let mut stream = capture.open(MonitorId(1)).unwrap();
+        let mut reader = stream.reader().unwrap();
+        let mut buf = PixelBuffer::default();
+        assert!(matches!(
+            reader.read(&[Rect::new(0, 0, 1, 1)], &mut buf),
+            Err(CaptureError::NoImage)
+        ));
+
+        let _ = stream.next_frame(Duration::ZERO).unwrap();
+        let at = stream
+            .next_frame(Duration::ZERO)
+            .unwrap()
+            .unwrap()
+            .presented_at;
+        let read_at = reader
+            .read(&[Rect::new(2, 1, 5, 5), Rect::new(9, 9, 1, 1)], &mut buf)
+            .unwrap();
+        assert_eq!(read_at, at);
+        // Clipped to the screen; the area outside it is left out.
+        assert_eq!(buf.len(), 1);
+        let a = buf.get(0).unwrap();
+        assert_eq!(a.area, Rect::new(2, 1, 2, 1));
+        assert_eq!(a.bgra, &[1, 2, 3, 4, 9, 9, 9, 255]);
+    }
+
+    #[test]
+    fn a_closed_stream_gives_no_frames() {
+        let capture = MockCapture::new(vec![monitor(1)])
+            .with_frames(MonitorId(1), vec![MockFrame::dirty(vec![])]);
+        let mut stream = capture.open(MonitorId(1)).unwrap();
+        let switch = stream.switch();
+        switch.set_open(false);
+        assert!(stream.next_frame(Duration::ZERO).unwrap().is_none());
+        switch.set_open(true);
+        assert!(stream.next_frame(Duration::ZERO).unwrap().is_some());
     }
 }

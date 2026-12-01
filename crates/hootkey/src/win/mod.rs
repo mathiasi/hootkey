@@ -6,8 +6,10 @@
 //! it still runs while a nested loop (the tray menu) has the thread.
 //!
 //! Threads of their own: the keyboard hook, one renderer per monitor, and
-//! the accessibility worker with its WinEvent listener.
+//! the accessibility worker with its WinEvent listener. With `--measure`,
+//! one capture thread per monitor.
 
+mod measure;
 mod sys;
 mod tray;
 mod walks;
@@ -26,12 +28,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use hootkey_a11y::win::{
     Composed, Config as A11yConfig, WalkReport, WinA11y, foreground_exe, window_at,
 };
+use hootkey_capture::win::{ReadDevice, WinCapture};
 use hootkey_core::{GlobalPoint, Monitor, MonitorId, Timestamp};
 use hootkey_engine::{Action, Engine, InvokeStats, Outcome, Parts};
 use hootkey_gaze::NoGaze;
 use hootkey_input::win::{WinInjector, WinKeyboard, WinLayout};
 use hootkey_input::{HookEvent, KeyboardGrab, KeyboardLayout};
-use hootkey_overlay::measure::{MarkerObserver, MarkerSeen};
 use hootkey_overlay::win::{Style, WinOverlay, fullscreen_monitor, monitors};
 use hootkey_overlay::{Presented, label_texts};
 use tracing_appender::non_blocking::WorkerGuard;
@@ -43,6 +45,7 @@ use crate::config::{self, HintStyle, Settings};
 use crate::exits::{self, ExitLine, RunFile, Stall, StallChange};
 use crate::invokes::{InvokeRecord, Target};
 use crate::paths::Paths;
+use measure::{MarkerObserver, MarkerSeen};
 pub use sys::attach_console;
 use sys::{AppWindow, Message};
 use tray::{Command, Tray};
@@ -59,6 +62,9 @@ const TIMER_WALKS: usize = 3;
 /// Half a second after another app came to the front: raise the overlays.
 const TIMER_RAISE: usize = 4;
 const LABEL_LEN_WARMED: usize = 3;
+/// Pixels are read on the overlay's device for each monitor (D-034), not
+/// on a device of their own.
+const READ_ON_OVERLAY: bool = true;
 
 /// Raised by the one-second timer, so it stands still if the main thread
 /// stops handling messages.
@@ -176,6 +182,21 @@ fn ms_between(a: Timestamp, b: Timestamp) -> f64 {
     b.duration_since(a).as_secs_f64() * 1000.0
 }
 
+/// Capture of every monitor, reading on the overlay's devices, for
+/// `--measure`.
+fn observe(engine: &HootEngine, seen: &Sender<MarkerSeen>) -> Result<MarkerObserver, String> {
+    let monitors = engine.monitors();
+    let mut capture = WinCapture::new(monitors).map_err(|e| e.to_string())?;
+    for m in monitors {
+        if let Some(d) = engine.parts().overlay.device(m.id) {
+            let device = ReadDevice::drawn_with_d2d(d.device, d.lock)
+                .map_err(|e| format!("reading on the overlay's device: {e}"))?;
+            capture.read_on(m.id, device);
+        }
+    }
+    MarkerObserver::start(&capture, seen).map_err(|e| e.to_string())
+}
+
 impl App {
     fn pump(&mut self) {
         let commands: Vec<Command> = self.commands.try_iter().collect();
@@ -275,6 +296,8 @@ impl App {
             WinOverlay::new(style(&self.settings.style), Some(self.presented_tx.clone()));
         overlay.set_warm_up(label_texts(&glyphs, LABEL_LEN_WARMED));
         overlay.set_marker(self.measure);
+        // Only `--measure` reads pixels so far.
+        overlay.set_readable(self.measure && READ_ON_OVERLAY);
 
         let window = self.window;
         let mut keyboard = WinKeyboard::with_waker(move || window.wake());
@@ -297,9 +320,9 @@ impl App {
         tracing::info!(monitors = count, "engine started");
         // Without the observer, invokes are still logged, only without t2.
         let observer = self.measure.then(|| {
-            MarkerObserver::start(engine.monitors(), self.seen_tx.clone())
-                .inspect(|_| tracing::info!("measuring: t2 from Desktop Duplication"))
-                .inspect_err(|e| tracing::warn!("measuring needs Desktop Duplication: {e}"))
+            observe(&engine, &self.seen_tx)
+                .inspect(|_| tracing::info!("measuring: t2 from capture's frames"))
+                .inspect_err(|e| tracing::warn!("measuring needs capture: {e}"))
                 .ok()
         });
         Ok(Running {

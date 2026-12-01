@@ -49,6 +49,7 @@ tray-icon.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 hootkey-a11y.workspace = true
+hootkey-capture.workspace = true
 hootkey-gaze.workspace = true
 hootkey-overlay.workspace = true
 known-folders.workspace = true
