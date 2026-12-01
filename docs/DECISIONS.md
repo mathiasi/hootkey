@@ -28,7 +28,7 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **The CI gate** fails a change that finds one target fewer on the fixtures, or searches a tile more than 20% slower at p50. 320 / 32 would fail on both.
   - **The cache's own work**, release build, 2560 × 1440 at 100%: a frame 0.2 µs with one dirty rect, 2.3 µs with 20; listing the tiles due 0.5 µs; joining every tile's results after one changed 48 µs, with about 250 synthetic detections. With 320 px tiles, 55–80% of each.
   - **Hot:** with "most frames" alone, a single change on a quiet monitor is one of one frames, so every lone change would make its tile hot, and it would wait a second instead of 150 ms. Spike B's caret changes twice a second; typing changed a text box 12 times a second.
-- **Decision**, not yet accepted:
+- **Decision:**
   - **Tiles stay 256 logical px with 32 px overlap.** The cache reads tiles one at a time as they settle, and a few near the cursor at the hotkey, so the cost per tile counts most. On the fixtures 256 / 32 finds more and adds fewer extras. The corpus favoured 320 / 32 by 1.5 points under rules that have changed since. If a run on the corpus with today's rules shows 320 / 32 clearly ahead, switching takes changing `TileGrid::DEFAULT_TILE`, writing the golden files again, and a gate that fails once:
 
     ```
@@ -36,6 +36,8 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
     hootkey-bench run --corpus corpus/local --rounds 5 --tile 320 --overlap 32
     ```
   - **A tile is hot** when it changed in more than half of the monitor's frames over the last second, **and in at least 7 of them**: a tile that changes 6 times in a second can still settle after each change (6 × 150 ms < 1 s), and one that changes 7 times can't. A blinking caret isn't hot; typing is. It stays hot until it has been still for a second.
+
+  Accepted by the user on 2026-12-01.
 - **Not measured:** the corpus with today's rules; timing on the user's PC; how often real tiles are hot, and how many a blinking caret or a ticking clock keeps reading in the background (step 7).
 
 ## D-034 · 2026-12-01 · Capture keeps a shadow copy on a device per monitor; tiles are read through a shared texture
