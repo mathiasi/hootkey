@@ -2,6 +2,46 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-034 · 2026-12-01 · Capture keeps a shadow copy on a device per monitor; tiles are read through a shared texture
+
+- **Context:** M2 reads tiles when they settle and at the hotkey (PLAN.md, Capture). A capture thread spends nearly all its time in `AcquireNextFrame`, with a 1 s timeout, and that wait can't be cancelled. So another thread has to read. Each Direct3D device on the NVIDIA GPU adds a driver thread that wakes about 64 times a second, and step 1's idle baseline left 0.028 points under the 0.2% bar. Spike G ([G-shadow-copy.md](spikes/G-shadow-copy.md)) measured the options.
+- **Options:**
+  - No shadow copy: the capture thread serves a read from the next frame it gets.
+  - A shadow copy per monitor: each frame's dirty rects (move rects at both ends) are copied into a texture of ours, and the frame is released at once. It is read in one of these ways:
+    - on the capture device, with multithread protection
+    - on another device, through a texture shared with a keyed mutex
+  - Capture devices: one per GPU (D-010), one per monitor, or the overlay's.
+- **Measurements:** Spike G, 2026-12-01, the three monitors, hands-off runs:
+  - **The capture device can't be shared.** `AcquireNextFrame` holds the device's lock for as long as it waits. Reads on the capture device took 1.9–24 s on the quieter monitors (n = 32) and 6–195 ms on a busy one (n = 11). With two monitors' capture threads on one device, the busy monitor got 34–72% fewer frames, and its shadow went up to 2.0 s without an update. With a device each, its frames came 19.4 ms apart at most.
+  - **Without a shadow copy, a still screen can't be read:** none of 14 reads was served within 1.5 s. At 5 frames a second, a read waited 0.8 s, and at 35–63 frames a second, 10–22 ms at p50.
+  - **Through a shared texture, a read is quick.** On a device of the reader's own, n = 20 per size on a still screen, ms p50 / p95:
+
+    | Monitor | 1 tile | 16 tiles | Whole frame |
+    | --- | --- | --- | --- |
+    | NVIDIA | 1.0–1.2 / 2.5–4.0 | 2.5–4.4 / 7.7–8.3 | 6.5–12.3 / 15.2–18.4 |
+    | Intel | 0.9 / 1.1 | 3.2 / 3.6 | 4.5 / 4.9 |
+
+    - Scrolling made no difference.
+    - Waits for the keyed mutex were under 0.4 ms at p95.
+    - All tiles cost more than the whole frame, because the tiles overlap.
+  - **The shadow copy's cost while scrolling** at 61 frames a second, 2.4–2.6 Mpx per frame: 0.17 ms of GPU time per frame on NVIDIA and 0.40 ms on Intel. The capture thread used 0.35 and 0.93 points more of a core: 1.12% and 1.93% in all. On a still screen, there's nothing to copy.
+  - **Opening a duplication**, with the device kept: about 0.8 ms, then a first frame without an image, then the first image after 8–9 ms at p50, 15.6 ms at most. That held on the desktop and under a full-screen window of ours, n = 15 per monitor each. A new device takes 103–199 ms on NVIDIA and 16–18 ms on Intel.
+- **Decision:**
+  - **A shadow copy per monitor**, shared with a keyed mutex, on that monitor's capture device.
+  - **One capture device per monitor**, used by that monitor's capture thread alone. This replaces D-010's "one D3D11 device per adapter".
+  - **Tiles are read on the overlay's device for that monitor**, which opens the shadow by its handle. The reader takes the keyed mutex only to queue its copy to staging, and maps without it. So reading adds no device. If step 5 finds that reads and the overlay's drawing get in each other's way, the reader gets a device per GPU instead.
+  - **When most of a monitor's tiles are wanted, the whole frame is read.**
+  - **Capture may close while a full-screen app is in front**, keeping its device, and open again at the hotkey.
+
+  Accepted by the user on 2026-12-01.
+- **Not decided: the idle bar.** On NVIDIA this means four devices, the overlay's two and capture's two. That is two more waking threads than today, about 0.06 points by single samples, against 0.028 left. Ways to make room, none measured:
+  - the overlay on one device per GPU (0.03 points saved in one sample)
+  - capture closing its devices after a while with no input and no change, and opening them again on the next input (about 120 ms on NVIDIA)
+  - accessibility listing windows less often while nothing happens
+
+  This goes to step 7, the power policy.
+- **Not measured:** reads on the overlay's device while it draws; whether our full-screen window was in independent flip, and whether a duplication costs one independent flip; a real game or remote desktop; the idle cost of a capture device per monitor (counted, not measured); video memory (46 MB of shadows by size).
+
 ## D-033 · 2026-11-27 · On macOS, the watchdog releases any grab the main thread stops answering in
 
 - **Context:** the event tap has a thread of its own, so a hung main thread during a grab swallows every key (M3.md, Risks). The plan had the watchdog release the grab only while hints are up, and end the process after 3 s. But the tap grabs at the hotkey, before the main thread has shown anything, so a hang there would leave the keyboard grabbed with nothing on screen.

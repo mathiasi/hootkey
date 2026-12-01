@@ -1,6 +1,6 @@
 # The classical detector, measured
 
-Status, 2026-12-01: M2's step 3 is built and measured, looked at by eye in Bambu Studio, and given two more rules, which the user chose after the look (below, "Two more rules"). Whether to go on to step 4 is the user's choice ([PLAN.md](../PLAN.md), step 3). The results before "Two more rules" are the first version's.
+Status, 2026-12-01: M2's step 3 is built and measured, looked at by eye in Bambu Studio, and given two more rules, which the user chose after the look (below, "Two more rules"). The user then chose to go on to step 4 the same day ([PLAN.md](../PLAN.md), step 3). The results before "Two more rules" are the first version's.
 
 ## What was built
 
