@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A full-screen app of our own: a borderless topmost window that covers one
 //! monitor and presents a flip-model frame at every vsync, a plain grey that
-//! changes slowly, so the screen changes every frame without flashing.
+//! changes slowly, so the screen changes every frame without flashing. Or a
+//! small window like it, for `pair`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -19,8 +20,8 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
-    RegisterClassW, SetForegroundWindow, TranslateMessage, WNDCLASSW, WS_EX_TOPMOST, WS_POPUP,
-    WS_VISIBLE,
+    RegisterClassW, SetForegroundWindow, TranslateMessage, WNDCLASSW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -35,13 +36,30 @@ pub struct FullScreen {
 impl FullScreen {
     /// Covers `info`'s monitor and returns once the first frame is presented.
     pub fn start(info: &OutputInfo) -> Result<Self, String> {
+        Self::start_at(info, false)
+    }
+
+    /// A 320×180 window in the middle of `info`'s monitor that never takes
+    /// focus, so that monitor gets a new frame at every vsync and the others
+    /// don't.
+    pub fn small(info: &OutputInfo) -> Result<Self, String> {
+        Self::start_at(info, true)
+    }
+
+    fn start_at(info: &OutputInfo, small: bool) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let presents = Arc::new(AtomicU64::new(0));
-        let info = info.clone();
+        let mut info = info.clone();
+        if small {
+            info.x += (info.w / 2 - 160) as i32;
+            info.y += (info.h / 2 - 90) as i32;
+            info.w = 320;
+            info.h = 180;
+        }
         let (s, p) = (Arc::clone(&stop), Arc::clone(&presents));
         let thread = thread::Builder::new()
             .name("full-screen app".into())
-            .spawn(move || run(&info, &s, &p))
+            .spawn(move || run(&info, small, &s, &p))
             .map_err(|e| format!("full-screen thread: {e}"))?;
         let fs = Self {
             stop,
@@ -80,7 +98,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-fn run(info: &OutputInfo, stop: &AtomicBool, presents: &AtomicU64) -> Result<(), String> {
+fn run(
+    info: &OutputInfo,
+    small: bool,
+    stop: &AtomicBool,
+    presents: &AtomicU64,
+) -> Result<(), String> {
     fn e(what: &'static str) -> impl Fn(windows::core::Error) -> String {
         move |err| format!("{what}: {err}")
     }
@@ -95,8 +118,13 @@ fn run(info: &OutputInfo, stop: &AtomicBool, presents: &AtomicU64) -> Result<(),
             ..Default::default()
         };
         RegisterClassW(&class);
+        let ex = if small {
+            WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+        } else {
+            WS_EX_TOPMOST
+        };
         let hwnd = CreateWindowExW(
-            WS_EX_TOPMOST,
+            ex,
             w!("HootkeySpikeGFullScreen"),
             w!("hootkey-spike-g-fullscreen"),
             WS_POPUP | WS_VISIBLE,
@@ -110,7 +138,9 @@ fn run(info: &OutputInfo, stop: &AtomicBool, presents: &AtomicU64) -> Result<(),
             None,
         )
         .map_err(e("window"))?;
-        let _ = SetForegroundWindow(hwnd);
+        if !small {
+            let _ = SetForegroundWindow(hwnd);
+        }
         let result = (|| -> Result<(), String> {
             let g = gpu::create_device(&gpu::adapter(info.adapter).map_err(e("adapter"))?)
                 .map_err(e("device"))?;

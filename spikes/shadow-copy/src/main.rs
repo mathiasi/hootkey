@@ -7,6 +7,7 @@
 //!   shadow-copy scroll --monitor DISPLAYn [--reader R]... [--seconds S]
 //!   shadow-copy case <overlay|capture-own-device|capture-on-overlay|capture-on-overlay-reader-own> [--seconds S]
 //!   shadow-copy open [--monitor DISPLAYn]... [--fullscreen] [--times N]
+//!   shadow-copy pair [--seconds S]
 //!   shadow-copy run [--quick]
 //!
 //! Everything goes to a JSON-lines log in `spikes/shadow-copy/logs/` (or
@@ -29,6 +30,8 @@ mod gpu;
 mod open;
 #[cfg(windows)]
 mod overlay;
+#[cfg(windows)]
+mod pair;
 #[cfg(windows)]
 mod reads;
 #[cfg(windows)]
@@ -85,7 +88,7 @@ mod windows_main {
     use crate::fullscreen::FullScreen;
     use crate::gpu::{self, OutputInfo};
     use crate::stats::Log;
-    use crate::{devices, open, reads};
+    use crate::{devices, open, pair, reads};
 
     const USAGE: &str = "usage: see the top of spikes/shadow-copy/src/main.rs";
 
@@ -277,6 +280,7 @@ mod windows_main {
                         }
                         Ok(())
                     }
+                    "pair" => pair::pair(&log, &all, a.seconds.unwrap_or(15)),
                     "run" => run_all(&a, &log, &all, &readers),
                     _ => Err(USAGE.to_string()),
                 };
