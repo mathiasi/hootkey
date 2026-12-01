@@ -1,0 +1,542 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! One monitor's tiles over time (docs/PLAN.md, "Tiles"): what changed
+//! since each tile was read, which tiles are due a read, and each tile's
+//! last results by hash. Frames come in as dirty rects with their time, and
+//! reads as hashes, so none of it needs capture or a detector to test.
+//!
+//! A tile is
+//! - **clean** when its newest result is for what is on screen;
+//! - **dirty** since the first change no read has seen. It is **settled**
+//!   once its last change is 150 ms old;
+//! - **hot** when it changed in most of the monitor's frames over the last
+//!   second, and in at least 7 of them. It is then read only on demand,
+//!   until it has been still for a second.
+//!
+//! In the background, a tile is due once it is dirty, settled and not hot,
+//! and at most once a second. At the hotkey, every tile that isn't clean
+//! is read, nearest the cursor first.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use hootkey_core::{Monitor, Point, Rect, Timestamp};
+use hootkey_vision::{Detection, TileImage};
+
+use crate::seams::{self, TileDetections};
+use crate::{TileError, TileGrid, pixels};
+
+/// What the cache is tuned by. The defaults are the plan's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Params {
+    /// Tile size and overlap, in logical pixels (D-035).
+    pub tile: u32,
+    pub overlap: u32,
+    /// A tile is settled once its last change is this old.
+    pub settle: Duration,
+    /// A tile is hot when it changed in more than half of the monitor's
+    /// frames over this long...
+    pub hot_window: Duration,
+    /// ...and in at least this many of them. A tile that changes 6 times
+    /// in a second can still settle after each change (6 × 150 ms < 1 s);
+    /// one that changes 7 times can't. A blinking caret changes twice.
+    pub hot_min: u32,
+    /// At most one background read of a tile in this long.
+    pub read_interval: Duration,
+    /// Results kept per tile, by hash.
+    pub results: usize,
+}
+
+impl Default for Params {
+    fn default() -> Self {
+        Self {
+            tile: TileGrid::DEFAULT_TILE,
+            overlap: TileGrid::DEFAULT_OVERLAP,
+            settle: Duration::from_millis(150),
+            hot_window: Duration::from_secs(1),
+            hot_min: 7,
+            read_interval: Duration::from_secs(1),
+            results: 4,
+        }
+    }
+}
+
+/// A tile of one cache, in [`TileGrid::tiles`]'s order: rows from the top,
+/// each from the left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TileId(usize);
+
+impl TileId {
+    pub fn index(self) -> usize {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TileState {
+    /// Its newest result is for what is on screen.
+    Clean,
+    /// Changed at `since`, after the image its newest result came from.
+    Dirty { since: Timestamp, settled: bool },
+    /// Changing in most frames: read only on demand. Once read, and until
+    /// it changes again, it is clean.
+    Hot { since: Timestamp },
+}
+
+/// One read of a tile's pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Read {
+    /// When the read was made. The rate limit counts from here.
+    pub at: Timestamp,
+    /// When the image it read was put on screen, as the reader returns it.
+    /// Changes up to then are in what it read.
+    pub image: Timestamp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lookup {
+    /// The tile held these pixels before, and their result is current
+    /// again: nothing to detect.
+    Cached,
+    /// New pixels: detect, and hand the result to [`TileCache::store`].
+    New,
+}
+
+/// Frames remembered for hot tiles, one bit each in a tile: a second's
+/// worth at up to 128 frames a second; at more, the newest 128.
+const FRAMES: u32 = u128::BITS;
+
+/// The times of the monitor's last [`FRAMES`] frames.
+#[derive(Clone, Debug)]
+struct Frames {
+    at: [Timestamp; FRAMES as usize],
+    /// Frames so far; frame `n` is at `at[n % FRAMES]`.
+    count: u64,
+}
+
+impl Frames {
+    /// Adds a frame, and returns its number.
+    fn push(&mut self, at: Timestamp) -> u64 {
+        let n = self.count;
+        self.at[(n % u64::from(FRAMES)) as usize] = at;
+        self.count += 1;
+        n
+    }
+
+    fn time(&self, n: u64) -> Option<Timestamp> {
+        (n < self.count && self.count - n <= u64::from(FRAMES))
+            .then(|| self.at[(n % u64::from(FRAMES)) as usize])
+    }
+
+    /// How many of the remembered frames came in the `window` up to `now`.
+    fn within(&self, now: Timestamp, window: Duration) -> u32 {
+        let kept = self.count.min(u64::from(FRAMES));
+        (1..=kept)
+            .map(|k| self.at[((self.count - k) % u64::from(FRAMES)) as usize])
+            .take_while(|&t| now.duration_since(t) < window)
+            .count() as u32
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Entry {
+    hash: u64,
+    /// In the tile's own logical pixels, as the detector returns them.
+    detections: Vec<Detection>,
+}
+
+#[derive(Clone, Debug)]
+struct Tile {
+    /// In the monitor's logical pixels.
+    bounds: Rect,
+    /// What to read for it, in physical pixels.
+    area_px: Rect,
+    /// Read in the background, and at the hotkey.
+    watched: bool,
+    last_change: Option<Timestamp>,
+    /// The first change no read has seen; `None` when clean.
+    since: Option<Timestamp>,
+    /// The image its newest result was read from.
+    image: Option<Timestamp>,
+    read_at: Option<Timestamp>,
+    /// Bit `k` is set if it changed in frame `frame - k`.
+    changes: u128,
+    frame: u64,
+    hot: bool,
+    /// Newest first; the first is current.
+    results: Vec<Entry>,
+}
+
+impl Tile {
+    fn changed(&mut self, frame: u64, at: Timestamp, recent: u32, p: &Params) {
+        // Still for a whole window: it has cooled.
+        if self
+            .last_change
+            .is_some_and(|l| at.duration_since(l) >= p.hot_window)
+        {
+            self.hot = false;
+        }
+        let gap = frame.saturating_sub(self.frame);
+        let kept = if gap >= u64::from(FRAMES) {
+            0
+        } else {
+            self.changes << gap
+        };
+        self.changes = kept | 1;
+        self.frame = frame;
+        self.last_change = Some(self.last_change.map_or(at, |l| l.max(at)));
+        // A read may already have seen it, if the frame came late.
+        if self.since.is_none() && self.image.is_none_or(|i| at > i) {
+            self.since = Some(at);
+        }
+        let n = recent.clamp(1, FRAMES);
+        let mask = if n == FRAMES { u128::MAX } else { (1 << n) - 1 };
+        let changes = (self.changes & mask).count_ones();
+        if changes >= p.hot_min && 2 * changes > n {
+            self.hot = true;
+        }
+    }
+
+    fn is_hot(&self, now: Timestamp, p: &Params) -> bool {
+        self.hot
+            && self
+                .last_change
+                .is_some_and(|l| now.duration_since(l) < p.hot_window)
+    }
+
+    fn settled(&self, now: Timestamp, p: &Params) -> bool {
+        self.last_change
+            .is_none_or(|l| now.duration_since(l) >= p.settle)
+    }
+
+    /// When a background read may next be made, if one is needed.
+    fn due_at(&self, p: &Params) -> Option<Timestamp> {
+        if !self.watched {
+            return None;
+        }
+        let since = self.since?;
+        let quiet = if self.hot { p.hot_window } else { p.settle };
+        let mut at = self.last_change.map_or(since, |l| l.saturating_add(quiet));
+        if let Some(r) = self.read_at {
+            at = at.max(r.saturating_add(p.read_interval));
+        }
+        Some(at)
+    }
+
+    fn read(&mut self, at: Timestamp) {
+        self.read_at = Some(self.read_at.map_or(at, |r| r.max(at)));
+    }
+
+    /// Its current result was read from the image put on screen at `image`.
+    fn saw(&mut self, image: Timestamp, frames: &Frames) {
+        self.image = Some(image);
+        self.since = match self.last_change {
+            Some(l) if l > image => Some(self.first_change_after(image, frames).unwrap_or(l)),
+            _ => None,
+        };
+    }
+
+    fn first_change_after(&self, image: Timestamp, frames: &Frames) -> Option<Timestamp> {
+        (0..u64::from(FRAMES))
+            .rev()
+            .filter(|&k| (self.changes >> k) & 1 == 1)
+            .filter_map(|k| frames.time(self.frame.checked_sub(k)?))
+            .find(|&t| t > image)
+    }
+}
+
+/// One monitor's tiles: their states and their last results. Owned by the
+/// thread that reads and searches them.
+#[derive(Debug)]
+pub struct TileCache {
+    params: Params,
+    size_px: (u32, u32),
+    logical: (u32, u32),
+    scale: f32,
+    tiles: Vec<Tile>,
+    frames: Frames,
+    /// A frame's dirty rects in logical pixels, kept to save allocating.
+    dirty: Vec<Rect>,
+    joined: Arc<[Detection]>,
+    rejoin: bool,
+}
+
+impl TileCache {
+    /// Every tile starts dirty since `at`, with nothing read.
+    pub fn new(monitor: &Monitor, params: Params, at: Timestamp) -> Result<Self, TileError> {
+        // Below 1, a tile would be read from fewer pixels than it has.
+        let scale = if monitor.scale.is_finite() && monitor.scale >= 1.0 {
+            monitor.scale
+        } else {
+            1.0
+        };
+        let s = f64::from(scale);
+        let (w, h) = monitor.size_px;
+        let logical = (
+            (f64::from(w) / s).round() as u32,
+            (f64::from(h) / s).round() as u32,
+        );
+        let grid = TileGrid::new(logical, params.tile, params.overlap)?;
+        let tiles = grid
+            .tiles()
+            .map(|bounds| Tile {
+                bounds,
+                area_px: physical(&bounds, s, monitor.size_px),
+                watched: true,
+                last_change: None,
+                since: Some(at),
+                image: None,
+                read_at: None,
+                changes: 0,
+                frame: 0,
+                hot: false,
+                results: Vec::new(),
+            })
+            .collect();
+        Ok(Self {
+            params,
+            size_px: monitor.size_px,
+            logical,
+            scale,
+            tiles,
+            frames: Frames {
+                at: [Timestamp::default(); FRAMES as usize],
+                count: 0,
+            },
+            dirty: Vec::new(),
+            joined: Arc::from([]),
+            rejoin: false,
+        })
+    }
+
+    pub fn params(&self) -> &Params {
+        &self.params
+    }
+
+    /// The monitor's size in physical pixels.
+    pub fn size_px(&self) -> (u32, u32) {
+        self.size_px
+    }
+
+    /// The monitor's size in logical pixels, which tiles are in.
+    pub fn logical_size(&self) -> (u32, u32) {
+        self.logical
+    }
+
+    /// Physical pixels per logical one.
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    pub fn len(&self) -> usize {
+        self.tiles.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tiles.is_empty()
+    }
+
+    pub fn ids(&self) -> impl Iterator<Item = TileId> + use<> {
+        (0..self.tiles.len()).map(TileId)
+    }
+
+    /// The tile, in the monitor's logical pixels. Panics if `id` isn't one
+    /// of this cache's, as do the other methods that take one.
+    pub fn bounds(&self, id: TileId) -> Rect {
+        self.tiles[id.0].bounds
+    }
+
+    /// What to read for the tile, in the monitor's physical pixels: every
+    /// physical pixel its logical ones cover, within the monitor.
+    pub fn area_px(&self, id: TileId) -> Rect {
+        self.tiles[id.0].area_px
+    }
+
+    /// A frame put on screen at `at` changed `dirty`, in the monitor's
+    /// physical pixels, move rects included.
+    pub fn frame(&mut self, at: Timestamp, dirty: &[Rect]) {
+        let s = f64::from(self.scale);
+        self.dirty.clear();
+        self.dirty
+            .extend(dirty.iter().filter_map(|r| logical(r, s, self.logical)));
+        let n = self.frames.push(at);
+        let recent = self.frames.within(at, self.params.hot_window);
+        for t in &mut self.tiles {
+            if self
+                .dirty
+                .iter()
+                .any(|r| r.intersection(&t.bounds).is_some())
+            {
+                t.changed(n, at, recent, &self.params);
+            }
+        }
+    }
+
+    /// Tiles the background reads, and at the hotkey: those that overlap
+    /// `areas`, in physical pixels (the gaps). All of them until it is
+    /// called.
+    pub fn watch(&mut self, areas: &[Rect]) {
+        let s = f64::from(self.scale);
+        let areas: Vec<Rect> = areas
+            .iter()
+            .filter_map(|r| logical(r, s, self.logical))
+            .collect();
+        for t in &mut self.tiles {
+            t.watched = areas.iter().any(|a| a.intersection(&t.bounds).is_some());
+        }
+    }
+
+    pub fn state(&self, id: TileId, now: Timestamp) -> TileState {
+        let t = &self.tiles[id.0];
+        match t.since {
+            None => TileState::Clean,
+            Some(since) if t.is_hot(now, &self.params) => TileState::Hot { since },
+            Some(since) => TileState::Dirty {
+                since,
+                settled: t.settled(now, &self.params),
+            },
+        }
+    }
+
+    /// The tiles to read in the background now: watched, dirty, settled,
+    /// not hot, and not read in the last second. They can share one read
+    /// (D-009).
+    pub fn due(&self, now: Timestamp) -> Vec<TileId> {
+        self.tiles
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.due_at(&self.params).is_some_and(|d| d <= now))
+            .map(|(i, _)| TileId(i))
+            .collect()
+    }
+
+    /// When the next tile will be due, which may be now or past; `None` if
+    /// no watched tile is dirty. Only a frame makes it sooner.
+    pub fn next_due(&self) -> Option<Timestamp> {
+        self.tiles
+            .iter()
+            .filter_map(|t| t.due_at(&self.params))
+            .min()
+    }
+
+    /// The tiles to read at the hotkey: watched and not clean, hot or
+    /// unsettled ones too, nearest `cursor` (physical pixels) first.
+    pub fn on_demand(&self, cursor: Point) -> Vec<TileId> {
+        let s = f64::from(self.scale);
+        let (cx, cy) = (f64::from(cursor.x) / s, f64::from(cursor.y) / s);
+        let mut ids: Vec<(f64, TileId)> = self
+            .tiles
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.watched && t.since.is_some())
+            .map(|(i, t)| (distance(&t.bounds, cx, cy), TileId(i)))
+            .collect();
+        ids.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        ids.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// The tile's logical pixels, from `src`: physical pixels whose top-left
+    /// one is `origin` on the monitor, such as what was read for
+    /// [`TileCache::area_px`]. Hash them with [`pixels::hash`].
+    pub fn tile_pixels(&self, id: TileId, src: &TileImage<'_>, origin: Point, out: &mut Vec<u8>) {
+        pixels::downscale_from(src, origin, self.scale, self.tiles[id.0].bounds, out);
+    }
+
+    /// A read of the tile found pixels that hash to `hash`. If the tile
+    /// held them before, among its last results, that result is current
+    /// again. Either way, the read counts for the rate limit.
+    pub fn lookup(&mut self, id: TileId, read: Read, hash: u64) -> Lookup {
+        let t = &mut self.tiles[id.0];
+        t.read(read.at);
+        let Some(k) = t.results.iter().position(|e| e.hash == hash) else {
+            return Lookup::New;
+        };
+        if k > 0 {
+            t.results[..=k].rotate_right(1);
+            self.rejoin = true;
+        }
+        t.saw(read.image, &self.frames);
+        Lookup::Cached
+    }
+
+    /// What the detector found in the tile's pixels, in its own logical
+    /// pixels: now the tile's current result. The oldest of its results
+    /// goes when it has more than four.
+    pub fn store(&mut self, id: TileId, read: Read, hash: u64, detections: Vec<Detection>) {
+        let keep = self.params.results.max(1);
+        let t = &mut self.tiles[id.0];
+        t.read(read.at);
+        t.results.retain(|e| e.hash != hash);
+        t.results.insert(0, Entry { hash, detections });
+        t.results.truncate(keep);
+        t.saw(read.image, &self.frames);
+        self.rejoin = true;
+    }
+
+    /// The tile's current result, in its own logical pixels; empty if it
+    /// was never read.
+    pub fn detections(&self, id: TileId) -> &[Detection] {
+        self.tiles[id.0]
+            .results
+            .first()
+            .map_or(&[], |e| &e.detections)
+    }
+
+    /// The hash of the pixels the tile's current result is for.
+    pub fn hash(&self, id: TileId) -> Option<u64> {
+        self.tiles[id.0].results.first().map(|e| e.hash)
+    }
+
+    /// Every tile's current result as one list, joined at the seams, in the
+    /// monitor's logical pixels. Dirty tiles give their last result. It is
+    /// joined again only after a tile's result changed.
+    pub fn joined(&mut self) -> Arc<[Detection]> {
+        if self.rejoin {
+            let tiles: Vec<TileDetections<'_>> = self
+                .tiles
+                .iter()
+                .filter_map(|t| {
+                    t.results.first().map(|e| TileDetections {
+                        tile: t.bounds,
+                        detections: &e.detections,
+                    })
+                })
+                .collect();
+            self.joined = seams::join(self.logical, &tiles).into();
+            self.rejoin = false;
+        }
+        Arc::clone(&self.joined)
+    }
+}
+
+/// The logical pixels a physical rect touches, within `size`.
+fn logical(r: &Rect, s: f64, size: (u32, u32)) -> Option<Rect> {
+    let x0 = (f64::from(r.x) / s).floor();
+    let y0 = (f64::from(r.y) / s).floor();
+    let x1 = ((f64::from(r.x) + f64::from(r.w)) / s).ceil();
+    let y1 = ((f64::from(r.y) + f64::from(r.h)) / s).ceil();
+    let r = Rect::new(x0 as i32, y0 as i32, (x1 - x0) as u32, (y1 - y0) as u32);
+    r.intersection(&Rect::new(0, 0, size.0, size.1))
+}
+
+/// The physical pixels a logical rect covers, within `size_px`.
+fn physical(r: &Rect, s: f64, size_px: (u32, u32)) -> Rect {
+    let x0 = (f64::from(r.x) * s).floor();
+    let y0 = (f64::from(r.y) * s).floor();
+    let x1 = ((f64::from(r.x) + f64::from(r.w)) * s).ceil();
+    let y1 = ((f64::from(r.y) + f64::from(r.h)) * s).ceil();
+    let r = Rect::new(x0 as i32, y0 as i32, (x1 - x0) as u32, (y1 - y0) as u32);
+    r.intersection(&Rect::new(0, 0, size_px.0, size_px.1))
+        .unwrap_or_default()
+}
+
+/// From a point to the nearest pixel of `r`; zero inside it.
+fn distance(r: &Rect, x: f64, y: f64) -> f64 {
+    let (x0, y0) = (f64::from(r.x), f64::from(r.y));
+    let (x1, y1) = (x0 + f64::from(r.w), y0 + f64::from(r.h));
+    let dx = (x0 - x).max(x - x1).max(0.0);
+    let dy = (y0 - y).max(y - y1).max(0.0);
+    dx.hypot(dy)
+}
+
+#[cfg(test)]
+mod tests;
