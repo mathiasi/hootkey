@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Taking a run on Windows: list, walk every visible window, and for
-//! `collect` read each monitor's pixels right after.
+//! Taking a run on Windows: list, and walk every visible window.
 
 pub mod desk;
-pub mod shot;
 pub mod uia;
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -20,7 +18,6 @@ pub struct Options {
     /// Rounds over every window. Chromium and Electron return a skeleton
     /// to the first query (D-013), so at least two.
     pub walks: usize,
-    pub screenshots: bool,
 }
 
 /// The visible windows and their rectangles, to see whether anything moved.
@@ -37,8 +34,7 @@ fn visible_now(monitors: &[ScreenRect]) -> (Vec<desk::Win>, Vec<desk::Win>) {
     (listed, shown)
 }
 
-/// The run, and each monitor's BGRA pixels if asked for.
-pub fn take(opts: &Options) -> Result<(Run, Vec<Vec<u8>>), String> {
+pub fn take(opts: &Options) -> Result<Run, String> {
     desk::dpi_aware();
     uia::com()?;
     let query = Query::new(
@@ -100,14 +96,6 @@ pub fn take(opts: &Options) -> Result<(Run, Vec<Vec<u8>>), String> {
     }
     let walks_ms = all.elapsed().as_secs_f64() * 1000.0;
 
-    let mut shots = Vec::new();
-    if opts.screenshots {
-        let t = Instant::now();
-        for m in &mons {
-            shots.push(shot::capture(*m)?);
-        }
-        eprintln!("screenshots: {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
-    }
     let (_, after) = visible_now(&mons);
     let unix_time = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -122,5 +110,5 @@ pub fn take(opts: &Options) -> Result<(Run, Vec<Vec<u8>>), String> {
         changed_during: after != shown,
         walks_ms,
     };
-    Ok((run, shots))
+    Ok(run)
 }

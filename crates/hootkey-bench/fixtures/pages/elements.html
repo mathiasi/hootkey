@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- A fixture page drawn as normal elements, so accessibility sees it all.
+     Its truth comes from its own layout: every element marked data-t. A
+     check box or radio is its whole label, which clicks it, as native apps
+     report one. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Hootkey fixture: elements</title>
+<script src="truth.js"></script>
+<script>
+  for (const [k, v] of Object.entries(palette)) {
+    document.documentElement.style.setProperty("--" + k, v);
+  }
+</script>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; width: 1280px; height: 800px; overflow: hidden; }
+  body { position: relative; background: var(--bg); color: var(--text); font: 13px "Segoe UI", sans-serif; }
+  a { color: var(--accent); text-decoration: none; }
+  button, input, select { font: inherit; color: inherit; }
+  header { height: 48px; display: flex; align-items: center; gap: 22px; padding: 0 16px;
+           background: var(--panel); border-bottom: 1px solid var(--border); }
+  header .app { font-weight: 600; font-size: 15px; margin-right: 12px; }
+  header input { width: 220px; margin-left: auto; }
+  input, select { height: 28px; padding: 2px 8px; background: var(--bg);
+                  border: 1px solid var(--border); border-radius: 4px; }
+  .icon { width: 32px; height: 32px; display: inline-flex; align-items: center;
+          justify-content: center; border: 0; background: transparent; border-radius: 4px; padding: 0; }
+  .icon svg { width: 18px; height: 18px; stroke: currentColor; fill: none; stroke-width: 1.6; }
+  nav.tabs { height: 40px; display: flex; gap: 4px; padding: 0 16px; border-bottom: 1px solid var(--border); }
+  nav.tabs button { border: 0; background: transparent; padding: 0 14px; height: 39px; }
+  nav.tabs button.on { border-bottom: 2px solid var(--accent); color: var(--accent); }
+  aside { position: absolute; left: 0; top: 89px; width: 220px; bottom: 0; padding: 12px 8px;
+          border-right: 1px solid var(--border); }
+  aside h3 { font-size: 11px; text-transform: uppercase; color: var(--muted); margin: 6px 8px; }
+  aside a { display: block; color: var(--text); padding: 5px 10px; border-radius: 4px; }
+  aside a.on { background: var(--panel); }
+  aside label { display: flex; align-items: center; gap: 6px; padding: 4px 10px; }
+  main { position: absolute; left: 236px; top: 100px; width: 740px; }
+  .toolbar { display: flex; gap: 2px; align-items: center; padding: 4px; border: 1px solid var(--border);
+             border-radius: 6px; width: max-content; }
+  .toolbar select { margin-left: 8px; width: 130px; }
+  h2 { font-size: 20px; font-weight: 600; margin: 18px 0 10px; }
+  .form { display: grid; grid-template-columns: 110px 260px 110px 220px; gap: 10px 12px; align-items: center; }
+  .checks { display: flex; gap: 22px; margin: 14px 0 6px; }
+  .checks label { display: flex; align-items: center; gap: 6px; }
+  .buttons { display: flex; gap: 10px; margin: 16px 0; align-items: center; }
+  .btn { height: 32px; padding: 0 16px; border-radius: 4px; border: 1px solid var(--border); background: var(--bg); }
+  .primary { background: var(--accent); color: var(--onAccent); border-color: var(--accent); }
+  .danger { background: var(--danger); color: var(--onAccent); border-color: var(--danger); }
+  .flat { border-color: transparent; color: var(--accent); }
+  .seg { display: flex; margin-left: 18px; }
+  .seg button { height: 30px; padding: 0 14px; border: 1px solid var(--border); background: var(--bg); margin-left: -1px; }
+  .seg button:first-child { border-radius: 4px 0 0 4px; }
+  .seg button:last-child { border-radius: 0 4px 4px 0; }
+  .seg button.on { background: var(--panel); }
+  p.prose { width: 700px; line-height: 20px; color: var(--muted); }
+  .right { position: absolute; left: 1000px; top: 100px; width: 260px; }
+  .card { border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; margin-bottom: 12px; }
+  .card .t { font-weight: 600; }
+  .card .s { color: var(--muted); font-size: 12px; margin: 4px 0 8px; }
+  .links a { display: block; padding: 3px 0; }
+  footer { position: absolute; left: 236px; right: 0; bottom: 0; height: 30px; display: flex; gap: 18px;
+           align-items: center; font-size: 12px; color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <span class="app" data-t="text">Hootkey test page</span>
+  <a href="#" data-t="link">Home</a>
+  <a href="#" data-t="link">Projects</a>
+  <a href="#" data-t="link">Reports</a>
+  <a href="#" data-t="link">Settings</a>
+  <a href="#" data-t="link">Help</a>
+  <input type="text" placeholder="Search" data-t="edit">
+  <button class="icon" data-t="button"><svg viewBox="0 0 18 18"><path d="M4 13h10l-1.5-2V8a3.5 3.5 0 0 0-7 0v3z M7.5 15h3"/></svg></button>
+  <button class="icon" data-t="button"><svg viewBox="0 0 18 18"><circle cx="9" cy="6.5" r="3"/><path d="M3.5 15a5.5 5.5 0 0 1 11 0"/></svg></button>
+</header>
+<nav class="tabs">
+  <button class="on" data-t="tab">Overview</button>
+  <button data-t="tab">Files</button>
+  <button data-t="tab">Activity</button>
+  <button data-t="tab">Members</button>
+  <button data-t="tab">Billing</button>
+  <button data-t="tab">Logs</button>
+</nav>
+<aside>
+  <h3 data-t="text">Workspace</h3>
+  <a href="#" class="on" data-t="list_item">Inbox</a>
+  <a href="#" data-t="list_item">Drafts</a>
+  <a href="#" data-t="list_item">Sent</a>
+  <a href="#" data-t="list_item">Archive</a>
+  <a href="#" data-t="list_item">Spam</a>
+  <a href="#" data-t="list_item">Trash</a>
+  <a href="#" data-t="list_item">Starred</a>
+  <a href="#" data-t="list_item">Important</a>
+  <a href="#" data-t="list_item">Scheduled</a>
+  <a href="#" data-t="list_item">All mail</a>
+  <h3 data-t="text">Labels</h3>
+  <label data-t="checkbox"><input type="checkbox" checked><span>Work</span></label>
+  <label data-t="checkbox"><input type="checkbox"><span>Family</span></label>
+  <label data-t="checkbox"><input type="checkbox"><span>Travel</span></label>
+  <label data-t="checkbox"><input type="checkbox" checked><span>Receipts</span></label>
+</aside>
+<main>
+  <div class="toolbar">
+    <button class="icon" data-t="button"><svg viewBox="0 0 18 18"><path d="M5 3h5a3 3 0 0 1 0 6H5zM5 9h6a3 3 0 0 1 0 6H5z"/></svg></button>
+    <button class="icon" data-t="button"><svg viewBox="0 0 18 18"><path d="M8 3h6M4 15h6M11 3 7 15"/></svg></button>
+    <button class="icon" data-t="button"><svg viewBox="0 0 18 18"><path d="M5 3v6a4 4 0 0 0 8 0V3M4 16h10"/></svg></button>
+    <button class="icon" data-t="button"><svg viewBox="0 0 18 18"><path d="M7.5 10.5l3-3M6 8 4 10a2.5 2.5 0 0 0 4 4l2-2M12 10l2-2a2.5 2.5 0 0 0-4-4L8 6"/></svg></button>
+    <button class="icon" data-t="button"><svg viewBox="0 0 18 18"><rect x="2.5" y="3.5" width="13" height="11" rx="1"/><path d="M3 13l4-4 3 3 2-2 3 3"/><circle cx="12" cy="7" r="1.2"/></svg></button>
+    <button class="icon" data-t="button"><svg viewBox="0 0 18 18"><path d="M7 5h8M7 9h8M7 13h8"/><circle cx="3.5" cy="5" r="1"/><circle cx="3.5" cy="9" r="1"/><circle cx="3.5" cy="13" r="1"/></svg></button>
+    <button class="icon" data-t="button"><svg viewBox="0 0 18 18"><path d="M8 5h7M8 9h7M8 13h7M3 4h1.5v3M3 7h3M3 11h2.5l-2.5 3h3"/></svg></button>
+    <button class="icon" data-t="button"><svg viewBox="0 0 18 18"><path d="M3 4h12M3 8h8M3 12h12M3 16h8"/></svg></button>
+    <button class="icon" data-t="button"><svg viewBox="0 0 18 18"><path d="M3 4h12M5 8h8M3 12h12M5 16h8"/></svg></button>
+    <button class="icon" data-t="button"><svg viewBox="0 0 18 18"><path d="M3 4h12M7 8h8M3 12h12M7 16h8"/></svg></button>
+    <button class="icon" data-t="button"><svg viewBox="0 0 18 18"><path d="M6 4 2.5 7.5 6 11M3 7.5h7a4.5 4.5 0 0 1 0 9H8"/></svg></button>
+    <button class="icon" data-t="button"><svg viewBox="0 0 18 18"><path d="M12 4l3.5 3.5L12 11M15 7.5H8a4.5 4.5 0 0 0 0 9h2"/></svg></button>
+    <select data-t="combo"><option>Normal text</option></select>
+  </div>
+  <h2 data-t="text">Account settings</h2>
+  <div class="form">
+    <label data-t="text">Name</label><input type="text" value="Ada Example" data-t="edit">
+    <label data-t="text">Email</label><input type="text" value="ada@example.test" data-t="edit">
+    <label data-t="text">Company</label><input type="text" data-t="edit">
+    <label data-t="text">Phone</label><input type="text" data-t="edit">
+    <label data-t="text">Country</label><select data-t="combo"><option>Denmark</option></select>
+  </div>
+  <div class="checks">
+    <label data-t="checkbox"><input type="checkbox" checked><span>Email me updates</span></label>
+    <label data-t="checkbox"><input type="checkbox"><span>Show tips</span></label>
+    <label data-t="checkbox"><input type="checkbox"><span>Beta features</span></label>
+  </div>
+  <div class="checks">
+    <label data-t="radio"><input type="radio" name="r" checked><span>Daily</span></label>
+    <label data-t="radio"><input type="radio" name="r"><span>Weekly</span></label>
+    <label data-t="radio"><input type="radio" name="r"><span>Never</span></label>
+  </div>
+  <div class="buttons">
+    <button class="btn primary" data-t="button">Save changes</button>
+    <button class="btn" data-t="button">Cancel</button>
+    <button class="btn flat" data-t="button">Reset</button>
+    <button class="btn danger" data-t="button">Delete account</button>
+    <div class="seg">
+      <button data-t="button">Day</button>
+      <button class="on" data-t="button">Week</button>
+      <button data-t="button">Month</button>
+    </div>
+  </div>
+  <p class="prose" data-t="text">Changes to your account take effect at once. Your name and company
+  appear on shared reports, and your email is used for notices about billing and security. Read the
+  <a href="#" data-t="link">privacy notice</a> to see what is kept and for how long, or
+  <a href="#" data-t="link">export your data</a> at any time. Deleting the account removes every
+  project you own and cannot be undone.</p>
+</main>
+<div class="right">
+  <div class="card"><div class="t" data-t="text">Storage</div><div class="s" data-t="text">3.2 of 10 GB used</div><button class="btn" data-t="button">Open</button></div>
+  <div class="card"><div class="t" data-t="text">Members</div><div class="s" data-t="text">12 people, 3 pending</div><button class="btn" data-t="button">Open</button></div>
+  <div class="card"><div class="t" data-t="text">Plan</div><div class="s" data-t="text">Team, renews in May</div><button class="btn" data-t="button">Open</button></div>
+  <div class="links">
+    <a href="#" data-t="link">Documentation</a>
+    <a href="#" data-t="link">API reference</a>
+    <a href="#" data-t="link">Status</a>
+    <a href="#" data-t="link">Changelog</a>
+  </div>
+</div>
+<footer>
+  <a href="#" data-t="link">Privacy</a>
+  <a href="#" data-t="link">Terms</a>
+  <a href="#" data-t="link">Contact</a>
+  <span data-t="text">2026 Hootkey</span>
+</footer>
+<script>
+  const boxes = [{ ...physical({ x: 0, y: 0, w: PAGE.w, h: PAGE.h }), type: "document" }];
+  for (const el of document.querySelectorAll("[data-t]")) {
+    const r = el.getBoundingClientRect();
+    boxes.push({ ...physical({ x: r.left, y: r.top, w: r.width, h: r.height }), type: el.dataset.t });
+  }
+  writeTruth("elements", boxes);
+</script>
+</body>
+</html>

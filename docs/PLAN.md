@@ -1,6 +1,6 @@
 # M2 plan: vision where accessibility is blind
 
-Status: **approved 2026-11-25**, with the answers to its open questions at the end. Step 1 done 2026-11-27: 0.17% of a core idle, under the bar. Step 2 done 2026-11-27: `known` is rule C, and the done check's app is Bambu Studio (D-027). Step 4 done 2026-12-01: a shadow copy on a capture device per monitor, read through a shared texture (D-034); it leaves the idle bar to step 7. M1's plan, done and signed off on 2026-11-24, is in [plans/M1.md](plans/M1.md), and M0's is in [plans/M0.md](plans/M0.md). Their core types, threads and pinned versions still hold unless this plan says otherwise.
+Status: **approved 2026-11-25**, with the answers to its open questions at the end. Step 1 done 2026-11-27: 0.17% of a core idle, under the bar. Step 2 done 2026-11-27: `known` is rule C, and the done check's app is Bambu Studio (D-027). Step 3 done 2026-12-01: the classical detector and the bench, with two rules added after a look at Bambu Studio ([bench/classic-baseline.md](bench/classic-baseline.md)); you then chose to go on to step 4. Step 4 done 2026-12-01: a shadow copy on a capture device per monitor, read through a shared texture (D-034); it leaves the idle bar to step 7. M1's plan, done and signed off on 2026-11-24, is in [plans/M1.md](plans/M1.md), and M0's is in [plans/M0.md](plans/M0.md). Their core types, threads and pinned versions still hold unless this plan says otherwise.
 
 ## Goal
 
@@ -262,6 +262,14 @@ Each step ends in commits that compile and pass CI, and every run that needs you
      - **Not explained:** a Chrome window, not in front, that reported nothing of its page (124 elements, its page area all gap), where another Chrome window not in front reported its page.
 3. **Bench and detector**, on the fixtures and the local corpus.
    - **Then stop and look together.** If it finds too little or too much in the real apps, the choices are: more rules, vision only in apps you list, or M5's model earlier. That is decided here, before capture is built.
+   - **Built and measured 2026-11-27** ([bench/classic-baseline.md](bench/classic-baseline.md)): the classical detector in `hootkey-vision`, downscale, hash and seams in `hootkey-tilecache`, the merge rule in `hootkey-core`, and `hootkey-bench run`, `gate` and `collect` (moved from Spike F's tool). 8 committed fixtures, golden files, and a CI job with the gate against the base commit.
+     - **Fixtures:** the canvas page's 100 buttons are all found on each of its 4 images, with 0–3 extras; the elements page 69 of 71. The rules were tuned on these pages, so they flatter the detector.
+     - **Corpus, as if accessibility were blind:** 1,060 of 1,553 targets found (68%), 34% without lines of text. Bambu Studio 74% (n = 106), Chrome lowest at 55%.
+     - **Hints vision would add in the gaps under C:** 173 in Bambu Studio's 3 windows (113 on lines of text, 48 icons, 12 outlines), 34 in Fusion 360, and 31 over the 15 windows of Chrome, File Explorer, Outlook, Slack and VS Code, whose gaps are background.
+     - **Bambu Studio's 173, looked at by eye on 2026-12-01** (n = 2 images): 48 on a control (28%), 116 on nothing that clicks (67%: 80 on the 3D model and bed, 31 on settings labels), 9 unclear. About 34 of some 68 unreported controls get a hint; the toolbar above the plate is the main miss, 12 of 44 icons, because neighbouring icons join into one line of text.
+     - **Two more rules, chosen by you on 2026-12-01:** a toolbar's icons stay apart, and a line whose every word is taller than 24 px (lettering on the model, headings) gets no label hint. Keeping hints out of shaded 3D areas was tried first and measured not to work: Bambu Studio draws its model flat. In Bambu Studio now: 73 of 182 hints on a control (40%), 100 on nothing (65 on the model, 31 on settings labels), and 58 of about 68 unreported controls hinted (toolbar 36 of 44). 1.4 wrong hints per right one, from 2.4. The other apps: as if blind 71% (from 68%), 28 hints in gaps (from 31). Fixtures and time unchanged.
+     - **A whole monitor's tiles on one core:** 10–16 ms at 100%, 21–23 ms at 150%, p95 24 ms over 90 runs: under 50 ms, so scroll offsets stay out (open question 4).
+     - **Seams:** 6.6% of elements change. On this corpus 320 px tiles with 32 px overlap did a little better than 256 / 32; step 6 picks.
 4. **Spike G: pixels on demand**, `spikes/shadow-copy`. The shadow copy's cost while scrolling, and the time from asking for 1, 4, 16 and all tiles to having them, on both GPUs, while a capture thread waits. Also the time from opening a duplication to having its first frame, for full-screen apps.
    - Hands-off: about 15 minutes, with Spike B's scenario windows.
    - Result: a decision on the shadow copy and on who reads.
@@ -315,6 +323,7 @@ Answered on 2026-11-25 by approving the plan as drafted. Two are left for later.
    - **Answer:** yes.
 4. **Scroll offsets only if step 3 shows they pay:** is that OK, or do you want them regardless?
    - **Answer:** only if it pays.
+   - **Step 3, 2026-11-27:** a whole monitor's tiles take 10–16 ms of one core at 100% and 21–23 ms at 150%, under the 50 ms bar, so they don't pay.
 5. **"Near zero" as 0.2% of a core** for all of Hootkey on a still screen: is that the bar you had in mind? Step 1 may show that today's Hootkey is already above it.
    - **Answer:** yes.
 6. **After M2:** the brief's next milestone is macOS (M3), and M0's plan says there is no Mac here. Is there one by now? If not, I suggest M4 (webcam) before M3, since it needs only this machine and the C920. It doesn't change M2.

@@ -11,6 +11,7 @@ mod element;
 mod geometry;
 mod keys;
 pub mod labels;
+pub mod merge;
 pub mod rank;
 mod time;
 

@@ -166,6 +166,16 @@ name = "hootkey-tilecache"
 version = "0.0.0"
 dependencies = [
  "hootkey-core",
+ "hootkey-vision",
+ "thiserror",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "hootkey-vision"
+version = "0.0.0"
+dependencies = [
+ "hootkey-core",
  "thiserror",
 ]
 
@@ -622,6 +632,12 @@ checksum = "3949bd5b99cafdf1c7ca86b43ca564028dfe27d66958f2470940f73d86d75b37"
 dependencies = [
  "windows-link",
 ]
+
+[[package]]
+name = "xxhash-rust"
+version = "0.8.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 
 [[package]]
 name = "zlib-rs"
