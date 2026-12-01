@@ -1,6 +1,6 @@
 # M2 plan: vision where accessibility is blind
 
-Status: **approved 2026-11-25**, with the answers to its open questions at the end. Step 1 done 2026-11-27: 0.17% of a core idle, under the bar. Step 2 done 2026-11-27: `known` is rule C, and the done check's app is Bambu Studio (D-027). M1's plan, done and signed off on 2026-11-24, is in [plans/M1.md](plans/M1.md), and M0's is in [plans/M0.md](plans/M0.md). Their core types, threads and pinned versions still hold unless this plan says otherwise.
+Status: **approved 2026-11-25**, with the answers to its open questions at the end. Step 1 done 2026-11-27: 0.17% of a core idle, under the bar. Step 2 done 2026-11-27: `known` is rule C, and the done check's app is Bambu Studio (D-027). Step 4 done 2026-12-01: a shadow copy on a capture device per monitor, read through a shared texture (D-034); it leaves the idle bar to step 7. M1's plan, done and signed off on 2026-11-24, is in [plans/M1.md](plans/M1.md), and M0's is in [plans/M0.md](plans/M0.md). Their core types, threads and pinned versions still hold unless this plan says otherwise.
 
 ## Goal
 
@@ -73,8 +73,10 @@ A window whose newest walk failed keeps its old `known`. One that was never walk
 ### Capture
 
 `hootkey-capture` gets the Desktop Duplication backend (D-010), with all that Spike B found it must survive. New for M2:
-- **A shadow copy per monitor:** each frame's dirty rects are copied into a texture of ours on the same GPU, and the frame is released at once. Tiles are read from that. It takes 15–16 MB of video memory per monitor, 46 MB for all three. Spike G measures it, against reading without one.
-- **Who reads:** a capture thread waits in a call that can't be cancelled, so another thread has to read the shadow. Either both use one D3D11 device with multithread protection on, or the reader has its own device and a shared texture. Spike G picks, and counts devices: each one on the NVIDIA GPU adds a waking thread, and the overlay's two already take about half of the 0.2% or more (0.10 and 0.19% in two samples of Hootkey).
+- **A shadow copy per monitor (D-034):** each frame's dirty rects are copied into a texture of ours on the same GPU, and the frame is released at once. Tiles are read from that. It takes 15–16 MB of video memory per monitor, 46 MB for all three. While scrolling at 60 frames a second, it costs 0.17 ms (NVIDIA) to 0.40 ms (Intel) of GPU time per frame, and the capture thread 0.35–0.93 points more of a core. Without it, a still screen can't be read: a read waits for the next frame.
+- **A capture device per monitor (D-034),** used by its capture thread alone: `AcquireNextFrame` holds the device's lock while it waits. Two monitors on one device lost a third to three quarters of the busy one's frames, with gaps up to 2 s. This replaces D-010's device per adapter.
+- **Who reads (D-034):** the overlay's device for that monitor, through the shadow shared with a keyed mutex. A tile takes about 1 ms, 16 tiles 2.5–4.4 ms at p50 and under 10.5 ms at most, the whole frame 4.5–12 ms at p50. When most tiles are wanted, the whole frame is read, since overlapping tiles cost more. Step 5 checks that reads and the overlay's drawing don't get in each other's way; if they do, the reader gets a device per GPU.
+- **Devices and the idle bar:** on NVIDIA that is four devices, two more waking driver threads than today, about 0.06 points against the 0.028 that step 1 left. Step 7 makes room: the overlay on one device per GPU, capture closing its devices while nothing happens, or listing windows less often.
 - **Long waits:** 1 s, so three monitors wake 3 times a second when nothing changes, against 30 in Spike B.
 - **Move rects count as dirty,** both ends. None has ever come, but if one did, ignoring it would leave a stale cache. This replaces D-007's "keeps reporting move rects".
 - **Reopening backs off:** every 20 ms for half a second after access is lost, then every 250 ms, so a locked machine isn't busy retrying.
@@ -263,6 +265,11 @@ Each step ends in commits that compile and pass CI, and every run that needs you
 4. **Spike G: pixels on demand**, `spikes/shadow-copy`. The shadow copy's cost while scrolling, and the time from asking for 1, 4, 16 and all tiles to having them, on both GPUs, while a capture thread waits. Also the time from opening a duplication to having its first frame, for full-screen apps.
    - Hands-off: about 15 minutes, with Spike B's scenario windows.
    - Result: a decision on the shadow copy and on who reads.
+   - **Done 2026-12-01** ([spikes/G-shadow-copy.md](spikes/G-shadow-copy.md), D-034, accepted by the user the same day). Four hands-off runs; the first full run was cut short by Modern Standby after the display's 5-minute timeout, and the spike now keeps the display on while it runs.
+     - **A shadow copy, yes.** Without one, none of 14 reads on a still screen was served within 1.5 s. With one, a tile takes about 1 ms.
+     - **The reader can't share the capture device,** and two monitors can't share one: `AcquireNextFrame` holds the device's lock while it waits. Reads there took 1.9–24 s on quiet monitors. So capture gets a device per monitor, and the reader uses the overlay's device through a shared texture.
+     - **Idle:** that's two NVIDIA devices more than today, about 0.06 points by single samples, more than the 0.028 left. Left to step 7.
+     - **Full-screen apps:** with its device kept, a duplication gives its first image 8–9 ms after opening at p50, 15.6 ms at most, under a full-screen window of ours too. So capture can close for full-screen apps and open at the hotkey. A new NVIDIA device takes about 110 ms. Whether that window was in independent flip isn't known.
 5. **Capture backend**, with `--measure` moved onto it.
 6. **Tile cache:** states, hashing, hot tiles, seams.
 7. **Background loop and power policy**, with the Alt-Tab fix, the tray's switch and the config.
@@ -288,7 +295,7 @@ Each step ends in commits that compile and pass CI, and every run that needs you
 - **Gaps may be wrong.** An app can report one element per region, or elements whose bounds don't match what's drawn. Then vision stays off where it's needed. Spike F measures it on the real apps, and a config list could force vision on for an app.
 - **Clickable text that accessibility calls plain text**, such as a web page's own click handlers, gets no hint from either side. It gets none in M1 either.
 - **Moving 3D views are hot tiles,** searched only at the hotkey, possibly a whole monitor of them. A full read took up to 16 ms at p95 in Spike B, so the 10 ms deadline will cut some off.
-- **A full-screen remote desktop or canvas app** is where vision is needed most, and may get none in M2: capture is closed there unless Spike G shows that it opens fast enough. Closing it may not be needed, and whether an open duplication costs such an app independent flip isn't known. The same check is still open for the overlay (D-011).
+- **A full-screen remote desktop or canvas app** is where vision is needed most. Capture closes there and opens again at the hotkey: Spike G had the first image 8–16 ms after opening, with the device kept (D-034). Closing it may not be needed, and whether an open duplication costs such an app independent flip isn't known. The same check is still open for the overlay (D-011).
 - **Screen pixels are sensitive.** They stay in memory, are never logged, and are only saved by `collect`.
 
 ## Not settled from M1
