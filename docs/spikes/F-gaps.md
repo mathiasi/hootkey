@@ -2,7 +2,7 @@
 
 Status, 2026-11-27: done. The rule for `known` is C, and the app for M2's done check is Bambu Studio, both chosen by the user the same day; the decision is D-027. M2's step 2 in [PLAN.md](../PLAN.md).
 
-The tool is `spikes/gaps`, run as `out\windows\gaps.exe measure|collect|report|redraw` from the repository's root:
+The tool is `spikes/gaps`, run as `out\windows\gaps.exe measure|collect|report|redraw` from the repository's root. Its `collect` has since moved to `hootkey-bench collect` (M2's step 3), with the same rules and format; the spike keeps `measure`, `report` and `redraw`.
 - It lists the windows a hint could be on, as `hootkey-a11y` does, and walks every visible one with Hootkey's query, twice (Chromium apps return a skeleton at first, D-013), with Hootkey's 2 s timeout.
 - For each window, it measures the share of its visible area that is a **gap**: covered by no element that a rule counts as known. It counts pixel by pixel, with what other windows cover cut away, so the numbers are exact for the rectangles the apps report.
 - It sends no input and changes no window. Its logs, in `spikes/gaps/logs/` (git-ignored), carry executable names, window classes, rectangles, control types, counts and times: never titles, element names or text.

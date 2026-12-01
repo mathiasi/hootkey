@@ -42,6 +42,7 @@ pub enum WalkError {
 }
 
 /// COM on this thread, as MTA, until dropped: after everything that uses it.
+#[derive(Debug)]
 pub struct Com {
     /// It belongs to the thread that made it.
     _not_send: PhantomData<*const ()>,

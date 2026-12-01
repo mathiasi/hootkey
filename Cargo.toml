@@ -41,6 +41,8 @@ objc2-core-graphics = { version = "0.3.2", default-features = false, features = 
 objc2-core-text = { version = "0.3.2", default-features = false, features = ["std"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std"] }
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std"] }
+# Fixtures and the local corpus, in hootkey-bench only (docs/PLAN.md).
+png = "0.18.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2.0.21"
@@ -57,6 +59,8 @@ tray-icon = { version = "0.26.1", default-features = false }
 uiautomation = { version = "=0.25.1", default-features = false, features = ["input"] }
 windows = "0.62.2"
 windows-numerics = "0.3.1"
+# Tile hashes (docs/PLAN.md, "Tiles").
+xxhash-rust = { version = "0.8.21", default-features = false, features = ["xxh3"] }
 
 [workspace.lints.rust]
 # A file that needs `unsafe` says so, with the reason:

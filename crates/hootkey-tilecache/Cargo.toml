@@ -9,7 +9,9 @@ publish.workspace = true
 
 [dependencies]
 hootkey-core.workspace = true
+hootkey-vision.workspace = true
 thiserror.workspace = true
+xxhash-rust.workspace = true
 
 [lints]
 workspace = true

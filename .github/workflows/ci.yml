@@ -30,6 +30,33 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: cargo test --workspace --all-features --locked
 
+  bench:
+    # The fixtures' per-stage times, recall and extras; and on a pull request
+    # the gate (docs/PLAN.md, "Bench and fixtures"): the base commit's bench
+    # and this one, built here and run in turns on this runner.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+      - run: cargo build --release --locked -p hootkey-bench
+      - name: Bench on the fixtures
+        shell: bash
+        run: target/release/hootkey-bench run --rounds 5 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Build the base commit's bench
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git worktree add ../base "$BASE"
+          cargo build --release --locked -p hootkey-bench --manifest-path ../base/Cargo.toml --target-dir ../base-target
+      - name: Gate against the base commit
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: target/release/hootkey-bench gate --base ../base-target/release/hootkey-bench --turns 5 | tee -a "$GITHUB_STEP_SUMMARY"
+
   deny:
     runs-on: ubuntu-24.04
     steps:

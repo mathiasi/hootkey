@@ -18,6 +18,7 @@
 
 mod desk;
 mod events;
+pub mod inspect;
 mod uia;
 mod worker;
 

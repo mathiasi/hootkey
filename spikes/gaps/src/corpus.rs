@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `collect`'s output: each monitor as PNG, every element's box as COCO
-//! JSON (the brief's format), and pictures of the gaps under each rule,
-//! all into one folder of a git-ignored corpus. Only written when the user
-//! runs `collect`; pixels are never logged.
+//! A collected run's annotations (COCO JSON, the brief's format) and
+//! pictures of the gaps under each rule, drawn again from its saved
+//! screenshots by `redraw`. Collecting moved to `hootkey-bench collect`.
 
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter};
@@ -16,21 +15,6 @@ use crate::cover::{Masks, NOBODY};
 use crate::model::{Run, rect};
 use crate::rules::{CATEGORIES, N, RULES, category};
 
-/// The corpus folder ignores everything in it, itself included, so its
-/// pictures can't be committed even where `.gitignore` doesn't list it.
-pub fn ensure_ignored(root: &Path) -> Result<(), String> {
-    fs::create_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))?;
-    let ignore = root.join(".gitignore");
-    if !ignore.exists() {
-        fs::write(
-            &ignore,
-            "# Screenshots of real apps: never committed (docs/PLAN.md).\n*\n",
-        )
-        .map_err(|e| format!("{}: {e}", ignore.display()))?;
-    }
-    Ok(())
-}
-
 pub fn write_rgb(path: &Path, w: usize, h: usize, rgb: &[u8]) -> Result<(), String> {
     let err = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
     let file = File::create(path).map_err(|e| err(&e))?;
@@ -41,14 +25,6 @@ pub fn write_rgb(path: &Path, w: usize, h: usize, rgb: &[u8]) -> Result<(), Stri
     let mut writer = enc.write_header().map_err(|e| err(&e))?;
     writer.write_image_data(rgb).map_err(|e| err(&e))?;
     writer.finish().map_err(|e| err(&e))
-}
-
-pub fn bgra_to_rgb(bgra: &[u8]) -> Vec<u8> {
-    let mut rgb = Vec::with_capacity(bgra.len() / 4 * 3);
-    for px in bgra.as_chunks::<4>().0 {
-        rgb.extend_from_slice(&[px[2], px[1], px[0]]);
-    }
-    rgb
 }
 
 const GAP: [u8; 3] = [255, 0, 200];
@@ -217,19 +193,6 @@ pub fn coco(run: &Run, a: &Analysis, files: &[String]) -> Value {
 
 fn image_file(i: usize) -> String {
     format!("m{i}.png")
-}
-
-/// Writes the images, overlays and annotations of one run into `dir`.
-/// `shots` are each monitor's BGRA pixels, in the run's monitor order.
-pub fn write(dir: &Path, run: &Run, a: &Analysis, shots: &[Vec<u8>]) -> Result<(), String> {
-    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let mut images = Vec::new();
-    for (i, (m, bgra)) in a.masks.iter().zip(shots).enumerate() {
-        let rgb = bgra_to_rgb(bgra);
-        write_rgb(&dir.join(image_file(i)), m.w, m.h, &rgb)?;
-        images.push(rgb);
-    }
-    annotate(dir, run, a, &images)
 }
 
 /// Draws the overlays and writes the annotations again from the saved

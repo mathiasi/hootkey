@@ -1,12 +1,201 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Runs detectors over a screenshot corpus and reports p50/p95 per stage and
-//! recall against accessibility ground truth. Skeleton until M2.
+//! `hootkey-bench`: see the crate's documentation and `USAGE`.
 
 #![forbid(unsafe_code)]
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 
+use hootkey_bench::{fixtures, gate, run};
+
+const USAGE: &str = "usage:
+  hootkey-bench run [--fixtures DIR] [--corpus DIR]... [--rounds N] [--threshold X] [--tile PX] [--overlap PX]
+                    [--json] [--draw DIR]
+      With neither --fixtures nor --corpus, runs the committed fixtures.
+  hootkey-bench gate --base BIN [--head BIN] [--fixtures DIR] [--turns N] [--tolerance X]
+  hootkey-bench collect [--label NAME] [--delay-s N] [--timeout-ms N] [--walks N] [--corpus DIR]
+      Windows only. Saves screenshots of every monitor into the git-ignored corpus.
+  hootkey-bench fixtures RAW_DIR OUT_DIR";
+
 fn main() -> ExitCode {
-    eprintln!("hootkey-bench: no detectors or fixtures yet; they arrive in M2");
-    ExitCode::SUCCESS
+    match cli() {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `--name value` pairs, and `--json` alone.
+struct Args(std::vec::IntoIter<String>);
+
+impl Args {
+    fn next_pair(&mut self) -> Result<Option<(String, String)>, String> {
+        let Some(name) = self.0.next() else {
+            return Ok(None);
+        };
+        if name == "--json" {
+            return Ok(Some((name, String::new())));
+        }
+        let value = self
+            .0
+            .next()
+            .ok_or_else(|| format!("{name} needs a value\n{USAGE}"))?;
+        Ok(Some((name, value)))
+    }
+}
+
+fn num<T: std::str::FromStr>(name: &str, v: &str) -> Result<T, String>
+where
+    T::Err: std::fmt::Display,
+{
+    v.parse().map_err(|e| format!("{name}: {e}"))
+}
+
+fn cli() -> Result<ExitCode, String> {
+    let mut all: Vec<String> = std::env::args().skip(1).collect();
+    if all.is_empty() {
+        return Err(USAGE.into());
+    }
+    let cmd = all.remove(0);
+    match cmd.as_str() {
+        "run" => run_cmd(Args(all.into_iter())),
+        "gate" => gate_cmd(Args(all.into_iter())),
+        "collect" => collect_cmd(Args(all.into_iter())),
+        "fixtures" => match all.as_slice() {
+            [raw, out] => {
+                let n = fixtures::assemble(raw.as_ref(), out.as_ref())?;
+                eprintln!("{n} fixture images in {out}");
+                Ok(ExitCode::SUCCESS)
+            }
+            _ => Err(USAGE.into()),
+        },
+        _ => Err(USAGE.into()),
+    }
+}
+
+fn run_cmd(mut args: Args) -> Result<ExitCode, String> {
+    let mut opts = run::Options {
+        datasets: Vec::new(),
+        rounds: 3,
+        config: Default::default(),
+        draw: None,
+    };
+    let mut json = false;
+    while let Some((name, v)) = args.next_pair()? {
+        match name.as_str() {
+            "--fixtures" | "--corpus" => opts.datasets.push(PathBuf::from(v)),
+            "--rounds" => opts.rounds = num(&name, &v)?,
+            "--threshold" => opts.config.rules.min_confidence = num(&name, &v)?,
+            "--tile" => opts.config.tile = num(&name, &v)?,
+            "--overlap" => opts.config.overlap = num(&name, &v)?,
+            "--draw" => opts.draw = Some(PathBuf::from(v)),
+            "--json" => json = true,
+            _ => return Err(format!("bad option {name}\n{USAGE}")),
+        }
+    }
+    if opts.datasets.is_empty() {
+        opts.datasets.push(run::fixtures_dir());
+    }
+    let report = run::run(&opts)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("{}", report.markdown());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn gate_cmd(mut args: Args) -> Result<ExitCode, String> {
+    let mut base = None;
+    let mut head = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut fixtures = run::fixtures_dir();
+    let (mut turns, mut tolerance) = (5, 0.2);
+    while let Some((name, v)) = args.next_pair()? {
+        match name.as_str() {
+            "--base" => base = Some(PathBuf::from(v)),
+            "--head" => head = PathBuf::from(v),
+            "--fixtures" => fixtures = PathBuf::from(v),
+            "--turns" => turns = num(&name, &v)?,
+            "--tolerance" => tolerance = num(&name, &v)?,
+            _ => return Err(format!("bad option {name}\n{USAGE}")),
+        }
+    }
+    let base = base.ok_or_else(|| format!("gate needs --base\n{USAGE}"))?;
+    let out = gate::gate(&gate::Options {
+        base,
+        head,
+        fixtures,
+        turns,
+        tolerance,
+    })?;
+    println!("{}", out.summary);
+    Ok(if out.pass {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+#[cfg(not(windows))]
+fn collect_cmd(_args: Args) -> Result<ExitCode, String> {
+    Err("collect needs Windows; run and gate work anywhere".into())
+}
+
+#[cfg(windows)]
+fn collect_cmd(mut args: Args) -> Result<ExitCode, String> {
+    use hootkey_bench::collect::{self, win};
+
+    let mut opts = win::Options {
+        label: "run".into(),
+        timeout_ms: 2000,
+        walks: 2,
+    };
+    let mut corpus = PathBuf::from("corpus/local");
+    let mut delay_s = 0u64;
+    while let Some((name, v)) = args.next_pair()? {
+        match name.as_str() {
+            "--label" => opts.label = collect::clean(&v),
+            "--timeout-ms" => opts.timeout_ms = num(&name, &v)?,
+            "--walks" => opts.walks = num(&name, &v)?,
+            "--delay-s" => delay_s = num(&name, &v)?,
+            "--corpus" => corpus = PathBuf::from(v),
+            _ => return Err(format!("bad option {name}\n{USAGE}")),
+        }
+    }
+    if delay_s > 0 {
+        eprintln!("starting in {delay_s} s");
+        std::thread::sleep(std::time::Duration::from_secs(delay_s));
+    }
+    let (ds, shots) = win::take(&opts)?;
+    collect::ensure_ignored(&corpus)?;
+    let dir = corpus.join(format!("{}-{}", ds.info.unix_time, opts.label));
+    collect::write(&dir, &ds, &shots)?;
+    println!(
+        "| Window | Elements | Clickable | Visible | Gap under C |\n| --- | --- | --- | --- | --- |"
+    );
+    for (z, w) in ds.windows.iter().enumerate() {
+        let (all, clickable) = ds
+            .annotations
+            .iter()
+            .filter(|a| a.window == z)
+            .fold((0, 0), |(a, c), x| (a + 1, c + usize::from(x.clickable)));
+        let known = w.known_px.get("c-text").copied().unwrap_or(0);
+        let gap = if w.visible_px > 0 {
+            100.0 * w.visible_px.saturating_sub(known) as f64 / w.visible_px as f64
+        } else {
+            0.0
+        };
+        println!(
+            "| {} | {all} | {clickable} | {:.2} MP | {gap:.1}% |",
+            w.exe,
+            w.visible_px as f64 / 1e6
+        );
+    }
+    eprintln!("corpus: {}", dir.display());
+    Ok(ExitCode::SUCCESS)
 }

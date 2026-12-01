@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Per-monitor tile grid in logical pixels. Tile hashing, the detection cache
-//! and scroll-offset detection arrive in M2.
+//! Per-monitor tile grid in logical pixels, a tile's pixels
+//! ([`pixels`]: downscaled and hashed), and joining tiles' detections at
+//! their seams ([`seams`]). The tile states and the detection cache arrive
+//! in M2's step 6.
 
 #![forbid(unsafe_code)]
+
+pub mod pixels;
+pub mod seams;
 
 use hootkey_core::Rect;
 
