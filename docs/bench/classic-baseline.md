@@ -26,7 +26,7 @@ Status, 2026-11-27: M2's step 3 is built and measured. What to do about what it 
 - **`hootkey-core::merge::keep_vision`**, the plan's merge rule: a box is dropped below the threshold, if its click point is in no gap or on a known area, or at an IoU of 0.5 with a known area; the rest most confident first, at most 200 per monitor. Step 8 wires it in.
 - **`hootkey-a11y::win::inspect`:** the provider's own window list and walk, public, so `collect` uses Hootkey's query instead of a copy.
 - **`hootkey-bench`:**
-  - `run` puts every image of the fixtures or the corpus through what Hootkey will do (per tile: downscale, hash, search; then seams and merge), times each stage, and scores it. `--draw` writes pictures; for the corpus they go into the git-ignored `corpus/local/`.
+  - `run` puts every image of the fixtures or the corpus through what Hootkey will do (per tile: downscale, hash, search; then seams and merge), times each stage, and scores it. `--draw` writes pictures and each image's hints (positions and rules only); for the corpus they go into the git-ignored `corpus/local/`.
   - `gate`, for CI: the base commit's bench and this one, built on the same runner and run in turns (5 each). It fails if searching a tile, or all tiles of a monitor, is more than 20% slower at p50, or if one target fewer is found.
   - `collect`, moved here from Spike F's tool with its rules (A, B, C and "clickable" flags per box): only when you run it, into `corpus/local/`, which has its own `.gitignore`. It never commits pixels.
   - `fixtures`, which turns the fixture pages' own truth into COCO with the same rules.
@@ -88,6 +88,22 @@ What this says:
 - **Outside Bambu Studio and Fusion 360, vision adds few hints:** 31 over 15 windows. Spike F found by eye that those apps' gaps are background, so these are most likely wrong, but they weren't looked at.
 - **In Bambu Studio it adds 173**, 113 of them on lines of text. Spike F saw unreported tabs, toolbars, an icon column, and the settings panel's labels and section icons in its gaps. Tabs are text and get a hint that way; the settings panel's labels can't be clicked, and the rules can't tell them apart. Which of the 173 are right isn't known yet: the pictures are ready for a look (below).
 - **Half of what the detector finds is text.** Without labels it finds 34% of real controls, not 68%. Words in a line say nothing about whether the line is clickable.
+
+### A look at Bambu Studio's hints, 2026-12-01
+
+With the user's OK, I looked at both Bambu Studio images (run 1's middle monitor at 100%, run 3's laptop panel at 150%): every hint enlarged on a numbered sheet, and the toolbar, side panel and plate edges at full size. One person's judgement, from how things look, nothing clicked; n = 2 images of one arrangement.
+
+| | Run 1 | Run 3 | Both |
+| --- | --- | --- | --- |
+| Hints in gaps | 86 | 87 | 173 |
+| On a control, or part of one | 28 | 20 | **48 (28%)** |
+| On nothing that clicks | 54 | 62 | **116 (67%)** |
+| Can't tell | 4 | 5 | 9 |
+
+- **Where the wrong ones are:** 80 on the 3D model, the bed and the axes (this model carries raised lettering, which the text rules take for labels), 31 on the settings panel's labels, which accessibility doesn't report, and 5 on group frames, between two icons, or on the plate's thumbnail.
+- **By rule:** labels 25 right of 113, icons 19 of 48, filled outlines 4 of 6, fields 0 of 6.
+- **What it finds of what accessibility misses:** of about 68 unreported controls I could pick out over the two images (the toolbar above the plate, the plate's icon column, its name and thumbnail icons, the view cube, its fit button, a notification's close button, a small icon by the tabs), 34 have a hint's click point on them. The plate's icon column: 9 of 10. The view cube and the buttons near it: all. **The toolbar above the plate: 12 of 44 icons**, because icons 10–20 px apart join into one long line of text, and that line gets one hint in its middle. Of the 48 right hints, 41 are on those 34 controls (7 of them a second hint on one), and 7 are on other controls: a dialog's scroll bar, units inside fields, a spin button.
+- So in the done check's app, **the classical rules put about 2.4 wrong hints on screen for each right one, and miss about half of what's missing.** Two causes account for most of it: the 3D scene, and toolbars joined into lines.
 - Chrome's recall is the lowest (55%): its pages are mostly text, links inside text, and controls without frames.
 
 ### Stages, on the corpus, 10 rounds
@@ -123,7 +139,7 @@ Searched as one image, the 9 monitors have 1,637 elements; 108 of them (6.6%) ha
 
 ## Not measured
 
-- **Whether the hints in gaps are right.** Pictures for a look are in `D:\private\hootkey\corpus\local\detections\<run>\m0–m2.png` (git-ignored, not opened yet): gaps tinted magenta, accessibility's targets green if found and red if not, detections thin blue, the hints in gaps thick orange with a dot on the click point.
+- **Whether the hints in gaps are right**, outside Bambu Studio (above): Fusion 360's 34 and the 31 in the other apps weren't looked at. Pictures are in `D:\private\hootkey\corpus\local\detections\<run>\m0–m2.png` (git-ignored): gaps tinted magenta, accessibility's targets green if found and red if not, detections thin blue, the hints in gaps thick orange with a dot on the click point. Beside each, `m*-hints.json` lists the hints' positions and rules, without pixels or text, and the Bambu Studio runs have the numbered sheets used for the look.
 - **Recall inside real gaps:** there is no truth there without labelling by hand.
 - Reading tiles from the GPU (Spike G), hot tiles, the deadline at the hotkey.
 - Other states and apps, as in Spike F; a remote desktop; a canvas in a real app (only our page).

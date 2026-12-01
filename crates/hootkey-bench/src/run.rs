@@ -261,6 +261,11 @@ pub fn run(opts: &Options) -> Result<Report, String> {
                     r,
                     threshold,
                 )?;
+                crate::draw::hints(
+                    &out.join(img.file_name.replace(".png", "-hints.json")),
+                    &l.ds,
+                    r,
+                )?;
             }
         }
     }

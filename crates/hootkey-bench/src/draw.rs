@@ -113,3 +113,25 @@ pub fn gaps(path: &Path, px: &Bgra, g: &Gaps) -> Result<(), String> {
     gaps_into(&mut rgb, g);
     image::save_rgb(path, px.w, px.h, &rgb)
 }
+
+/// The hints the merge keeps, beside their picture, for a look by eye:
+/// positions, the rule that made each and its window's executable. No
+/// pixels and no text.
+pub fn hints(path: &Path, ds: &Dataset, r: &ImageResult) -> Result<(), String> {
+    let list: Vec<serde_json::Value> = r
+        .kept
+        .iter()
+        .map(|&k| {
+            let b = &r.boxes[k];
+            let window = r.gaps.owner.get(b.click_point.x, b.click_point.y);
+            serde_json::json!({
+                "box": [b.bounds.x, b.bounds.y, b.bounds.w, b.bounds.h],
+                "click": [b.click_point.x, b.click_point.y],
+                "rule": hootkey_vision::classic::confidence::rule(b.confidence),
+                "exe": window.and_then(|w| ds.windows.get(w)).map_or("?", |w| w.exe.as_str()),
+            })
+        })
+        .collect();
+    let text = serde_json::to_string(&list).map_err(|e| e.to_string())?;
+    std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+}
