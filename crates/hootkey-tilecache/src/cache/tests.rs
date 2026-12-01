@@ -1,0 +1,558 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use hootkey_core::{GlobalPoint, MonitorId};
+use hootkey_vision::{DetectError, DetectionKind, Detector};
+
+use super::*;
+
+fn monitor(w: u32, h: u32, scale: f32) -> Monitor {
+    Monitor {
+        id: MonitorId(1),
+        name: "test".into(),
+        size_px: (w, h),
+        scale,
+        origin: GlobalPoint::new(0.0, 0.0),
+        px_per_global: 1.0,
+        primary: true,
+    }
+}
+
+fn ms(v: u64) -> Timestamp {
+    Timestamp(v * 1_000_000)
+}
+
+/// 1280 × 800 at 100%: 6 × 4 tiles of 256 px, the first column's at x 0,
+/// 224, 448, 672, 896 and 1024, the rows' at y 0, 224, 448 and 544.
+fn cache() -> TileCache {
+    TileCache::new(&monitor(1280, 800, 1.0), Params::default(), ms(0)).unwrap()
+}
+
+fn id_at(c: &TileCache, x: i32, y: i32) -> TileId {
+    c.ids()
+        .find(|&id| (c.bounds(id).x, c.bounds(id).y) == (x, y))
+        .unwrap()
+}
+
+fn read(at: u64) -> Read {
+    Read {
+        at: ms(at),
+        image: ms(at),
+    }
+}
+
+/// Every tile read at `at`, each with nothing in it.
+fn clean(c: &mut TileCache, at: u64) {
+    for id in c.ids() {
+        if c.lookup(id, read(at), id.index() as u64) == Lookup::New {
+            c.store(id, read(at), id.index() as u64, Vec::new());
+        }
+    }
+}
+
+fn det(x: i32, y: i32, w: u32, h: u32) -> Detection {
+    let bounds = Rect::new(x, y, w, h);
+    Detection {
+        bounds,
+        click_point: bounds.center(),
+        confidence: 0.5,
+        kind: DetectionKind::Element,
+    }
+}
+
+const CARET: Rect = Rect::new(10, 10, 3, 29);
+
+#[test]
+fn a_new_cache_has_every_tile_dirty_and_due() {
+    let c = cache();
+    assert_eq!(c.len(), 24);
+    for id in c.ids() {
+        assert_eq!(
+            c.state(id, ms(0)),
+            TileState::Dirty {
+                since: ms(0),
+                settled: true
+            }
+        );
+    }
+    assert_eq!(c.due(ms(0)).len(), 24);
+    assert_eq!(c.next_due(), Some(ms(0)));
+}
+
+#[test]
+fn tiles_read_are_clean_and_nothing_is_due() {
+    let mut c = cache();
+    clean(&mut c, 1000);
+    assert!(c.ids().all(|id| c.state(id, ms(1000)) == TileState::Clean));
+    assert!(c.due(ms(5000)).is_empty());
+    assert_eq!(c.next_due(), None);
+}
+
+#[test]
+fn a_dirty_rect_dirties_the_tiles_under_it_until_they_settle() {
+    let mut c = cache();
+    clean(&mut c, 0);
+    c.frame(ms(2000), &[CARET]);
+    let first = id_at(&c, 0, 0);
+    assert_eq!(
+        c.state(first, ms(2000)),
+        TileState::Dirty {
+            since: ms(2000),
+            settled: false
+        }
+    );
+    assert_eq!(
+        c.ids()
+            .filter(|&id| c.state(id, ms(2000)) != TileState::Clean)
+            .count(),
+        1
+    );
+    assert!(c.due(ms(2149)).is_empty());
+    assert_eq!(c.due(ms(2150)), vec![first]);
+    assert_eq!(c.next_due(), Some(ms(2150)));
+
+    // In the overlap, both tiles.
+    c.frame(ms(2200), &[Rect::new(230, 10, 4, 4)]);
+    assert_eq!(c.due(ms(2350)).len(), 2);
+}
+
+#[test]
+fn another_change_starts_the_wait_again() {
+    let mut c = cache();
+    clean(&mut c, 0);
+    c.frame(ms(2000), &[CARET]);
+    c.frame(ms(2100), &[CARET]);
+    let first = id_at(&c, 0, 0);
+    assert_eq!(
+        c.state(first, ms(2200)),
+        TileState::Dirty {
+            since: ms(2000),
+            settled: false
+        }
+    );
+    assert!(c.due(ms(2249)).is_empty());
+    assert_eq!(c.due(ms(2250)), vec![first]);
+}
+
+#[test]
+fn a_tile_is_read_in_the_background_at_most_once_a_second() {
+    let mut c = cache();
+    clean(&mut c, 1000);
+    c.frame(ms(1010), &[CARET]);
+    // Settled at 1160, but read at 1000.
+    assert!(c.due(ms(1999)).is_empty());
+    assert_eq!(c.next_due(), Some(ms(2000)));
+    assert_eq!(c.due(ms(2000)), vec![id_at(&c, 0, 0)]);
+}
+
+/// Frames at 60 a second from `start` for `n` frames, each dirtying
+/// `every` and, on every `third`-th frame, `some`. Returns the last time.
+fn frames_60(c: &mut TileCache, start: u64, n: u64, every: Rect, some: Option<Rect>) -> u64 {
+    let mut t = start;
+    for k in 0..n {
+        t = start + k * 1000 / 60;
+        let mut dirty = vec![every];
+        if let Some(s) = some
+            && k % 3 == 0
+        {
+            dirty.push(s);
+        }
+        c.frame(ms(t), &dirty);
+    }
+    t
+}
+
+#[test]
+fn a_tile_that_changes_in_most_frames_is_hot_and_read_only_on_demand() {
+    let mut c = cache();
+    clean(&mut c, 0);
+    let first = id_at(&c, 0, 0);
+    // The 6th change can still settle...
+    let t = frames_60(&mut c, 2000, 6, CARET, None);
+    assert!(matches!(c.state(first, ms(t)), TileState::Dirty { .. }));
+    // ...the 7th can't.
+    c.frame(ms(t + 16), &[CARET]);
+    assert_eq!(
+        c.state(first, ms(t + 16)),
+        TileState::Hot { since: ms(2000) }
+    );
+
+    let last = frames_60(&mut c, 3000, 30, CARET, None);
+    // Settled, but hot: not read in the background.
+    assert_eq!(
+        c.state(first, ms(last + 200)),
+        TileState::Hot { since: ms(2000) }
+    );
+    assert!(c.due(ms(last + 200)).is_empty());
+    assert_eq!(c.on_demand(Point::new(0, 0)), vec![first]);
+    // Still for a second: it has cooled, and is due.
+    assert_eq!(c.next_due(), Some(ms(last + 1000)));
+    assert_eq!(
+        c.state(first, ms(last + 1000)),
+        TileState::Dirty {
+            since: ms(2000),
+            settled: true
+        }
+    );
+    assert_eq!(c.due(ms(last + 1000)), vec![first]);
+}
+
+#[test]
+fn a_tile_that_cooled_is_not_hot_after_one_more_change() {
+    let mut c = cache();
+    clean(&mut c, 0);
+    let first = id_at(&c, 0, 0);
+    let last = frames_60(&mut c, 2000, 30, CARET, None);
+    assert!(matches!(c.state(first, ms(last)), TileState::Hot { .. }));
+    c.frame(ms(last + 1200), &[CARET]);
+    assert!(matches!(
+        c.state(first, ms(last + 1200)),
+        TileState::Dirty { .. }
+    ));
+}
+
+#[test]
+fn a_blinking_caret_is_never_hot() {
+    let mut c = cache();
+    clean(&mut c, 0);
+    let first = id_at(&c, 0, 0);
+    for k in 0..20 {
+        let t = 2000 + k * 530;
+        c.frame(ms(t), &[CARET]);
+        assert!(
+            matches!(c.state(first, ms(t)), TileState::Dirty { .. }),
+            "blink {k}"
+        );
+    }
+}
+
+#[test]
+fn a_tile_that_changes_in_few_of_many_frames_is_not_hot() {
+    // A video in one tile at 60 frames a second; another tile changes in
+    // every third frame, 20 times a second.
+    let mut c = cache();
+    clean(&mut c, 0);
+    let video = Rect::new(600, 300, 40, 40);
+    let last = frames_60(&mut c, 2000, 60, video, Some(CARET));
+    assert!(matches!(
+        c.state(id_at(&c, 448, 224), ms(last)),
+        TileState::Hot { .. }
+    ));
+    assert!(matches!(
+        c.state(id_at(&c, 0, 0), ms(last)),
+        TileState::Dirty { .. }
+    ));
+}
+
+#[test]
+fn pixels_seen_before_cost_no_detection() {
+    // A caret, on and off: two hashes, each detected once.
+    let mut c = cache();
+    clean(&mut c, 0);
+    let first = id_at(&c, 0, 0);
+    let mut detected = 0;
+    for k in 0..6u64 {
+        let t = 2000 + k * 1000;
+        c.frame(ms(t), &[CARET]);
+        let hash = 100 + k % 2;
+        assert_eq!(c.due(ms(t + 150)), vec![first]);
+        if c.lookup(first, read(t + 150), hash) == Lookup::New {
+            detected += 1;
+            c.store(first, read(t + 150), hash, vec![det(10, 10, 3, 29)]);
+        }
+        assert_eq!(c.state(first, ms(t + 150)), TileState::Clean);
+        assert_eq!(c.hash(first), Some(hash));
+    }
+    assert_eq!(detected, 2);
+}
+
+#[test]
+fn a_tile_keeps_its_last_four_results() {
+    let mut c = cache();
+    let first = id_at(&c, 0, 0);
+    for hash in 1..=5 {
+        assert_eq!(c.lookup(first, read(hash * 1000), hash), Lookup::New);
+        c.store(
+            first,
+            read(hash * 1000),
+            hash,
+            vec![det(0, 0, 10, hash as u32)],
+        );
+    }
+    assert_eq!(c.lookup(first, read(6000), 1), Lookup::New);
+    assert_eq!(c.lookup(first, read(6000), 2), Lookup::Cached);
+    assert_eq!(c.detections(first), &[det(0, 0, 10, 2)]);
+    // 2 is now the newest, so 3 goes next.
+    c.store(first, read(7000), 6, Vec::new());
+    assert_eq!(c.lookup(first, read(8000), 2), Lookup::Cached);
+    assert_eq!(c.lookup(first, read(8000), 3), Lookup::New);
+}
+
+#[test]
+fn a_read_of_an_older_image_leaves_the_tile_dirty_since_what_it_missed() {
+    let mut c = cache();
+    clean(&mut c, 0);
+    let first = id_at(&c, 0, 0);
+    for t in [2000, 2100, 2200] {
+        c.frame(ms(t), &[CARET]);
+    }
+    let older = Read {
+        at: ms(2400),
+        image: ms(2050),
+    };
+    assert_eq!(c.lookup(first, older, 7), Lookup::New);
+    c.store(first, older, 7, Vec::new());
+    assert_eq!(
+        c.state(first, ms(2400)),
+        TileState::Dirty {
+            since: ms(2100),
+            settled: true
+        }
+    );
+    let newer = Read {
+        at: ms(3400),
+        image: ms(2200),
+    };
+    c.store(first, newer, 8, Vec::new());
+    assert_eq!(c.state(first, ms(3400)), TileState::Clean);
+}
+
+#[test]
+fn a_frame_that_comes_after_a_read_of_its_image_changes_nothing() {
+    let mut c = cache();
+    clean(&mut c, 0);
+    let first = id_at(&c, 0, 0);
+    let r = Read {
+        at: ms(2010),
+        image: ms(2000),
+    };
+    c.store(first, r, 7, Vec::new());
+    c.frame(ms(1990), &[CARET]);
+    c.frame(ms(2000), &[CARET]);
+    assert_eq!(c.state(first, ms(2010)), TileState::Clean);
+    c.frame(ms(2001), &[CARET]);
+    assert!(matches!(c.state(first, ms(2010)), TileState::Dirty { .. }));
+}
+
+#[test]
+fn only_watched_tiles_are_due_or_read_on_demand() {
+    let mut c = cache();
+    c.watch(&[CARET]);
+    let first = id_at(&c, 0, 0);
+    assert_eq!(c.due(ms(0)), vec![first]);
+    assert_eq!(c.on_demand(Point::new(1000, 700)), vec![first]);
+    clean(&mut c, 0);
+    c.frame(ms(2000), &[Rect::new(1200, 700, 10, 10)]);
+    assert_eq!(c.next_due(), None);
+    c.watch(&[Rect::new(0, 0, 1280, 800)]);
+    assert_eq!(c.next_due(), Some(ms(2150)));
+}
+
+#[test]
+fn on_demand_is_nearest_the_cursor_first() {
+    let c = cache();
+    let ids = c.on_demand(Point::new(1270, 790));
+    assert_eq!(ids.len(), 24);
+    assert_eq!(c.bounds(ids[0]), Rect::new(1024, 544, 256, 256));
+    let d: Vec<f64> = ids
+        .iter()
+        .map(|&id| distance(&c.bounds(id), 1270.0, 790.0))
+        .collect();
+    assert!(d.windows(2).all(|w| w[0] <= w[1]));
+}
+
+#[test]
+fn at_150_percent_physical_rects_map_to_logical_tiles() {
+    // 1920 × 1200 at 150% is 1280 × 800 logical, the same grid.
+    let mut c = TileCache::new(&monitor(1920, 1200, 1.5), Params::default(), ms(0)).unwrap();
+    assert_eq!(c.len(), 24);
+    clean(&mut c, 0);
+    // Physical 336 is logical 224, where the second column starts.
+    c.frame(ms(2000), &[Rect::new(336, 0, 1, 1)]);
+    assert_eq!(c.due(ms(2150)).len(), 2);
+    clean(&mut c, 3000);
+    // Physical 335 is in logical 223, the first column's alone.
+    c.frame(ms(4000), &[Rect::new(335, 0, 1, 1)]);
+    assert_eq!(c.due(ms(4150)), vec![id_at(&c, 0, 0)]);
+    assert_eq!(c.area_px(id_at(&c, 224, 0)), Rect::new(336, 0, 384, 384));
+}
+
+#[test]
+fn a_tiles_area_covers_its_pixels_and_stays_on_the_monitor() {
+    // The laptop panel: 2560 × 1600 at 150% is 1707 × 1067 logical, a
+    // little more than the physical pixels.
+    let c = TileCache::new(&monitor(2560, 1600, 1.5), Params::default(), ms(0)).unwrap();
+    let screen = Rect::new(0, 0, 2560, 1600);
+    for id in c.ids() {
+        let (b, a) = (c.bounds(id), c.area_px(id));
+        assert_eq!(screen.intersection(&a), Some(a));
+        assert!(f64::from(a.x) <= f64::from(b.x) * 1.5);
+        assert!(f64::from(a.y) <= f64::from(b.y) * 1.5);
+        let right = f64::from(b.x + b.w as i32) * 1.5;
+        assert!(f64::from(a.x + a.w as i32) >= right.min(2560.0));
+    }
+}
+
+#[test]
+fn a_tiles_pixels_from_its_area_are_those_of_the_whole_image() {
+    for scale in [1.0, 1.25, 1.5] {
+        let (w, h) = (1000u32, 700u32);
+        let mut px = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let g = ((x * 7 + y * 13) % 251) as u8;
+                px.extend_from_slice(&[g, g / 2, 255 - g, 255]);
+            }
+        }
+        let whole = TileImage {
+            bgra: &px,
+            stride: w as usize * 4,
+            width: w,
+            height: h,
+        };
+        let c = TileCache::new(&monitor(w, h, scale), Params::default(), ms(0)).unwrap();
+        let (mut want, mut got) = (Vec::new(), Vec::new());
+        for id in c.ids() {
+            pixels::downscale(&whole, scale, c.bounds(id), &mut want);
+            let a = c.area_px(id);
+            let part: Vec<u8> = (a.y..a.y + a.h as i32)
+                .flat_map(|y| {
+                    let row = (y as usize * w as usize + a.x as usize) * 4;
+                    px[row..row + a.w as usize * 4].to_vec()
+                })
+                .collect();
+            let part = TileImage {
+                bgra: &part,
+                stride: a.w as usize * 4,
+                width: a.w,
+                height: a.h,
+            };
+            c.tile_pixels(id, &part, Point::new(a.x, a.y), &mut got);
+            assert_eq!(got, want, "tile {} at {scale}", id.index());
+        }
+    }
+}
+
+#[test]
+fn a_monitors_list_is_its_tiles_results_joined_at_the_seams() {
+    let mut c = cache();
+    let (a, b) = (id_at(&c, 0, 0), id_at(&c, 224, 0));
+    assert!(c.joined().is_empty());
+    // A button from 200 to 300, cut by both tiles.
+    c.store(a, read(1000), 1, vec![det(200, 40, 56, 24)]);
+    c.store(b, read(1000), 2, vec![det(0, 40, 76, 24)]);
+    let joined = c.joined();
+    assert_eq!(joined.len(), 1);
+    assert_eq!(joined[0].bounds, Rect::new(200, 40, 100, 24));
+    // Joined again only when a result changes.
+    assert!(Arc::ptr_eq(&joined, &c.joined()));
+    c.lookup(a, read(2000), 1);
+    assert!(Arc::ptr_eq(&joined, &c.joined()));
+    c.store(a, read(3000), 3, Vec::new());
+    let after = c.joined();
+    assert!(!Arc::ptr_eq(&joined, &after));
+    assert_eq!(after[0].bounds, Rect::new(224, 40, 76, 24));
+    // Back to the first pixels: their result, without detecting.
+    assert_eq!(c.lookup(a, read(4000), 1), Lookup::Cached);
+    assert_eq!(c.joined().len(), 1);
+}
+
+/// Counts its calls, and finds one element per tile.
+#[derive(Debug, Default)]
+struct Counting {
+    calls: usize,
+}
+
+impl Detector for Counting {
+    fn name(&self) -> &'static str {
+        "counting"
+    }
+
+    fn detect(
+        &mut self,
+        tile: &TileImage<'_>,
+        _scale: f32,
+        out: &mut Vec<Detection>,
+    ) -> Result<(), DetectError> {
+        tile.check()?;
+        self.calls += 1;
+        out.push(det(1, 1, 8, 8));
+        Ok(())
+    }
+}
+
+/// A background pass as the vision worker makes one: read the due tiles,
+/// hash them, and search those with new pixels.
+fn pass(c: &mut TileCache, screen: &[u8], w: u32, now: u64, detector: &mut Counting) -> usize {
+    let ids = c.due(ms(now));
+    let r = read(now);
+    let mut px = Vec::new();
+    for &id in &ids {
+        let a = c.area_px(id);
+        let part: Vec<u8> = (a.y..a.y + a.h as i32)
+            .flat_map(|y| {
+                let row = (y as usize * w as usize + a.x as usize) * 4;
+                screen[row..row + a.w as usize * 4].to_vec()
+            })
+            .collect();
+        let src = TileImage {
+            bgra: &part,
+            stride: a.w as usize * 4,
+            width: a.w,
+            height: a.h,
+        };
+        c.tile_pixels(id, &src, Point::new(a.x, a.y), &mut px);
+        let hash = pixels::hash(&px);
+        if c.lookup(id, r, hash) == Lookup::New {
+            let b = c.bounds(id);
+            let tile = TileImage {
+                bgra: &px,
+                stride: b.w as usize * 4,
+                width: b.w,
+                height: b.h,
+            };
+            let mut found = Vec::new();
+            detector.detect(&tile, c.scale(), &mut found).unwrap();
+            c.store(id, r, hash, found);
+        }
+    }
+    ids.len()
+}
+
+#[test]
+fn a_blinking_caret_costs_a_read_a_second_and_one_search() {
+    let (w, h) = (1280u32, 800u32);
+    let mut screen = vec![200u8; (w * h * 4) as usize];
+    let mut c = cache();
+    let mut detector = Counting::default();
+    assert_eq!(pass(&mut c, &screen, w, 0, &mut detector), 24);
+    // Blank tiles all hash the same, but each tile has its own results.
+    assert_eq!(detector.calls, 24);
+    let mut reads = 0;
+    let mut on = false;
+    for k in 0..20u64 {
+        let t = 1000 + k * 530;
+        on = !on;
+        for y in CARET.y..CARET.y + CARET.h as i32 {
+            for x in CARET.x..CARET.x + CARET.w as i32 {
+                let i = (y as usize * w as usize + x as usize) * 4;
+                screen[i..i + 3].fill(if on { 0 } else { 200 });
+            }
+        }
+        c.frame(ms(t), &[CARET]);
+        // The worker wakes when the next tile is due.
+        let mut now = t;
+        while let Some(due) = c.next_due() {
+            let due = due.0 / 1_000_000;
+            if due >= t + 530 {
+                break;
+            }
+            now = now.max(due);
+            reads += pass(&mut c, &screen, w, now, &mut detector);
+        }
+    }
+    // 20 blinks over 10.6 s: read about once a second, and searched once
+    // more, for the caret's first on. The screen without it was read at
+    // the start.
+    assert_eq!(reads, 10);
+    assert_eq!(detector.calls, 24 + 1);
+}

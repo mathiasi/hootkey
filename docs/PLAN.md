@@ -1,6 +1,6 @@
 # M2 plan: vision where accessibility is blind
 
-Status: **approved 2026-11-25**, with the answers to its open questions at the end. Step 1 done 2026-11-27: 0.17% of a core idle, under the bar. Step 2 done 2026-11-27: `known` is rule C, and the done check's app is Bambu Studio (D-027). Step 3 done 2026-12-01: the classical detector and the bench, with two rules added after a look at Bambu Studio ([bench/classic-baseline.md](bench/classic-baseline.md)); you then chose to go on to step 4. Step 4 done 2026-12-01: a shadow copy on a capture device per monitor, read through a shared texture (D-034); it leaves the idle bar to step 7. M1's plan, done and signed off on 2026-11-24, is in [plans/M1.md](plans/M1.md), and M0's is in [plans/M0.md](plans/M0.md). Their core types, threads and pinned versions still hold unless this plan says otherwise.
+Status: **approved 2026-11-25**, with the answers to its open questions at the end. Step 1 done 2026-11-27: 0.17% of a core idle, under the bar. Step 2 done 2026-11-27: `known` is rule C, and the done check's app is Bambu Studio (D-027). Step 3 done 2026-12-01: the classical detector and the bench, with two rules added after a look at Bambu Studio ([bench/classic-baseline.md](bench/classic-baseline.md)); you then chose to go on to step 4. Step 4 done 2026-12-01: a shadow copy on a capture device per monitor, read through a shared texture (D-034); it leaves the idle bar to step 7. Step 6 done 2026-12-01: the tile cache; the tiles stay 256 / 32 (D-035). M1's plan, done and signed off on 2026-11-24, is in [plans/M1.md](plans/M1.md), and M0's is in [plans/M0.md](plans/M0.md). Their core types, threads and pinned versions still hold unless this plan says otherwise.
 
 ## Goal
 
@@ -84,11 +84,11 @@ A window whose newest walk failed keeps its old `known`. One that was never walk
 
 ### Tiles
 
-`hootkey-tilecache`, platform-free and tested on mocks. The grid is there already: 256 logical px with 32 px overlap, so 84 tiles on each 2560×1440 monitor and 40 on the laptop panel.
-- **States:** clean, dirty since a time, or hot. A tile is **settled** when its last change is 150 ms old. It is hot when it changed in most frames over the last second, and is then only looked at on demand.
+`hootkey-tilecache`, platform-free and tested on mocks. The grid is 256 logical px with 32 px overlap (D-035), so 84 tiles on each 2560×1440 monitor and 40 on the laptop panel.
+- **States:** clean, dirty since a time, or hot. A tile is **settled** when its last change is 150 ms old. It is hot when it changed in most frames over the last second, and in at least 7 of them (D-035), and is then only looked at on demand until it has been still for a second.
 - **Hash:** xxh3 of the tile's pixels at logical resolution. Each tile keeps its last four results by hash, so a blinking caret, or hints that come and go, cost a read and a hash but no detection.
 - **Rate limit:** one background read per tile per second.
-- **Seams:** an element wider than the overlap is cut where tiles meet. Boxes that touch a tile's cut edge are joined with the neighbour's that they meet. The bench counts what is lost there, and picks the tile size.
+- **Seams:** an element wider than the overlap is cut where tiles meet. Boxes that touch a tile's cut edge are joined with the neighbour's that they meet. The bench counts what is lost there, and picked the tile size (D-035).
 
 ### The detector
 
@@ -280,6 +280,17 @@ Each step ends in commits that compile and pass CI, and every run that needs you
      - **Full-screen apps:** with its device kept, a duplication gives its first image 8–9 ms after opening at p50, 15.6 ms at most, under a full-screen window of ours too. So capture can close for full-screen apps and open at the hotkey. A new NVIDIA device takes about 110 ms. Whether that window was in independent flip isn't known.
 5. **Capture backend**, with `--measure` moved onto it.
 6. **Tile cache:** states, hashing, hot tiles, seams.
+   - **Done 2026-12-01** (D-035, accepted by the user the same day): `TileCache` in `hootkey-tilecache`, one per monitor, platform-free, with 20 unit tests of its own.
+     - **In:** each frame's dirty rects, move rects included, in physical pixels, with the frame's time: what step 5's frames carry, as `hootkey_core` types, so it doesn't depend on `hootkey-capture`.
+     - **Out:** the tiles due in the background (dirty, settled, not hot, not read in the last second), and when the next one will be, so the worker can sleep until then. At the hotkey, every tile that isn't clean, nearest the cursor first. Both only for the tiles it is told to watch, the gaps; all of them until then.
+     - **Hot:** in most of the monitor's frames over the last second, and at least 7 times (D-035). Without the floor, one change on a quiet monitor is "most frames". A caret blinking twice a second isn't hot; typing is.
+     - **Results by hash:** the last four per tile. A read whose pixels hash as one of them makes that result current again without a search. In a test, a caret blinking for 10.6 s cost 10 reads and one search.
+     - **Reads:** for each tile, the physical area to read, every physical pixel its logical ones cover; and its logical pixels from what was read, the same as from the whole image (`pixels::downscale_from`, new). The rate limit counts reads at the hotkey too.
+     - **Late frames:** a read says which image it saw. A frame that comes after a read of its image changes nothing, and a read of an older image leaves the tile dirty since the first change it missed.
+     - **Seams:** a monitor's list is every tile's current result through `seams::join`, joined again only after a result changed. Tiles not done yet give their last result.
+     - **Its own work is small:** a frame 0.2–2.3 µs, what's due 0.5 µs, joining 48 µs after a result changed (release, 2560 × 1440, this Mac's devcontainer).
+     - **The tiles stay 256 / 32** (D-035). On the fixtures 256 / 32 finds 676 of 684 targets against 670, with 3 extras against 7, and searches a tile in 111 µs against 171; the CI gate would fail 320 / 32 on both. Step 3's corpus run, with the first version's rules, had 320 / 32 ahead by 24 of 1,553 targets. The corpus isn't on this Mac, so it wasn't run again; D-035 has the commands.
+     - **For step 7:** a caret blinking in a watched tile is read once a second, about 1 ms each (Spike G), so about 0.1% of a core while it blinks, more than the 0.05 points vision may add on a still screen. The cache sees when a tile's hashes repeat, so it could read such a tile less often; that is step 7's to decide.
 7. **Background loop and power policy**, with the Alt-Tab fix, the tray's switch and the config.
 8. **Gaps, merge and the invoke path**, with the log, the report and the double hints.
 9. **Measure and try:** the done table above, M1's 39-action check again with vision on (its driver isn't in the repository, so it is written again and committed), and then your daily use.
