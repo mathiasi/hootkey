@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The Mac app so far (M3 step 6): AppKit's run loop with the menu bar item
-//! and the Accessibility window, one Hootkey at a time, its config, logs and
-//! run record, and a normal quit from the menu, `hootkey quit` or Ctrl+C.
-//! The hotkey and the hints come with the engine, after M2 step 8.
+//! and the Accessibility window, the overlay's empty panels, made again when
+//! the displays change, one Hootkey at a time, its config, logs and run
+//! record, and a normal quit from the menu, `hootkey quit` or Ctrl+C. The
+//! hotkey and the hints come with the engine, after M2 step 8.
 //!
 //! Everything here runs on the main thread. Menu commands, signals and the
 //! once-a-second check reach the app through the main dispatch queue.
@@ -12,8 +13,11 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use dispatch2::DispatchQueue;
+use dispatch2::{DispatchQueue, DispatchTime};
+use hootkey_core::Monitor;
 use hootkey_input::mac::{accessibility_trusted, secure_input};
+use hootkey_overlay::mac::{MacOverlay, monitors};
+use hootkey_overlay::{OverlayRenderer, Style};
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventModifierFlags, NSEventType,
@@ -25,9 +29,10 @@ use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::prelude::*;
 
 use super::access::AccessWindow;
+use super::displays::{self, SETTLE, Settle, Watch};
 use super::menu::{Command, MenuBar, State};
 use super::{signals, timer};
-use crate::config::{self, Settings};
+use crate::config::{self, HintStyle, Settings};
 use crate::exits::{self, RunFile};
 use crate::instance;
 use crate::paths::Paths;
@@ -53,6 +58,14 @@ struct App {
     /// Made once the run loop runs, as tray-icon asks.
     menu: Option<MenuBar>,
     access: AccessWindow,
+    /// One panel per display, always up and empty until the engine shows
+    /// hints in them (D-031).
+    overlay: MacOverlay,
+    overlay_style: Style,
+    /// The displays the panels were made for.
+    monitors: Vec<Monitor>,
+    settle: Settle,
+    _displays: Watch,
     state: State,
     ticks: u64,
     run_file: Option<RunFile>,
@@ -76,9 +89,68 @@ impl App {
                 return;
             }
         }
+        self.prepare_panels();
         if !self.state.trusted {
             self.access.show(self.mtm);
         }
+    }
+
+    /// Makes the overlay's panels for `self.monitors`.
+    fn prepare_panels(&mut self) {
+        match self.overlay.prepare(&self.monitors) {
+            Ok(()) => {
+                tracing::info!(displays = self.monitors.len(), "panels ready");
+                for m in &self.monitors {
+                    tracing::info!(
+                        id = m.id.0,
+                        width = m.size_px.0,
+                        height = m.size_px.1,
+                        scale = m.scale,
+                        x = m.origin.x,
+                        y = m.origin.y,
+                        "display"
+                    );
+                }
+            }
+            Err(e) => tracing::warn!("couldn't make the panels: {e}"),
+        }
+    }
+
+    /// A screen change came: act once a burst of them has settled.
+    fn screens_changed(&mut self) {
+        let n = self.settle.change();
+        let when = DispatchTime::NOW.time(i64::try_from(SETTLE.as_nanos()).unwrap_or(i64::MAX));
+        let _ = DispatchQueue::main().after(when, move || {
+            with_app(|app| {
+                if app.settle.is_latest(n) {
+                    app.displays_changed();
+                }
+            });
+        });
+    }
+
+    fn displays_changed(&mut self) {
+        let now = monitors(self.mtm);
+        if !displays::differ(&self.monitors, &now) {
+            tracing::info!("the screens changed, but the displays are the same");
+            return;
+        }
+        tracing::info!(displays = now.len(), "the displays changed");
+        self.monitors = now;
+        self.prepare_panels();
+    }
+
+    /// The overlay again with the config's style, if that changed.
+    fn restyle(&mut self) {
+        let style = style(&self.settings.style);
+        if style == self.overlay_style {
+            return;
+        }
+        let _ = self.overlay.prepare(&[]);
+        self.overlay = MacOverlay::new(self.mtm, style, None);
+        self.overlay_style = style;
+        tracing::info!("the hint style changed");
+        self.prepare_panels();
     }
 
     /// Once a second: Accessibility and secure input, as M3.md says, and
@@ -135,6 +207,7 @@ impl App {
                 }
                 self.settings = settings;
                 tracing::info!("config reloaded");
+                self.restyle();
             }
             Command::OpenLogs => open(&self.paths.logs, false),
             Command::Quit => self.quit("quit from the menu bar"),
@@ -147,6 +220,29 @@ impl App {
             self.quit_why = why;
         }
         stop_run_loop(self.mtm);
+    }
+}
+
+/// From the display watch, inside AppKit's notification: on to the app
+/// once that is done.
+fn on_screens_changed() {
+    DispatchQueue::main().exec_async(|| {
+        with_app(App::screens_changed);
+    });
+}
+
+/// The same as Windows' (`win/mod.rs`), until the two can share it after
+/// M2 ends.
+fn style(s: &HintStyle) -> Style {
+    Style {
+        font_size: s.font_size,
+        pad_x: s.pad_x,
+        pad_y: s.pad_y,
+        radius: s.radius,
+        fill: s.fill,
+        border: s.border,
+        ink: s.ink,
+        typed_ink: s.typed_ink,
     }
 }
 
@@ -284,12 +380,18 @@ pub fn run(measure: bool) -> ExitCode {
         secure_input: secure_input(),
     };
     tracing::info!(on = state.trusted, "Accessibility");
+    let overlay_style = style(&settings.style);
     let app = App {
         mtm,
         paths,
         settings,
         menu: None,
         access: AccessWindow::new(mtm),
+        overlay: MacOverlay::new(mtm, overlay_style, None),
+        overlay_style,
+        monitors: monitors(mtm),
+        settle: Settle::default(),
+        _displays: Watch::new(mtm, on_screens_changed),
         state,
         ticks: 0,
         run_file,
@@ -323,8 +425,9 @@ pub fn run(measure: bool) -> ExitCode {
         if !app.quit_why.is_empty() {
             why = app.quit_why;
         }
-        // Takes the item out of the menu bar.
+        // Takes the item out of the menu bar, and the panels down.
         drop(app.menu.take());
+        let _ = app.overlay.prepare(&[]);
         app.access.hide();
         if let Some(mut run) = app.run_file.take() {
             let _ = run.end(why, exits::unix_ms());
