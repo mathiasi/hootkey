@@ -10,7 +10,10 @@
 //!
 //! Windows itself records native crashes, and panics that abort because
 //! they happen in a callback, in the Application event log (checked
-//! 2026-11-23). It records nothing for a process that is killed.
+//! 2026-11-23). It records nothing for a process that is killed, as one
+//! is when the job it runs in closes. So `run.json` also says what the run
+//! was started under: if that ended when the run did, it took the run
+//! with it (2026-12-02).
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -59,6 +62,9 @@ pub struct RunState {
     pub alive_unix_ms: u64,
     /// Why it ended; `None` while it runs, or if it never got to say.
     pub ended: Option<String>,
+    /// The executables it was started under, nearest first: see
+    /// [`started_under`].
+    pub under: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -81,11 +87,17 @@ impl RunFile {
                 pid,
                 started_unix_ms: now,
                 alive_unix_ms: now,
-                ended: None,
+                ..RunState::default()
             },
         };
         run.write()?;
         Ok((run, previous))
+    }
+
+    /// Records what this run was started under.
+    pub fn under(&mut self, under: Vec<String>) -> io::Result<()> {
+        self.state.under = under;
+        self.write()
     }
 
     pub fn alive(&mut self, now: u64) -> io::Result<()> {
@@ -106,6 +118,39 @@ impl RunFile {
         fs::write(&tmp, text)?;
         fs::rename(&tmp, &self.path)
     }
+}
+
+/// The executables a process was started under, nearest first: its parent,
+/// the parent's parent and so on, up to `depth`. A parent that has ended
+/// may have left its process ID to a newer process, so the walk stops at
+/// one that started after its child, or whose start can't be read.
+///
+/// `entry(pid)` gives a process's parent ID and executable name, and
+/// `started(pid)` when it started, in any unit that keeps the order.
+pub fn started_under(
+    pid: u32,
+    depth: usize,
+    entry: impl Fn(u32) -> Option<(u32, String)>,
+    started: impl Fn(u32) -> Option<u64>,
+) -> Vec<String> {
+    let mut under = Vec::new();
+    let (mut child, Some(mut child_started)) = (pid, started(pid)) else {
+        return under;
+    };
+    while under.len() < depth {
+        let Some((parent, _)) = entry(child) else {
+            break;
+        };
+        let (Some((_, exe)), Some(parent_started)) = (entry(parent), started(parent)) else {
+            break;
+        };
+        if parent == child || parent_started > child_started {
+            break;
+        }
+        under.push(exe);
+        (child, child_started) = (parent, parent_started);
+    }
+    under
 }
 
 /// One line of `exits.jsonl`.
@@ -244,6 +289,8 @@ mod tests {
         let dir = temp("vanished");
         let path = dir.join("run.json");
         let (mut run, _) = RunFile::begin(&path, 7, 1000).unwrap();
+        run.under(vec!["pwsh.exe".into(), "claude.exe".into()])
+            .unwrap();
         run.alive(61_000).unwrap();
         drop(run);
         let (_, previous) = RunFile::begin(&path, 8, 90_000).unwrap();
@@ -253,10 +300,84 @@ mod tests {
                 pid: 7,
                 started_unix_ms: 1000,
                 alive_unix_ms: 61_000,
-                ended: None
+                ended: None,
+                under: vec!["pwsh.exe".into(), "claude.exe".into()],
             })
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_run_file_from_before_under_is_read() {
+        let dir = temp("older");
+        let path = dir.join("run.json");
+        fs::write(
+            &path,
+            r#"{"pid":34412,"started_unix_ms":1000,"alive_unix_ms":2000,"ended":null}"#,
+        )
+        .unwrap();
+        let (_, previous) = RunFile::begin(&path, 1, 3000).unwrap();
+        let previous = previous.unwrap();
+        assert_eq!((previous.pid, previous.under.len()), (34412, 0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Processes by ID: parent, executable, and when it started.
+    fn tree(all: &[(u32, u32, &str, Option<u64>)]) -> impl Fn(u32, usize) -> Vec<String> {
+        let all: Vec<(u32, u32, String, Option<u64>)> = all
+            .iter()
+            .map(|&(pid, parent, exe, at)| (pid, parent, exe.to_string(), at))
+            .collect();
+        move |pid, depth| {
+            let find = |pid| all.iter().find(|p| p.0 == pid);
+            started_under(
+                pid,
+                depth,
+                |pid| find(pid).map(|p| (p.1, p.2.clone())),
+                |pid| find(pid).and_then(|p| p.3),
+            )
+        }
+    }
+
+    #[test]
+    fn under_walks_up_nearest_first() {
+        let under = tree(&[
+            (40, 30, "hootkey.exe", Some(400)),
+            (30, 20, "pwsh.exe", Some(300)),
+            (20, 10, "cmd.exe", Some(200)),
+            (10, 4, "claude.exe", Some(100)),
+            (4, 0, "System", None),
+        ]);
+        assert_eq!(under(40, 8), ["pwsh.exe", "cmd.exe", "claude.exe"]);
+        assert_eq!(under(40, 2), ["pwsh.exe", "cmd.exe"]);
+        assert_eq!(under(30, 8), ["cmd.exe", "claude.exe"]);
+    }
+
+    #[test]
+    fn under_stops_at_a_reused_process_id() {
+        // Explorer's parent ended long ago, and its ID now belongs to a
+        // process that started later.
+        let under = tree(&[
+            (40, 30, "hootkey.exe", Some(400)),
+            (30, 20, "explorer.exe", Some(300)),
+            (20, 10, "svchost.exe", Some(350)),
+        ]);
+        assert_eq!(under(40, 8), ["explorer.exe"]);
+    }
+
+    #[test]
+    fn under_stops_where_it_cant_tell() {
+        let under = tree(&[
+            (40, 30, "hootkey.exe", Some(400)),
+            (30, 20, "svchost.exe", None),
+        ]);
+        assert_eq!(under(40, 8), Vec::<String>::new(), "a start it can't read");
+        let under = tree(&[(40, 30, "hootkey.exe", Some(400))]);
+        assert_eq!(under(40, 8), Vec::<String>::new(), "a parent that is gone");
+        let under = tree(&[(40, 30, "hootkey.exe", None)]);
+        assert_eq!(under(40, 8), Vec::<String>::new(), "its own start");
+        let under = tree(&[(40, 40, "hootkey.exe", Some(400))]);
+        assert_eq!(under(40, 8), Vec::<String>::new(), "its own parent");
     }
 
     #[test]

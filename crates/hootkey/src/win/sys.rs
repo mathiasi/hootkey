@@ -11,13 +11,19 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use windows::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
+    ERROR_ALREADY_EXISTS, FILETIME, GetLastError, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
 };
 use windows::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
 };
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentThreadId, GetProcessTimes, OpenProcess,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -260,6 +266,57 @@ pub fn single_instance() -> Option<Option<Instance>> {
     (!taken).then_some(Some(Instance { _mutex: mutex }))
 }
 
+/// The executables this process was started under, nearest first, up to
+/// `depth`: see [`crate::exits::started_under`].
+pub fn started_under(depth: usize) -> Vec<String> {
+    let all = processes();
+    crate::exits::started_under(
+        std::process::id(),
+        depth,
+        |pid| all.get(&pid).cloned(),
+        process_started,
+    )
+}
+
+/// Every process now: its parent's ID and its executable's name, by ID.
+fn processes() -> HashMap<u32, (u32, String)> {
+    let mut all = HashMap::new();
+    // SAFETY: plain call.
+    let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return all;
+    };
+    // SAFETY: the handle just made, which nothing else closes.
+    let snapshot = unsafe { Owned::new(snapshot) };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: u32::try_from(size_of::<PROCESSENTRY32W>()).unwrap_or(0),
+        ..Default::default()
+    };
+    // SAFETY: the snapshot, and an entry whose size is set.
+    let mut more = unsafe { Process32FirstW(*snapshot, &mut entry) }.is_ok();
+    while more {
+        let name = &entry.szExeFile;
+        let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+        let exe = String::from_utf16_lossy(&name[..len]);
+        all.insert(entry.th32ProcessID, (entry.th32ParentProcessID, exe));
+        // SAFETY: as above.
+        more = unsafe { Process32NextW(*snapshot, &mut entry) }.is_ok();
+    }
+    all
+}
+
+/// When a process started, in 100 ns steps, if this process may ask.
+fn process_started(pid: u32) -> Option<u64> {
+    // SAFETY: plain call.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    // SAFETY: the handle just opened, which nothing else closes.
+    let process = unsafe { Owned::new(process) };
+    let mut created = FILETIME::default();
+    let [mut exited, mut kernel, mut user] = [FILETIME::default(); 3];
+    // SAFETY: an open process, and four valid out-pointers.
+    unsafe { GetProcessTimes(*process, &mut created, &mut exited, &mut kernel, &mut user) }.ok()?;
+    Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
 /// Writes go to the terminal Hootkey was started from, if any: a release
 /// build has no console of its own.
 pub fn attach_console() {
@@ -286,5 +343,21 @@ pub fn open(path: &Path, is_file: bool) {
     let target = HSTRING::from(path.as_os_str());
     if !shell_open(&target, None) && is_file {
         shell_open(h!("notepad.exe"), Some(&target));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_test_was_started_under_something() {
+        // cargo, or the shell that ran the test binary.
+        let under = super::started_under(4);
+        assert!(!under.is_empty());
+        assert!(
+            under
+                .iter()
+                .all(|exe| exe.to_ascii_lowercase().ends_with(".exe")),
+            "{under:?}"
+        );
     }
 }

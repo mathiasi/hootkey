@@ -65,6 +65,9 @@ const LABEL_LEN_WARMED: usize = 3;
 static BEAT: AtomicU64 = AtomicU64::new(0);
 /// How often the stall check looks at [`BEAT`].
 const STALL_CHECK: Duration = Duration::from_secs(5);
+/// How many processes up `run.json` records what a run was started under.
+/// A Claude Code shell is three: `pwsh.exe < cmd.exe < claude.exe`.
+const UNDER_DEPTH: usize = 4;
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -663,14 +666,20 @@ pub fn quit_running() -> bool {
 /// Starts this run's record, and logs it if the run before never ended.
 fn begin_run(paths: &Paths) -> Option<RunFile> {
     match RunFile::begin(&paths.run(), std::process::id(), exits::unix_ms()) {
-        Ok((run, previous)) => {
+        Ok((mut run, previous)) => {
             if let Some(p) = previous {
                 tracing::warn!(
                     pid = p.pid,
                     started = %exits::utc(p.started_unix_ms),
                     last_alive = %exits::utc(p.alive_unix_ms),
-                    "the previous run ended without saying why; look in exits.jsonl and the Application event log"
+                    under = %p.under.join(" < "),
+                    "the previous run ended without saying why. Look in exits.jsonl and the Application event log, and at whether what it ran under ended then: a job that closes ends its processes without a trace"
                 );
+            }
+            let under = sys::started_under(UNDER_DEPTH);
+            tracing::info!(under = %under.join(" < "), "started under");
+            if let Err(e) = run.under(under) {
+                tracing::warn!("can't update run.json: {e}");
             }
             Some(run)
         }
