@@ -19,6 +19,8 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **When a monitor's capture closes or parks, its tiles are dirty and blind** (`TileCache::lost`). A blind tile gives nothing until a read of an image put on screen after the stop. Reading the image a closed stream kept doesn't count, and the hotkey doesn't spend its budget hashing it.
   - So **the first hotkey after a park, or after a full-screen app closed capture, has no vision hints on that monitor.** Accessibility's hints are as before. The next hotkey has vision again, once the first image has come and been read.
   - **`vision = "off"`, or the tray's switch, turns vision off at the hotkey too** (`PowerPlan::hotkey`): no refresh and no vision hints. With `"on-demand"` and under battery saver, the hotkey still reads.
+
+  Accepted by the user on 2026-12-02.
 - **Not measured:** how often the first hotkey after a park comes before the first image. The measure run opens capture once at its start and keeps it open.
 
 ## D-042 · 2026-12-02 · At the hotkey, vision reads the cursor's monitor until 10 ms from the hotkey
@@ -33,6 +35,8 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **With the background loop off** (`"on-demand"`, battery saver), gaps are asked after each hotkey's refresh, so the next hotkey reads only gaps.
   - **The merge** is per monitor, on the snapshot's gaps and known areas at the hotkey: `keep_vision` with the plan's starting rules (confidence 0.5, IoU 0.5, 200 per monitor). Only element boxes, not words. A vision hint has role `Other`, its box's confidence, and ranks after accessibility's at the same distance.
   - **The log and report** (`invokes.jsonl`, `hootkey report`): the vision hints and boxes; the tiles wanted, read, hashed, searched and late, with their times; and each action's source. The report adds the share of actions on vision hints per app acted on. No titles, text or pixels.
+
+  Accepted by the user on 2026-12-02.
 - **Measurements:** step 8's two measure runs (PLAN.md, step 8), 90 invokes each, the second after the fix below:
   - **Hotkey to vision's end:** 2.3 ms at p50 and 14.7 at p95 in the first run; 5.3 and 10.0 in the second. Merge and labels: 0.8 and 0.6 ms at p95. To the screen: 25.9 ms at p50 and 41.8 at p95 in the first, 24.2 and 35.3 in the second (step 7: 26.5 and 36.0).
   - **The read is the cost.** In the first run, reads of 40 tiles or more took 10.0 ms at p50 and 14.6 at p95 (n = 27, the reads that came back before the engine took the results); fewer took 1.0 and 3.9 (n = 42). All 25 invokes with late tiles wanted 40 or more. In the second, 16 of the 42 reads of 40 tiles or more hadn't come back by the deadline.
@@ -47,6 +51,8 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **Composing marks cells** of `round(8 × scale)` physical pixels on each monitor. A window's visible pieces mark the cells they cover as shown. Each known rectangle, cut by the windows above it, marks every cell it touches as known. **The gaps are the cells shown and not known,** merged into rectangles. Known areas stay exact rectangles, clipped to each monitor they are on.
   - **A window never walked is all gap.** One whose newest walk failed keeps its last known areas.
   - **In the background,** `gaps()` composes from the worker's last window list, at most once a second, and only after a walk's elements or known areas changed or the list did. It skips the check of each element with `WindowFromPoint`, which only the hotkey's snapshot needs. Its count and time are in the app's minute log line.
+
+  Accepted by the user on 2026-12-02.
 - **Cost of cells:** an edge of a gap can be up to one cell (8 logical px) short, next to something known. A box whose click point is in such a cell is dropped.
 - **Not done:** an owned dialog's elements come in its owner's walk too (step 3's outcome), so they can make part of the owner look known. Dropping them is left open.
 
@@ -62,6 +68,8 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **Only those items.** A group or pane with a pattern, such as an expander, can hold real fields, and a toolbar's buttons are each their own target.
   - **Per window, in `hootkey_a11y::clickable`,** since "inside" between windows means nothing.
   - The walk now reads the patterns of every element. Before, it skipped them where the control type alone made an element clickable. They were in the cache request already, so this costs no extra call.
+
+  Accepted by the user on 2026-12-02.
 - **Measurements:** in step 8's measure run, accessibility's hints fell in all 9 cases, by 5–27%, against step 7's run. With the window in front they went from 832 to 663; with the run's File Explorer window, from 795–982 to 653–761 by monitor. The screen wasn't the same in both runs, so not all of this is the rule.
 - **Not measured:** which hints went, app by app. VS Code wasn't in the run.
 
