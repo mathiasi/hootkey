@@ -14,10 +14,18 @@
 //!   them any more, the worker leaves every monitor alone.
 //! - **Off:** with the background loop off (battery saver, `on-demand`),
 //!   frames still go to the caches, so they know what is dirty at the
-//!   hotkey, but nothing is read.
+//!   hotkey, but nothing is read in the background.
+//! - **At the hotkey** ([`VisionProvider::refresh`]), the worker drops
+//!   what it is doing and reads, in one read, every tile of the cursor's
+//!   monitor that is in a gap and not clean. It hashes and searches them
+//!   nearest the cursor first, until the deadline. Tiles not done by then
+//!   give their last result. With the background loop off, gaps are asked
+//!   after it, so the next hotkey has them.
 //!
 //! Capture itself is switched by the power policy ([`crate::power`]):
-//! [`Vision::apply`] sets each monitor's [`Switch`].
+//! [`Vision::apply`] sets each monitor's [`Switch`]. While a monitor's
+//! capture is closed or parked, its tiles are blind: they give nothing at
+//! the hotkey until a read sees the screen again.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -29,9 +37,12 @@ use hootkey_capture::{
     Capture, CaptureError, CaptureThread, Frame, MonitorStream, PixelBuffer, PixelReader,
     ScreenCapture, Switch, WAIT,
 };
+use hootkey_core::merge::VisionBox;
 use hootkey_core::{Monitor, MonitorId, Point, Rect, Timestamp};
 use hootkey_tilecache::{Lookup, Read, TileCache, TileError, TileId, pixels};
-use hootkey_vision::{Detection, Detector, TileImage, VisionProvider};
+use hootkey_vision::{
+    Detection, DetectionKind, Detector, Refresh, TileImage, VisionProvider, VisionSnapshot,
+};
 
 use crate::power::PowerPlan;
 
@@ -165,12 +176,51 @@ struct Wake {
     stop: bool,
 }
 
+/// A refresh asked at the hotkey.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Ask {
+    /// Counts asks, so the worker's answer goes with its own.
+    n: u64,
+    monitor: usize,
+    at: Timestamp,
+    deadline: Timestamp,
+}
+
+/// The newest ask, and how far the worker got with it.
+#[derive(Debug, Default)]
+struct Demand {
+    asks: u64,
+    /// Asked, and the worker hasn't started on it: with the tiles to read,
+    /// nearest the cursor first.
+    waiting: Option<(Ask, Vec<TileId>)>,
+    current: Option<Answer>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Answer {
+    ask: Ask,
+    /// `wanted` is set when asked, the rest by the worker.
+    refresh: Refresh,
+    /// Tiles whose new result is in.
+    done: u32,
+    /// The worker started on it.
+    begun: bool,
+    /// The worker is done with it.
+    finished: bool,
+    /// The engine took what there was: the worker stops.
+    taken: bool,
+}
+
 struct Shared {
     params: Params,
     monitors: Vec<Watched>,
     background: AtomicBool,
+    /// Vision at the hotkey: off with `vision = "off"`.
+    hotkey: AtomicBool,
     wake: Mutex<Wake>,
     changed: Condvar,
+    demand: Mutex<Demand>,
+    answered: Condvar,
     stats: Mutex<Stats>,
 }
 
@@ -235,6 +285,127 @@ impl Shared {
             self.wake_by(at.saturating_add(self.params.hide_timeout));
         }
     }
+
+    fn index(&self, monitor: MonitorId) -> Option<usize> {
+        self.monitors.iter().position(|w| w.id == monitor)
+    }
+
+    fn refresh(
+        &self,
+        monitor: MonitorId,
+        cursor: Option<Point>,
+        at: Timestamp,
+        deadline: Timestamp,
+    ) {
+        if !self.hotkey.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(i) = self.index(monitor) else {
+            return;
+        };
+        let w = &self.monitors[i];
+        let cursor = cursor.unwrap_or_else(|| w.screen.center());
+        // Here rather than on the worker, which may be busy: so that what it
+        // meant to read is known even if it never gets to it.
+        let ids = lock(&w.state).cache.on_demand(cursor);
+        {
+            let mut d = lock(&self.demand);
+            d.asks += 1;
+            let ask = Ask {
+                n: d.asks,
+                monitor: i,
+                at,
+                deadline,
+            };
+            d.current = Some(Answer {
+                ask,
+                refresh: Refresh {
+                    wanted: u32::try_from(ids.len()).unwrap_or(u32::MAX),
+                    ..Refresh::default()
+                },
+                done: 0,
+                begun: false,
+                finished: false,
+                taken: false,
+            });
+            d.waiting = Some((ask, ids));
+        }
+        self.wake_by(Timestamp::now());
+    }
+
+    /// Waits for the refresh of monitor `i`, if one is under way, until it
+    /// is done or its deadline; then the worker stops on it.
+    fn wait_for(&self, i: usize) -> Option<Refresh> {
+        let mut d = lock(&self.demand);
+        let ask = d.current.filter(|a| a.ask.monitor == i && !a.taken)?.ask;
+        loop {
+            let now = Timestamp::now();
+            let a = d.current.as_ref()?;
+            if a.ask.n != ask.n || a.finished || now >= ask.deadline {
+                break;
+            }
+            d = self
+                .answered
+                .wait_timeout(d, ask.deadline.duration_since(now))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        let now = Timestamp::now();
+        if d.waiting.as_ref().is_some_and(|(w, _)| w.n == ask.n) {
+            d.waiting = None;
+        }
+        let a = d.current.as_mut()?;
+        a.taken = true;
+        let mut r = a.refresh;
+        if !a.finished {
+            r.ended = now.duration_since(ask.at);
+        }
+        if !a.begun {
+            // It never started: not before the end.
+            r.started = r.ended;
+        }
+        r.late = r.wanted.saturating_sub(a.done);
+        Some(r)
+    }
+
+    fn snapshot(&self, monitor: MonitorId) -> VisionSnapshot {
+        if !self.hotkey.load(Ordering::Acquire) {
+            return VisionSnapshot::default();
+        }
+        let Some(i) = self.index(monitor) else {
+            return VisionSnapshot::default();
+        };
+        let refresh = self.wait_for(i);
+        let (joined, scale) = {
+            let mut s = lock(&self.monitors[i].state);
+            (s.cache.joined(), s.cache.scale())
+        };
+        let s = f64::from(scale);
+        let boxes = joined
+            .iter()
+            .filter(|d| d.kind == DetectionKind::Element)
+            .map(|d| physical(d, s))
+            .collect();
+        VisionSnapshot { boxes, refresh }
+    }
+}
+
+/// A detection in the monitor's logical pixels, as a box in its physical
+/// ones: every physical pixel its logical ones cover.
+fn physical(d: &Detection, s: f64) -> VisionBox {
+    let b = d.bounds;
+    let x0 = (f64::from(b.x) * s).floor();
+    let y0 = (f64::from(b.y) * s).floor();
+    let x1 = ((f64::from(b.x) + f64::from(b.w)) * s).ceil();
+    let y1 = ((f64::from(b.y) + f64::from(b.h)) * s).ceil();
+    VisionBox {
+        bounds: Rect::new(x0 as i32, y0 as i32, (x1 - x0) as u32, (y1 - y0) as u32),
+        click_point: Point::new(
+            (f64::from(d.click_point.x) * s).round() as i32,
+            (f64::from(d.click_point.y) * s).round() as i32,
+        ),
+        confidence: d.confidence,
+    }
 }
 
 /// What the engine holds to tell the loop about hints: cheap to clone, and
@@ -257,6 +428,20 @@ impl VisionProvider for VisionHandle {
 
     fn hints_hidden(&self, at: Timestamp) {
         self.0.hints_hidden(at);
+    }
+
+    fn refresh(
+        &self,
+        monitor: MonitorId,
+        cursor: Option<Point>,
+        at: Timestamp,
+        deadline: Timestamp,
+    ) {
+        self.0.refresh(monitor, cursor, at, deadline);
+    }
+
+    fn snapshot(&self, monitor: MonitorId) -> VisionSnapshot {
+        self.0.snapshot(monitor)
     }
 }
 
@@ -313,8 +498,11 @@ impl Vision {
             params: options.params,
             monitors: watched,
             background: AtomicBool::new(options.background),
+            hotkey: AtomicBool::new(true),
             wake: Mutex::new(Wake::default()),
             changed: Condvar::new(),
+            demand: Mutex::new(Demand::default()),
+            answered: Condvar::new(),
             stats: Mutex::new(Stats::default()),
         });
 
@@ -384,6 +572,11 @@ impl Vision {
         self.shared.background.load(Ordering::Acquire)
     }
 
+    /// Whether vision reads at the hotkey, and its hints are shown.
+    pub fn hotkey(&self) -> bool {
+        self.shared.hotkey.load(Ordering::Acquire)
+    }
+
     /// Tiles that are repeating, over all monitors.
     pub fn repeating(&self) -> usize {
         self.shared
@@ -393,16 +586,22 @@ impl Vision {
             .sum()
     }
 
-    /// Switches each monitor's capture and the background loop as `plan`
-    /// says. Monitors it doesn't name are left as they are.
+    /// Switches each monitor's capture, the background loop and vision at
+    /// the hotkey as `plan` says. Monitors it doesn't name are left as they
+    /// are.
     pub fn apply(&self, plan: &PowerPlan) {
         for (id, capture) in &plan.capture {
             if let Some(w) = self.shared.monitors.iter().find(|w| w.id == *id)
                 && w.switch.get() != *capture
             {
+                let was_open = w.switch.is_open();
                 w.switch.set(*capture);
+                if was_open && !w.switch.is_open() {
+                    lock(&w.state).cache.lost(Timestamp::now());
+                }
             }
         }
+        self.shared.hotkey.store(plan.hotkey, Ordering::Release);
         let was = self
             .shared
             .background
@@ -506,9 +705,29 @@ impl Worker {
         lock(&self.shared.wake).stop
     }
 
-    /// One wake: a pass if one is allowed, and when to wake next.
+    /// The hotkey asked, and the worker hasn't started on it.
+    fn asked(&self) -> bool {
+        lock(&self.shared.demand).waiting.is_some()
+    }
+
+    /// One wake: the hotkey's refresh if one was asked, else a pass if one
+    /// is allowed; and when to wake next.
     fn step(&mut self, now: Timestamp) -> Option<Timestamp> {
-        if !self.shared.background.load(Ordering::Acquire) {
+        let ask = lock(&self.shared.demand).waiting.take();
+        let background = self.shared.background.load(Ordering::Acquire);
+        if let Some((ask, ids)) = ask {
+            self.answer(ask, &ids);
+            let now = Timestamp::now();
+            if !background {
+                // For the next hotkey: nothing else asks for them.
+                self.refresh_gaps(now);
+                return None;
+            }
+            // Hints are about to show: what the pass would read now may
+            // be them, and it waits for them anyway.
+            return Some(now.saturating_add(self.shared.params.pass_gap));
+        }
+        if !background {
             return None;
         }
         let gap = self.shared.params.pass_gap;
@@ -524,6 +743,11 @@ impl Worker {
         for i in 0..self.shared.monitors.len() {
             if self.stopping() {
                 return None;
+            }
+            // The hotkey's refresh comes first: it is answered on the next
+            // wake, at once.
+            if self.asked() {
+                break;
             }
             let (due, areas) = match self.due(i, now, &mut next) {
                 Some(d) => d,
@@ -662,48 +886,18 @@ impl Worker {
         let read_time = start.elapsed();
         self.failed_until[i] = None;
         let read = Read { at: now, image };
-        let w = &self.shared.monitors[i];
         let start = Instant::now();
         let (mut tiles, mut searched) = (0, 0);
         for (&id, area) in due.iter().zip(areas) {
-            // Areas come back in order, but one outside the image is left
-            // out, so match them by area.
-            let Some(src) = self.buf.iter().find(|p| p.area == *area) else {
+            // The rest stay dirty, and are due again.
+            if self.asked() {
+                break;
+            }
+            let Some(work) = self.tile(i, id, area, read) else {
                 continue;
             };
-            let (bounds, scale) = {
-                let s = lock(&w.state);
-                (s.cache.bounds(id), s.cache.scale())
-            };
-            let image = TileImage {
-                bgra: src.bgra,
-                stride: src.stride,
-                width: src.area.w,
-                height: src.area.h,
-            };
-            let origin = Point::new(src.area.x, src.area.y);
-            pixels::downscale_from(&image, origin, scale, bounds, &mut self.px);
-            let hash = pixels::hash(&self.px);
             tiles += 1;
-            if lock(&w.state).cache.lookup(id, read, hash) == Lookup::Cached {
-                continue;
-            }
-            self.found.clear();
-            let tile = TileImage {
-                bgra: &self.px,
-                stride: bounds.w as usize * 4,
-                width: bounds.w,
-                height: bounds.h,
-            };
-            if let Err(e) = self.detector.detect(&tile, scale, &mut self.found) {
-                // Stored empty all the same, so the tile isn't read again
-                // and again.
-                tracing::warn!(monitor = w.id.0, "vision: the search failed: {e}");
-                self.found.clear();
-            }
-            searched += 1;
-            let found = std::mem::take(&mut self.found);
-            lock(&w.state).cache.store(id, read, hash, found);
+            searched += u64::from(work.search.is_some());
         }
         let mut st = self.shared.stats();
         st.reads += 1;
@@ -713,6 +907,174 @@ impl Worker {
         st.tile_time += start.elapsed();
         Ok(())
     }
+
+    /// Tile `id` of monitor `i`, from the newest read: downscaled, hashed,
+    /// and searched if its pixels are new. `None` if the read left it out.
+    fn tile(&mut self, i: usize, id: TileId, area: &Rect, read: Read) -> Option<TileWork> {
+        let w = &self.shared.monitors[i];
+        // Areas come back in order, but one outside the image is left out,
+        // so match them by area.
+        let src = self.buf.iter().find(|p| p.area == *area)?;
+        let start = Instant::now();
+        let (bounds, scale) = {
+            let s = lock(&w.state);
+            (s.cache.bounds(id), s.cache.scale())
+        };
+        let image = TileImage {
+            bgra: src.bgra,
+            stride: src.stride,
+            width: src.area.w,
+            height: src.area.h,
+        };
+        let origin = Point::new(src.area.x, src.area.y);
+        pixels::downscale_from(&image, origin, scale, bounds, &mut self.px);
+        let hash = pixels::hash(&self.px);
+        let cached = lock(&w.state).cache.lookup(id, read, hash) == Lookup::Cached;
+        let hashed = start.elapsed();
+        if cached {
+            return Some(TileWork {
+                hash: hashed,
+                search: None,
+            });
+        }
+        let start = Instant::now();
+        self.found.clear();
+        let tile = TileImage {
+            bgra: &self.px,
+            stride: bounds.w as usize * 4,
+            width: bounds.w,
+            height: bounds.h,
+        };
+        if let Err(e) = self.detector.detect(&tile, scale, &mut self.found) {
+            // Stored empty all the same, so the tile isn't read again and
+            // again.
+            tracing::warn!(monitor = w.id.0, "vision: the search failed: {e}");
+            self.found.clear();
+        }
+        let found = std::mem::take(&mut self.found);
+        lock(&w.state).cache.store(id, read, hash, found);
+        Some(TileWork {
+            hash: hashed,
+            search: Some(start.elapsed()),
+        })
+    }
+
+    /// Changes the answer to ask `n` with `f`, unless the engine took it
+    /// or a newer ask came. Whether to go on.
+    fn progress(&self, n: u64, f: impl FnOnce(&mut Answer)) -> bool {
+        let mut d = lock(&self.shared.demand);
+        match d.current.as_mut() {
+            Some(a) if a.ask.n == n && !a.taken => {
+                f(a);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The end of the answer to `ask`, which the engine may be waiting for.
+    fn finish(&self, ask: &Ask) {
+        let ended = Timestamp::now().duration_since(ask.at);
+        self.progress(ask.n, |a| {
+            a.finished = true;
+            a.refresh.ended = ended;
+        });
+        self.shared.answered.notify_all();
+    }
+
+    /// The hotkey's refresh: `ids`, the monitor's tiles that are watched
+    /// and not clean, in one read, then hashed and searched in that order
+    /// until the deadline, or until the engine took what there was.
+    fn answer(&mut self, ask: Ask, ids: &[TileId]) {
+        let i = ask.monitor;
+        let now = Timestamp::now();
+        let started = now.duration_since(ask.at);
+        let (areas, hold, lost) = {
+            let s = lock(&self.shared.monitors[i].state);
+            let areas: Vec<Rect> = ids.iter().map(|&id| s.cache.area_px(id)).collect();
+            (areas, s.hold, s.cache.lost_at())
+        };
+        let go_on = self.progress(ask.n, |a| {
+            a.begun = true;
+            a.refresh.started = started;
+        });
+        // Our own hints may be in an image from before this, until a frame
+        // after it came, or none came for long enough (see `readable`).
+        let p = &self.shared.params;
+        let not_before = match hold {
+            Hold::Free => Some(Timestamp::default()),
+            Hold::Hidden { at } if now >= at.saturating_add(p.hide_timeout) => {
+                Some(Timestamp::default())
+            }
+            Hold::Hidden { at } => Some(at.saturating_add(p.hide_margin)),
+            Hold::Shown => None,
+        };
+        let Some(not_before) = not_before.filter(|_| go_on && !ids.is_empty()) else {
+            self.finish(&ask);
+            return;
+        };
+        if Timestamp::now() >= ask.deadline {
+            self.finish(&ask);
+            return;
+        }
+        let at = Timestamp::now();
+        let start = Instant::now();
+        let result = self.readers[i].read(&areas, &mut self.buf);
+        let read_time = start.elapsed();
+        let image = match result {
+            Ok(image) if image >= not_before && lost.is_none_or(|l| image > l) => image,
+            // Our hints may be in it, or it is from before capture last
+            // stopped, as a closed stream keeps it: nothing it shows is new.
+            Ok(_) => {
+                self.finish(&ask);
+                return;
+            }
+            Err(e) => {
+                // Such as just after capture opened again, without an image
+                // yet. The background has its own retries.
+                tracing::debug!(
+                    monitor = self.shared.monitors[i].id.0,
+                    "vision: no read at the hotkey: {e}"
+                );
+                self.shared.stats().read_errors += 1;
+                self.finish(&ask);
+                return;
+            }
+        };
+        let read_tiles = u32::try_from(self.buf.len()).unwrap_or(u32::MAX);
+        let mut go_on = self.progress(ask.n, |a| {
+            a.refresh.read = read_tiles;
+            a.refresh.read_time = read_time;
+        });
+        let read = Read { at, image };
+        for (&id, area) in ids.iter().zip(&areas) {
+            if !go_on || Timestamp::now() >= ask.deadline {
+                break;
+            }
+            let Some(work) = self.tile(i, id, area, read) else {
+                continue;
+            };
+            go_on = self.progress(ask.n, |a| {
+                a.done += 1;
+                a.refresh.hashed += 1;
+                a.refresh.hash_time += work.hash;
+                if let Some(t) = work.search {
+                    a.refresh.searched += 1;
+                    a.refresh.search_time += t;
+                }
+            });
+        }
+        self.finish(&ask);
+    }
+}
+
+/// What one tile cost.
+#[derive(Clone, Copy, Debug)]
+struct TileWork {
+    /// Downscaling, hashing and looking it up.
+    hash: Duration,
+    /// Searching it, if its pixels were new.
+    search: Option<Duration>,
 }
 
 #[cfg(test)]

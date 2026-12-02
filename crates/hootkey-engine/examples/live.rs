@@ -173,7 +173,7 @@ mod live {
                         Ok(Outcome::Shown { hints, target }) => {
                             invoke_line(&a11y, hints, target, at, done, &presented_rx);
                         }
-                        Ok(Outcome::Clicked { at, action }) => {
+                        Ok(Outcome::Clicked { at, action, .. }) => {
                             println!(
                                 "  {action:?}: moved the cursor to ({:.0}, {:.0}); no click",
                                 at.x, at.y

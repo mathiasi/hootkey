@@ -18,6 +18,10 @@
 //! doubles the time to its next background read, up to 16 s, and a read
 //! with new pixels ends it. At the hotkey, every tile that isn't clean is
 //! read, nearest the cursor first.
+//!
+//! While capture is closed, changes go unseen: [`TileCache::lost`] makes
+//! every tile dirty, and **blind** until a read of an image from after it,
+//! so a result from before is never taken for what is on screen.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -182,6 +186,9 @@ struct Tile {
     /// first image after capture opened again. A read that then finds the
     /// pixels it last had isn't a repeat: nothing changed here.
     whole: bool,
+    /// Capture stopped since its newest result's image: that result may be
+    /// of something no longer there.
+    blind: bool,
     /// Newest first; the first is current.
     results: Vec<Entry>,
 }
@@ -284,6 +291,8 @@ pub struct TileCache {
     frames: Frames,
     /// A frame's dirty rects in logical pixels, kept to save allocating.
     dirty: Vec<Rect>,
+    /// When capture last stopped.
+    lost: Option<Timestamp>,
     joined: Arc<[Detection]>,
     rejoin: bool,
 }
@@ -319,6 +328,7 @@ impl TileCache {
                 hot: false,
                 repeats: 0,
                 whole: false,
+                blind: false,
                 results: Vec::new(),
             })
             .collect();
@@ -333,6 +343,7 @@ impl TileCache {
                 count: 0,
             },
             dirty: Vec::new(),
+            lost: None,
             joined: Arc::from([]),
             rejoin: false,
         })
@@ -406,6 +417,42 @@ impl TileCache {
                 t.changed(n, at, recent, &self.params);
                 t.whole = whole;
             }
+        }
+    }
+
+    /// Capture stopped at `at`: what changes from then on goes unseen. Every
+    /// tile is dirty from `at`, and blind until a read of an image put on
+    /// screen after it. The first such read that finds a tile's old pixels
+    /// isn't a repeat, as with a frame of the whole screen.
+    pub fn lost(&mut self, at: Timestamp) {
+        self.lost = Some(self.lost.map_or(at, |l| l.max(at)));
+        for t in &mut self.tiles {
+            t.last_change = Some(t.last_change.map_or(at, |l| l.max(at)));
+            t.since = t.since.or(Some(at));
+            t.whole = true;
+            t.blind = true;
+        }
+        self.rejoin = true;
+    }
+
+    /// When capture last stopped, if it ever did.
+    pub fn lost_at(&self) -> Option<Timestamp> {
+        self.lost
+    }
+
+    /// Whether the tile's newest result may be of something no longer
+    /// there: capture stopped since, and no read has seen the screen.
+    pub fn blind(&self, id: TileId) -> bool {
+        self.tiles[id.0].blind
+    }
+
+    /// The read's image is from after capture last stopped: what was read
+    /// is what is on screen.
+    fn sees(&mut self, id: TileId, image: Timestamp) {
+        let t = &mut self.tiles[id.0];
+        if t.blind && self.lost.is_none_or(|l| image > l) {
+            t.blind = false;
+            self.rejoin = true;
         }
     }
 
@@ -504,6 +551,7 @@ impl TileCache {
             self.rejoin = true;
         }
         t.saw(read.image, &self.frames);
+        self.sees(id, read.image);
         Lookup::Cached
     }
 
@@ -521,6 +569,7 @@ impl TileCache {
         t.results.truncate(keep);
         t.saw(read.image, &self.frames);
         self.rejoin = true;
+        self.sees(id, read.image);
     }
 
     /// The tile's current result, in its own logical pixels; empty if it
@@ -538,13 +587,14 @@ impl TileCache {
     }
 
     /// Every tile's current result as one list, joined at the seams, in the
-    /// monitor's logical pixels. Dirty tiles give their last result. It is
-    /// joined again only after a tile's result changed.
+    /// monitor's logical pixels. Dirty tiles give their last result, and
+    /// blind ones none. It is joined again only after that changed.
     pub fn joined(&mut self) -> Arc<[Detection]> {
         if self.rejoin {
             let tiles: Vec<TileDetections<'_>> = self
                 .tiles
                 .iter()
+                .filter(|t| !t.blind)
                 .filter_map(|t| {
                     t.results.first().map(|e| TileDetections {
                         tile: t.bounds,

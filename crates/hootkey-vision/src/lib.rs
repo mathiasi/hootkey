@@ -6,7 +6,10 @@
 
 #![forbid(unsafe_code)]
 
-use hootkey_core::{Point, Rect, Timestamp};
+use std::time::Duration;
+
+use hootkey_core::merge::VisionBox;
+use hootkey_core::{MonitorId, Point, Rect, Timestamp};
 
 pub mod classic;
 #[cfg(any(test, feature = "mock"))]
@@ -67,9 +70,8 @@ pub trait Detector: Send {
     ) -> Result<(), DetectError>;
 }
 
-/// What the engine tells vision, as it reads accessibility (PLAN.md,
-/// "Trait changes"). M2 step 7 has the hints; step 8 adds asking for
-/// elements at the hotkey.
+/// What the engine tells vision, and asks of it (PLAN.md, "Trait
+/// changes"): when hints show and go, and at the hotkey, what it sees.
 pub trait VisionProvider: Send + Sync {
     /// Hints are about to be shown: our own labels are on screen, so the
     /// background loop holds back until they are gone.
@@ -77,6 +79,58 @@ pub trait VisionProvider: Send + Sync {
     /// The hints were taken down at `at`: the loop goes on from the first
     /// frame that can't show them.
     fn hints_hidden(&self, at: Timestamp);
+
+    /// The hotkey came at `at`: read what changed on `monitor` since it was
+    /// last read, nearest `cursor` (the monitor's physical pixels) first,
+    /// until `deadline`. Returns at once; [`VisionProvider::snapshot`]
+    /// waits for it.
+    fn refresh(
+        &self,
+        _monitor: MonitorId,
+        _cursor: Option<Point>,
+        _at: Timestamp,
+        _deadline: Timestamp,
+    ) {
+    }
+
+    /// What vision has for `monitor`. After a refresh of it, this waits for
+    /// that until its deadline; tiles not done by then give their last
+    /// result.
+    fn snapshot(&self, _monitor: MonitorId) -> VisionSnapshot {
+        VisionSnapshot::default()
+    }
+}
+
+/// What vision sees on one monitor at the hotkey.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VisionSnapshot {
+    /// Elements, not words, in the monitor's physical pixels.
+    pub boxes: Vec<VisionBox>,
+    /// What the refresh at the hotkey did, if this monitor had one.
+    pub refresh: Option<Refresh>,
+}
+
+/// What one refresh at the hotkey did. Times count from the hotkey.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Refresh {
+    /// Tiles in the gaps that weren't clean: those it meant to read.
+    pub wanted: u32,
+    /// Tiles the one read covered; none if capture had no image.
+    pub read: u32,
+    /// Tiles downscaled and hashed.
+    pub hashed: u32,
+    /// Tiles whose pixels were new, and so searched.
+    pub searched: u32,
+    /// Tiles not done by the deadline, which gave their last result.
+    pub late: u32,
+    /// When the worker started on it.
+    pub started: Duration,
+    /// How long the read took.
+    pub read_time: Duration,
+    pub hash_time: Duration,
+    pub search_time: Duration,
+    /// When it was done, or the deadline if that came first.
+    pub ended: Duration,
 }
 
 /// For `vision = "off"`, and for builds without vision.

@@ -17,6 +17,7 @@ use crate::A11yEvent;
 use crate::clickable::{Item, clickable};
 use crate::compose::WindowSnapshot;
 use crate::geom::ScreenRect;
+use crate::known::known;
 use crate::schedule::{Scheduler, Started, Walked};
 use crate::visibility::visible_windows;
 
@@ -318,11 +319,14 @@ impl Worker {
 
     fn relist(&mut self, now: Timestamp) {
         let listed = desk::list();
-        let monitors: Vec<ScreenRect> = lock(&self.shared.state)
-            .monitors
-            .iter()
-            .map(|m| m.rect)
-            .collect();
+        let monitors: Vec<ScreenRect> = {
+            let mut state = lock(&self.shared.state);
+            if *state.listing != listed {
+                state.listing = Arc::new(listed.clone());
+                state.layout += 1;
+            }
+            state.monitors.iter().map(|m| m.rect).collect()
+        };
         let rects: Vec<ScreenRect> = listed.iter().map(|w| w.rect).collect();
         let visible = visible_windows(&rects, &monitors);
 
@@ -379,7 +383,10 @@ impl Worker {
     fn forget(&mut self, k: Key) {
         self.windows.remove(&k);
         self.sched.remove(k);
-        lock(&self.shared.state).snapshots.remove(&k);
+        let mut state = lock(&self.shared.state);
+        if state.snapshots.remove(&k).is_some() {
+            state.changes += 1;
+        }
     }
 
     /// The only monitor `rect` is on, if it is on exactly one.
@@ -444,14 +451,18 @@ impl Worker {
         let outcome = match result {
             Ok(raw) => {
                 let items = clickable(&raw, rect);
+                let known = known(&raw, rect);
                 let n = items.len();
-                let changed = state
-                    .snapshots
-                    .get(&k)
-                    .map_or(n, |old| changed_count(&old.items, &items));
+                let (changed, same_known) = state.snapshots.get(&k).map_or((n, false), |old| {
+                    (changed_count(&old.items, &items), old.known == known)
+                });
+                if changed > 0 || !same_known {
+                    state.changes += 1;
+                }
                 let snapshot = WindowSnapshot {
                     rect,
                     items,
+                    known,
                     taken_at: started,
                     complete: true,
                 };
@@ -460,7 +471,9 @@ impl Worker {
                 Ok((raw.len(), n, changed))
             }
             Err(_) if gone => {
-                state.snapshots.remove(&k);
+                if state.snapshots.remove(&k).is_some() {
+                    state.changes += 1;
+                }
                 Err(WalkOutcome::Gone)
             }
             Err(e) => {

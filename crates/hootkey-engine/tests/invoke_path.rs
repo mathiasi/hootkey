@@ -4,8 +4,10 @@
 #![expect(clippy::unwrap_used, reason = "test helpers should fail loudly")]
 
 use std::sync::mpsc::{Receiver, channel};
+use std::time::Duration;
 
 use hootkey_a11y::mock::MockA11y;
+use hootkey_core::merge::VisionBox;
 use hootkey_core::{
     Element, GlobalPoint, Modifiers, Monitor, MonitorId, PhysicalKey, Point, Rect, Role, Source,
     Timestamp,
@@ -16,6 +18,7 @@ use hootkey_gaze::mock::MockGaze;
 use hootkey_input::mock::{InputCall, InputLog, MockInjector, MockKeyboard, QwertyLayout};
 use hootkey_input::{HookEvent, Hotkey, KeyboardGrab, MouseButton};
 use hootkey_overlay::mock::{MockOverlay, OverlayCall, OverlayLog};
+use hootkey_vision::{Refresh, VisionSnapshot};
 
 // The primary dev machine: DISPLAY6 left of the primary DISPLAY5.
 const LEFT: MonitorId = MonitorId(6);
@@ -192,7 +195,8 @@ fn typing_a_label_clicks_its_element_and_releases_everything() {
         rig.press(PhysicalKey::KeyA),
         Some(Outcome::Clicked {
             at,
-            action: Action::Click
+            action: Action::Click,
+            source: Source::Accessibility,
         })
     );
     assert_eq!(
@@ -217,7 +221,8 @@ fn clicks_on_the_left_monitor_use_negative_global_coordinates() {
         rig.press(PhysicalKey::KeyJ),
         Some(Outcome::Clicked {
             at: GlobalPoint::new(-2420.0, 115.0),
-            action: Action::Click
+            action: Action::Click,
+            source: Source::Accessibility,
         })
     );
 }
@@ -238,7 +243,8 @@ fn the_gazed_monitor_gets_the_first_labels() {
         rig.press(PhysicalKey::KeyA),
         Some(Outcome::Clicked {
             at: GlobalPoint::new(-2220.0, 115.0),
-            action: Action::Click
+            action: Action::Click,
+            source: Source::Accessibility,
         })
     );
 }
@@ -253,7 +259,8 @@ fn the_element_nearest_the_cursor_gets_the_first_label() {
         rig.press(PhysicalKey::KeyA),
         Some(Outcome::Clicked {
             at: GlobalPoint::new(540.0, 115.0),
-            action: Action::Click
+            action: Action::Click,
+            source: Source::Accessibility,
         })
     );
 }
@@ -279,7 +286,8 @@ fn two_key_labels_narrow_then_click() {
         rig.press(PhysicalKey::KeyS),
         Some(Outcome::Clicked {
             at: GlobalPoint::new(-2220.0, 115.0),
-            action: Action::Click
+            action: Action::Click,
+            source: Source::Accessibility,
         })
     );
 }
@@ -293,7 +301,8 @@ fn a_single_key_label_clicks_even_when_longer_labels_exist() {
         rig.press(PhysicalKey::KeyA),
         Some(Outcome::Clicked {
             at: GlobalPoint::new(140.0, 115.0),
-            action: Action::Click
+            action: Action::Click,
+            source: Source::Accessibility,
         })
     );
 }
@@ -391,7 +400,8 @@ fn shift_on_the_last_key_right_clicks() {
         rig.press_with(PhysicalKey::KeyA, shift),
         Some(Outcome::Clicked {
             at,
-            action: Action::RightClick
+            action: Action::RightClick,
+            source: Source::Accessibility,
         })
     );
     assert_eq!(
@@ -432,7 +442,8 @@ fn ctrl_double_clicks_and_alt_only_moves() {
         moving.press_with(PhysicalKey::KeyA, alt),
         Some(Outcome::Clicked {
             at,
-            action: Action::Move
+            action: Action::Move,
+            source: Source::Accessibility,
         })
     );
     assert_eq!(moving.input.calls(), vec![InputCall::MoveTo(at)]);
@@ -452,7 +463,8 @@ fn only_the_modifiers_on_the_last_key_count() {
         rig.press(PhysicalKey::KeyS),
         Some(Outcome::Clicked {
             at: GlobalPoint::new(-2220.0, 115.0),
-            action: Action::Click
+            action: Action::Click,
+            source: Source::Accessibility,
         })
     );
 }
@@ -521,9 +533,13 @@ fn an_invoke_records_its_step_times() {
     assert!(stats.complete);
     assert!(stats.at <= stats.started);
     assert!(stats.started <= stats.snapshots);
-    assert!(stats.snapshots <= stats.labelled);
+    assert!(stats.snapshots <= stats.vision);
+    assert!(stats.vision <= stats.labelled);
     assert!(stats.labelled <= stats.shown);
     assert!(stats.oldest_snapshot <= stats.started);
+    // No vision: nothing from it.
+    assert_eq!((stats.vision_hints, stats.vision_boxes), (0, 0));
+    assert!(stats.refresh.is_none());
 }
 
 /// Records what the engine tells vision.
@@ -548,4 +564,154 @@ fn vision_hears_when_hints_go_up_and_come_down() {
     assert_eq!(*told.0.lock().unwrap(), ["shown"]);
     rig.press(PhysicalKey::Escape);
     assert_eq!(*told.0.lock().unwrap(), ["shown", "hidden"]);
+}
+
+/// Vision with set boxes, which records the refreshes asked of it.
+#[derive(Default)]
+struct Seen {
+    boxes: Vec<(MonitorId, VisionBox)>,
+    asked: std::sync::Mutex<Vec<(MonitorId, Option<Point>, Duration)>>,
+}
+
+impl hootkey_vision::VisionProvider for Seen {
+    fn hints_shown(&self) {}
+    fn hints_hidden(&self, _at: Timestamp) {}
+
+    fn refresh(
+        &self,
+        monitor: MonitorId,
+        cursor: Option<Point>,
+        at: Timestamp,
+        deadline: Timestamp,
+    ) {
+        let budget = deadline.duration_since(at);
+        self.asked.lock().unwrap().push((monitor, cursor, budget));
+    }
+
+    fn snapshot(&self, monitor: MonitorId) -> VisionSnapshot {
+        let asked = self.asked.lock().unwrap().iter().any(|a| a.0 == monitor);
+        VisionSnapshot {
+            boxes: self
+                .boxes
+                .iter()
+                .filter(|(m, _)| *m == monitor)
+                .map(|&(_, b)| b)
+                .collect(),
+            refresh: asked.then_some(Refresh {
+                wanted: 3,
+                ..Refresh::default()
+            }),
+        }
+    }
+}
+
+fn vb(x: i32, y: i32, w: u32, h: u32, confidence: f32) -> VisionBox {
+    let bounds = Rect::new(x, y, w, h);
+    VisionBox {
+        bounds,
+        click_point: bounds.center(),
+        confidence,
+    }
+}
+
+#[test]
+fn vision_boxes_in_gaps_become_hints_and_say_so_when_clicked() {
+    let mut rig = rig(3, 0, None);
+    // Accessibility knows its three buttons; below them it is blind.
+    let known: Vec<Rect> = (0..3).map(|i| button(PRIMARY, i).bounds).collect();
+    let gaps = vec![Rect::new(0, 300, 2560, 1000)];
+    rig.engine.parts().a11y.set_known(PRIMARY, known, gaps);
+    let found = vb(100, 400, 60, 20, 0.8);
+    let seen = std::sync::Arc::new(Seen {
+        boxes: vec![
+            (PRIMARY, found),
+            // Not in a gap.
+            (PRIMARY, vb(700, 100, 60, 20, 0.9)),
+            // In a gap, but not sure enough.
+            (PRIMARY, vb(300, 400, 60, 20, 0.3)),
+            // On LEFT, which has no gaps.
+            (LEFT, vb(100, 400, 60, 20, 0.9)),
+        ],
+        ..Seen::default()
+    });
+    rig.engine.set_vision(seen.clone());
+
+    assert_eq!(
+        rig.hotkey(),
+        Some(Outcome::Shown {
+            hints: 4,
+            target: PRIMARY
+        })
+    );
+    // Only the cursor's monitor is refreshed, from its own pixels, for
+    // the budget.
+    assert_eq!(
+        *seen.asked.lock().unwrap(),
+        [(
+            PRIMARY,
+            Some(Point::new(200, 200)),
+            Duration::from_millis(10)
+        )]
+    );
+    let stats = rig.engine.last_invoke().unwrap();
+    assert_eq!((stats.vision_hints, stats.vision_boxes), (1, 4));
+    assert_eq!(stats.refresh.unwrap().wanted, 3);
+
+    let label = rig
+        .overlay
+        .calls()
+        .into_iter()
+        .find_map(|c| match c {
+            OverlayCall::Show { hints, .. } => hints.into_iter().find(|h| h.target == found.bounds),
+            _ => None,
+        })
+        .unwrap()
+        .label;
+    let mut outcome = None;
+    for &k in label.keys() {
+        outcome = rig.press(k);
+    }
+    assert_eq!(
+        outcome,
+        Some(Outcome::Clicked {
+            at: GlobalPoint::new(130.0, 410.0),
+            action: Action::Click,
+            source: Source::Vision,
+        })
+    );
+}
+
+#[test]
+fn vision_alone_has_hints_to_show() {
+    let mut rig = rig(0, 0, None);
+    let gaps = vec![Rect::new(0, 0, 2560, 1440)];
+    rig.engine.parts().a11y.set_known(PRIMARY, Vec::new(), gaps);
+    rig.engine.set_vision(std::sync::Arc::new(Seen {
+        boxes: vec![(PRIMARY, vb(100, 400, 60, 20, 0.8))],
+        ..Seen::default()
+    }));
+    assert_eq!(
+        rig.hotkey(),
+        Some(Outcome::Shown {
+            hints: 1,
+            target: PRIMARY
+        })
+    );
+}
+
+#[test]
+fn the_cursors_monitor_is_refreshed_whatever_the_gaze_says() {
+    let mut rig = rig(3, 2, Some(LEFT));
+    let seen = std::sync::Arc::new(Seen::default());
+    rig.engine.set_vision(seen.clone());
+    assert_eq!(
+        rig.hotkey(),
+        Some(Outcome::Shown {
+            hints: 5,
+            target: LEFT
+        })
+    );
+    let asked = seen.asked.lock().unwrap();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].0, PRIMARY);
 }

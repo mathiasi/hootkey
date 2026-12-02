@@ -29,16 +29,31 @@ impl MockA11y {
         Self::default()
     }
 
-    /// Replaces `monitor`'s snapshot and bumps its generation.
+    /// Replaces `monitor`'s elements, keeping its known areas and gaps, and
+    /// bumps its generation.
     pub fn set_elements(&self, monitor: MonitorId, elements: Vec<Element>) {
+        self.update(monitor, |s| s.elements = elements);
+    }
+
+    /// Replaces what `monitor`'s snapshots know and where they are blind.
+    /// [`AccessibilityProvider::gaps`] doesn't change: see
+    /// [`MockA11y::set_gaps`].
+    pub fn set_known(&self, monitor: MonitorId, known: Vec<Rect>, gaps: Vec<Rect>) {
+        self.update(monitor, |s| {
+            s.known = known;
+            s.gaps = gaps;
+        });
+    }
+
+    fn update(&self, monitor: MonitorId, f: impl FnOnce(&mut A11ySnapshot)) {
         let mut snapshots = lock(&self.snapshots);
-        let generation = snapshots.get(&monitor).map_or(1, |s| s.generation + 1);
-        let snapshot = A11ySnapshot {
-            taken_at: Timestamp::now(),
-            generation,
-            elements,
-            complete: true,
-        };
+        let mut snapshot = snapshots
+            .get(&monitor)
+            .map_or_else(A11ySnapshot::default, |s| A11ySnapshot::clone(s));
+        snapshot.taken_at = Timestamp::now();
+        snapshot.generation += 1;
+        snapshot.complete = true;
+        f(&mut snapshot);
         snapshots.insert(monitor, Arc::new(snapshot));
     }
 

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `invokes.jsonl`: one line per invoke with the time of each step, and
 //! `hootkey report`, which turns the file into p50, p95 and max per step.
-//! The lines hold executable names and counts: never titles or text.
+//! The lines hold executable names, counts and times: never titles, text or
+//! pixels.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -27,7 +28,12 @@ pub struct InvokeRecord {
     pub queue_ms: f64,
     /// Reading the snapshots: listing the windows, composing, occlusion.
     pub snapshot_ms: f64,
-    /// Ranking and labels.
+    /// After the snapshots, waiting for vision's boxes: up to its budget
+    /// from the hotkey. `None` before M2 step 8.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vision_ms: Option<f64>,
+    /// Merging vision's boxes, ranking and labels. Before M2 step 8, ranking
+    /// and labels.
     pub labels_ms: f64,
     /// Handing the hints to the overlays.
     pub show_ms: f64,
@@ -40,8 +46,20 @@ pub struct InvokeRecord {
     pub compose_ms: Option<f64>,
     pub occluded: Option<usize>,
     pub unwalked: Option<usize>,
+    /// Hints on vision's boxes, of `hints`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vision_hints: Option<usize>,
+    /// Vision's boxes before the merge, over every monitor.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vision_boxes: Option<usize>,
+    /// What vision's refresh of the cursor's monitor did at the hotkey.
+    #[serde(flatten)]
+    pub refresh: RefreshRecord,
     /// How it ended: click, right_click, double_click, move, cancel or error.
     pub outcome: String,
+    /// Where the hint acted on came from: `a11y` or `vision`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     /// Keys typed after the hotkey.
     pub keys: u32,
     /// Hotkey to the end.
@@ -64,6 +82,37 @@ pub struct Target {
     pub target_class: Option<String>,
 }
 
+/// Vision's refresh of the cursor's monitor at the hotkey: tiles, and
+/// times in ms. Each `None` without one.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct RefreshRecord {
+    /// In the gaps and not clean: those it meant to read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tiles_wanted: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tiles_read: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tiles_hashed: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tiles_searched: Option<u32>,
+    /// Not done by the deadline: their last result was used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tiles_late: Option<u32>,
+    /// Hotkey to the worker starting on it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_start_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hash_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub search_ms: Option<f64>,
+    /// Hotkey to the worker done, or to the deadline if that came first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_end_ms: Option<f64>,
+}
+
 impl InvokeRecord {
     pub fn to_line(&self) -> String {
         serde_json::to_string(self).unwrap_or_default()
@@ -72,17 +121,34 @@ impl InvokeRecord {
 
 type Get = fn(&InvokeRecord) -> Option<f64>;
 
-const STEPS: [(&str, Get); 7] = [
+const STEPS: [(&str, Get); 12] = [
     ("hotkey to engine", |r| Some(r.queue_ms)),
     ("snapshots", |r| Some(r.snapshot_ms)),
     ("  listing windows", |r| r.list_ms),
     ("  composing", |r| r.compose_ms),
-    ("labels", |r| Some(r.labels_ms)),
+    ("waiting for vision", |r| r.vision_ms),
+    ("  hotkey to its start", |r| r.refresh.refresh_start_ms),
+    ("  reading", |r| r.refresh.read_ms),
+    ("  hashing", |r| r.refresh.hash_ms),
+    ("  searching", |r| r.refresh.search_ms),
+    ("  hotkey to its end", |r| r.refresh.refresh_end_ms),
+    ("merge and labels", |r| Some(r.labels_ms)),
     ("show calls", |r| Some(r.show_ms)),
-    ("hotkey to compositor (t1)", |r| r.t1_ms),
 ];
 
+const T1: (&str, Get) = ("hotkey to compositor (t1)", |r| r.t1_ms);
 const T2: (&str, Get) = ("hotkey to screen (t2)", |r| r.t2_ms);
+
+/// Tiles per invoke at the hotkey, and vision's part of the hints.
+const VISION: [(&str, Get); 7] = [
+    ("tiles wanted", |r| r.refresh.tiles_wanted.map(f64::from)),
+    ("  read", |r| r.refresh.tiles_read.map(f64::from)),
+    ("  hashed", |r| r.refresh.tiles_hashed.map(f64::from)),
+    ("  searched", |r| r.refresh.tiles_searched.map(f64::from)),
+    ("  late", |r| r.refresh.tiles_late.map(f64::from)),
+    ("vision boxes", |r| r.vision_boxes.map(|n| n as f64)),
+    ("vision hints", |r| r.vision_hints.map(|n| n as f64)),
+];
 
 /// Nearest rank: the smallest value with at least `p` of them at or below.
 fn percentile(sorted: &[f64], p: f64) -> f64 {
@@ -120,6 +186,39 @@ fn push_row(out: &mut String, name: &str, r: &Row) {
         "  {name:<28} {:>8.1} {:>8.1} {:>8.1} {:>6}",
         r.p50, r.p95, r.max, r.n
     );
+}
+
+/// The share of actions on vision's hints, per app acted on. Only actions
+/// logged since step 8, which say where their hint came from.
+fn push_sources(out: &mut String, shown: &[&InvokeRecord]) {
+    // (actions, on vision's hints)
+    let mut apps: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    for r in shown {
+        let Some(source) = r.source.as_deref() else {
+            continue;
+        };
+        let exe = r.target.target_exe.as_deref().unwrap_or("?");
+        let a = apps.entry(exe).or_default();
+        a.0 += 1;
+        a.1 += usize::from(source == "vision");
+    }
+    if apps.is_empty() {
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "\n{:<30} {:>8} {:>8} {:>8}",
+        "Actions on vision hints", "actions", "vision", "share"
+    );
+    let (all, on_vision) = apps.values().fold((0, 0), |(a, v), &(x, y)| (a + x, v + y));
+    let mut row = |name: &str, (n, v): (usize, usize)| {
+        let share = 100.0 * v as f64 / n as f64;
+        let _ = writeln!(out, "  {name:<28} {n:>8} {v:>8} {share:>7.0}%");
+    };
+    row("all apps", (all, on_vision));
+    for (exe, counts) in &apps {
+        row(exe, *counts);
+    }
 }
 
 /// The actions that went to one kind of window.
@@ -196,10 +295,40 @@ pub fn report(text: &str) -> String {
         );
     };
     header(&mut out, "All apps");
-    for (name, get) in STEPS.iter().chain(std::iter::once(&T2)) {
+    for (name, get) in STEPS.iter().chain([&T1, &T2]) {
         if let Some(r) = row(&shown, *get) {
             push_row(&mut out, name, &r);
         }
+    }
+    let with_vision: Vec<&InvokeRecord> = shown
+        .iter()
+        .copied()
+        .filter(|r| r.vision_hints.is_some())
+        .collect();
+    if !with_vision.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n{:<30} {:>8} {:>8} {:>8} {:>6}",
+            "Vision at the hotkey", "p50", "p95", "max", "n"
+        );
+        for (name, get) in &VISION {
+            if let Some(r) = row(&with_vision, *get) {
+                push_row(&mut out, name, &r);
+            }
+        }
+        let refreshed = with_vision
+            .iter()
+            .filter(|r| r.refresh.tiles_wanted.is_some())
+            .count();
+        let late = with_vision
+            .iter()
+            .filter(|r| r.refresh.tiles_late.is_some_and(|n| n > 0))
+            .count();
+        let _ = writeln!(
+            out,
+            "  Invokes with a refresh: {refreshed} of {}; with tiles late: {late}.",
+            with_vision.len()
+        );
     }
 
     let mut by_app: BTreeMap<&str, Vec<&InvokeRecord>> = BTreeMap::new();
@@ -207,7 +336,7 @@ pub fn report(text: &str) -> String {
         by_app.entry(r.exe.as_str()).or_default().push(r);
     }
     let measured = shown.iter().any(|r| r.t2_ms.is_some());
-    let (first_paint, get) = if measured { T2 } else { STEPS[6] };
+    let (first_paint, get) = if measured { T2 } else { T1 };
     let short = if measured { "t2" } else { "t1" };
     header(&mut out, &format!("Per app, hotkey to {short}"));
     for (exe, rs) in &by_app {
@@ -231,6 +360,7 @@ pub fn report(text: &str) -> String {
         }
     }
     push_targets(&mut out, &shown);
+    push_sources(&mut out, &shown);
 
     let hints = row(&shown, |r| Some(r.hints as f64));
     let incomplete = shown.iter().filter(|r| !r.complete).count();
@@ -371,6 +501,70 @@ mod tests {
         );
         let text = report(old);
         assert!(!text.contains("Per monitor") && !text.contains("Acted on"));
+        assert!(!text.contains("Vision at the hotkey") && !text.contains("vision hints"));
+        assert!(!r.to_line().contains("tiles_") && !r.to_line().contains("vision"));
+    }
+
+    fn vision_rec(exe: &str, source: &str, vision_hints: usize, late: u32) -> InvokeRecord {
+        InvokeRecord {
+            vision_ms: Some(4.0),
+            vision_hints: Some(vision_hints),
+            vision_boxes: Some(vision_hints * 2),
+            refresh: RefreshRecord {
+                tiles_wanted: Some(10),
+                tiles_read: Some(10),
+                tiles_hashed: Some(10 - late),
+                tiles_searched: Some(2),
+                tiles_late: Some(late),
+                refresh_start_ms: Some(0.3),
+                read_ms: Some(2.0),
+                hash_ms: Some(1.0),
+                search_ms: Some(3.0),
+                refresh_end_ms: Some(7.0),
+            },
+            source: Some(source.into()),
+            target: Target {
+                target_exe: Some(exe.into()),
+                ..Target::default()
+            },
+            ..rec("claude.exe", 20.0, 100)
+        }
+    }
+
+    #[test]
+    fn the_report_has_vision_at_the_hotkey_and_its_share_of_actions() {
+        let lines = [
+            vision_rec("photoshop.exe", "vision", 30, 0),
+            vision_rec("photoshop.exe", "vision", 30, 2),
+            vision_rec("photoshop.exe", "a11y", 30, 0),
+            vision_rec("chrome.exe", "a11y", 2, 0),
+            // Before step 8: in neither.
+            rec("chrome.exe", 3.0, 100),
+        ]
+        .map(|r| r.to_line());
+        let back: InvokeRecord = serde_json::from_str(&lines[1]).unwrap();
+        assert_eq!(back, vision_rec("photoshop.exe", "vision", 30, 2));
+
+        let text = report(&lines.join("\n"));
+        let line = |start: &str| {
+            text.lines()
+                .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+                .find(|l| l.starts_with(start))
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            line("waiting for vision"),
+            "waiting for vision 4.0 4.0 4.0 4"
+        );
+        assert_eq!(line("late"), "late 0.0 2.0 2.0 4");
+        assert_eq!(line("vision hints"), "vision hints 30.0 30.0 30.0 4");
+        assert!(
+            text.contains("Invokes with a refresh: 4 of 4; with tiles late: 1."),
+            "{text}"
+        );
+        assert_eq!(line("all apps"), "all apps 4 2 50%");
+        assert_eq!(line("photoshop.exe 3"), "photoshop.exe 3 2 67%");
+        assert_eq!(line("chrome.exe 1"), "chrome.exe 1 0 0%");
     }
 
     #[test]

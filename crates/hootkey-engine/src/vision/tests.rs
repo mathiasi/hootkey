@@ -196,6 +196,10 @@ struct Rig {
 
 impl Rig {
     fn new(ids: &[u32], background: bool, a11y: MockA11y) -> Self {
+        Self::with(ids, background, a11y, params())
+    }
+
+    fn with(ids: &[u32], background: bool, a11y: MockA11y, params: Params) -> Self {
         let monitors: Vec<Monitor> = ids.iter().map(|&id| monitor(id)).collect();
         let (mut feeds, mut rxs, mut images) = (HashMap::new(), HashMap::new(), HashMap::new());
         for m in &monitors {
@@ -214,7 +218,7 @@ impl Rig {
         let searches = Arc::new(AtomicUsize::new(0));
         let a11y = Arc::new(a11y);
         let options = Options {
-            params: params(),
+            params,
             background,
             on_worker_start: None,
         };
@@ -277,10 +281,35 @@ impl Rig {
     fn searches(&self) -> usize {
         self.searches.load(Ordering::Relaxed)
     }
+
+    /// Waits until the capture threads handed over `n` frames in all.
+    fn frames(&self, seen: &mut u64, n: u64) {
+        assert!(until(|| {
+            *seen += self.vision.take_stats().frames;
+            *seen >= n
+        }));
+    }
+
+    /// The hotkey on monitor 1, with the cursor at the top left, and as
+    /// long as it takes.
+    fn hotkey(&self) -> VisionSnapshot {
+        self.hotkey_until(Timestamp::now().saturating_add(Duration::from_secs(30)))
+    }
+
+    fn hotkey_until(&self, deadline: Timestamp) -> VisionSnapshot {
+        let h = self.vision.handle();
+        h.refresh(
+            MonitorId(1),
+            Some(Point::new(0, 0)),
+            Timestamp::now(),
+            deadline,
+        );
+        h.snapshot(MonitorId(1))
+    }
 }
 
 /// Polls `f` for up to 5 s.
-fn until(f: impl Fn() -> bool) -> bool {
+fn until(mut f: impl FnMut() -> bool) -> bool {
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(5) {
         if f() {
@@ -355,6 +384,7 @@ fn with_the_loop_off_frames_are_kept_but_nothing_is_read() {
 
     rig.vision.apply(&PowerPlan {
         background: true,
+        hotkey: true,
         capture: Vec::new(),
     });
     assert!(rig.vision.background());
@@ -370,6 +400,7 @@ fn a_closed_monitor_is_left_alone_until_its_first_image() {
 
     let plan = |c| PowerPlan {
         background: true,
+        hotkey: true,
         capture: vec![(MonitorId(1), c)],
     };
     rig.vision.apply(&plan(Capture::Closed));
@@ -474,4 +505,161 @@ fn dropping_stops_every_thread() {
     drop(rig);
     // Each capture thread waits out its wait, up to WAIT.
     assert!(start.elapsed() < WAIT + Duration::from_secs(2));
+}
+
+#[test]
+fn the_hotkey_reads_every_tile_not_clean_and_gives_what_was_found() {
+    let mut rig = Rig::new(&[1], false, MockA11y::new());
+    let mut frames = 0;
+    rig.first_image(1);
+    rig.frames(&mut frames, 1);
+    let got = rig.hotkey();
+    let r = got.refresh.unwrap();
+    assert_eq!(
+        (r.wanted, r.read, r.hashed, r.searched, r.late),
+        (24, 24, 24, 24, 0),
+        "{r:?}"
+    );
+    assert!(r.started <= r.ended);
+    assert_eq!(got.boxes.len(), 24);
+    // Logical (1, 1, 8, 8) in the first tile, at 100%.
+    assert!(got.boxes.contains(&VisionBox {
+        bounds: Rect::new(1, 1, 8, 8),
+        click_point: Point::new(5, 5),
+        confidence: 0.5,
+    }));
+    assert_eq!(rig.reads(), 1);
+
+    // Only what changed since.
+    rig.change(1, CARET, 0);
+    rig.frames(&mut frames, 2);
+    let r = rig.hotkey().refresh.unwrap();
+    assert_eq!(
+        (r.wanted, r.read, r.searched, r.late),
+        (1, 1, 1, 0),
+        "{r:?}"
+    );
+    // Nothing changed: nothing to read.
+    let got = rig.hotkey();
+    assert_eq!(got.refresh.unwrap().wanted, 0);
+    assert_eq!(got.boxes.len(), 24);
+    assert_eq!(rig.reads(), 2);
+    // Another monitor's snapshot has no refresh.
+    assert_eq!(
+        rig.vision.handle().snapshot(MonitorId(2)),
+        VisionSnapshot::default()
+    );
+}
+
+#[test]
+fn tiles_not_done_by_the_deadline_give_their_last_result() {
+    let mut rig = Rig::new(&[1], false, MockA11y::new());
+    let mut frames = 0;
+    rig.first_image(1);
+    rig.frames(&mut frames, 1);
+    // A deadline already past: nothing is done, whatever the machine.
+    let got = rig.hotkey_until(Timestamp::now());
+    let r = got.refresh.unwrap();
+    assert_eq!((r.wanted, r.hashed, r.late), (24, 0, 24), "{r:?}");
+    assert!(r.started <= r.ended);
+    assert!(got.boxes.is_empty());
+
+    assert_eq!(rig.hotkey().boxes.len(), 24);
+    rig.change(1, CARET, 0);
+    rig.frames(&mut frames, 2);
+    let got = rig.hotkey_until(Timestamp::now());
+    assert_eq!(got.refresh.unwrap().late, 1);
+    assert_eq!(got.boxes.len(), 24);
+}
+
+#[test]
+fn with_vision_off_the_hotkey_reads_nothing() {
+    let rig = Rig::new(&[1], false, MockA11y::new());
+    let mut frames = 0;
+    rig.first_image(1);
+    rig.frames(&mut frames, 1);
+    rig.vision.apply(&PowerPlan {
+        background: false,
+        hotkey: false,
+        capture: Vec::new(),
+    });
+    assert_eq!(rig.hotkey(), VisionSnapshot::default());
+    assert_eq!(rig.reads(), 0);
+}
+
+#[test]
+fn after_capture_closed_its_tiles_give_nothing_until_read_again() {
+    let rig = Rig::new(&[1], true, MockA11y::new());
+    rig.first_image(1);
+    assert!(until(|| rig.searches() == 24));
+    let snapshot = || rig.vision.handle().snapshot(MonitorId(1));
+    assert_eq!(snapshot().boxes.len(), 24);
+
+    let plan = |c| PowerPlan {
+        background: true,
+        hotkey: true,
+        capture: vec![(MonitorId(1), c)],
+    };
+    rig.vision.apply(&plan(Capture::Closed));
+    assert!(snapshot().boxes.is_empty());
+    // Open again, the image a closed stream kept doesn't count: still
+    // nothing, and no time spent on it.
+    rig.vision.apply(&plan(Capture::Open));
+    let r = rig.hotkey().refresh.unwrap();
+    assert_eq!((r.wanted, r.hashed, r.late), (24, 0, 24), "{r:?}");
+    assert!(snapshot().boxes.is_empty());
+    // Its first image does, and finds the same pixels: no search.
+    rig.first_image(1);
+    assert!(until(|| snapshot().boxes.len() == 24));
+    assert_eq!(rig.searches(), 24);
+}
+
+#[test]
+fn the_hotkey_waits_for_a_frame_after_the_hints_went() {
+    // A long timeout, so that no machine is slow enough to reach it.
+    let params = Params {
+        hide_timeout: Duration::from_secs(60),
+        ..params()
+    };
+    let mut rig = Rig::with(&[1], false, MockA11y::new(), params);
+    let mut frames = 0;
+    rig.first_image(1);
+    rig.frames(&mut frames, 1);
+    assert_eq!(rig.hotkey().refresh.unwrap().searched, 24);
+
+    let h = rig.vision.handle();
+    h.hints_shown();
+    rig.change(1, CARET, 0);
+    rig.frames(&mut frames, 2);
+    h.hints_hidden(Timestamp::now());
+    // The image may show the hints: not used.
+    let r = rig.hotkey().refresh.unwrap();
+    assert_eq!((r.wanted, r.read, r.late), (1, 0, 1), "{r:?}");
+    // A frame after the hide: it is.
+    thread::sleep(params.hide_margin * 2);
+    rig.change(1, CARET, 50);
+    rig.frames(&mut frames, 3);
+    let r = rig.hotkey().refresh.unwrap();
+    assert_eq!(
+        (r.wanted, r.read, r.searched, r.late),
+        (1, 1, 1, 0),
+        "{r:?}"
+    );
+}
+
+#[test]
+fn with_the_loop_off_gaps_are_asked_after_the_hotkey() {
+    let a11y = MockA11y::new();
+    a11y.set_gaps(MonitorId(1), vec![Rect::new(0, 0, 100, 100)]);
+    let mut rig = Rig::new(&[1], false, a11y);
+    let mut frames = 0;
+    rig.first_image(1);
+    rig.frames(&mut frames, 1);
+    // No gaps yet: every tile.
+    assert_eq!(rig.hotkey().refresh.unwrap().wanted, 24);
+    assert!(until(|| rig.a11y.gap_asks() >= 1));
+    rig.change(1, FAR, 0);
+    rig.change(1, CARET, 0);
+    rig.frames(&mut frames, 3);
+    assert_eq!(rig.hotkey().refresh.unwrap().wanted, 1);
 }

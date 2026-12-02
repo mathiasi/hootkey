@@ -83,6 +83,10 @@ snapshot_budget_ms = 5
 # The tray menu's "Pause vision" is "off" until you turn it on again.
 vision = "on"
 
+# At the hotkey, how long vision may read what changed, in ms from the
+# hotkey. Parts it hasn't read by then show what it found there before.
+vision_budget_ms = 10
+
 # How much goes into hootkey.log: "info", or for example
 # "info,hootkey_a11y=debug".
 log = "info"
@@ -117,6 +121,7 @@ pub struct File {
     pub alphabet: Vec<String>,
     pub snapshot_budget_ms: u64,
     pub vision: String,
+    pub vision_budget_ms: u64,
     pub log: String,
     pub actions: ActionsFile,
     pub style: StyleFile,
@@ -142,6 +147,7 @@ impl Default for File {
             .to_vec(),
             snapshot_budget_ms: 5,
             vision: "on".into(),
+            vision_budget_ms: 10,
             log: "info".into(),
             actions: ActionsFile::default(),
             style: StyleFile::default(),
@@ -400,13 +406,21 @@ pub fn resolve(file: &File) -> (Settings, Vec<String>) {
     };
     let snapshot_budget_ms = or_default(n, "snapshot_budget_ms", budget, d.snapshot_budget_ms);
     let vision = or_default(n, "vision", parse_vision(&file.vision), VisionMode::On);
+    let vision_budget = if file.vision_budget_ms <= 100 {
+        Ok(file.vision_budget_ms)
+    } else {
+        Err(format!("{} is over 100", file.vision_budget_ms))
+    };
+    let vision_budget_ms = or_default(n, "vision_budget_ms", vision_budget, d.vision_budget_ms);
 
     let settings = Settings {
         hotkey,
         engine: hootkey_engine::Config {
             alphabet,
             snapshot_budget: std::time::Duration::from_millis(snapshot_budget_ms),
+            vision_budget: std::time::Duration::from_millis(vision_budget_ms),
             actions,
+            ..hootkey_engine::Config::default()
         },
         style,
         vision,
@@ -477,6 +491,9 @@ mod tests {
         assert_eq!(settings.engine.alphabet, DEFAULT_ALPHABET.to_vec());
         assert_eq!(settings.engine.actions, Actions::default());
         assert_eq!(settings.vision, VisionMode::On);
+        let engine = hootkey_engine::Config::default();
+        assert_eq!(settings.engine.vision_budget, engine.vision_budget);
+        assert_eq!(settings.engine.snapshot_budget, engine.snapshot_budget);
     }
 
     #[test]
@@ -488,6 +505,17 @@ mod tests {
         assert_eq!(parse("vision = \"Off\"\n").0.vision, VisionMode::Off);
         let (settings, problems) = parse("vision = \"sometimes\"\n");
         assert_eq!(settings.vision, VisionMode::On);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+    }
+
+    #[test]
+    fn the_vision_budget_is_up_to_100_ms() {
+        let ms = std::time::Duration::from_millis;
+        let (settings, problems) = parse("vision_budget_ms = 25\n");
+        assert_eq!(settings.engine.vision_budget, ms(25));
+        assert!(problems.is_empty(), "{problems:?}");
+        let (settings, problems) = parse("vision_budget_ms = 500\n");
+        assert_eq!(settings.engine.vision_budget, ms(10));
         assert_eq!(problems.len(), 1, "{problems:?}");
     }
 
