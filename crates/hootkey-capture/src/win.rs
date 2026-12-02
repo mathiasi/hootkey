@@ -1,0 +1,680 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Desktop Duplication (D-010), with a shadow copy per monitor (D-034).
+//!
+//! - **A capture device per monitor,** used by that monitor's capture thread
+//!   alone: `AcquireNextFrame` holds the device's lock while it waits, so a
+//!   reader or another monitor on the same device would wait up to a second
+//!   (Spike G).
+//! - **The shadow:** a texture on the capture device, shared with a keyed
+//!   mutex. Each frame's changes, move rects at both ends, are copied into
+//!   it, and the frame is released at once.
+//! - **Readers** open the shadow by its handle on another device of the
+//!   same GPU, the overlay's for that monitor or one of their own
+//!   ([`ReadDevice`]). A reader takes the keyed mutex only to queue its copy
+//!   to staging, and maps without it.
+//! - **Access lost** (a lock, UAC, a mode change), whatever error
+//!   `AcquireNextFrame` gives: the duplication is dropped and opened again,
+//!   every 20 ms for half a second and then every 250 ms ([`crate::Retry`]),
+//!   through `E_ACCESSDENIED`. After an open, the first frame has no image,
+//!   and the first image is copied whole and reported all dirty.
+//! - **Closed** with the stream's [`crate::Switch`]: the duplication goes and
+//!   the device stays.
+//!
+//! Not handled: rotated monitors, whose image comes unrotated.
+
+mod d3d;
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use hootkey_core::{Monitor, MonitorId, Rect, Timestamp};
+use windows::Win32::Graphics::Direct2D::ID2D1Multithread;
+use windows::Win32::Graphics::Direct3D11::ID3D11Device;
+use windows::Win32::Graphics::Dxgi::{IDXGIAdapter1, IDXGIOutput, IDXGIOutputDuplication};
+
+use crate::rects::{Move, changed, clip, whole_image_pays};
+use crate::{
+    CaptureError, Frame, MonitorStream, PixelBuffer, PixelReader, Retry, ScreenCapture, Switch,
+};
+use d3d::{DeviceLock, Gpu, Held, Metadata, SharedTexture};
+
+/// How long the capture thread and a reader wait for each other's hold on
+/// the shadow. Each holds it only to queue a copy: Spike G's reader waited
+/// under 0.4 ms at p95, the capture thread 1.4 ms at most.
+const SYNC_WAIT_MS: u32 = 500;
+/// How long a reader waits for its copy to reach the CPU.
+const MAP_WAIT: Duration = Duration::from_secs(1);
+
+fn os(what: &'static str) -> impl Fn(windows::core::Error) -> CaptureError {
+    move |e| CaptureError::Os(format!("{what}: {e}"))
+}
+
+/// The device a reader reads on, and the lock that keeps its immediate
+/// context to one thread at a time.
+#[derive(Clone)]
+pub struct ReadDevice {
+    gpu: Gpu,
+    lock: DeviceLock,
+}
+
+impl std::fmt::Debug for ReadDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let lock = match self.lock {
+            DeviceLock::D2d(_) => "Direct2D",
+            DeviceLock::D3d(_) => "Direct3D",
+        };
+        f.debug_struct("ReadDevice").field("lock", &lock).finish()
+    }
+}
+
+impl ReadDevice {
+    /// A device Direct2D draws on from another thread, as the overlay's
+    /// (D-034). Reads take `lock`, its Direct2D factory's, which must be
+    /// multithreaded; whoever presents on the device must take it too.
+    pub fn drawn_with_d2d(
+        device: ID3D11Device,
+        lock: ID2D1Multithread,
+    ) -> Result<Self, CaptureError> {
+        if !d3d::d2d_locks(&lock) {
+            return Err(CaptureError::Unsupported(
+                "the Direct2D factory isn't multithreaded, so it can't share its device".into(),
+            ));
+        }
+        let ctx = d3d::context(&device).map_err(os("GetImmediateContext"))?;
+        Ok(Self {
+            gpu: Gpu { device, ctx },
+            lock: DeviceLock::D2d(lock),
+        })
+    }
+
+    /// A device of the readers' own on that GPU. Readers of several
+    /// monitors may share it, from different threads.
+    fn own(adapter: &IDXGIAdapter1) -> Result<Self, CaptureError> {
+        let gpu = d3d::device(adapter).map_err(os("D3D11CreateDevice"))?;
+        let lock = d3d::protect(&gpu.ctx).map_err(os("ID3D11Multithread"))?;
+        Ok(Self {
+            gpu,
+            lock: DeviceLock::D3d(lock),
+        })
+    }
+}
+
+struct Target {
+    monitor: Monitor,
+    output: d3d::Output,
+}
+
+/// Desktop Duplication of the given monitors.
+pub struct WinCapture {
+    targets: Vec<Target>,
+    read_on: HashMap<MonitorId, ReadDevice>,
+    /// Readers' own devices, one per GPU, made on first use.
+    own: Mutex<HashMap<u32, ReadDevice>>,
+}
+
+impl std::fmt::Debug for WinCapture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ids: Vec<MonitorId> = self.targets.iter().map(|t| t.monitor.id).collect();
+        f.debug_struct("WinCapture")
+            .field("monitors", &ids)
+            .field("read_on", &self.read_on)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WinCapture {
+    /// Finds each monitor's output by where it is on the desktop.
+    pub fn new(monitors: &[Monitor]) -> Result<Self, CaptureError> {
+        let mut outputs = d3d::outputs().map_err(os("listing outputs"))?;
+        let mut targets = Vec::new();
+        for m in monitors {
+            let at = (m.origin.x as i32, m.origin.y as i32);
+            let i = outputs
+                .iter()
+                .position(|o| (o.desktop.left, o.desktop.top) == at)
+                .ok_or(CaptureError::UnknownMonitor(m.id))?;
+            targets.push(Target {
+                monitor: m.clone(),
+                output: outputs.swap_remove(i),
+            });
+        }
+        Ok(Self {
+            targets,
+            read_on: HashMap::new(),
+            own: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Readers of `monitor` read on `device`, such as the overlay's,
+    /// instead of a device of their own.
+    pub fn read_on(&mut self, monitor: MonitorId, device: ReadDevice) {
+        self.read_on.insert(monitor, device);
+    }
+
+    fn target(&self, monitor: MonitorId) -> Result<&Target, CaptureError> {
+        self.targets
+            .iter()
+            .find(|t| t.monitor.id == monitor)
+            .ok_or(CaptureError::UnknownMonitor(monitor))
+    }
+
+    /// Where `monitor`'s readers read, unless told otherwise: a device of
+    /// their own per GPU.
+    pub fn read_device(&self, monitor: MonitorId) -> Result<ReadDevice, CaptureError> {
+        if let Some(d) = self.read_on.get(&monitor) {
+            return Ok(d.clone());
+        }
+        let t = self.target(monitor)?;
+        let mut own = self.own.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(d) = own.get(&t.output.adapter_index) {
+            return Ok(d.clone());
+        }
+        let d = ReadDevice::own(&t.output.adapter)?;
+        own.insert(t.output.adapter_index, d.clone());
+        Ok(d)
+    }
+
+    /// A new device of the readers' own on `monitor`'s GPU, shared with
+    /// nothing: for measuring.
+    pub fn new_read_device(&self, monitor: MonitorId) -> Result<ReadDevice, CaptureError> {
+        ReadDevice::own(&self.target(monitor)?.output.adapter)
+    }
+
+    /// A stream of `monitor`, with a capture device of its own.
+    pub fn open_stream(&self, monitor: MonitorId) -> Result<WinStream, CaptureError> {
+        let t = self.target(monitor)?;
+        WinStream::new(
+            &t.monitor,
+            &t.output.adapter,
+            &t.output.output,
+            self.read_device(monitor)?,
+        )
+    }
+}
+
+impl ScreenCapture for WinCapture {
+    fn monitors(&self) -> Result<Vec<Monitor>, CaptureError> {
+        Ok(self.targets.iter().map(|t| t.monitor.clone()).collect())
+    }
+
+    fn open(&self, monitor: MonitorId) -> Result<Box<dyn MonitorStream>, CaptureError> {
+        Ok(Box::new(self.open_stream(monitor)?))
+    }
+}
+
+/// The shadow readers open, as the capture thread last made it.
+#[derive(Clone)]
+struct Published {
+    /// Raised each time the shadow is made again; 0 before the first.
+    generation: u64,
+    handle: usize,
+    size: (u32, u32),
+    /// When the shadow's image was put on screen, in [`Timestamp`]
+    /// nanoseconds, 0 before the first image. Changed only under the
+    /// shadow's keyed mutex, so a reader holding it sees the time of what
+    /// it copies.
+    image_at: Arc<AtomicU64>,
+}
+
+#[derive(Default)]
+struct ShadowState(Mutex<Option<Published>>);
+
+impl ShadowState {
+    fn get(&self) -> Option<Published> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set(&self, p: Published) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(p);
+    }
+}
+
+/// QPC readings, which `LastPresentTime` is, as [`Timestamp`]s.
+#[derive(Clone, Copy)]
+struct Clock {
+    anchor_count: i64,
+    anchor: Timestamp,
+    per_second: i64,
+}
+
+impl Clock {
+    fn new() -> Self {
+        let (count, per_second) = d3d::counter();
+        Self {
+            anchor_count: count,
+            anchor: Timestamp::now(),
+            per_second,
+        }
+    }
+
+    fn at(&self, count: i64) -> Timestamp {
+        Timestamp::from_counter(count, self.anchor_count, self.anchor, self.per_second)
+    }
+}
+
+/// One monitor's Desktop Duplication and its shadow.
+pub struct WinStream {
+    monitor: MonitorId,
+    adapter: IDXGIAdapter1,
+    output: IDXGIOutput,
+    gpu: Gpu,
+    shadow: SharedTexture,
+    generation: u64,
+    image_at: Arc<AtomicU64>,
+    published: Arc<ShadowState>,
+    dup: Option<IDXGIOutputDuplication>,
+    /// While there is no duplication but should be.
+    retry: Option<Retry>,
+    /// Whether access was lost, for the log line when it comes back.
+    lost: bool,
+    /// The next image is copied whole and reported all dirty.
+    whole: bool,
+    switch: Switch,
+    read_on: ReadDevice,
+    clock: Clock,
+    metadata: Metadata,
+    moves: Vec<Move>,
+    reported: Vec<Rect>,
+    dirty: Vec<Rect>,
+}
+
+impl std::fmt::Debug for WinStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WinStream")
+            .field("monitor", &self.monitor)
+            .field("size", &self.shadow.size)
+            .field("open", &self.dup.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl WinStream {
+    fn new(
+        monitor: &Monitor,
+        adapter: &IDXGIAdapter1,
+        output: &IDXGIOutput,
+        read_on: ReadDevice,
+    ) -> Result<Self, CaptureError> {
+        let gpu = d3d::device(adapter).map_err(os("D3D11CreateDevice"))?;
+        let shadow =
+            d3d::shared_texture(&gpu.device, monitor.size_px).map_err(os("the shadow texture"))?;
+        // Opened once here, so an output that can't be duplicated at all
+        // fails now rather than going quiet.
+        let (dup, retry) = match d3d::duplicate(output, &gpu.device) {
+            Ok(d) => (Some(d), None),
+            Err(e) if d3d::passes(&e) => (None, Some(Retry::new(Instant::now()))),
+            Err(e) => return Err(os("DuplicateOutput")(e)),
+        };
+        let mut s = Self {
+            monitor: monitor.id,
+            adapter: adapter.clone(),
+            output: output.clone(),
+            gpu,
+            shadow,
+            generation: 0,
+            image_at: Arc::default(),
+            published: Arc::default(),
+            dup,
+            retry,
+            lost: false,
+            whole: true,
+            switch: Switch::new(),
+            read_on,
+            clock: Clock::new(),
+            metadata: Metadata::default(),
+            moves: Vec::new(),
+            reported: Vec::new(),
+            dirty: Vec::new(),
+        };
+        s.publish();
+        Ok(s)
+    }
+
+    /// Hands a new shadow to the readers.
+    fn publish(&mut self) {
+        self.generation += 1;
+        self.image_at = Arc::default();
+        self.published.set(Published {
+            generation: self.generation,
+            handle: self.shadow.handle,
+            size: self.shadow.size,
+            image_at: self.image_at.clone(),
+        });
+    }
+
+    /// A reader on `device` rather than the stream's own choice: for
+    /// measuring one device against another.
+    pub fn reader_on(&self, device: ReadDevice) -> WinReader {
+        WinReader {
+            device,
+            published: self.published.clone(),
+            opened: None,
+            areas: Vec::new(),
+        }
+    }
+
+    /// Opens the duplication if a try is due. True if it is open.
+    fn reopen(&mut self, now: Instant) -> bool {
+        let mut retry = self.retry.unwrap_or_else(|| Retry::new(now));
+        if !retry.due(now) {
+            self.retry = Some(retry);
+            return false;
+        }
+        match d3d::duplicate(&self.output, &self.gpu.device) {
+            Ok(d) => {
+                if self.lost {
+                    tracing::info!(
+                        monitor = self.monitor.0,
+                        after_ms = retry.lost_for(now).as_millis() as u64,
+                        tries = retry.tries() + 1,
+                        "capture has access again"
+                    );
+                }
+                self.dup = Some(d);
+                self.retry = None;
+                self.lost = false;
+                self.whole = true;
+                true
+            }
+            Err(e) => {
+                if retry.tries() == 0 {
+                    tracing::info!(
+                        monitor = self.monitor.0,
+                        code = format!("{:#010x}", e.code().0),
+                        "capture can't open yet; trying again"
+                    );
+                }
+                if let Some(why) = d3d::removed(&self.gpu.device) {
+                    tracing::warn!(
+                        monitor = self.monitor.0,
+                        code = format!("{:#010x}", why.code().0),
+                        "the capture device was lost; making a new one"
+                    );
+                    if let Err(e) = self.renew_device() {
+                        tracing::warn!(monitor = self.monitor.0, "capture: {e}");
+                    }
+                }
+                retry.failed(now);
+                self.retry = Some(retry);
+                false
+            }
+        }
+    }
+
+    fn renew_device(&mut self) -> Result<(), CaptureError> {
+        let gpu = d3d::device(&self.adapter).map_err(os("D3D11CreateDevice"))?;
+        self.shadow =
+            d3d::shared_texture(&gpu.device, self.shadow.size).map_err(os("the shadow texture"))?;
+        self.gpu = gpu;
+        self.whole = true;
+        self.publish();
+        Ok(())
+    }
+
+    /// Access is gone: drop the duplication and open it again.
+    fn lose(&mut self, e: &windows::core::Error, now: Instant) {
+        self.dup = None;
+        if !self.lost {
+            tracing::info!(
+                monitor = self.monitor.0,
+                code = format!("{:#010x}", e.code().0),
+                "capture lost access; opening again"
+            );
+        }
+        self.lost = true;
+        self.retry = Some(Retry::new(now));
+    }
+
+    /// Copies a held frame's changes into the shadow, and leaves them in
+    /// `self.dirty`. `None` if it has no image: only the pointer moved, or
+    /// it is the first frame after an open.
+    fn take(&mut self, held: &Held<'_>) -> Result<Option<Timestamp>, CaptureError> {
+        if held.info.LastPresentTime == 0 {
+            return Ok(None);
+        }
+        let Some(image) = held.texture() else {
+            self.whole = true;
+            return Ok(None);
+        };
+        let size = d3d::texture_size(&image);
+        if size != self.shadow.size {
+            tracing::info!(
+                monitor = self.monitor.0,
+                width = size.0,
+                height = size.1,
+                "the captured image changed size"
+            );
+            self.shadow =
+                d3d::shared_texture(&self.gpu.device, size).map_err(os("the shadow texture"))?;
+            self.whole = true;
+            self.publish();
+        }
+        let screen = Rect::new(0, 0, size.0, size.1);
+        let whole = self.whole
+            || !self
+                .metadata
+                .read(held, &mut self.moves, &mut self.reported);
+        if whole {
+            self.dirty.clear();
+            self.dirty.push(screen);
+        } else {
+            changed(&self.moves, &self.reported, size, &mut self.dirty);
+        }
+        let at = self.clock.at(held.info.LastPresentTime);
+
+        let (ctx, shadow) = (&self.gpu.ctx, &self.shadow);
+        if !d3d::acquire_sync(&shadow.keyed, 0, SYNC_WAIT_MS).map_err(os("AcquireSync"))? {
+            // A reader kept it: this image misses the shadow, so the next
+            // one is copied whole.
+            tracing::warn!(monitor = self.monitor.0, "the shadow stayed busy");
+            self.whole = true;
+            return Ok(Some(at));
+        }
+        if whole {
+            d3d::copy_all(ctx, &shadow.texture, &image);
+        } else {
+            for r in &self.dirty {
+                d3d::copy_area(ctx, &shadow.texture, &image, r);
+            }
+        }
+        self.image_at.store(at.0.max(1), Ordering::Release);
+        d3d::release_sync(&shadow.keyed, 0);
+        d3d::flush(ctx);
+        self.whole = false;
+        Ok(Some(at))
+    }
+}
+
+impl MonitorStream for WinStream {
+    fn monitor(&self) -> MonitorId {
+        self.monitor
+    }
+
+    fn next_frame(&mut self, timeout: Duration) -> Result<Option<Frame<'_>>, CaptureError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let now = Instant::now();
+            let left = deadline.saturating_duration_since(now);
+            if self.switch.is_stopped() {
+                return Ok(None);
+            }
+            if !self.switch.is_open() {
+                if self.dup.take().is_some() {
+                    tracing::debug!(monitor = self.monitor.0, "capture closed");
+                }
+                self.retry = None;
+                self.lost = false;
+                if !self.switch.wait_open(left) {
+                    return Ok(None);
+                }
+                continue;
+            }
+            let Some(dup) = self.dup.clone() else {
+                if self.reopen(now) {
+                    continue;
+                }
+                if left.is_zero() {
+                    return Ok(None);
+                }
+                let wait = self.retry.map_or(left, |r| r.wait(now)).min(left);
+                self.switch.pause(wait);
+                continue;
+            };
+            let ms = u32::try_from(left.as_millis()).unwrap_or(u32::MAX);
+            let held = match d3d::acquire(&dup, ms) {
+                Ok(Some(h)) => h,
+                Ok(None) => return Ok(None),
+                Err(e) => {
+                    self.lose(&e, now);
+                    continue;
+                }
+            };
+            let taken = self.take(&held);
+            // Released at once: the shadow has what it needs.
+            drop(held);
+            return match taken? {
+                Some(presented_at) if !self.dirty.is_empty() => Ok(Some(Frame {
+                    monitor: self.monitor,
+                    presented_at,
+                    size_px: self.shadow.size,
+                    dirty: &self.dirty,
+                })),
+                _ => Ok(None),
+            };
+        }
+    }
+
+    fn reader(&self) -> Result<Box<dyn PixelReader>, CaptureError> {
+        Ok(Box::new(self.reader_on(self.read_on.clone())))
+    }
+
+    fn switch(&self) -> Switch {
+        self.switch.clone()
+    }
+}
+
+/// The shadow as a reader opened it.
+struct Opened {
+    generation: u64,
+    texture: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    keyed: windows::Win32::Graphics::Dxgi::IDXGIKeyedMutex,
+    staging: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    size: (u32, u32),
+    image_at: Arc<AtomicU64>,
+}
+
+/// Reads one monitor's shadow on a [`ReadDevice`].
+pub struct WinReader {
+    device: ReadDevice,
+    published: Arc<ShadowState>,
+    opened: Option<Opened>,
+    areas: Vec<Rect>,
+}
+
+impl std::fmt::Debug for WinReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WinReader")
+            .field("device", &self.device)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WinReader {
+    /// Opens the shadow as it is now on this reader's device, if it is new.
+    fn open(&mut self) -> Result<(), CaptureError> {
+        let p = self.published.get().ok_or(CaptureError::NoImage)?;
+        if self.opened.as_ref().map(|o| o.generation) != Some(p.generation) {
+            self.opened = None;
+            let device = &self.device.gpu.device;
+            let (texture, keyed) =
+                d3d::open_shared(device, p.handle).map_err(os("opening the shadow"))?;
+            let staging = d3d::staging(device, p.size).map_err(os("the staging texture"))?;
+            self.opened = Some(Opened {
+                generation: p.generation,
+                texture,
+                keyed,
+                staging,
+                size: p.size,
+                image_at: p.image_at,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl PixelReader for WinReader {
+    fn read(&mut self, areas: &[Rect], out: &mut PixelBuffer) -> Result<Timestamp, CaptureError> {
+        out.clear();
+        let mut wanted = std::mem::take(&mut self.areas);
+        let result = self.read_into(areas, &mut wanted, out);
+        self.areas = wanted;
+        result
+    }
+}
+
+impl WinReader {
+    fn read_into(
+        &mut self,
+        areas: &[Rect],
+        wanted: &mut Vec<Rect>,
+        out: &mut PixelBuffer,
+    ) -> Result<Timestamp, CaptureError> {
+        self.open()?;
+        let o = self.opened.as_ref().ok_or(CaptureError::NoImage)?;
+        wanted.clear();
+        wanted.extend(areas.iter().filter_map(|a| clip(a, o.size)));
+        let whole = whole_image_pays(wanted, o.size);
+        let (ctx, lock) = (&self.device.gpu.ctx, &self.device.lock);
+        let at = {
+            let _held = lock.enter();
+            if !d3d::acquire_sync(&o.keyed, 0, SYNC_WAIT_MS).map_err(os("AcquireSync"))? {
+                return Err(CaptureError::Busy);
+            }
+            let at = o.image_at.load(Ordering::Acquire);
+            if at != 0 && !wanted.is_empty() {
+                if whole {
+                    d3d::copy_all(ctx, &o.staging, &o.texture);
+                } else {
+                    for a in wanted.iter() {
+                        d3d::copy_area(ctx, &o.staging, &o.texture, a);
+                    }
+                }
+            }
+            d3d::release_sync(&o.keyed, 0);
+            d3d::flush(ctx);
+            at
+        };
+        if at == 0 {
+            return Err(CaptureError::NoImage);
+        }
+        if wanted.is_empty() {
+            return Ok(Timestamp(at));
+        }
+        // Waits for the copy without holding the lock, so the device's
+        // other user (the overlay) can draw meanwhile.
+        let start = Instant::now();
+        let mapped = loop {
+            if let Some(m) = d3d::try_map(ctx, &o.staging, lock).map_err(os("Map"))? {
+                break m;
+            }
+            if start.elapsed() > MAP_WAIT {
+                return Err(CaptureError::Os("the copy to staging didn't finish".into()));
+            }
+            thread::yield_now();
+        };
+        for a in wanted.iter() {
+            if !mapped.copy_rows(a, out.push(*a)) {
+                return Err(CaptureError::Os(
+                    "an area outside the staging texture".into(),
+                ));
+            }
+        }
+        Ok(Timestamp(at))
+    }
+}

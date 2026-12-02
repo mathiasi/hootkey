@@ -17,13 +17,15 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_NONE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Device,
-    ID2D1DeviceContext, ID2D1Factory1, ID2D1SolidColorBrush,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE,
+    D2D1_FACTORY_TYPE_MULTI_THREADED, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_ROUNDED_RECT,
+    D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1Multithread,
+    ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+    ID3D11Multithread,
 };
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
@@ -56,7 +58,6 @@ type OneThread = PhantomData<*const ()>;
 /// Where a monitor's output is in DXGI, to put its device on the right GPU.
 pub struct Output {
     pub adapter_index: u32,
-    pub output_index: u32,
     pub desktop: RECT,
     pub device_name: String,
     pub hmonitor: HMONITOR,
@@ -83,7 +84,6 @@ pub fn outputs() -> Result<Vec<Output>, OverlayError> {
             {
                 found.push(Output {
                     adapter_index: a,
-                    output_index: o,
                     desktop: desc.DesktopCoordinates,
                     device_name: wide(&desc.DeviceName),
                     hmonitor: desc.Monitor,
@@ -188,13 +188,10 @@ impl Composition {
 
 /// A Direct2D context that draws into the swap chain's back buffer.
 fn device_context(
+    factory: &ID2D1Factory1,
     dxgi: &IDXGIDevice,
     swap: &IDXGISwapChain1,
 ) -> Result<ID2D1DeviceContext, OverlayError> {
-    // SAFETY: plain creation call.
-    let factory: ID2D1Factory1 =
-        unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
-            .map_err(os("D2D1CreateFactory"))?;
     // SAFETY: plain creation call on a live device.
     let device: ID2D1Device =
         unsafe { factory.CreateDevice(dxgi) }.map_err(os("CreateDeviceContext"))?;
@@ -234,33 +231,99 @@ fn color(c: [f32; 4]) -> D2D1_COLOR_F {
 #[derive(Clone)]
 pub struct Brush(ID2D1SolidColorBrush, OneThread);
 
+/// An overlay's Direct3D device, for reading pixels on it from another
+/// thread (D-034). Every use of its immediate context there must hold
+/// `lock`, the Direct2D factory's, as the overlay's own drawing and
+/// presents do.
+#[derive(Clone)]
+pub struct OverlayDevice {
+    pub device: ID3D11Device,
+    pub lock: ID2D1Multithread,
+}
+
+impl std::fmt::Debug for OverlayDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OverlayDevice").finish_non_exhaustive()
+    }
+}
+
+/// Holds the Direct2D factory's lock until dropped. Only a multithreaded
+/// factory locks; a single-threaded one's Enter and Leave do nothing.
+struct Locked<'a>(&'a ID2D1Multithread);
+
+impl<'a> Locked<'a> {
+    fn enter(lock: &'a ID2D1Multithread) -> Self {
+        // SAFETY: paired with Leave in Drop, on this thread.
+        unsafe { lock.Enter() };
+        Self(lock)
+    }
+}
+
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        // SAFETY: entered in `enter`, on this thread.
+        unsafe { self.0.Leave() };
+    }
+}
+
 /// What one overlay window shows.
 pub struct Canvas {
     swap: IDXGISwapChain1,
     dc: ID2D1DeviceContext,
+    lock: ID2D1Multithread,
+    /// When others may use the device too.
+    shared: Option<OverlayDevice>,
     _composition: Composition,
     _one_thread: OneThread,
 }
 
 impl Canvas {
-    /// Fills the window, with the device on the given GPU.
+    /// Fills the window, with the device on the given GPU. `shared` makes
+    /// Direct2D multithreaded and the device's calls locked, so that
+    /// [`Canvas::shared`] can hand the device to a reader on another thread.
     pub fn new(
         window: &Window,
         adapter_index: u32,
         size: (u32, u32),
+        shared: bool,
     ) -> Result<Self, OverlayError> {
         let adapter = adapter(adapter_index).map_err(os("EnumAdapters1"))?;
         let device = d3d_device(&adapter).map_err(os("D3D11CreateDevice"))?;
         let dxgi: IDXGIDevice = device.cast().map_err(os("IDXGIDevice"))?;
+        let kind: D2D1_FACTORY_TYPE = if shared {
+            // Direct3D's own lock too, on every call of the immediate
+            // context: a call that went past Direct2D's still can't run at
+            // the same time as a reader's.
+            let mt: ID3D11Multithread = device.cast().map_err(os("ID3D11Multithread"))?;
+            // SAFETY: plain call on a live interface; it returns the old setting.
+            let _ = unsafe { mt.SetMultithreadProtected(true) };
+            D2D1_FACTORY_TYPE_MULTI_THREADED
+        } else {
+            D2D1_FACTORY_TYPE_SINGLE_THREADED
+        };
+        // SAFETY: plain creation call.
+        let factory: ID2D1Factory1 =
+            unsafe { D2D1CreateFactory(kind, None) }.map_err(os("D2D1CreateFactory"))?;
+        let lock: ID2D1Multithread = factory.cast().map_err(os("ID2D1Multithread"))?;
         let swap = swap_chain(&adapter, &device, size)?;
         let composition = Composition::new(&dxgi, window, &swap)?;
-        let dc = device_context(&dxgi, &swap)?;
+        let dc = device_context(&factory, &dxgi, &swap)?;
         Ok(Self {
             swap,
             dc,
+            shared: shared.then(|| OverlayDevice {
+                device,
+                lock: lock.clone(),
+            }),
+            lock,
             _composition: composition,
             _one_thread: PhantomData,
         })
+    }
+
+    /// The device and its lock, if it was made to be shared.
+    pub fn shared(&self) -> Option<OverlayDevice> {
+        self.shared.clone()
     }
 
     /// A brush of the given straight (not premultiplied) RGBA.
@@ -280,6 +343,9 @@ impl Canvas {
         draw(&Frame(&self.dc, PhantomData));
         // SAFETY: ends what BeginDraw began.
         unsafe { self.dc.EndDraw(None, None) }.map_err(os("EndDraw"))?;
+        // Direct2D doesn't know about the present, so it takes the lock
+        // itself when the device is shared ("Multithreaded Direct2D apps").
+        let _locked = Locked::enter(&self.lock);
         // SAFETY: our own swap chain.
         unsafe { self.swap.Present(0, DXGI_PRESENT(0)) }
             .ok()

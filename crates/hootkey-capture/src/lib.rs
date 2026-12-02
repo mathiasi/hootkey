@@ -1,18 +1,37 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Screen capture with dirty and move rects.
+//! Screen capture: what changed on each monitor, and its pixels on demand.
 //!
-//! Backends: DXGI Desktop Duplication (Windows), ScreenCaptureKit (macOS),
-//! XShm + XDamage (X11). M0 ships the traits and a mock; Spike B decides the
-//! Windows backend.
-
-#![forbid(unsafe_code)]
+//! Each monitor has a [`MonitorStream`], driven by a capture thread of its
+//! own ([`CaptureThread`]). A frame says only what changed. Pixels are read
+//! apart from it, on another thread, through a [`PixelReader`]: the stream
+//! keeps a copy of the screen that a reader can read while the capture
+//! thread waits for the next frame (D-034).
+//!
+//! Backends: DXGI Desktop Duplication on Windows ([`win`], D-010, D-034).
+//! The Mac's and Linux's come in M3 and M6; until then they have the mock.
 
 use std::time::Duration;
 
-use hootkey_core::{Monitor, MonitorId, Point, Rect, Timestamp};
+use hootkey_core::{Monitor, MonitorId, Rect, Timestamp};
 
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
+mod pixels;
+pub mod rects;
+mod retry;
+mod switch;
+mod thread;
+#[cfg(windows)]
+pub mod win;
+
+pub use pixels::{AreaPixels, PixelBuffer};
+pub use retry::Retry;
+pub use switch::Switch;
+pub use thread::CaptureThread;
+
+/// How long a capture thread waits for a frame at a time (PLAN.md, Capture):
+/// three monitors wake 3 times a second when nothing changes.
+pub const WAIT: Duration = Duration::from_secs(1);
 
 pub trait ScreenCapture: Send {
     fn monitors(&self) -> Result<Vec<Monitor>, CaptureError>;
@@ -21,47 +40,49 @@ pub trait ScreenCapture: Send {
 }
 
 pub trait MonitorStream: Send {
-    /// Waits up to `timeout`. `Ok(None)` means nothing changed. The frame
-    /// borrows the stream, so it must be dropped (releasing the OS frame)
+    fn monitor(&self) -> MonitorId;
+    /// Waits up to `timeout` for a frame that changed the screen. `Ok(None)`
+    /// means none came: nothing changed, only the pointer moved, capture is
+    /// closed (see [`MonitorStream::switch`]), or access was lost and is
+    /// being won back. The frame borrows the stream, so it must be dropped
     /// before the next call.
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<Frame<'_>>, CaptureError>;
+    /// Reads this monitor's pixels. Usable on another thread while
+    /// `next_frame` waits.
+    fn reader(&self) -> Result<Box<dyn PixelReader>, CaptureError>;
+    /// Closes and opens capture from another thread.
+    fn switch(&self) -> Switch;
 }
 
-#[derive(Debug)]
+pub trait PixelReader: Send {
+    /// Copies `areas` of the newest image into `out`, in one GPU read, and
+    /// returns when that image was put on screen. Areas are clipped to the
+    /// monitor, and those outside it are left out of `out`.
+    fn read(&mut self, areas: &[Rect], out: &mut PixelBuffer) -> Result<Timestamp, CaptureError>;
+}
+
+/// A change on one monitor.
+#[derive(Clone, Copy, Debug)]
 pub struct Frame<'a> {
     pub monitor: MonitorId,
+    /// When this image was put on screen.
     pub presented_at: Timestamp,
     pub size_px: (u32, u32),
-    /// Apply before `dirty`, in order (the DXGI rule).
-    pub moves: &'a [MoveRect],
+    /// What changed since the last frame, move rects at both ends included.
+    /// The whole screen for the first image after capture opens.
     pub dirty: &'a [Rect],
-    pub pixels: Pixels<'a>,
-}
-
-/// Pixels that moved from `from` to `to` (for example a dragged window).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MoveRect {
-    pub from: Point,
-    pub to: Rect,
-}
-
-#[derive(Debug)]
-pub enum Pixels<'a> {
-    Cpu {
-        bgra: &'a [u8],
-        stride: usize,
-    },
-    #[cfg(windows)]
-    D3D11(&'a windows::Win32::Graphics::Direct3D11::ID3D11Texture2D),
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum CaptureError {
-    /// Mode change, desktop switch or UAC prompt: reopen the stream.
-    #[error("capture access lost; reopen the stream")]
-    AccessLost,
     #[error("no monitor {0:?}")]
     UnknownMonitor(MonitorId),
+    /// Nothing to read yet: no image has come since capture opened.
+    #[error("no image yet")]
+    NoImage,
+    /// The copy of the screen stayed locked by the capture thread.
+    #[error("the screen copy stayed busy")]
+    Busy,
     #[error("capture unsupported: {0}")]
     Unsupported(String),
     #[error("capture failed: {0}")]

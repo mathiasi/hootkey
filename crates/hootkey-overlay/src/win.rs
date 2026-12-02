@@ -28,6 +28,7 @@ use windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT;
 use windows_numerics::Vector2;
 
 use crate::{Hint, OverlayError, OverlayRenderer, Presented, label_origin};
+pub use gpu::OverlayDevice;
 use gpu::{Brush, Canvas, Text, outputs};
 use window::Window;
 pub use window::set_dpi_aware;
@@ -56,6 +57,27 @@ pub fn marker_rgb(show: u64) -> [u8; 3] {
     } else {
         [255, 254, 0]
     }
+}
+
+/// Per-channel tolerance when matching the marker's colour.
+const MARKER_TOLERANCE: u8 = 8;
+
+/// Which show parity's colour (`show % 2`) the marker's patch has, if
+/// either: every one of its pixels, BGRA, has to be close to it.
+pub fn marker_parity(bgra: &[u8]) -> Option<u64> {
+    let side = MARKER.2 as usize;
+    if bgra.len() != side * side * 4 {
+        return None;
+    }
+    let close = |px: &[u8; 4], rgb: [u8; 3]| {
+        px[2].abs_diff(rgb[0]) <= MARKER_TOLERANCE
+            && px[1].abs_diff(rgb[1]) <= MARKER_TOLERANCE
+            && px[0].abs_diff(rgb[2]) <= MARKER_TOLERANCE
+    };
+    [0, 1].into_iter().find(|&show| {
+        let rgb = marker_rgb(show);
+        bgra.as_chunks::<4>().0.iter().all(|px| close(px, rgb))
+    })
 }
 
 /// `\\.\DISPLAY5` → 5, so ids match what Windows calls the displays.
@@ -126,6 +148,7 @@ struct OverlayThread {
     tid: u32,
     commands: Sender<Command>,
     handle: JoinHandle<()>,
+    device: Option<OverlayDevice>,
 }
 
 impl OverlayThread {
@@ -143,6 +166,7 @@ pub struct WinOverlay {
     presented: Option<Sender<Presented>>,
     warm_up: Arc<Vec<String>>,
     marker: bool,
+    readable: bool,
     threads: Vec<OverlayThread>,
 }
 
@@ -167,15 +191,29 @@ impl WinOverlay {
             presented,
             warm_up: Arc::new(Vec::new()),
             marker: false,
+            readable: false,
             threads: Vec::new(),
         }
     }
 
-    /// Paints the measuring [`MARKER`] with every show, for
-    /// [`crate::measure::MarkerObserver`]. Takes effect at the next
-    /// [`OverlayRenderer::prepare`].
+    /// Paints the measuring [`MARKER`] with every show, for `hootkey
+    /// --measure`, which looks for it in captured frames. Takes effect at
+    /// the next [`OverlayRenderer::prepare`].
     pub fn set_marker(&mut self, on: bool) {
         self.marker = on;
+    }
+
+    /// Lets [`WinOverlay::device`] hand out each monitor's Direct3D device,
+    /// to read pixels on it from another thread (D-034). Direct2D then runs
+    /// multithreaded, and presents take its lock. Takes effect at the next
+    /// [`OverlayRenderer::prepare`].
+    pub fn set_readable(&mut self, readable: bool) {
+        self.readable = readable;
+    }
+
+    /// `monitor`'s device and its lock, if the overlay is readable.
+    pub fn device(&self, monitor: MonitorId) -> Option<OverlayDevice> {
+        self.thread(monitor).ok()?.device.clone()
     }
 
     /// Label texts each render thread lays out and draws once, unseen,
@@ -236,14 +274,18 @@ impl OverlayRenderer for WinOverlay {
             let (ready_tx, ready_rx) = channel();
             let (monitor, style, presented) = (m.clone(), self.style, self.presented.clone());
             let (warm_up, marker) = (self.warm_up.clone(), self.marker);
+            let options = Options {
+                style,
+                marker,
+                readable: self.readable,
+            };
             let handle = thread::Builder::new()
                 .name(format!("hootkey-overlay-{}", m.id.0))
                 .spawn(move || {
                     run(
                         &monitor,
                         adapter,
-                        style,
-                        marker,
+                        options,
                         &warm_up,
                         &rx,
                         presented.as_ref(),
@@ -253,7 +295,7 @@ impl OverlayRenderer for WinOverlay {
                 .map_err(|e| {
                     OverlayError::Os(format!("spawning the overlay thread for {}: {e}", m.name))
                 })?;
-            let tid = ready_rx
+            let (tid, device) = ready_rx
                 .recv()
                 .map_err(|_| OverlayError::Os(format!("overlay thread for {} died", m.name)))??;
             self.threads.push(OverlayThread {
@@ -261,6 +303,7 @@ impl OverlayRenderer for WinOverlay {
                 tid,
                 commands: tx,
                 handle,
+                device,
             });
         }
         Ok(())
@@ -285,22 +328,28 @@ impl OverlayRenderer for WinOverlay {
     }
 }
 
+/// How a render thread draws.
+#[derive(Clone, Copy)]
+struct Options {
+    style: Style,
+    marker: bool,
+    readable: bool,
+}
+
+/// The thread's id, and its device if the overlay is readable.
+type Ready = Result<(u32, Option<OverlayDevice>), OverlayError>;
+
 /// One monitor's render thread.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one call site, with plain values"
-)]
 fn run(
     m: &Monitor,
     adapter: u32,
-    style: Style,
-    marker: bool,
+    options: Options,
     warm_up: &[String],
     commands: &Receiver<Command>,
     presented: Option<&Sender<Presented>>,
-    ready: &Sender<Result<u32, OverlayError>>,
+    ready: &Sender<Ready>,
 ) {
-    let mut r = match Renderer::new(m, adapter, style, marker) {
+    let mut r = match Renderer::new(m, adapter, options) {
         Ok(r) => r,
         Err(e) => {
             let _ = ready.send(Err(e));
@@ -313,7 +362,7 @@ fn run(
     let _ = r.warm_up(warm_up);
     let _ = r.present_empty();
     r.set_window_shown(true);
-    let _ = ready.send(Ok(window::thread_id()));
+    let _ = ready.send(Ok((window::thread_id(), r.canvas.shared())));
     window::message_loop(|| r.apply(commands.try_iter(), m.id, presented));
 }
 
@@ -340,15 +389,15 @@ struct Renderer {
 }
 
 impl Renderer {
-    fn new(
-        m: &Monitor,
-        adapter_index: u32,
-        style: Style,
-        marker: bool,
-    ) -> Result<Self, OverlayError> {
+    fn new(m: &Monitor, adapter_index: u32, options: Options) -> Result<Self, OverlayError> {
+        let Options {
+            style,
+            marker,
+            readable,
+        } = options;
         let (size, scale) = (m.size_px, m.scale);
         let window = Window::new(m)?;
-        let canvas = Canvas::new(&window, adapter_index, size)?;
+        let canvas = Canvas::new(&window, adapter_index, size, readable)?;
         let marker_brush = |show: u64| {
             let [r, g, b] = marker_rgb(show).map(|c| f32::from(c) / 255.0);
             canvas.brush([r, g, b, 1.0])
@@ -561,6 +610,33 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn patch(rgb: [u8; 3]) -> Vec<u8> {
+        let [r, g, b] = rgb;
+        [b, g, r, 255].repeat(16)
+    }
+
+    #[test]
+    fn the_patch_tells_even_and_odd_shows_apart() {
+        assert_eq!(marker_parity(&patch(marker_rgb(4))), Some(0));
+        assert_eq!(marker_parity(&patch(marker_rgb(7))), Some(1));
+        assert_eq!(marker_parity(&patch([0, 0, 0])), None);
+    }
+
+    #[test]
+    fn one_other_pixel_spoils_the_patch() {
+        let mut p = patch(marker_rgb(0));
+        p[20..24].copy_from_slice(&[0, 0, 0, 255]);
+        assert_eq!(marker_parity(&p), None);
+        // Nearly the right colour still counts.
+        p[20..24].copy_from_slice(&[250, 4, 251, 255]);
+        assert_eq!(marker_parity(&p), Some(0));
+    }
+
+    #[test]
+    fn a_patch_of_another_size_is_no_marker() {
+        assert_eq!(marker_parity(&patch(marker_rgb(0))[4..]), None);
+    }
 
     #[test]
     fn display_numbers_come_from_the_device_name() {

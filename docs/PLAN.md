@@ -1,6 +1,6 @@
 # M2 plan: vision where accessibility is blind
 
-Status: **approved 2026-11-25**, with the answers to its open questions at the end. Step 1 done 2026-11-27: 0.17% of a core idle, under the bar. Step 2 done 2026-11-27: `known` is rule C, and the done check's app is Bambu Studio (D-027). Step 3 done 2026-12-01: the classical detector and the bench, with two rules added after a look at Bambu Studio ([bench/classic-baseline.md](bench/classic-baseline.md)); you then chose to go on to step 4. Step 4 done 2026-12-01: a shadow copy on a capture device per monitor, read through a shared texture (D-034); it leaves the idle bar to step 7. Step 6 done 2026-12-01: the tile cache; the tiles stay 256 / 32 (D-035). M1's plan, done and signed off on 2026-11-24, is in [plans/M1.md](plans/M1.md), and M0's is in [plans/M0.md](plans/M0.md). Their core types, threads and pinned versions still hold unless this plan says otherwise.
+Status: **approved 2026-11-25**, with the answers to its open questions at the end. Step 1 done 2026-11-27: 0.17% of a core idle, under the bar. Step 2 done 2026-11-27: `known` is rule C, and the done check's app is Bambu Studio (D-027). Step 3 done 2026-12-01: the classical detector and the bench, with two rules added after a look at Bambu Studio ([bench/classic-baseline.md](bench/classic-baseline.md)); you then chose to go on to step 4. Step 4 done 2026-12-01: a shadow copy on a capture device per monitor, read through a shared texture (D-034); it leaves the idle bar to step 7. Step 5 done 2026-12-02: the capture backend, with `--measure` on it; reads stay on the overlay's device (D-036). Step 6 done 2026-12-01: the tile cache; the tiles stay 256 / 32 (D-035). M1's plan, done and signed off on 2026-11-24, is in [plans/M1.md](plans/M1.md), and M0's is in [plans/M0.md](plans/M0.md). Their core types, threads and pinned versions still hold unless this plan says otherwise.
 
 ## Goal
 
@@ -75,7 +75,7 @@ A window whose newest walk failed keeps its old `known`. One that was never walk
 `hootkey-capture` gets the Desktop Duplication backend (D-010), with all that Spike B found it must survive. New for M2:
 - **A shadow copy per monitor (D-034):** each frame's dirty rects are copied into a texture of ours on the same GPU, and the frame is released at once. Tiles are read from that. It takes 15–16 MB of video memory per monitor, 46 MB for all three. While scrolling at 60 frames a second, it costs 0.17 ms (NVIDIA) to 0.40 ms (Intel) of GPU time per frame, and the capture thread 0.35–0.93 points more of a core. Without it, a still screen can't be read: a read waits for the next frame.
 - **A capture device per monitor (D-034),** used by its capture thread alone: `AcquireNextFrame` holds the device's lock while it waits. Two monitors on one device lost a third to three quarters of the busy one's frames, with gaps up to 2 s. This replaces D-010's device per adapter.
-- **Who reads (D-034):** the overlay's device for that monitor, through the shadow shared with a keyed mutex. A tile takes about 1 ms, 16 tiles 2.5–4.4 ms at p50 and under 10.5 ms at most, the whole frame 4.5–12 ms at p50. When most tiles are wanted, the whole frame is read, since overlapping tiles cost more. Step 5 checks that reads and the overlay's drawing don't get in each other's way; if they do, the reader gets a device per GPU.
+- **Who reads (D-034):** the overlay's device for that monitor, through the shadow shared with a keyed mutex. A tile takes about 1 ms, 16 tiles 2.5–4.4 ms at p50 and under 10.5 ms at most, the whole frame 4.5–12 ms at p50. When most tiles are wanted, the whole frame is read, since overlapping tiles cost more. Step 5 checked that reads and the overlay's drawing get along (D-036): whole-frame reads back to back on the overlay's device made its hand-off to the compositor 1.3 ms later at p50, and the time to the screen didn't change measurably.
 - **Devices and the idle bar:** on NVIDIA that is four devices, two more waking driver threads than today, about 0.06 points against the 0.028 that step 1 left. Step 7 makes room: the overlay on one device per GPU, capture closing its devices while nothing happens, or listing windows less often.
 - **Long waits:** 1 s, so three monitors wake 3 times a second when nothing changes, against 30 in Spike B.
 - **Move rects count as dirty,** both ends. None has ever come, but if one did, ignoring it would leave a stale cache. This replaces D-007's "keeps reporting move rects".
@@ -279,6 +279,18 @@ Each step ends in commits that compile and pass CI, and every run that needs you
      - **Idle:** that's two NVIDIA devices more than today, about 0.06 points by single samples, more than the 0.028 left. Left to step 7.
      - **Full-screen apps:** with its device kept, a duplication gives its first image 8–9 ms after opening at p50, 15.6 ms at most, under a full-screen window of ours too. So capture can close for full-screen apps and open at the hotkey. A new NVIDIA device takes about 110 ms. Whether that window was in independent flip isn't known.
 5. **Capture backend**, with `--measure` moved onto it.
+   - **Done 2026-12-02** (D-036, accepted by the user the same day). `hootkey-capture` has the Desktop Duplication backend:
+     - a shadow per monitor, with a keyed mutex, on that monitor's own device
+     - 1 s waits, and reopening that backs off
+     - a switch that closes and opens capture, keeping the device
+     - readers that read tiles, or the whole frame when most are wanted
+
+     Its parts without Windows (rects, retries, the switch, the capture thread, pixel buffers) are tested on a mock. `--measure` reads its marker from capture's frames. Two hands-off runs, both approved by you.
+     - **Reads stay on the overlay's device.** With whole-frame reads back to back on it, the overlay's hand-off to the compositor came 1.3 ms later at p50 (n = 180 shows), and the time to the screen didn't change measurably. On a device of their own, neither changed. Reads took the same either way: 2.6–4.1 ms for the whole frame at p50.
+     - **Opening with the device kept:** the first image came after 9.0–10.9 ms at p50 and 15.7 ms at most, and all were all dirty (n = 30), as in Spike G.
+     - **`--measure` on the backend:** 90 invokes, all with their t2. To the screen: 20.4 ms at p50 and 29.8 ms at p95 (step 1: 18.9 and 31.6).
+     - **Idle: not measured.** Capture starts only with `--measure` so far, so the everyday build has no new devices yet. The bar is step 7's.
+     - **Left to step 7:** closing capture while a full-screen app is in front, and opening it at the hotkey. The switch is there, but nothing drives it yet.
 6. **Tile cache:** states, hashing, hot tiles, seams.
    - **Done 2026-12-01** (D-035, accepted by the user the same day): `TileCache` in `hootkey-tilecache`, one per monitor, platform-free, with 20 unit tests of its own.
      - **In:** each frame's dirty rects, move rects included, in physical pixels, with the frame's time: what step 5's frames carry, as `hootkey_core` types, so it doesn't depend on `hootkey-capture`.

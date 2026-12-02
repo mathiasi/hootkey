@@ -8,8 +8,6 @@ use hootkey_core::{Label, Monitor, MonitorId, PhysicalKey, Point, Rect, Timestam
 
 #[cfg(target_os = "macos")]
 pub mod mac;
-#[cfg(windows)]
-pub mod measure;
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
 #[cfg(windows)]
