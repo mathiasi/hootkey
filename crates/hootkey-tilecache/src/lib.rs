@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Per-monitor tile grid in logical pixels, a tile's pixels
-//! ([`pixels`]: downscaled and hashed), and joining tiles' detections at
-//! their seams ([`seams`]). The tile states and the detection cache arrive
-//! in M2's step 6.
+//! ([`pixels`]: downscaled and hashed), joining tiles' detections at their
+//! seams ([`seams`]), and one monitor's tiles over time ([`TileCache`]):
+//! their states, which are due a read, and their last results by hash.
 
 #![forbid(unsafe_code)]
 
+mod cache;
 pub mod pixels;
 pub mod seams;
+
+pub use cache::{Lookup, Params, Read, TileCache, TileId, TileState};
 
 use hootkey_core::Rect;
 
@@ -29,7 +32,8 @@ pub enum TileError {
 }
 
 impl TileGrid {
-    /// The brief's starting point, to be tuned with the benchmark.
+    /// The brief's starting point, kept after the bench on the fixtures
+    /// and the corpus (D-035).
     pub const DEFAULT_TILE: u32 = 256;
     pub const DEFAULT_OVERLAP: u32 = 32;
 

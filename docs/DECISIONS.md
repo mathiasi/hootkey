@@ -2,7 +2,7 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
-## D-035 · 2026-12-02 · Tiles are read on the overlay's device; `--measure` reads capture's frames
+## D-036 · 2026-12-02 · Tiles are read on the overlay's device; `--measure` reads capture's frames
 
 - **Context:** D-034 left step 5 one question: do reads on the overlay's device and the overlay's drawing get in each other's way? If they did, the reader would get a device per GPU, and so one more waking driver thread on NVIDIA. Step 5 built the backend in `hootkey-capture` and moved `--measure` onto it.
 - **Options:** reads on the overlay's device for each monitor; reads on a device per GPU of their own.
@@ -41,6 +41,44 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - Reads while the GPU is busy with something else, such as a game or a video.
   - Getting access back after a lock screen, a UAC prompt or a desktop switch. The retry schedule is unit tested, but a real loss of access wasn't part of any run.
   - Closing capture while a full-screen app is in front. The switch is there, and step 7 drives it.
+
+## D-035 · 2026-12-01 · Tiles stay 256 px with 32 px overlap; a tile is hot from 7 changes in a second
+
+- **Context:** M2's step 6, the tile cache (PLAN.md, "Tiles"). Step 3 left the tile size to this step: on the corpus, 320 px tiles with 32 px overlap did a little better than 256 / 32 ([classic-baseline.md](bench/classic-baseline.md), "Seams and tile size"). The plan also calls a tile hot "when it changed in most frames over the last second", and says nothing of how few frames that can be.
+- **Options:**
+  - Tiles of 256 / 32, as now, or 320 / 32.
+  - Hot as the plan has it, or with a least number of changes.
+- **Measurements:**
+  - **`hootkey-bench run` on the fixtures**, 10 rounds each, 2026-12-01, release build in this Mac's devcontainer (Linux, arm64):
+
+    | | 256 / 32 | 320 / 32 |
+    | --- | --- | --- |
+    | Targets found, of 684 | **676** | 670 |
+    | Canvas page's buttons, of 400 | 400 | 398 (99 of 100 at 100%) |
+    | Elements page's targets, of 284 | 276 | 272 |
+    | Extras | **3** | 7 |
+    | Elements lost at seams, of 841 | 20 | 16 |
+    | Tiles per fixture image | 24 | 15 |
+    | Search per tile, p50 / p95 | **111 / 138 µs** | 171 / 211 µs |
+    | All tiles of a monitor, p50 / p95 | 4.9 / 11.7 ms | **3.5 / 10.6 ms** |
+
+    The canvas button 320 / 32 misses is a framed icon that the edge at y 320 cuts; 256 / 32 finds it through the square inside. The rules were tuned on these pages at 256 / 32, so they flatter it.
+  - **The corpus** isn't on this Mac, so it wasn't run again. Step 3's sweep, on the user's PC with the first version's rules, 5 rounds each: 320 / 32 found 1,084 of 1,553 targets against 1,060, had 216 hints in gaps against 238 and lost 90 elements at seams against 108, and took 8.9–14.1 ms for all tiles at 100% against 10.2–16.8, but 200 µs per tile against 126.
+  - **What a change costs** follows the area of the tiles it touches. Most changes are small, such as a caret (3 × 29 px, Spike B) or a hover, and touch one tile or two of either size. A 320 px tile has 1.56 times the pixels: its search took 1.5 times as long above, and its downscale at 150% takes 1.56 times as long. A read has a fixed cost of about 1 ms (Spike G, at 256 px). A whole monitor is cheaper with 320 px tiles, since they overlap less: 1.25 times the screen's pixels against 1.49. That counts after capture opens, when every tile is read.
+  - **The CI gate** fails a change that finds one target fewer on the fixtures, or searches a tile more than 20% slower at p50. 320 / 32 would fail on both.
+  - **The cache's own work**, release build, 2560 × 1440 at 100%: a frame 0.2 µs with one dirty rect, 2.3 µs with 20; listing the tiles due 0.5 µs; joining every tile's results after one changed 48 µs, with about 250 synthetic detections. With 320 px tiles, 55–80% of each.
+  - **Hot:** with "most frames" alone, a single change on a quiet monitor is one of one frames, so every lone change would make its tile hot, and it would wait a second instead of 150 ms. Spike B's caret changes twice a second; typing changed a text box 12 times a second.
+- **Decision:**
+  - **Tiles stay 256 logical px with 32 px overlap.** The cache reads tiles one at a time as they settle, and a few near the cursor at the hotkey, so the cost per tile counts most. On the fixtures 256 / 32 finds more and adds fewer extras. The corpus favoured 320 / 32 by 1.5 points under rules that have changed since. If a run on the corpus with today's rules shows 320 / 32 clearly ahead, switching takes changing `TileGrid::DEFAULT_TILE`, writing the golden files again, and a gate that fails once:
+
+    ```
+    hootkey-bench run --corpus corpus/local --rounds 5
+    hootkey-bench run --corpus corpus/local --rounds 5 --tile 320 --overlap 32
+    ```
+  - **A tile is hot** when it changed in more than half of the monitor's frames over the last second, **and in at least 7 of them**: a tile that changes 6 times in a second can still settle after each change (6 × 150 ms < 1 s), and one that changes 7 times can't. A blinking caret isn't hot; typing is. It stays hot until it has been still for a second.
+
+  Accepted by the user on 2026-12-01.
+- **Not measured:** the corpus with today's rules; timing on the user's PC; how often real tiles are hot, and how many a blinking caret or a ticking clock keeps reading in the background (step 7).
 
 ## D-034 · 2026-12-01 · Capture keeps a shadow copy on a device per monitor; tiles are read through a shared texture
 
