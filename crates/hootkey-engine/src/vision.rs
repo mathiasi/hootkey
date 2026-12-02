@@ -220,7 +220,6 @@ struct Shared {
     wake: Mutex<Wake>,
     changed: Condvar,
     demand: Mutex<Demand>,
-    answered: Condvar,
     stats: Mutex<Stats>,
 }
 
@@ -335,20 +334,22 @@ impl Shared {
 
     /// Waits for the refresh of monitor `i`, if one is under way, until it
     /// is done or its deadline; then the worker stops on it.
+    ///
+    /// The wait is spun. Windows rounds a timed wait up to its clock tick,
+    /// so in step 8's run a 10 ms deadline was met at 10.2–15.0 ms. The
+    /// engine has nothing else to do meanwhile, and it is never longer than
+    /// the budget.
     fn wait_for(&self, i: usize) -> Option<Refresh> {
         let mut d = lock(&self.demand);
         let ask = d.current.filter(|a| a.ask.monitor == i && !a.taken)?.ask;
         loop {
-            let now = Timestamp::now();
             let a = d.current.as_ref()?;
-            if a.ask.n != ask.n || a.finished || now >= ask.deadline {
+            if a.ask.n != ask.n || a.finished || Timestamp::now() >= ask.deadline {
                 break;
             }
-            d = self
-                .answered
-                .wait_timeout(d, ask.deadline.duration_since(now))
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+            drop(d);
+            thread::yield_now();
+            d = lock(&self.demand);
         }
         let now = Timestamp::now();
         if d.waiting.as_ref().is_some_and(|(w, _)| w.n == ask.n) {
@@ -502,7 +503,6 @@ impl Vision {
             wake: Mutex::new(Wake::default()),
             changed: Condvar::new(),
             demand: Mutex::new(Demand::default()),
-            answered: Condvar::new(),
             stats: Mutex::new(Stats::default()),
         });
 
@@ -979,7 +979,6 @@ impl Worker {
             a.finished = true;
             a.refresh.ended = ended;
         });
-        self.shared.answered.notify_all();
     }
 
     /// The hotkey's refresh: `ids`, the monitor's tiles that are watched
@@ -998,21 +997,19 @@ impl Worker {
             a.begun = true;
             a.refresh.started = started;
         });
-        // Our own hints may be in an image from before this, until a frame
-        // after it came, or none came for long enough (see `readable`).
-        let p = &self.shared.params;
-        let not_before = match hold {
-            Hold::Free => Some(Timestamp::default()),
-            Hold::Hidden { at } if now >= at.saturating_add(p.hide_timeout) => {
-                Some(Timestamp::default())
-            }
-            Hold::Hidden { at } => Some(at.saturating_add(p.hide_margin)),
-            Hold::Shown => None,
+        // Our own hints may still be in the image: from the show until a
+        // frame that can't show them came, which frees the hold, or until
+        // none came for long enough (see `readable`). A read then would be
+        // thrown away, so it isn't made.
+        let hints = match hold {
+            Hold::Free => false,
+            Hold::Hidden { at } => now < at.saturating_add(self.shared.params.hide_timeout),
+            Hold::Shown => true,
         };
-        let Some(not_before) = not_before.filter(|_| go_on && !ids.is_empty()) else {
+        if hints || !go_on || ids.is_empty() {
             self.finish(&ask);
             return;
-        };
+        }
         if Timestamp::now() >= ask.deadline {
             self.finish(&ask);
             return;
@@ -1022,9 +1019,9 @@ impl Worker {
         let result = self.readers[i].read(&areas, &mut self.buf);
         let read_time = start.elapsed();
         let image = match result {
-            Ok(image) if image >= not_before && lost.is_none_or(|l| image > l) => image,
-            // Our hints may be in it, or it is from before capture last
-            // stopped, as a closed stream keeps it: nothing it shows is new.
+            Ok(image) if lost.is_none_or(|l| image > l) => image,
+            // From before capture last stopped, as a closed stream keeps
+            // it: nothing it shows is new.
             Ok(_) => {
                 self.finish(&ask);
                 return;

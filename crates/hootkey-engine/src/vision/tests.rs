@@ -632,9 +632,11 @@ fn the_hotkey_waits_for_a_frame_after_the_hints_went() {
     rig.change(1, CARET, 0);
     rig.frames(&mut frames, 2);
     h.hints_hidden(Timestamp::now());
-    // The image may show the hints: not used.
+    // The image may show the hints: not even read.
+    let reads = rig.reads();
     let r = rig.hotkey().refresh.unwrap();
     assert_eq!((r.wanted, r.read, r.late), (1, 0, 1), "{r:?}");
+    assert_eq!(rig.reads(), reads);
     // A frame after the hide: it is.
     thread::sleep(params.hide_margin * 2);
     rig.change(1, CARET, 50);
