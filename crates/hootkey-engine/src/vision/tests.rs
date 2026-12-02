@@ -419,12 +419,15 @@ fn passes_keep_their_gap() {
     // The cap counts from each pass's start.
     let _ = rig.vision.take_stats();
     let start = Instant::now();
-    // A change in a new tile every 40 ms, each settled after 30 ms.
-    let tiles = [0, 224, 448, 672, 896, 1024];
+    // A change every 40 ms, each settled after 30 ms. Each is in the
+    // 32 px two tiles share (tiles start at x = 0, 224, 448, 672, 896 and
+    // 1024), and no two pairs share a tile, so every read has two tiles
+    // or more however slow the machine is.
+    let xs = [230, 678, 1030];
     let mut k = 0;
     while start.elapsed() < Duration::from_millis(1000) {
-        let x = tiles[k % tiles.len()] + 100;
-        let y = [100, 300, 500, 650][k / tiles.len() % 4];
+        let x = xs[k % xs.len()];
+        let y = [100, 300, 500, 650][k / xs.len() % 4];
         rig.change(1, Rect::new(x, y, 4, 4), (k % 200) as u8);
         k += 1;
         thread::sleep(Duration::from_millis(40));
@@ -439,8 +442,8 @@ fn passes_keep_their_gap() {
         s.passes
     );
     assert!(s.passes >= 2, "{s:?}");
-    // Several tiles share a read.
-    assert!(s.tiles_read > s.reads, "{s:?}");
+    // Tiles that settled together share a read.
+    assert!(s.tiles_read >= 2 * s.reads, "{s:?}");
 }
 
 #[test]
