@@ -316,6 +316,7 @@ dependencies = [
  "hootkey-gaze",
  "hootkey-input",
  "hootkey-overlay",
+ "hootkey-vision",
  "known-folders",
  "libc",
  "objc2",

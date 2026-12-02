@@ -7,6 +7,7 @@ use std::fs;
 use std::path::Path;
 
 use hootkey_core::{Modifiers, PhysicalKey};
+use hootkey_engine::power::VisionMode;
 use hootkey_engine::{ActionModifier, Actions};
 use hootkey_input::Hotkey;
 use serde::Deserialize;
@@ -76,6 +77,12 @@ alphabet = ["KeyA", "KeyS", "KeyD", "KeyF", "KeyJ", "KeyK", "KeyL", "Semicolon",
 # that is under way.
 snapshot_budget_ms = 5
 
+# Reading the screen, for what accessibility misses: "on" reads changed
+# parts of the screen in the background once they are still, "on-demand"
+# reads only at the hotkey, and "off" doesn't look at the screen at all.
+# The tray menu's "Pause vision" is "off" until you turn it on again.
+vision = "on"
+
 # How much goes into hootkey.log: "info", or for example
 # "info,hootkey_a11y=debug".
 log = "info"
@@ -109,6 +116,7 @@ pub struct File {
     pub hotkey: String,
     pub alphabet: Vec<String>,
     pub snapshot_budget_ms: u64,
+    pub vision: String,
     pub log: String,
     pub actions: ActionsFile,
     pub style: StyleFile,
@@ -133,6 +141,7 @@ impl Default for File {
             .map(String::from)
             .to_vec(),
             snapshot_budget_ms: 5,
+            vision: "on".into(),
             log: "info".into(),
             actions: ActionsFile::default(),
             style: StyleFile::default(),
@@ -207,6 +216,7 @@ pub struct Settings {
     pub hotkey: Hotkey,
     pub engine: hootkey_engine::Config,
     pub style: HintStyle,
+    pub vision: VisionMode,
     /// A `tracing` filter, such as `info,hootkey_a11y=debug`.
     pub log: String,
 }
@@ -266,6 +276,15 @@ pub fn parse_colour(s: &str) -> Result<[f32; 4], String> {
         byte(4),
         if hex.len() == 8 { byte(6) } else { 1.0 },
     ])
+}
+
+fn parse_vision(s: &str) -> Result<VisionMode, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "on" => Ok(VisionMode::On),
+        "on-demand" => Ok(VisionMode::OnDemand),
+        "off" => Ok(VisionMode::Off),
+        _ => Err(format!("{s:?} is not \"on\", \"on-demand\" or \"off\"")),
+    }
 }
 
 fn parse_alphabet(names: &[String], hotkey: &Hotkey) -> Result<Vec<PhysicalKey>, String> {
@@ -380,6 +399,7 @@ pub fn resolve(file: &File) -> (Settings, Vec<String>) {
         Err(format!("{} is over 100", file.snapshot_budget_ms))
     };
     let snapshot_budget_ms = or_default(n, "snapshot_budget_ms", budget, d.snapshot_budget_ms);
+    let vision = or_default(n, "vision", parse_vision(&file.vision), VisionMode::On);
 
     let settings = Settings {
         hotkey,
@@ -389,6 +409,7 @@ pub fn resolve(file: &File) -> (Settings, Vec<String>) {
             actions,
         },
         style,
+        vision,
         log: file.log.clone(),
     };
     (settings, notes)
@@ -455,6 +476,19 @@ mod tests {
         assert_eq!(settings.hotkey, Hotkey::DEFAULT);
         assert_eq!(settings.engine.alphabet, DEFAULT_ALPHABET.to_vec());
         assert_eq!(settings.engine.actions, Actions::default());
+        assert_eq!(settings.vision, VisionMode::On);
+    }
+
+    #[test]
+    fn vision_can_be_on_demand_or_off() {
+        assert_eq!(
+            parse("vision = \"on-demand\"\n").0.vision,
+            VisionMode::OnDemand
+        );
+        assert_eq!(parse("vision = \"Off\"\n").0.vision, VisionMode::Off);
+        let (settings, problems) = parse("vision = \"sometimes\"\n");
+        assert_eq!(settings.vision, VisionMode::On);
+        assert_eq!(problems.len(), 1, "{problems:?}");
     }
 
     #[test]

@@ -12,6 +12,8 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 pub enum Command {
     /// The pause item was clicked; its check mark says which way.
     TogglePause,
+    /// The vision item was clicked; its check mark says which way.
+    ToggleVision,
     OpenConfig,
     ReloadConfig,
     OpenLogs,
@@ -21,6 +23,7 @@ pub enum Command {
 pub struct Tray {
     icon: TrayIcon,
     pause: CheckMenuItem,
+    vision: CheckMenuItem,
 }
 
 fn err<E: std::fmt::Display>(e: E) -> String {
@@ -35,6 +38,7 @@ impl Tray {
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, String> {
         let pause = CheckMenuItem::new("Pause hints", true, false, None);
+        let vision = CheckMenuItem::new("Pause vision", true, false, None);
         let open_config = MenuItem::new("Open config file", true, None);
         let reload = MenuItem::new("Reload config", true, None);
         let open_logs = MenuItem::new("Open log folder", true, None);
@@ -42,6 +46,7 @@ impl Tray {
         let menu = Menu::new();
         menu.append_items(&[
             &pause,
+            &vision,
             &PredefinedMenuItem::separator(),
             &open_config,
             &reload,
@@ -53,6 +58,7 @@ impl Tray {
 
         let ids = [
             (pause.id().clone(), Command::TogglePause),
+            (vision.id().clone(), Command::ToggleVision),
             (open_config.id().clone(), Command::OpenConfig),
             (reload.id().clone(), Command::ReloadConfig),
             (open_logs.id().clone(), Command::OpenLogs),
@@ -74,7 +80,18 @@ impl Tray {
             .with_icon(icon(false)?)
             .build()
             .map_err(err)?;
-        Ok(Self { icon, pause })
+        Ok(Self {
+            icon,
+            pause,
+            vision,
+        })
+    }
+
+    /// Shows whether vision is paused. With `vision = "off"` in the config
+    /// there is nothing to resume, so the item is checked and greyed.
+    pub fn show_vision(&self, paused: bool, off_in_config: bool) {
+        self.vision.set_checked(paused || off_in_config);
+        self.vision.set_enabled(!off_in_config);
     }
 
     /// Shows whether hints are paused, and why if something is wrong.

@@ -9,6 +9,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::Duration;
 
 use windows::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
@@ -17,15 +18,26 @@ use windows::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
+use windows::Win32::System::Power::{
+    HPOWERNOTIFY, POWERBROADCAST_SETTING, RegisterPowerSettingNotification,
+    UnregisterPowerSettingNotification,
+};
+use windows::Win32::System::SystemInformation::GetTickCount;
+use windows::Win32::System::SystemServices::GUID_POWER_SAVING_STATUS;
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentThread, GetCurrentThreadId, SetThreadPriority,
+    THREAD_PRIORITY_BELOW_NORMAL,
+};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CWPSTRUCT, CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW,
-    EVENT_SYSTEM_FOREGROUND, FindWindowW, GetMessageW, HHOOK, KillTimer, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassW, SW_SHOWNORMAL, SetTimer, SetWindowsHookExW, TranslateMessage,
-    WH_CALLWNDPROC, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_ENDSESSION, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    CWPSTRUCT, CallNextHookEx, CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW,
+    DispatchMessageW, EVENT_SYSTEM_FOREGROUND, FindWindowW, GetMessageW, HHOOK, KillTimer, MSG,
+    PBT_POWERSETTINGCHANGE, PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNORMAL, SetTimer,
+    SetWindowsHookExW, TranslateMessage, WH_CALLWNDPROC, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
+    WM_POWERBROADCAST, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{HSTRING, Owned, PCWSTR, h, w};
 
@@ -47,6 +59,29 @@ pub enum Message {
     Displays,
     /// Windows asked to end the session, and whether it does.
     EndSession(bool),
+    /// Battery saver turned on or off, after [`AppWindow::watch_battery_saver`].
+    /// The first comes right after it, with the state then.
+    BatterySaver(bool),
+}
+
+/// Battery saver's state, if `lparam` of a `PBT_POWERSETTINGCHANGE` is
+/// about it.
+///
+/// # Safety
+///
+/// `lparam` must be the `POWERBROADCAST_SETTING` of a
+/// `PBT_POWERSETTINGCHANGE`, valid for this call.
+unsafe fn battery_saver(lparam: LPARAM) -> Option<bool> {
+    let setting = lparam.0 as *const POWERBROADCAST_SETTING;
+    // SAFETY: as the caller promises.
+    let header = unsafe { setting.as_ref() }?;
+    if header.PowerSetting != GUID_POWER_SAVING_STATUS || header.DataLength < 4 {
+        return None;
+    }
+    // SAFETY: `Data` holds `DataLength` bytes, at least 4 here, and may not
+    // be aligned for a u32.
+    let on = unsafe { header.Data.as_ptr().cast::<u32>().read_unaligned() };
+    Some(on != 0)
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -56,6 +91,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_TIMER => Message::Timer(wparam.0),
         WM_DISPLAYCHANGE | WM_DPICHANGED => Message::Displays,
         WM_ENDSESSION => Message::EndSession(wparam.0 != 0),
+        WM_POWERBROADCAST if wparam.0 == PBT_POWERSETTINGCHANGE as usize => {
+            // SAFETY: for this message and event, lparam is a
+            // POWERBROADCAST_SETTING valid for the call.
+            match unsafe { battery_saver(lparam) } {
+                Some(on) => Message::BatterySaver(on),
+                // SAFETY: the default handling.
+                None => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+            }
+        }
         // SAFETY: everything else gets the default handling.
         _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     };
@@ -144,6 +188,58 @@ impl AppWindow {
     pub fn kill_timer(self, id: usize) {
         // SAFETY: plain call; it fails if there is no such timer.
         let _ = unsafe { KillTimer(self.hwnd(), id) };
+    }
+
+    /// Has [`Message::BatterySaver`] sent when battery saver turns on or
+    /// off, until the watch is dropped. An event, so nothing is polled.
+    pub fn watch_battery_saver(self) -> Result<PowerWatch, String> {
+        let window = HANDLE(self.0 as *mut _);
+        // SAFETY: this window lives until the message loop ends, after the
+        // watch is dropped.
+        let handle = unsafe {
+            RegisterPowerSettingNotification(
+                window,
+                &GUID_POWER_SAVING_STATUS,
+                DEVICE_NOTIFY_WINDOW_HANDLE,
+            )
+        }
+        .map_err(|e| e.to_string())?;
+        Ok(PowerWatch(handle))
+    }
+}
+
+/// A power setting's notifications, until dropped.
+#[derive(Debug)]
+pub struct PowerWatch(HPOWERNOTIFY);
+
+impl Drop for PowerWatch {
+    fn drop(&mut self) {
+        // SAFETY: the handle registered, which nothing else unregisters.
+        let _ = unsafe { UnregisterPowerSettingNotification(self.0) };
+    }
+}
+
+/// Since the last key or mouse input in this session.
+pub fn input_idle() -> Duration {
+    let mut info = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    // SAFETY: a valid out-pointer with its size set.
+    if !unsafe { GetLastInputInfo(&mut info) }.as_bool() {
+        return Duration::ZERO;
+    }
+    // SAFETY: plain query. Both wrap after 49.7 days, together.
+    let now = unsafe { GetTickCount() };
+    Duration::from_millis(u64::from(now.wrapping_sub(info.dwTime)))
+}
+
+/// Runs this thread below normal priority, so that the screen's work never
+/// holds up an app's.
+pub fn lower_this_threads_priority() {
+    // SAFETY: the pseudo-handle of this thread, which needs no closing.
+    if let Err(e) = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) } {
+        tracing::warn!("can't lower the vision thread's priority: {e}");
     }
 }
 
