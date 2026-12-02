@@ -15,7 +15,7 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **A frame of the whole screen doesn't count.** The first image after capture opens is all dirty (D-036). A read that then finds the pixels the tile last had isn't a repeat: nothing changed there. Without this, every opening after a park (D-037) would have made every still tile repeating.
   - **Our own hints count.** The tiles under them are read again after the hide and find their old pixels, so they back off too. In the measure run (D-037), 90–122 tiles were repeating at a time.
 
-  Not yet accepted by the user.
+  Accepted by the user on 2026-12-02.
 - **Not measured:** the cost of a real caret, in cycles. The backoff has unit tests (`a_tile_repeats_until_its_pixels_are_new`, `opening_capture_again_does_not_make_still_tiles_repeat`), and the idle run counted 35–69 repeating tiles, but no run had a caret blinking in view.
 
 ## D-038 · 2026-12-02 · Capture closes 2 s into a full-screen app, device kept; the shell's own windows are never full-screen apps
@@ -36,7 +36,7 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **Capture closes on that monitor once a full-screen app has been in front for 2 s** (`power::FULLSCREEN_AFTER`). It keeps the device. By M1's log, that leaves out more than half of the spells. The overlay's suspension stays immediate.
   - **From the hotkey until the hints go, capture is open there again.** The first image comes 9–16 ms after opening (D-036). In step 7 the app switches capture after the hotkey has been handled, so the invoke path doesn't wait for it, and reads nothing yet. Step 8 moves it before.
 
-  Not yet accepted by the user.
+  Accepted by the user on 2026-12-02.
 - **Not measured:** none of this was tried with a real Alt-Tab, Task View or full-screen app, since that needs input. Whether the class list is complete isn't known. Whether an open duplication costs a full-screen app its independent flip is still open (D-011, D-034).
 
 ## D-037 · 2026-12-02 · Capture parks after a minute without input; the rest of the power table is as planned
@@ -88,7 +88,7 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **One capture thread per monitor** feeds both the loop and `--measure`'s marker.
   - **Latency: no change now.** Step 8 changes the invoke path anyway; the run with `"on-demand"` belongs there or in step 9.
 
-  Not yet accepted by the user.
+  Accepted by the user on 2026-12-02.
 - **Not measured:**
   - **An open capture on a really still screen.** The fifth slice followed an input, and frames came in it.
   - **A real lock, UAC prompt, battery saver switch, or click on "Pause vision".** Each needs input or a change of power settings. The config and the power table have unit tests, and the log showed `vision started mode=On`.
