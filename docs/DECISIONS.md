@@ -2,6 +2,46 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-035 · 2026-12-02 · Tiles are read on the overlay's device; `--measure` reads capture's frames
+
+- **Context:** D-034 left step 5 one question: do reads on the overlay's device and the overlay's drawing get in each other's way? If they did, the reader would get a device per GPU, and so one more waking driver thread on NVIDIA. Step 5 built the backend in `hootkey-capture` and moved `--measure` onto it.
+- **Options:** reads on the overlay's device for each monitor; reads on a device per GPU of their own.
+- **What sharing takes:** the overlay's Direct2D factory is multithreaded and its device has Direct3D 11's multithread protection on. A reader holds Direct2D's lock while it queues its copy and while it maps, and the overlay holds it around `Present` too. The capture thread takes only the keyed mutex, and a reader always takes Direct2D's lock first, so they can't deadlock.
+- **Measurements:** `overlay_reads check`, 2026-12-02, the three monitors, hands-off, 315 s. Each monitor had 3 rounds in shuffled order, and each round 4 cases of 20 shows with 800 hints:
+  - **base:** the overlay as it is today, no reads
+  - **mt:** the overlay made readable, no reads
+  - **shared:** whole-frame reads back to back on the overlay's device, one right after another, about 340 a second on NVIDIA and 240 on Intel
+  - **own:** the same reads on a new device of their own on that GPU
+
+  Shows came 150–350 ms apart, and each stayed up 100 ms after its t2.
+
+  Difference from base, all monitors, n = 180 shows per case, ms with the 95% bootstrap interval:
+
+  | | t1, p50 | t1, p95 | t2, p50 | t2, p95 |
+  | --- | --- | --- | --- | --- |
+  | mt | +0.23 (-0.02 to +0.50) | +0.45 (-0.95 to +1.55) | +0.84 (+0.09 to +1.83) | +1.52 (-1.38 to +2.85) |
+  | shared | +1.26 (+1.01 to +1.52) | +1.15 (-0.08 to +1.85) | +0.32 (-0.34 to +1.18) | +0.03 (-2.81 to +1.60) |
+  | own | -0.30 (-0.53 to -0.01) | +0.55 (-0.83 to +2.00) | -0.20 (-1.03 to +0.42) | -0.15 (-3.06 to +1.29) |
+
+  Base itself: t1 3.6–4.7 ms and t2 10.4–13.0 ms at p50, by monitor. All 720 shows got their t2.
+  - **Shared reads delay the hand-off to the compositor (t1) by about 1.3 ms at p50.** It came in all 9 monitor-rounds, +0.7 to +1.8 ms. The same reads on a device of their own, on the same GPU, didn't do it. So it's the wait for the lock, not the GPU.
+  - **It doesn't reach the screen:** t2 didn't change measurably. A frame is 16.7 ms here, so 1.3 ms mostly lands in the same frame.
+  - mt's t2 at p50 is 0.84 ms above base, with an interval just above zero. shared, which is readable too, is +0.32 ms. I read it as noise. Not checked further.
+  - **Drawing doesn't slow reads:** the whole frame took 2.6–2.7 ms at p50 on NVIDIA either way, and 3.7 ms (shared) and 4.1 ms (own) on Intel. Reads within 50 ms of a show were 0.1–0.2 ms slower at p50; on Intel their p95 was 7.3 ms, against 5.4 ms for all reads. None of 41,851 reads failed.
+  - **Opening with the device kept,** 10 times per monitor: the first image came 9.0–10.9 ms after opening at p50, 15.7 ms at most. All 30 were all dirty. Spike G had 8–9 ms and 15.6 ms.
+  - **`--measure` on the backend,** `measure-run.ps1 -PerCase 10` the same day: 90 invokes, 694 hints at p50 (854 at most). All 90 got their t2, and no snapshot was incomplete. To the screen (t2) 20.4 / 29.8 / 48.9 ms (p50 / p95 / max), to the compositor (t1) 6.6 / 9.1 / 36.4 ms. Step 1's run, on D-020's duplication, had 18.9 / 31.6 / 71.5 ms and t1 6.1 / 9.6 ms (p50 / p95). That's one run each, on different days with different hint counts, so it says only that nothing got clearly worse. This run reads the marker on the overlay's device, so it also exercises shared reads: one 4 × 4 patch per show.
+- **Decision:**
+  - **Tiles are read on the overlay's device** (`READ_ON_OVERLAY` in the app). Even with reads back to back, the overlay's hand-off waited 1.3 ms more, and the screen didn't show it. Real reads come far less often: at the hotkey before the hints are drawn, and in the background as tiles settle. A device per GPU would add a waking driver thread on NVIDIA, about 0.03 points, which the idle bar can't spare. The switch stays, in case step 9's runs say otherwise. Without an overlay device for a monitor, a reader gets a device per GPU of its own.
+  - **`--measure` reads its marker from capture's frames,** on the capture thread right after the frame that touched it. This replaces D-020's duplication of its own, and its 14 `unsafe` blocks went with it.
+  - **Capture has `unsafe` now** (D-017), in `win/d3d.rs` alone: 33 blocks, nearly all one call each. The rest of the crate has none, the shadow's logic and the reader included. The check's example has one, to keep the display on.
+  - **Frames report only what changed,** with move rects at both ends, as the plan's Capture section has it. This replaces D-007's "keeps reporting move rects".
+- **Not measured:**
+  - **The idle cost.** So far capture starts only with `--measure`, so the everyday build has no new devices; that is by the code, not measured. With `--measure`, capture adds a device per monitor. The idle bar is step 7's.
+  - Reads of 1 or 16 tiles against drawing. Only the whole frame was tried, since it holds the lock longest.
+  - Reads while the GPU is busy with something else, such as a game or a video.
+  - Getting access back after a lock screen, a UAC prompt or a desktop switch. The retry schedule is unit tested, but a real loss of access wasn't part of any run.
+  - Closing capture while a full-screen app is in front. The switch is there, and step 7 drives it.
+
 ## D-034 · 2026-12-01 · Capture keeps a shadow copy on a device per monitor; tiles are read through a shared texture
 
 - **Context:** M2 reads tiles when they settle and at the hotkey (PLAN.md, Capture). A capture thread spends nearly all its time in `AcquireNextFrame`, with a 1 s timeout, and that wait can't be cancelled. So another thread has to read. Each Direct3D device on the NVIDIA GPU adds a driver thread that wakes about 64 times a second, and step 1's idle baseline left 0.028 points under the 0.2% bar. Spike G ([G-shadow-copy.md](spikes/G-shadow-copy.md)) measured the options.
