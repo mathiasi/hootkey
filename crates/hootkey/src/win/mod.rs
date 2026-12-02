@@ -32,7 +32,7 @@ use hootkey_a11y::win::{
 };
 use hootkey_capture::Capture;
 use hootkey_capture::win::{ReadDevice, WinCapture};
-use hootkey_core::{GlobalPoint, Monitor, MonitorId, Timestamp};
+use hootkey_core::{GlobalPoint, Monitor, MonitorId, Source, Timestamp};
 use hootkey_engine::power::{self, PowerInputs, VisionMode};
 use hootkey_engine::vision::{Options as VisionOptions, Vision};
 use hootkey_engine::{Action, Engine, InvokeStats, Outcome, Parts};
@@ -49,7 +49,7 @@ use tracing_subscriber::prelude::*;
 
 use crate::config::{self, HintStyle, Settings};
 use crate::exits::{self, ExitLine, RunFile, Stall, StallChange};
-use crate::invokes::{InvokeRecord, Target};
+use crate::invokes::{InvokeRecord, RefreshRecord, Target};
 use crate::paths::Paths;
 use measure::{MarkerSeen, marker_tap};
 pub use sys::attach_console;
@@ -127,6 +127,8 @@ struct Pending {
     exe: String,
     unix_ms: u64,
     keys: u32,
+    /// Where the hint acted on came from.
+    source: Option<Source>,
 }
 
 struct App {
@@ -465,13 +467,17 @@ impl App {
         let monitors: Vec<MonitorId> = vision.monitors().collect();
         let plan = power::plan(&inputs, &monitors);
         let (capture, background) = (vision.capture(), vision.background());
-        if plan.capture == capture && plan.background == background {
+        if plan.capture == capture
+            && plan.background == background
+            && plan.hotkey == vision.hotkey()
+        {
             return;
         }
         vision.apply(&plan);
         tracing::info!(
             capture = %capture_summary(&plan.capture),
             background = plan.background,
+            hotkey = plan.hotkey,
             ?mode,
             battery_saver = inputs.battery_saver,
             input_idle_s = inputs.input_idle.as_secs(),
@@ -480,19 +486,19 @@ impl App {
     }
 
     fn hook_event(&mut self, e: HookEvent) {
-        let Some(r) = self.running.as_mut() else {
-            return;
-        };
-        let result = r.engine.handle(e);
-        let now = Timestamp::now();
-        // Capture opens where it was closed or parked, after the hints are
-        // up, so the invoke doesn't wait for it.
+        // Capture opens where it was closed or parked before the invoke, so
+        // the image it brings back is there for the next one: the first
+        // after a park comes 20–70 ms later, after this one's deadline. It
+        // also opens after a minute without input, whether or not the
+        // swallowed hotkey counts as input.
         if matches!(e, HookEvent::Hotkey { .. }) {
             self.apply_power(true);
         }
         let Some(r) = self.running.as_mut() else {
             return;
         };
+        let result = r.engine.handle(e);
+        let now = Timestamp::now();
         match result {
             Ok(Outcome::Shown { .. }) => {
                 if let Some(stats) = r.engine.last_invoke() {
@@ -507,6 +513,7 @@ impl App {
                         exe: foreground_exe().unwrap_or_else(|| "?".into()),
                         unix_ms,
                         keys: 0,
+                        source: None,
                     });
                 }
             }
@@ -515,10 +522,11 @@ impl App {
                     p.keys += 1;
                 }
             }
-            Ok(Outcome::Clicked { at, action }) => {
+            Ok(Outcome::Clicked { at, action, source }) => {
                 let target = target(r.engine.monitors(), at);
                 if let Some(p) = &mut self.pending {
                     p.keys += 1;
+                    p.source = Some(source);
                 }
                 self.finish_invoke(action_name(action), now, target);
             }
@@ -554,6 +562,23 @@ impl App {
                 .min()
         });
         let c = p.composed.as_deref();
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+        let refresh = s
+            .refresh
+            .map_or_else(RefreshRecord::default, |r| RefreshRecord {
+                tiles_wanted: Some(r.wanted),
+                tiles_read: Some(r.read),
+                tiles_hashed: Some(r.hashed),
+                tiles_searched: Some(r.searched),
+                tiles_late: Some(r.late),
+                refresh_start_ms: Some(ms(r.started)),
+                read_ms: Some(ms(r.read_time)),
+                hash_ms: Some(ms(r.hash_time)),
+                search_ms: Some(ms(r.search_time)),
+                refresh_end_ms: Some(ms(r.ended)),
+            });
+        // Without vision running, nothing of it is logged.
+        let vision_on = self.running.as_ref().is_some_and(|r| r.vision.is_some());
         let record = InvokeRecord {
             unix_ms: p.unix_ms,
             exe: p.exe,
@@ -563,7 +588,8 @@ impl App {
             snapshot_age_ms: ms_between(s.oldest_snapshot, s.at),
             queue_ms: ms_between(s.at, s.started),
             snapshot_ms: ms_between(s.started, s.snapshots),
-            labels_ms: ms_between(s.snapshots, s.labelled),
+            vision_ms: vision_on.then(|| ms_between(s.snapshots, s.vision)),
+            labels_ms: ms_between(s.vision, s.labelled),
             show_ms: ms_between(s.labelled, s.shown),
             t1_ms: t1.map(|t| ms_between(s.at, t)),
             t2_ms: t2.map(|t| ms_between(s.at, t)),
@@ -571,6 +597,16 @@ impl App {
             compose_ms: c.map(|c| c.compose_time.as_secs_f64() * 1000.0),
             occluded: c.map(|c| c.occluded),
             unwalked: c.map(|c| c.unwalked),
+            vision_hints: vision_on.then_some(s.vision_hints),
+            vision_boxes: vision_on.then_some(s.vision_boxes),
+            refresh,
+            source: p.source.map(|x| {
+                match x {
+                    Source::Accessibility => "a11y",
+                    Source::Vision => "vision",
+                }
+                .into()
+            }),
             outcome: outcome.into(),
             keys: p.keys,
             total_ms: ms_between(s.at, end),
@@ -579,6 +615,7 @@ impl App {
         tracing::info!(
             exe = %record.exe,
             hints = record.hints,
+            vision_hints = record.vision_hints,
             t1_ms = record.t1_ms.map(|t| format!("{t:.1}")),
             t2_ms = record.t2_ms.map(|t| format!("{t:.1}")),
             outcome,
@@ -689,7 +726,11 @@ impl App {
 
     /// What vision did in the last minute: counts and times only.
     fn log_vision(&self) {
-        let Some(v) = self.running.as_ref().and_then(|r| r.vision.as_ref()) else {
+        let Some(r) = self.running.as_ref() else {
+            return;
+        };
+        let g = r.a11y.take_gap_stats();
+        let Some(v) = r.vision.as_ref() else {
             return;
         };
         let s = v.take_stats();
@@ -704,6 +745,8 @@ impl App {
             read_ms = u64::try_from(s.read_time.as_millis()).unwrap_or(u64::MAX),
             tile_ms = u64::try_from(s.tile_time.as_millis()).unwrap_or(u64::MAX),
             repeating = v.repeating(),
+            gaps_composed = g.composed,
+            gaps_ms = u64::try_from(g.time.as_millis()).unwrap_or(u64::MAX),
             background = v.background(),
             capture = %capture_summary(&v.capture()),
             "vision in the last minute"

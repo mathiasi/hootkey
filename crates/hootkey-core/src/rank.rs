@@ -6,7 +6,7 @@
 //! with the cursor. Other monitors still get labels, just longer ones: a
 //! wrong guess costs a keystroke, never a missing hint.
 
-use crate::element::Element;
+use crate::element::{Element, Source};
 use crate::geometry::{GlobalPoint, Monitor, MonitorId};
 
 /// Indices into `elements`, best first.
@@ -15,6 +15,8 @@ use crate::geometry::{GlobalPoint, Monitor, MonitorId};
 ///   then elements whose monitor isn't in `monitors`.
 /// - Within each group, the nearest to `cursor` (global coordinates) comes
 ///   first. Without a cursor, reading order: top to bottom, then left to right.
+/// - At the same place, accessibility's elements come before vision's
+///   (docs/PLAN.md, "Merge").
 /// - Ties keep their input order.
 pub fn rank(
     elements: &[Element],
@@ -22,20 +24,21 @@ pub fn rank(
     target: MonitorId,
     cursor: Option<GlobalPoint>,
 ) -> Vec<usize> {
-    let keys: Vec<(u8, f64, f64)> = elements
+    let keys: Vec<(u8, f64, f64, u8)> = elements
         .iter()
         .map(|e| {
+            let vision = u8::from(e.source == Source::Vision);
             let Some(m) = monitors.iter().find(|m| m.id == e.monitor) else {
-                return (2, 0.0, 0.0);
+                return (2, 0.0, 0.0, vision);
             };
             let group = u8::from(e.monitor != target);
             let at = m.to_global(e.click_point);
             match cursor {
                 Some(c) => {
                     let (dx, dy) = (at.x - c.x, at.y - c.y);
-                    (group, dx * dx + dy * dy, 0.0)
+                    (group, dx * dx + dy * dy, 0.0, vision)
                 }
-                None => (group, at.y, at.x),
+                None => (group, at.y, at.x, vision),
             }
         })
         .collect();
@@ -46,6 +49,7 @@ pub fn rank(
         ka.0.cmp(&kb.0)
             .then_with(|| ka.1.total_cmp(&kb.1))
             .then_with(|| ka.2.total_cmp(&kb.2))
+            .then_with(|| ka.3.cmp(&kb.3))
     });
     order
 }
@@ -117,6 +121,25 @@ mod tests {
         let elements = [at(UNKNOWN, 0, 0), at(PRIMARY, 10, 10), at(PRIMARY, 10, 10)];
         let cursor = Some(GlobalPoint::new(0.0, 0.0));
         assert_eq!(rank(&elements, &monitors(), PRIMARY, cursor), vec![1, 2, 0]);
+    }
+
+    #[test]
+    fn at_the_same_distance_accessibility_comes_before_vision() {
+        let seen = Element {
+            source: Source::Vision,
+            confidence: 0.7,
+            ..at(PRIMARY, 100, 100)
+        };
+        let elements = [seen, at(PRIMARY, 100, 100), at(PRIMARY, 300, 100)];
+        let cursor = Some(GlobalPoint::new(100.0, 100.0));
+        assert_eq!(rank(&elements, &monitors(), PRIMARY, cursor), vec![1, 0, 2]);
+        // Nearer still wins.
+        let near = Element {
+            click_point: Point::new(101, 100),
+            ..seen
+        };
+        let elements = [at(PRIMARY, 110, 100), near];
+        assert_eq!(rank(&elements, &monitors(), PRIMARY, cursor), vec![1, 0]);
     }
 
     #[test]

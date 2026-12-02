@@ -14,7 +14,9 @@ use hootkey_core::{Element, MonitorId, Rect, Timestamp};
 
 pub mod clickable;
 pub mod compose;
+pub mod gaps;
 pub mod geom;
+pub mod known;
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
 pub mod schedule;
@@ -22,6 +24,7 @@ pub mod visibility;
 #[cfg(windows)]
 pub mod win;
 
+/// One monitor, as accessibility sees it, in its physical pixels.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct A11ySnapshot {
     pub taken_at: Timestamp,
@@ -29,6 +32,13 @@ pub struct A11ySnapshot {
     pub elements: Vec<Element>,
     /// False when the refresh hit its time limit and some windows are missing.
     pub complete: bool,
+    /// What accessibility accounts for, clickable or not ([`known`], rule C
+    /// of D-027), in z-order with what other windows cover cut away. A
+    /// window whose newest walk failed keeps its older ones.
+    pub known: Vec<Rect>,
+    /// Where it is blind: the visible area of each window, less `known`, in
+    /// whole cells ([`gaps`]). A window never walked is all gap.
+    pub gaps: Vec<Rect>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,10 +58,11 @@ pub trait AccessibilityProvider: Send + Sync {
     fn invalidate(&self, monitor: Option<MonitorId>);
     fn subscribe(&self) -> Receiver<A11yEvent>;
     /// Where accessibility is blind on `monitor`, in its physical pixels,
-    /// for vision's background loop (PLAN.md, "Gaps"). The loop asks at
-    /// most once a second, and a provider composes them again only after it
-    /// saw a change, without checking each element's window. `None` until a
-    /// provider has them (M2 step 8): then all of the monitor is a gap.
+    /// for vision's background loop (PLAN.md, "Gaps"): what the loop reads,
+    /// and what it reads at the hotkey. The loop asks at most once a second,
+    /// and a provider composes them again only after it saw a change,
+    /// without checking each element's window. `None` while a provider has
+    /// none: then all of the monitor is a gap.
     fn gaps(&self, monitor: MonitorId) -> Option<Arc<[Rect]>> {
         let _ = monitor;
         None

@@ -24,7 +24,7 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::core::Interface;
 
-use crate::clickable::{RawElement, interactive_role};
+use crate::clickable::RawElement;
 use crate::geom::ScreenRect;
 
 const PATTERNS: [UIProperty; 4] = [
@@ -158,10 +158,9 @@ fn cached_bool(el: &UIElement, p: UIProperty) -> bool {
 fn raw(el: &UIElement) -> Option<RawElement> {
     let r = el.get_cached_bounding_rectangle().ok()?;
     let control_type = el.get_cached_control_type().ok()? as i32;
-    // The patterns only matter when the control type alone doesn't decide,
-    // so they are read only then.
-    let has_pattern =
-        interactive_role(control_type).is_none() && PATTERNS.iter().any(|&p| cached_bool(el, p));
+    // Read from the cache, so no call into the app: whether an interactive
+    // element has an action of its own decides the double hints (D-040).
+    let has_pattern = PATTERNS.iter().any(|&p| cached_bool(el, p));
     Some(RawElement {
         bounds: ScreenRect::new(r.get_left(), r.get_top(), r.get_right(), r.get_bottom()),
         control_type,

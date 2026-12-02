@@ -7,10 +7,14 @@
 //! | Normally | on | open |
 //! | Battery saver | off | open: the hotkey reads unsettled tiles |
 //! | `vision = "on-demand"` | off | open |
-//! | `vision = "off"`, or the tray's switch | off | parked everywhere |
+//! | `vision = "off"`, or the tray's switch | off, and none at the hotkey | parked everywhere |
 //! | A full-screen app in front for [`FULLSCREEN_AFTER`] | as above | closed there, device kept; open from the hotkey until the hints go |
-//! | No input for [`IDLE`] | as above | parked everywhere |
+//! | No input for [`IDLE`] | as above | parked everywhere; open from the hotkey until the hints go |
 //! | `--measure` | as above | open everywhere, for t2 |
+//!
+//! Capture opened at the hotkey has no new image for 20–70 ms (step 7's
+//! outcome in PLAN.md), so that hotkey has no vision where it was closed or
+//! parked: those tiles are blind until read again ([`crate::vision`]).
 //!
 //! A lock or a UAC prompt needs nothing here: capture loses access and
 //! tries again by itself, and with no input it is parked after [`IDLE`].
@@ -66,6 +70,8 @@ pub struct PowerInputs {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PowerPlan {
     pub background: bool,
+    /// Vision at the hotkey: a refresh, and its hints.
+    pub hotkey: bool,
     pub capture: Vec<(MonitorId, Capture)>,
 }
 
@@ -78,9 +84,10 @@ pub fn plan(inputs: &PowerInputs, monitors: &[MonitorId]) -> PowerPlan {
             let fullscreen = inputs
                 .fullscreen
                 .is_some_and(|(m, held)| m == id && held >= FULLSCREEN_AFTER);
+            let idle = inputs.input_idle >= IDLE && !inputs.invoking;
             let c = if inputs.measuring {
                 Capture::Open
-            } else if inputs.mode == VisionMode::Off || inputs.input_idle >= IDLE {
+            } else if inputs.mode == VisionMode::Off || idle {
                 Capture::Parked
             } else if fullscreen && !inputs.invoking {
                 Capture::Closed
@@ -92,6 +99,7 @@ pub fn plan(inputs: &PowerInputs, monitors: &[MonitorId]) -> PowerPlan {
         .collect();
     PowerPlan {
         background,
+        hotkey: inputs.mode != VisionMode::Off,
         capture,
     }
 }
@@ -125,7 +133,7 @@ mod tests {
     #[test]
     fn normally_everything_runs() {
         let p = plan(&normal(), &busy());
-        assert!(p.background);
+        assert!(p.background && p.hotkey);
         assert_eq!(capture(&p, A), Capture::Open);
         assert_eq!(capture(&p, B), Capture::Open);
     }
@@ -142,7 +150,7 @@ mod tests {
         };
         for inputs in [saver, on_demand] {
             let p = plan(&inputs, &busy());
-            assert!(!p.background);
+            assert!(!p.background && p.hotkey);
             assert_eq!(capture(&p, A), Capture::Open);
         }
     }
@@ -154,7 +162,7 @@ mod tests {
             ..normal()
         };
         let p = plan(&off, &busy());
-        assert!(!p.background);
+        assert!(!p.background && !p.hotkey);
         assert!(p.capture.iter().all(|&(_, c)| c == Capture::Parked));
         let measuring = PowerInputs {
             measuring: true,
@@ -215,6 +223,20 @@ mod tests {
             ..idle
         };
         assert_eq!(capture(&plan(&both, &busy()), A), Capture::Parked);
+        // The hotkey opens them, whether or not it counts as input.
+        let invoking = PowerInputs {
+            invoking: true,
+            ..idle
+        };
+        let p = plan(&invoking, &busy());
+        assert!(p.capture.iter().all(|&(_, c)| c == Capture::Open));
+        // Not with vision off.
+        let off = PowerInputs {
+            mode: VisionMode::Off,
+            ..invoking
+        };
+        let p = plan(&off, &busy());
+        assert!(p.capture.iter().all(|&(_, c)| c == Capture::Parked));
     }
 
     #[test]

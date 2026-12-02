@@ -27,9 +27,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use hootkey_core::{Monitor, MonitorId, Timestamp};
+use hootkey_core::{Monitor, MonitorId, Rect, Timestamp};
 
-use crate::compose::{Composition, MonitorArea, WindowSnapshot, compose};
+use crate::compose::{Composition, MonitorArea, WindowNow, WindowSnapshot, compose};
 use crate::schedule::{Policy, Reason};
 use crate::{A11yError, A11yEvent, A11ySnapshot, AccessibilityProvider};
 use desk::Key;
@@ -58,6 +58,9 @@ pub struct Config {
     /// The window list is re-read at least this often, in case an event was
     /// missed.
     pub relist_every: Duration,
+    /// The gaps for vision's background loop are composed again at most
+    /// this often, and only after something changed.
+    pub gaps_every: Duration,
     /// Gets one report per walk, for logs.
     pub walks: Option<Sender<WalkReport>>,
 }
@@ -69,9 +72,17 @@ impl Default for Config {
             connection_timeout: Duration::from_millis(500),
             transaction_timeout: Duration::from_secs(2),
             relist_every: Duration::from_secs(2),
+            gaps_every: Duration::from_secs(1),
             walks: None,
         }
     }
+}
+
+/// The background compositions for the gaps, since the last ask.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GapStats {
+    pub composed: u32,
+    pub time: Duration,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +151,27 @@ struct State {
     walking: Option<Key>,
     monitors: Vec<MonitorArea>,
     generation: u64,
+    /// Raised when a window's elements or known areas changed, or it went.
+    changes: u64,
+    /// The worker's newest listing of the windows, topmost first, and a
+    /// count raised each time it differed from the one before.
+    listing: Arc<Vec<WindowNow<Key>>>,
+    layout: u64,
+}
+
+impl State {
+    /// What the gaps depend on: the background composition is made again
+    /// only after it changed.
+    fn gaps_key(&self) -> (u64, u64) {
+        (self.changes, self.layout)
+    }
+}
+
+/// The newest background composition, for [`AccessibilityProvider::gaps`].
+struct Background {
+    key: (u64, u64),
+    at: Timestamp,
+    gaps: Vec<(MonitorId, Arc<[Rect]>)>,
 }
 
 #[derive(Default)]
@@ -171,6 +203,9 @@ pub struct WinA11y {
     /// The engine asks once per monitor with the same deadline, so one
     /// composition serves the whole invoke.
     last: Mutex<Option<(Timestamp, Arc<Composed>)>>,
+    gaps_every: Duration,
+    background: Mutex<Option<Background>>,
+    gap_stats: Mutex<GapStats>,
 }
 
 impl std::fmt::Debug for WinA11y {
@@ -194,6 +229,7 @@ impl WinA11y {
 
         let (ready_tx, ready_rx) = channel();
         let worker_shared = shared.clone();
+        let gaps_every = config.gaps_every;
         let worker = thread::Builder::new()
             .name("hootkey-a11y".into())
             .spawn(move || worker::run(worker_shared, rx, config, ready_tx))
@@ -205,6 +241,9 @@ impl WinA11y {
                 worker: Some(worker),
                 listener,
                 last: Mutex::new(None),
+                gaps_every,
+                background: Mutex::new(None),
+                gap_stats: Mutex::new(GapStats::default()),
             }),
             Ok(Err(e)) => {
                 let _ = worker.join();
@@ -222,7 +261,58 @@ impl WinA11y {
         lock(&self.shared.state).monitors =
             monitors.iter().map(MonitorArea::from_monitor).collect();
         *lock(&self.last) = None;
+        *lock(&self.background) = None;
         let _ = self.tx.send(Msg::Relist);
+    }
+
+    /// The background compositions since the last call, for the log.
+    pub fn take_gap_stats(&self) -> GapStats {
+        std::mem::take(&mut *lock(&self.gap_stats))
+    }
+
+    /// Composes the gaps from the worker's newest listing, without checking
+    /// each element's window. `None` before the first listing.
+    fn compose_background(&self, now: Timestamp) -> Option<Background> {
+        let (windows, snapshots, monitors, generation, key) = {
+            let state = lock(&self.shared.state);
+            if state.listing.is_empty() {
+                return None;
+            }
+            let windows = state.listing.clone();
+            let snapshots: std::collections::HashMap<Key, Arc<WindowSnapshot>> = windows
+                .iter()
+                .filter_map(|w| state.snapshots.get(&w.key).map(|s| (w.key, s.clone())))
+                .collect();
+            let monitors = state.monitors.clone();
+            (
+                windows,
+                snapshots,
+                monitors,
+                state.generation,
+                state.gaps_key(),
+            )
+        };
+        let t = Instant::now();
+        let c = compose(
+            &windows,
+            &snapshots,
+            &monitors,
+            generation,
+            now,
+            |_, _, _| true,
+        );
+        let mut stats = lock(&self.gap_stats);
+        stats.composed += 1;
+        stats.time += t.elapsed();
+        Some(Background {
+            key,
+            at: now,
+            gaps: c
+                .monitors
+                .into_iter()
+                .map(|(id, s)| (id, Arc::from(s.gaps)))
+                .collect(),
+        })
     }
 
     /// Lists the windows and composes every monitor's snapshot now, on the
@@ -324,6 +414,24 @@ impl AccessibilityProvider for WinA11y {
         let (tx, rx) = sync_channel(64);
         lock(&self.shared.subscribers).push(tx);
         rx
+    }
+
+    fn gaps(&self, monitor: MonitorId) -> Option<Arc<[Rect]>> {
+        let mut background = lock(&self.background);
+        let now = Timestamp::now();
+        let key = lock(&self.shared.state).gaps_key();
+        let again = background
+            .as_ref()
+            .is_none_or(|b| b.key != key && now >= b.at.saturating_add(self.gaps_every));
+        if again && let Some(b) = self.compose_background(now) {
+            *background = Some(b);
+        }
+        background
+            .as_ref()?
+            .gaps
+            .iter()
+            .find(|(id, _)| *id == monitor)
+            .map(|(_, g)| g.clone())
     }
 }
 

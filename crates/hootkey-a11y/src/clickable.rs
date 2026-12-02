@@ -13,6 +13,7 @@ pub mod control_type {
     pub const COMBO_BOX: i32 = 50003;
     pub const EDIT: i32 = 50004;
     pub const HYPERLINK: i32 = 50005;
+    pub const IMAGE: i32 = 50006;
     pub const LIST_ITEM: i32 = 50007;
     pub const MENU_ITEM: i32 = 50011;
     pub const RADIO_BUTTON: i32 = 50013;
@@ -21,6 +22,7 @@ pub mod control_type {
     pub const TREE_ITEM: i32 = 50024;
     pub const GROUP: i32 = 50026;
     pub const DATA_ITEM: i32 = 50029;
+    pub const DOCUMENT: i32 = 50030;
     pub const SPLIT_BUTTON: i32 = 50031;
     pub const PANE: i32 = 50033;
     pub const HEADER_ITEM: i32 = 50035;
@@ -32,9 +34,8 @@ pub struct RawElement {
     pub bounds: ScreenRect,
     pub control_type: i32,
     pub enabled: bool,
-    /// Invoke, Toggle, SelectionItem or ExpandCollapse is available. A
-    /// backend may skip reading the patterns, leaving this false, when the
-    /// control type is interactive anyway.
+    /// Invoke, Toggle, SelectionItem or ExpandCollapse is available: the
+    /// element has an action of its own, whatever its control type.
     pub has_pattern: bool,
 }
 
@@ -43,6 +44,9 @@ pub struct RawElement {
 pub struct Item {
     pub bounds: ScreenRect,
     pub role: Role,
+    /// It has an action of its own ([`RawElement::has_pattern`]), rather
+    /// than being clickable by its control type alone.
+    pub own_action: bool,
 }
 
 /// The role of an interactive control type, or `None` for the others.
@@ -74,12 +78,31 @@ fn same_place(a: &ScreenRect, b: &ScreenRect) -> bool {
         && (a.bottom - b.bottom).abs() <= SAME_EDGE_PX
 }
 
+/// Roles of things picked from a list, a tree or a tab bar. M1 gave an
+/// element inside one of them a second hint over the first: File
+/// Explorer's name field inside its item, and something inside each row of
+/// VS Code's file list (docs/plans/M1.md, step 8).
+fn holds_parts(role: Role) -> bool {
+    matches!(role, Role::ListItem | Role::TreeItem | Role::Tab)
+}
+
+fn inside(inner: &ScreenRect, outer: &ScreenRect) -> bool {
+    inner.left >= outer.left
+        && inner.top >= outer.top
+        && inner.right <= outer.right
+        && inner.bottom <= outer.bottom
+}
+
 /// The clickable elements of one window walk, in walk order: an
 /// interactive control type or one of the patterns, enabled, with an area
-/// inside `window`. Elements in the same place (each edge within
-/// [`SAME_EDGE_PX`]) get one hint: a container exactly covering its only
-/// clickable child is one target. A specific role wins over
-/// [`Role::Other`]; otherwise the first, outermost one stays.
+/// inside `window`.
+/// - Elements in the same place (each edge within [`SAME_EDGE_PX`]) get one
+///   hint: a container exactly covering its only clickable child is one
+///   target. A specific role wins over [`Role::Other`]; otherwise the
+///   first, outermost one stays.
+/// - An element inside a list item, tree item or tab, without an action of
+///   its own, gets none: the item's hint is for it. One with an action of
+///   its own, such as a tab's close button, keeps its hint (D-040).
 pub fn clickable(raw: &[RawElement], window: ScreenRect) -> Vec<Item> {
     let mut items: Vec<Item> = raw
         .iter()
@@ -91,7 +114,11 @@ pub fn clickable(raw: &[RawElement], window: ScreenRect) -> Vec<Item> {
                 None => return None,
             };
             let bounds = e.bounds.intersect(&window)?;
-            Some(Item { bounds, role })
+            Some(Item {
+                bounds,
+                role,
+                own_action: e.has_pattern,
+            })
         })
         .collect();
 
@@ -122,6 +149,19 @@ pub fn clickable(raw: &[RawElement], window: ScreenRect) -> Vec<Item> {
                 break;
             }
         }
+    }
+
+    let holders: Vec<usize> = (0..items.len())
+        .filter(|&i| !dropped[i] && holds_parts(items[i].role))
+        .collect();
+    for j in 0..items.len() {
+        if dropped[j] || items[j].own_action {
+            continue;
+        }
+        let b = items[j].bounds;
+        dropped[j] = holders
+            .iter()
+            .any(|&i| i != j && items[i].bounds.area() > b.area() && inside(&b, &items[i].bounds));
     }
     let mut keep = dropped.iter().map(|d| !d);
     items.retain(|_| keep.next().unwrap_or(false));
@@ -226,5 +266,59 @@ mod tests {
     fn exact_duplicates_collapse_to_one() {
         let raw = [el(ct::BUTTON, 10, 10, 30, 30); 3];
         assert_eq!(clickable(&raw, WINDOW).len(), 1);
+    }
+
+    fn with_action(e: RawElement) -> RawElement {
+        RawElement {
+            has_pattern: true,
+            ..e
+        }
+    }
+
+    #[test]
+    fn a_part_of_an_item_without_an_action_of_its_own_gets_no_hint() {
+        // File Explorer: an item, with its name as an edit field inside.
+        let raw = [
+            with_action(el(ct::LIST_ITEM, 10, 10, 110, 130)),
+            el(ct::EDIT, 15, 100, 105, 125),
+        ];
+        let items = clickable(&raw, WINDOW);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].role, Role::ListItem);
+        // A tree item's part too.
+        let raw = [
+            with_action(el(ct::TREE_ITEM, 0, 0, 300, 22)),
+            el(ct::BUTTON, 20, 2, 280, 20),
+        ];
+        assert_eq!(clickable(&raw, WINDOW).len(), 1);
+    }
+
+    #[test]
+    fn a_part_with_an_action_of_its_own_keeps_its_hint() {
+        // A tab and its close button.
+        let raw = [
+            with_action(el(ct::TAB_ITEM, 0, 0, 200, 32)),
+            with_action(el(ct::BUTTON, 170, 6, 190, 26)),
+        ];
+        let items = clickable(&raw, WINDOW);
+        assert_eq!(items.len(), 2);
+        assert!(items[1].own_action);
+    }
+
+    #[test]
+    fn only_items_drop_their_parts() {
+        // An expander with a pattern, holding a text field: not an item, so
+        // the field keeps its hint.
+        let raw = [
+            with_action(el(ct::GROUP, 0, 0, 600, 200)),
+            el(ct::EDIT, 20, 100, 300, 130),
+        ];
+        assert_eq!(clickable(&raw, WINDOW).len(), 2);
+        // Next to an item, not inside it.
+        let raw = [
+            with_action(el(ct::LIST_ITEM, 0, 0, 100, 20)),
+            el(ct::EDIT, 90, 0, 200, 20),
+        ];
+        assert_eq!(clickable(&raw, WINDOW).len(), 2);
     }
 }

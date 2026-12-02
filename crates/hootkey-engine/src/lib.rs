@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The invoke path: hotkey → accessibility snapshot → labels → overlay →
-//! typed keys → click.
+//! The invoke path: hotkey → accessibility snapshot and vision → merge →
+//! labels → overlay → typed keys → click.
 //!
 //! M0 runs it synchronously against the traits to prove they fit together.
 //! M1 moves the overlay behind a command channel to its UI thread, and M2
 //! merges in vision results: its background loop is in [`vision`], and
 //! when it runs in [`power`].
+//!
+//! At the hotkey (PLAN.md, "Invoke path"), vision is asked first, so its
+//! worker reads the cursor's monitor while accessibility is composed. Its
+//! boxes are taken at `vision_budget` from the hotkey, merged with
+//! accessibility's elements per monitor ([`hootkey_core::merge`]), and
+//! ranked with them. Hints never change once shown.
 
 #![forbid(unsafe_code)]
 
@@ -18,22 +24,28 @@ use std::time::Duration;
 
 use hootkey_a11y::AccessibilityProvider;
 use hootkey_core::labels::{self, LabelError, Narrowed};
+use hootkey_core::merge::{MergeRules, keep_vision};
 use hootkey_core::{
     DEFAULT_ALPHABET, Element, GlobalPoint, Label, Modifiers, Monitor, MonitorId, PhysicalKey,
-    Point, Timestamp, rank,
+    Point, Role, Source, Timestamp, rank,
 };
 use hootkey_gaze::GazeSource;
 use hootkey_input::{
     HookEvent, InputError, InputInjector, KeyboardGrab, KeyboardLayout, MouseButton,
 };
 use hootkey_overlay::{Hint, OverlayError, OverlayRenderer};
-use hootkey_vision::{NoVision, VisionProvider};
+use hootkey_vision::{NoVision, Refresh, VisionProvider};
 
 #[derive(Clone, Debug)]
 pub struct Config {
     pub alphabet: Vec<PhysicalKey>,
     /// How long the hotkey path waits for an in-flight accessibility refresh.
     pub snapshot_budget: Duration,
+    /// From the hotkey, how long vision may read, hash and search the
+    /// cursor's monitor before its boxes are taken.
+    pub vision_budget: Duration,
+    /// Which vision boxes become hints.
+    pub merge: MergeRules,
     pub actions: Actions,
 }
 
@@ -42,6 +54,8 @@ impl Default for Config {
         Self {
             alphabet: DEFAULT_ALPHABET.to_vec(),
             snapshot_budget: Duration::from_millis(5),
+            vision_budget: Duration::from_millis(10),
+            merge: MergeRules::default(),
             actions: Actions::default(),
         }
     }
@@ -126,11 +140,19 @@ pub struct InvokeStats {
     pub started: Timestamp,
     /// After every monitor's snapshot was read.
     pub snapshots: Timestamp,
-    /// After ranking and labelling.
+    /// After vision's boxes were taken: at its deadline at the latest.
+    pub vision: Timestamp,
+    /// After merging, ranking and labelling.
     pub labelled: Timestamp,
     /// After the last show call returned.
     pub shown: Timestamp,
     pub hints: usize,
+    /// Of `hints`, those on vision's boxes.
+    pub vision_hints: usize,
+    /// Vision's boxes before the merge, over every monitor.
+    pub vision_boxes: usize,
+    /// What vision's refresh of the cursor's monitor did, if it had one.
+    pub refresh: Option<Refresh>,
     pub target: MonitorId,
     /// Every monitor's snapshot was complete.
     pub complete: bool,
@@ -166,10 +188,12 @@ pub enum Outcome {
     },
     /// The key matched no label; it is dropped and the hints stay up.
     NoMatch,
-    /// A label was typed and `action` done at `at`.
+    /// A label was typed and `action` done at `at`, on a hint from
+    /// `source`.
     Clicked {
         at: GlobalPoint,
         action: Action,
+        source: Source,
     },
     Cancelled,
 }
@@ -288,13 +312,31 @@ where
 
         let started = Timestamp::now();
         let target = self.target_monitor()?;
-        let deadline = at.saturating_add(self.config.snapshot_budget);
+        let cursor = self.parts.injector.cursor().ok();
 
+        // Vision first, so its worker reads while accessibility is composed.
+        // Only the cursor's monitor: the others give what they had.
+        let (refreshed, local) = cursor
+            .and_then(|c| {
+                self.monitors
+                    .iter()
+                    .find_map(|m| m.to_local(c).map(|p| (m.id, Some(p))))
+            })
+            .unwrap_or((target, None));
+        self.vision.refresh(
+            refreshed,
+            local,
+            at,
+            at.saturating_add(self.config.vision_budget),
+        );
+
+        let deadline = at.saturating_add(self.config.snapshot_budget);
         // The target monitor is shown first, so its hints reach the screen first.
         let mut order: Vec<MonitorId> = self.monitors.iter().map(|m| m.id).collect();
         order.sort_by_key(|&id| id != target);
 
         let mut found = Vec::new();
+        let mut snapshots = Vec::with_capacity(order.len());
         let mut complete = true;
         let mut oldest_snapshot = started;
         for &id in &order {
@@ -308,15 +350,43 @@ where
                     .filter(|e| e.monitor == id)
                     .copied(),
             );
+            snapshots.push(snapshot);
         }
-        let snapshots = Timestamp::now();
+        let composed = Timestamp::now();
+
+        // The refreshed monitor's waits for its deadline; the rest don't.
+        let seen: Vec<_> = order.iter().map(|&id| self.vision.snapshot(id)).collect();
+        let vision = Timestamp::now();
+        let refresh = order
+            .iter()
+            .zip(&seen)
+            .find_map(|(&id, v)| (id == refreshed).then_some(v.refresh).flatten());
+        let vision_boxes = seen.iter().map(|v| v.boxes.len()).sum();
+        for ((&id, snapshot), v) in order.iter().zip(&snapshots).zip(&seen) {
+            let kept = keep_vision(
+                &v.boxes,
+                &snapshot.gaps[..],
+                &snapshot.known,
+                &self.config.merge,
+            );
+            found.extend(kept.into_iter().map(|i| {
+                let b = v.boxes[i];
+                Element {
+                    monitor: id,
+                    bounds: b.bounds,
+                    click_point: b.click_point,
+                    source: Source::Vision,
+                    confidence: b.confidence,
+                    role: Role::Other,
+                }
+            }));
+        }
         if found.is_empty() {
             self.finish();
             return Ok(Outcome::NothingToHint);
         }
 
         // Best-ranked first, so they get the shortest labels.
-        let cursor = self.parts.injector.cursor().ok();
         let elements: Vec<Element> = rank::rank(&found, &self.monitors, target, cursor)
             .into_iter()
             .map(|i| found[i])
@@ -364,6 +434,10 @@ where
         }
 
         let hints = elements.len();
+        let vision_hints = elements
+            .iter()
+            .filter(|e| e.source == Source::Vision)
+            .count();
         self.state = State::Showing {
             labels,
             elements,
@@ -373,16 +447,26 @@ where
         self.last_invoke = Some(InvokeStats {
             at,
             started,
-            snapshots,
+            snapshots: composed,
+            vision,
             labelled,
             shown,
             hints,
+            vision_hints,
+            vision_boxes,
+            refresh,
             target,
             complete,
             oldest_snapshot,
         });
         let elapsed_us = u64::try_from(shown.duration_since(at).as_micros()).unwrap_or(u64::MAX);
-        tracing::debug!(hints, monitor = target.0, elapsed_us, "hints shown");
+        tracing::debug!(
+            hints,
+            vision_hints,
+            monitor = target.0,
+            elapsed_us,
+            "hints shown"
+        );
         Ok(Outcome::Shown { hints, target })
     }
 
@@ -465,7 +549,11 @@ where
         if let Some(back) = back {
             self.parts.injector.move_to(back)?;
         }
-        Ok(Outcome::Clicked { at, action })
+        Ok(Outcome::Clicked {
+            at,
+            action,
+            source: element.source,
+        })
     }
 
     fn finish(&mut self) {

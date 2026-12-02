@@ -2,6 +2,77 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-043 · 2026-12-02 · The hotkey opens capture before it is handled; after capture stops, tiles give nothing until read again
+
+- **Context:** step 7 left three things for step 8 (PLAN.md, step 7's outcome):
+  - The app switched capture after the engine had handled the hotkey.
+  - The power plan parked capture after a minute without input before it looked at the hotkey, and whether the swallowed hotkey counts as input for `GetLastInputInfo` wasn't checked.
+  - After a park, making the devices again took 10–61 ms, and the first image came about 10 ms after that.
+
+  A closed stream keeps its device and its last image. A tile's last result can then be of something no longer on screen, and the cache can't tell, because no frames came while capture was closed.
+- **Options:**
+  - Wait for the first image at the hotkey. That costs 20–70 ms, against a 10 ms budget.
+  - Use every tile's last result, as for tiles not done by the deadline. After a full-screen app or a minute away, those may be hints on things that are gone.
+  - Use the last results, except where capture was closed since.
+- **Decision:**
+  - **The app opens capture before the engine handles the hotkey.** The plan's `invoking` now also overrides the park after a minute without input, so the question about `GetLastInputInfo` no longer matters here.
+  - **When a monitor's capture closes or parks, its tiles are dirty and blind** (`TileCache::lost`). A blind tile gives nothing until a read of an image put on screen after the stop. Reading the image a closed stream kept doesn't count, and the hotkey doesn't spend its budget hashing it.
+  - So **the first hotkey after a park, or after a full-screen app closed capture, has no vision hints on that monitor.** Accessibility's hints are as before. The next hotkey has vision again, once the first image has come and been read.
+  - **`vision = "off"`, or the tray's switch, turns vision off at the hotkey too** (`PowerPlan::hotkey`): no refresh and no vision hints. With `"on-demand"` and under battery saver, the hotkey still reads.
+
+  Accepted by the user on 2026-12-02.
+- **Not measured:** how often the first hotkey after a park comes before the first image. The measure run opens capture once at its start and keeps it open.
+
+## D-042 · 2026-12-02 · At the hotkey, vision reads the cursor's monitor until 10 ms from the hotkey
+
+- **Context:** the plan's budget (PLAN.md, "Invoke path"): hotkey to engine 0.2 ms; composing 8 ms while the vision worker reads tiles that weren't settled; reading, hashing and searching until 10 ms from the hotkey (`vision_budget_ms`); merge and labels 1 ms. Only the cursor's monitor is read again, nearest the cursor first. At the deadline, tiles not done give their last result. Hints never change once shown.
+- **Decision:**
+  - **The engine asks first, then composes.** At the hotkey it lists the cursor monitor's tiles that are in the gaps and not clean, nearest the cursor first. Listing them on the engine's thread means what was wanted is known even if the worker never gets to it. Then it wakes the worker and reads accessibility's snapshots.
+  - **The worker drops what it is doing.** A background pass stops between monitors and between tiles once the hotkey asks. Tiles it left stay dirty and come due again.
+  - **One read for every wanted tile,** then hashing and searching them in order, until the deadline or until the engine has taken what there is. Then it stops. The tiles it didn't get to stay dirty for the background, and nothing is searched while hints are up.
+  - **At the deadline the engine takes each monitor's joined results.** Tiles not done give their last result; other monitors give theirs without waiting. If the worker is done sooner, the engine goes on sooner.
+  - **An image that may still show our own hints isn't used:** one from before a frame came after the hide, within `hide_timeout` of it.
+  - **With the background loop off** (`"on-demand"`, battery saver), gaps are asked after each hotkey's refresh, so the next hotkey reads only gaps.
+  - **The merge** is per monitor, on the snapshot's gaps and known areas at the hotkey: `keep_vision` with the plan's starting rules (confidence 0.5, IoU 0.5, 200 per monitor). Only element boxes, not words. A vision hint has role `Other`, its box's confidence, and ranks after accessibility's at the same distance.
+  - **The log and report** (`invokes.jsonl`, `hootkey report`): the vision hints and boxes; the tiles wanted, read, hashed, searched and late, with their times; and each action's source. The report adds the share of actions on vision hints per app acted on. No titles, text or pixels.
+
+  Accepted by the user on 2026-12-02.
+- **Measurements:** step 8's two measure runs (PLAN.md, step 8), 90 invokes each, the second after the fix below:
+  - **Hotkey to vision's end:** 2.3 ms at p50 and 14.7 at p95 in the first run; 5.3 and 10.0 in the second. Merge and labels: 0.8 and 0.6 ms at p95. To the screen: 25.9 ms at p50 and 41.8 at p95 in the first, 24.2 and 35.3 in the second (step 7: 26.5 and 36.0).
+  - **The read is the cost.** In the first run, reads of 40 tiles or more took 10.0 ms at p50 and 14.6 at p95 (n = 27, the reads that came back before the engine took the results); fewer took 1.0 and 3.9 (n = 42). All 25 invokes with late tiles wanted 40 or more. In the second, 16 of the 42 reads of 40 tiles or more hadn't come back by the deadline.
+  - **The deadline was met late in the first run,** at 10.2–15.0 ms from the hotkey: a timed wait on Windows rounds up to the clock tick. The engine now spins the wait instead. In the second run, 31 of the 32 invokes with late tiles ended at 10.0–10.1 ms; the other came to vision after snapshots of 18.4 ms.
+- **Left for step 9:** a read of most of a monitor doesn't fit in 10 ms, and it can't be stopped once started. One option is to read only the tiles nearest the cursor that fit. Another is to stop counting the frames of our own hints as changes, since most of what was read was probably under the last invoke's hints.
+
+## D-041 · 2026-12-02 · Gaps are whole 8 px cells, composed with the snapshot; known areas are exact
+
+- **Context:** the merge needs, per monitor, where accessibility is blind (the gaps) and what it knows (rule C, D-027). The vision worker needs the gaps to pick the tiles it watches. Both are what's visible, in z-order, with covered parts cut away. An exact pixel mask per monitor costs too much at the hotkey.
+- **Decision:**
+  - **Known areas are worked out per window when it is walked:** rule C's rectangles, from the same flat walk with no extra UI Automation call. One inside another is left out. The code is `hootkey_a11y::known`, which the bench's rules now use too, so rule C has one implementation.
+  - **Composing marks cells** of `round(8 × scale)` physical pixels on each monitor. A window's visible pieces mark the cells they cover as shown. Each known rectangle, cut by the windows above it, marks every cell it touches as known. **The gaps are the cells shown and not known,** merged into rectangles. Known areas stay exact rectangles, clipped to each monitor they are on.
+  - **A window never walked is all gap.** One whose newest walk failed keeps its last known areas.
+  - **In the background,** `gaps()` composes from the worker's last window list, at most once a second, and only after a walk's elements or known areas changed or the list did. It skips the check of each element with `WindowFromPoint`, which only the hotkey's snapshot needs. Its count and time are in the app's minute log line.
+
+  Accepted by the user on 2026-12-02.
+- **Cost of cells:** an edge of a gap can be up to one cell (8 logical px) short, next to something known. A box whose click point is in such a cell is dropped.
+- **Not done:** an owned dialog's elements come in its owner's walk too (step 3's outcome), so they can make part of the owner look known. Dropping them is left open.
+
+## D-040 · 2026-12-02 · An element inside a list item, tree item or tab without an action of its own gets no hint
+
+- **Context:** M1 gave some elements a second hint over their item's: File Explorer's name field inside its item, and something inside each row of VS Code's file list (docs/plans/M1.md, step 8). The plan for step 8: drop an inner accessibility element that has no action of its own.
+- **Options:**
+  - Drop any clickable element without an action of its own inside a larger clickable one.
+  - Drop such elements only inside things picked from a list: list items, tree items and tabs.
+  - Do it in `hootkey-core`'s merge, or per window in `hootkey-a11y`.
+- **Decision:**
+  - **Inside a list item, tree item or tab, an element without an action of its own gets no hint:** the item's hint is for it. "An action of its own" is the Invoke, Toggle, SelectionItem or ExpandCollapse pattern. An element with one keeps its hint, such as a tab's close button.
+  - **Only those items.** A group or pane with a pattern, such as an expander, can hold real fields, and a toolbar's buttons are each their own target.
+  - **Per window, in `hootkey_a11y::clickable`,** since "inside" between windows means nothing.
+  - The walk now reads the patterns of every element. Before, it skipped them where the control type alone made an element clickable. They were in the cache request already, so this costs no extra call.
+
+  Accepted by the user on 2026-12-02.
+- **Measurements:** in step 8's measure run, accessibility's hints fell in all 9 cases, by 5–27%, against step 7's run. With the window in front they went from 832 to 663; with the run's File Explorer window, from 795–982 to 653–761 by monitor. The screen wasn't the same in both runs, so not all of this is the rule.
+- **Not measured:** which hints went, app by app. VS Code wasn't in the run.
+
 ## D-039 · 2026-12-02 · A tile whose reads keep finding old pixels is read less often, down to once in 16 s
 
 - **Context:** step 6 left the blinking caret to step 7. A caret blinking in a watched tile makes it dirty twice a second. It isn't hot (D-035), so it is read in the background once a second, about 1 ms each (Spike G). That is about 0.1% of a core while it blinks, more than the 0.05 points vision may add on a still screen. The cache already keeps a tile's last four results by hash, so the caret costs reads, not searches.

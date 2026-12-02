@@ -607,3 +607,37 @@ fn opening_capture_again_does_not_make_still_tiles_repeat() {
     assert_eq!(c.lookup(still, read(62_200), 0), Lookup::Cached);
     assert_eq!(c.repeating(), 1);
 }
+
+#[test]
+fn after_capture_stops_every_tile_is_dirty_and_blind_until_a_newer_image() {
+    let mut c = cache();
+    let a = id_at(&c, 0, 0);
+    clean(&mut c, 1000);
+    c.store(a, read(1000), 1, vec![det(10, 10, 20, 20)]);
+    assert_eq!(c.joined().len(), 1);
+    assert!(c.on_demand(Point::new(0, 0)).is_empty());
+
+    c.lost(ms(5000));
+    assert_eq!(c.on_demand(Point::new(0, 0)).len(), 24);
+    assert!(c.blind(a));
+    assert!(c.joined().is_empty());
+    // A closed stream keeps its old image: reading it changes nothing.
+    assert_eq!(c.lookup(a, read_of(6000, 900), 1), Lookup::Cached);
+    assert!(c.blind(a));
+    assert!(matches!(c.state(a, ms(6000)), TileState::Dirty { .. }));
+    assert!(c.joined().is_empty());
+    // An image from after it: what was read is on screen again.
+    assert_eq!(c.lookup(a, read_of(7000, 6900), 1), Lookup::Cached);
+    assert!(!c.blind(a));
+    assert_eq!(c.state(a, ms(7000)), TileState::Clean);
+    assert_eq!(c.joined().len(), 1);
+    // Finding the old pixels after it isn't a repeat.
+    assert_eq!(c.repeating(), 0);
+}
+
+fn read_of(at: u64, image: u64) -> Read {
+    Read {
+        at: ms(at),
+        image: ms(image),
+    }
+}

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The hotkey-time read: per-window snapshots, composed into one snapshot
-//! per monitor in z-order, with what other windows cover cut away.
+//! per monitor in z-order, with what other windows cover cut away. Vision's
+//! background loop composes them too, for the gaps alone.
 
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -10,6 +11,7 @@ use hootkey_core::{Element, Monitor, MonitorId, Source, Timestamp};
 
 use crate::A11ySnapshot;
 use crate::clickable::Item;
+use crate::gaps::{GapCells, cell_px};
 use crate::geom::{ScreenRect, largest, to_local_point, uncovered};
 use crate::visibility::visible_pieces;
 
@@ -26,9 +28,12 @@ pub struct WindowSnapshot {
     /// The window's rectangle when it was walked.
     pub rect: ScreenRect,
     pub items: Vec<Item>,
+    /// What the walk accounts for ([`crate::known`]), clipped to `rect`.
+    pub known: Vec<ScreenRect>,
     /// When that walk started.
     pub taken_at: Timestamp,
-    /// False when the newest walk failed, so `items` come from an older one.
+    /// False when the newest walk failed, so `items` and `known` come from
+    /// an older one.
     pub complete: bool,
 }
 
@@ -37,6 +42,8 @@ pub struct WindowSnapshot {
 pub struct MonitorArea {
     pub id: MonitorId,
     pub rect: ScreenRect,
+    /// The side of a gap cell in its pixels ([`crate::gaps`]).
+    pub cell_px: u32,
 }
 
 impl MonitorArea {
@@ -49,7 +56,18 @@ impl MonitorArea {
         Self {
             id: m.id,
             rect: ScreenRect::new(left, top, left.saturating_add(w), top.saturating_add(h)),
+            cell_px: cell_px(m.scale),
         }
+    }
+
+    fn origin(&self) -> (i32, i32) {
+        (self.rect.left, self.rect.top)
+    }
+
+    fn size(&self) -> (u32, u32) {
+        let w = u32::try_from(self.rect.width()).unwrap_or(u32::MAX);
+        let h = u32::try_from(self.rect.height()).unwrap_or(u32::MAX);
+        (w, h)
     }
 }
 
@@ -86,6 +104,10 @@ impl Composition {
 /// A monitor's snapshot is incomplete when a window showing on it has no
 /// walk yet, a failed newest walk, or has changed size since its walk. Its
 /// `taken_at` is the oldest walk among those windows, or `now` if none.
+///
+/// Each window's known areas are cut the same way, and go to every monitor
+/// they are on. Its visible area, less those, is its gaps; a window with
+/// no walk is all gap.
 pub fn compose<K: Copy + Eq + Hash>(
     windows: &[WindowNow<K>],
     snapshots: &HashMap<K, Arc<WindowSnapshot>>,
@@ -101,20 +123,31 @@ pub fn compose<K: Copy + Eq + Hash>(
                 let snapshot = A11ySnapshot {
                     taken_at: now,
                     generation,
-                    elements: Vec::new(),
                     complete: true,
+                    ..A11ySnapshot::default()
                 };
                 (m.id, snapshot)
             })
             .collect(),
         ..Composition::default()
     };
+    let mut cells: Vec<GapCells> = monitors
+        .iter()
+        .map(|m| GapCells::new(m.size(), m.cell_px))
+        .collect();
     let rects: Vec<ScreenRect> = windows.iter().map(|w| w.rect).collect();
 
     for (i, w) in windows.iter().enumerate() {
-        let shows_on: Vec<usize> = (0..monitors.len())
-            .filter(|&j| !visible_pieces(&rects, i, &monitors[j].rect).is_empty())
-            .collect();
+        let mut shows_on: Vec<usize> = Vec::new();
+        for (j, m) in monitors.iter().enumerate() {
+            let pieces = visible_pieces(&rects, i, &m.rect);
+            for p in &pieces {
+                cells[j].shown(&p.to_local(m.origin()));
+            }
+            if !pieces.is_empty() {
+                shows_on.push(j);
+            }
+        }
         if shows_on.is_empty() {
             continue;
         }
@@ -144,6 +177,21 @@ pub fn compose<K: Copy + Eq + Hash>(
             .filter(|r| r.overlaps(&w.rect))
             .copied()
             .collect();
+        for known in &snap.known {
+            let Some(bounds) = known.offset(dx, dy).intersect(&w.rect) else {
+                continue;
+            };
+            for piece in uncovered(bounds, &above) {
+                for &j in &shows_on {
+                    let m = &monitors[j];
+                    if let Some(on) = piece.intersect(&m.rect) {
+                        let local = on.to_local(m.origin());
+                        cells[j].known(&local);
+                        out.monitors[j].1.known.push(local);
+                    }
+                }
+            }
+        }
         for item in &snap.items {
             let Some(bounds) = item.bounds.offset(dx, dy).intersect(&w.rect) else {
                 continue;
@@ -173,6 +221,9 @@ pub fn compose<K: Copy + Eq + Hash>(
             });
         }
     }
+    for ((_, s), c) in out.monitors.iter_mut().zip(&cells) {
+        s.gaps = c.rects();
+    }
     out
 }
 
@@ -185,10 +236,12 @@ mod tests {
     const PANEL: MonitorArea = MonitorArea {
         id: MonitorId(1),
         rect: ScreenRect::new(0, 0, 2560, 1600),
+        cell_px: 12,
     };
     const LEFT: MonitorArea = MonitorArea {
         id: MonitorId(6),
         rect: ScreenRect::new(-2560, 0, 0, 1440),
+        cell_px: 8,
     };
 
     fn r(l: i32, t: i32, rt: i32, b: i32) -> ScreenRect {
@@ -199,16 +252,29 @@ mod tests {
         Item {
             bounds,
             role: Role::Button,
+            own_action: true,
         }
     }
 
     fn snap(rect: ScreenRect, items: Vec<Item>, taken_ms: u64) -> Arc<WindowSnapshot> {
+        let known = items.iter().map(|i| i.bounds).collect();
         Arc::new(WindowSnapshot {
             rect,
             items,
+            known,
             taken_at: Timestamp(taken_ms * 1_000_000),
             complete: true,
         })
+    }
+
+    fn gap_area(c: &Composition, id: MonitorId) -> u64 {
+        c.get(id)
+            .map_or(0, |s| s.gaps.iter().map(Rect::area).sum::<u64>())
+    }
+
+    fn in_gap(c: &Composition, id: MonitorId, p: Point) -> bool {
+        c.get(id)
+            .is_some_and(|s| s.gaps.iter().any(|g| g.contains(p)))
     }
 
     fn compose_all(
@@ -412,5 +478,74 @@ mod tests {
             primary: false,
         };
         assert_eq!(MonitorArea::from_monitor(&m), LEFT);
+    }
+
+    #[test]
+    fn known_areas_are_cut_by_the_windows_above_and_go_to_every_monitor_they_are_on() {
+        let windows = [
+            WindowNow {
+                key: 1,
+                rect: r(0, 0, 300, 300),
+            },
+            WindowNow {
+                key: 2,
+                rect: r(-1000, 0, 1000, 1000),
+            },
+        ];
+        let mut text = (*snap(windows[1].rect, vec![], 1)).clone();
+        // A text across both monitors, half under window 1.
+        text.known = vec![r(-100, 200, 600, 260)];
+        let snapshots = HashMap::from([(1, snap(windows[0].rect, vec![], 1)), (2, Arc::new(text))]);
+        let c = compose_all(&windows, &snapshots, &[LEFT, PANEL]);
+        assert_eq!(
+            c.get(LEFT.id).map(|s| s.known.clone()),
+            Some(vec![Rect::new(2460, 200, 100, 60)])
+        );
+        assert_eq!(
+            c.get(PANEL.id).map(|s| s.known.clone()),
+            Some(vec![Rect::new(300, 200, 300, 60)])
+        );
+    }
+
+    #[test]
+    fn gaps_are_the_visible_windows_less_what_is_known() {
+        let windows = [WindowNow {
+            key: 1,
+            rect: r(0, 0, 2560, 1600),
+        }];
+        let snapshots = HashMap::from([(
+            1,
+            snap(windows[0].rect, vec![button(r(120, 120, 240, 240))], 1),
+        )]);
+        let c = compose_all(&windows, &snapshots, &[PANEL]);
+        assert_eq!(gap_area(&c, PANEL.id), 2560 * 1600 - 120 * 120);
+        assert!(!in_gap(&c, PANEL.id, Point::new(180, 180)));
+        assert!(in_gap(&c, PANEL.id, Point::new(260, 180)));
+        // Nothing listed on the left monitor: no window, no gap.
+        assert_eq!(gap_area(&c, LEFT.id), 0);
+    }
+
+    #[test]
+    fn a_window_never_walked_is_all_gap_and_a_failed_walk_keeps_its_known() {
+        let windows = [
+            WindowNow {
+                key: 1,
+                rect: r(0, 0, 1200, 1600),
+            },
+            WindowNow {
+                key: 2,
+                rect: r(1200, 0, 2400, 1600),
+            },
+        ];
+        let mut failed = (*snap(windows[1].rect, vec![button(r(1200, 0, 2400, 1600))], 1)).clone();
+        failed.complete = false;
+        let snapshots = HashMap::from([(2, Arc::new(failed))]);
+        let c = compose_all(&windows, &snapshots, &[PANEL]);
+        let panel = c.get(PANEL.id).cloned().unwrap_or_default();
+        assert!(!panel.complete);
+        assert_eq!(panel.known, vec![Rect::new(1200, 0, 1200, 1600)]);
+        assert_eq!(gap_area(&c, PANEL.id), 1200 * 1600);
+        assert!(in_gap(&c, PANEL.id, Point::new(600, 800)));
+        assert!(!in_gap(&c, PANEL.id, Point::new(1800, 800)));
     }
 }

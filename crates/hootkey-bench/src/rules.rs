@@ -3,17 +3,15 @@
 //! from Spike F: C was chosen (D-027); the others stay in the corpus's
 //! annotations so a run can be compared under each. Each decides from what
 //! one walk already caches: bounds, control type, enabled and the patterns.
-//! None needs another UI Automation call.
-//!
-//! "Inside" is by bounds: the walk is one flat `FindAll`, without parents.
+//! None needs another UI Automation call. What they decide from is
+//! `hootkey_a11y::known`'s, which Hootkey composes its gaps with.
 
-use hootkey_a11y::clickable::{RawElement, control_type as ct, interactive_role};
+use hootkey_a11y::clickable::{control_type as ct, interactive_role};
 use hootkey_a11y::geom::ScreenRect;
+pub use hootkey_a11y::known::{Prepared, prepare};
 use hootkey_core::Role;
 
-/// UIA's `Document` control type, which `hootkey-a11y` doesn't name.
-pub const DOCUMENT: i32 = 50030;
-pub const IMAGE: i32 = 50006;
+pub use ct::{DOCUMENT, IMAGE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rule {
@@ -52,79 +50,12 @@ impl Rule {
     }
 }
 
-/// One element of a walk, clipped to its window, with what the rules ask.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Prepared {
-    pub bounds: ScreenRect,
-    pub control_type: i32,
-    /// What M1 hints: `hootkey_a11y::clickable`'s filter, before its dedupe
-    /// (which doesn't change what is covered).
-    pub clickable: bool,
-    /// No other element with a smaller area lies inside it.
-    pub leaf: bool,
-    /// Under a quarter of the window's area.
-    pub small: bool,
-}
-
-pub fn is_clickable(e: &RawElement) -> bool {
-    e.enabled && (interactive_role(e.control_type).is_some() || e.has_pattern)
-}
-
-/// Text of any size, under rule C.
-fn is_text(e: &Prepared) -> bool {
-    match e.control_type {
-        ct::TEXT | ct::EDIT => true,
-        DOCUMENT => e.leaf,
-        _ => false,
-    }
-}
-
-fn inside(inner: &ScreenRect, outer: &ScreenRect) -> bool {
-    inner.left >= outer.left
-        && inner.top >= outer.top
-        && inner.right <= outer.right
-        && inner.bottom <= outer.bottom
-}
-
-/// The window's elements, clipped to it. Those outside it are dropped.
-pub fn prepare(raw: &[RawElement], window: ScreenRect) -> Vec<Prepared> {
-    let quarter = window.area() / 4;
-    let mut out: Vec<Prepared> = raw
-        .iter()
-        .filter_map(|e| {
-            let bounds = e.bounds.intersect(&window)?;
-            Some(Prepared {
-                bounds,
-                control_type: e.control_type,
-                clickable: is_clickable(e),
-                leaf: true,
-                small: bounds.area() < quarter,
-            })
-        })
-        .collect();
-    // Smallest first: only smaller elements can be inside one.
-    let mut order: Vec<usize> = (0..out.len()).collect();
-    order.sort_by_key(|&i| out[i].bounds.area());
-    let mut leaf = vec![true; out.len()];
-    for (pos, &i) in order.iter().enumerate() {
-        let (b, a) = (out[i].bounds, out[i].bounds.area());
-        leaf[i] = !order[..pos]
-            .iter()
-            .any(|&j| out[j].bounds.area() < a && inside(&out[j].bounds, &b));
-    }
-    for (p, l) in out.iter_mut().zip(leaf) {
-        p.leaf = l;
-    }
-    out
-}
-
 pub fn counts(rule: Rule, e: &Prepared) -> bool {
-    let a = e.small && (e.leaf || e.clickable);
     match rule {
         Rule::Clickable => e.clickable,
-        Rule::Leaf => a,
+        Rule::Leaf => e.small_leaf_or_clickable(),
         Rule::Any => e.small,
-        Rule::Text => a || is_text(e),
+        Rule::Text => e.is_known(),
     }
 }
 
@@ -189,6 +120,8 @@ pub fn category(e: &Prepared) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use hootkey_a11y::clickable::RawElement;
+
     use super::*;
 
     const WINDOW: ScreenRect = ScreenRect::new(0, 0, 1000, 800);
