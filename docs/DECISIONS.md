@@ -14,11 +14,11 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **A minute counts if** it had no input, capture was parked all through it (Hootkey's log: `vision's power changed`), and it isn't in or right after a burst of other apps' events: more than 100 in a minute in the worker's log line. The minute after a burst is left out too, since the worker's walks run on after one, capped at one per window every 3 s.
   - **Minutes left out are reported apart,** each with its cause from the log: an open capture, or a burst and which app it was from.
   - The 0.05 points that vision may add are judged on the same minutes, by thread counts.
-  - The 100 events and the minute after a burst are this step's choice, not the user's. With the minute after the burst counted, the first run would be 0.212% (n = 9), over the bar.
+  - The 100 events and the minute after a burst were this step's proposal, accepted by the user. With the minute after the burst counted, the first run would be 0.212% (n = 9), over the bar.
 - **Measurements:** on the minutes that count, 0.185% of a core in the first run (n = 8) and 0.177% in the second (n = 8). Under the bar. In those minutes vision's log has no frames and no wakes, and capture is parked.
 - **Not measured:** how often minutes like the left-out ones come in daily use; the cost of an open capture with frames coming, other than in this one minute (about a point of a core).
 
-Chosen by the user on 2026-12-02. The rule's numbers are not yet accepted.
+Chosen by the user on 2026-12-02, and the rule's numbers accepted the same day.
 
 ## D-044 · 2026-12-02 · The done check's actions are driven and read back by `scripts/check-run.ps1`
 
@@ -33,8 +33,9 @@ Chosen by the user on 2026-12-02. The rule's numbers are not yet accepted.
   - **A canvas button counts** if the page saw the click land on it. **An action counts** if it did what it should and landed within 1 px of its target's centre, as the app's accessibility reports it, since that is what Hootkey clicks. For Chrome, the difference from where the page drew it is logged apart.
   - **A VS Code file row holds a group with an action of its own,** 8 px in from the left, so D-040 keeps its hint. A landing within 1 px of that group's centre counts, marked as inner.
   - **Privacy:** it records counts, sizes, times and kinds of targets, never titles, names or text, and saves no pixels. It moves and closes only the windows it opened, and removes its folder under `%TEMP%` at the end.
+
+  Accepted by the user on 2026-12-02.
 - **Measurements:** step 9's run (PLAN.md, step 9): 295 of 300 canvas buttons, and 39 of 39 actions. Chrome's boxes were up to 2 px off the page's at 150% (n = 4) and 1 px at 100% (n = 8). On the canvas page, clicks went to the centre of vision's box, not the button's: within 1 px of the button's centre in 140 of 200 at 100% and 53 of 95 at 150%, all on the button.
-- **Not yet accepted by the user.**
 
 ## D-043 · 2026-12-02 · The hotkey opens capture before it is handled; after capture stops, tiles give nothing until read again
 
