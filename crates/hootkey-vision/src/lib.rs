@@ -115,8 +115,14 @@ pub struct VisionSnapshot {
 pub struct Refresh {
     /// Tiles in the gaps that weren't clean: those it meant to read.
     pub wanted: u32,
-    /// Tiles the one read covered; none if capture had no image.
+    /// Reads that came back, each of the nearest tiles that fit in the time
+    /// left (D-046).
+    pub reads: u32,
+    /// Tiles those reads covered; none if capture had no image.
     pub read: u32,
+    /// Tiles in a read that hadn't come back when the engine took the
+    /// results. They are late.
+    pub reading: u32,
     /// Tiles downscaled and hashed.
     pub hashed: u32,
     /// Tiles whose pixels were new, and so searched.
@@ -125,7 +131,7 @@ pub struct Refresh {
     pub late: u32,
     /// When the worker started on it.
     pub started: Duration,
-    /// How long the read took.
+    /// How long the reads that came back took.
     pub read_time: Duration,
     pub hash_time: Duration,
     pub search_time: Duration,

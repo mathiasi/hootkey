@@ -567,7 +567,9 @@ impl App {
             .refresh
             .map_or_else(RefreshRecord::default, |r| RefreshRecord {
                 tiles_wanted: Some(r.wanted),
+                reads: Some(r.reads),
                 tiles_read: Some(r.read),
+                tiles_reading: Some(r.reading),
                 tiles_hashed: Some(r.hashed),
                 tiles_searched: Some(r.searched),
                 tiles_late: Some(r.late),

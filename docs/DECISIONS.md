@@ -2,6 +2,34 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-046 · 2026-12-02 · At the hotkey, vision reads only the nearest tiles that fit, in chunks
+
+- **Context:** D-042 reads every wanted tile in one read, and a read can't be stopped. In step 9's runs (PLAN.md, step 9; n = 429 invokes), 69 of the 80 invokes that wanted 40 tiles or more had late tiles, and in 61 of them the read hadn't come back by 10 ms, so nothing was hashed. D-042's first option, reading only the tiles nearest the cursor that fit, was approved by you on 2026-12-02. What a read costs, from the local invoke log (2,991 invokes, 458 of them refreshes on the three monitors: step 8's and step 9's runs and daily use; only reads that came back are in it):
+  - **A read of less than ¾ of the screen follows a line,** about 1 ms plus 0.1–0.2 ms a tile: 0.82 + 0.174 per tile on display 1 (n = 108 reads), 1.54 + 0.104 on display 5 (n = 25), 0.86 + 0.203 on display 6 (n = 53), in ms. At p90, reads took 0.6–1.5 ms more than their monitor's line.
+  - **From ¾ of the screen on, the reader copies the whole image** (D-034), and the time doesn't follow the tiles. On display 5 those reads took 6.6 ms at p50 and 11.5 at p90 (n = 63), and 82 more weren't back in time, so aren't in the log. On display 1: 5.7 and 7.1 (n = 100).
+  - **A tile's downscaling, hashing and search** took 0.04 ms at p50 on displays 5 and 6, and 0.45 ms on display 1, at 150%. There the downscale is an area average, not a copy: the bench has it at 419 µs at p95 against 11 µs at 100% (bench/classic-baseline.md). So it isn't the hash.
+- **Options,** replayed on the log's costs: each logged refresh 30 times, with read and tile times drawn from its monitor's, against the 10 ms deadline. A replay, not a measurement.
+
+  | Reads, each of the nearest tiles that fit | Tiles done | Nearest 8 done | A read not back | Reads |
+  | --- | --- | --- | --- | --- |
+  | One read | 29.3 | 92.0% | 4.7% | 0.99 |
+  | Reads, each filling the time left | 31.0 | 91.8% | 6.5% | 1.32 |
+  | Reads, the first in half the time | 26.4 | 97.4% | 4.5% | 2.08 |
+
+  Invokes that wanted 40 tiles or more (n = 186). Margin 1 ms. For fewer than 40 (n = 272), all three did 7.3–7.8 tiles and the nearest 8 in 97–98%. For the third, a margin of 0, 0.5, 1 and 2 ms left a read not back in 15.1%, 7.7%, 4.5% and 0.6%, for 27.6, 27.4, 26.4 and 22.3 tiles done.
+- **Decision:**
+  - **Reads in chunks, nearest the cursor first.** Before each read at the hotkey, the worker works out how many of the next tiles it can read, hash and search before the deadline less 1 ms (`read_margin`), and reads only those. The first read plans with half of that time, but takes at least one tile if one fits at all. The next ones take what fits in what is left. When none fit, it stops. The deadline holds for the hashing as before.
+  - **Why the first read is smaller:** the hints nearest the cursor get the first labels. In the replay, the nearest 8 tiles were done in 97% of the big invokes instead of 92%, for 3–5 fewer tiles out of the 70–74 that display 5 wants.
+  - **What reads and tiles cost is learned per monitor,** from every read and tile the worker does, in the background and at the hotkey. A read's cost is a line through the reads' times against their tile counts, by least squares, each new read counting a tenth against all before it. A tile's is a running mean, the same way. Until reads of different sizes have been timed, the line holds to a starting one: 1.5 ms plus 0.25 ms a tile, and 0.5 ms a tile for hashing and search, on the high side of the log, so the first reads are small.
+  - **No read at the hotkey copies the whole image:** a chunk stops short of ¾ of the screen, as the reader's rule has it. Reads that did copy it, in the background, aren't learned from.
+  - **Tiles not read stay dirty,** as tiles not hashed do, and give their last result.
+  - **The log:** each refresh's reads that came back (`reads`), and the tiles in a read that hadn't come back when the engine took the results (`tiles_reading`), in `invokes.jsonl` and the report.
+
+  Not yet accepted.
+- **Measurements:** to come, from `measure-run.ps1 -PerCase 10`.
+- **Not measured:** daily use; how far the learned line is from each monitor's at the hotkey.
+- **Still open:** D-042's other option, not counting our own hints' frames as changes, would cut the tiles wanted.
+
 ## D-045 · 2026-12-02 · The idle bar counts only minutes that are truly still
 
 - **Context:** the done table's idle bar is "on a screen where nothing changes, over 10 minutes". `idle-run.ps1` counts every one-minute slice without input. Both of step 9's idle runs were over 0.2% of a core by that count: 0.361% (n = 10) and 0.288% (n = 9). In each, one or two minutes cost far more than the rest (PLAN.md, step 9):
