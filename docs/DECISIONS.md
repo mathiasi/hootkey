@@ -2,6 +2,24 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-045 · 2026-12-02 · The idle bar counts only minutes that are truly still
+
+- **Context:** the done table's idle bar is "on a screen where nothing changes, over 10 minutes". `idle-run.ps1` counts every one-minute slice without input. Both of step 9's idle runs were over 0.2% of a core by that count: 0.361% (n = 10) and 0.288% (n = 9). In each, one or two minutes cost far more than the rest (PLAN.md, step 9):
+  - In the first, Chrome windows that Hootkey doesn't walk raised 1,079 events in a minute, and the worker walked and listed more in that minute and the next. That is accessibility's cost, from M1.
+  - In the second, an input opened capture for 60 s while about 20 frames a second came in. That is vision's cost, but the screen wasn't still.
+- **Options:**
+  - Count every minute without input, as the script does. The bar then fails, and a fix would be needed, such as parking capture sooner when frames come and no hotkey is pressed.
+  - Count only the minutes that are truly still. Chosen by the user.
+- **Decision:**
+  - **A minute counts if** it had no input, capture was parked all through it (Hootkey's log: `vision's power changed`), and it isn't in or right after a burst of other apps' events: more than 100 in a minute in the worker's log line. The minute after a burst is left out too, since the worker's walks run on after one, capped at one per window every 3 s.
+  - **Minutes left out are reported apart,** each with its cause from the log: an open capture, or a burst and which app it was from.
+  - The 0.05 points that vision may add are judged on the same minutes, by thread counts.
+  - The 100 events and the minute after a burst are this step's choice, not the user's. With the minute after the burst counted, the first run would be 0.212% (n = 9), over the bar.
+- **Measurements:** on the minutes that count, 0.185% of a core in the first run (n = 8) and 0.177% in the second (n = 8). Under the bar. In those minutes vision's log has no frames and no wakes, and capture is parked.
+- **Not measured:** how often minutes like the left-out ones come in daily use; the cost of an open capture with frames coming, other than in this one minute (about a point of a core).
+
+Chosen by the user on 2026-12-02. The rule's numbers are not yet accepted.
+
 ## D-044 · 2026-12-02 · The done check's actions are driven and read back by `scripts/check-run.ps1`
 
 - **Context:** M2's done table has a canvas page whose buttons must get a hint that clicks them, and step 9 runs M1's 39-action check again with vision on. M1's driver for those 39 actions was never committed (PLAN.md, step 9).
