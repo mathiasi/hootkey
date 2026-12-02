@@ -444,26 +444,6 @@ fn passes_keep_their_gap() {
 }
 
 #[test]
-fn news_is_counted_per_monitor() {
-    let mut rig = Rig::new(&[1, 2], true, MockA11y::new());
-    rig.first_image(1);
-    rig.first_image(2);
-    assert!(until(|| rig.searches() == 48));
-    calm();
-    let now = Timestamp::now();
-    let one = rig.vision.since_news(MonitorId(1), now).unwrap();
-    assert!(one >= Duration::from_millis(250), "{one:?}");
-    rig.change(2, CARET, 0);
-    assert!(until(|| {
-        let now = Timestamp::now();
-        rig.vision.since_news(MonitorId(2), now).unwrap() < Duration::from_millis(200)
-    }));
-    let now = Timestamp::now();
-    assert!(rig.vision.since_news(MonitorId(1), now).unwrap() >= one);
-    assert!(rig.vision.since_news(MonitorId(9), now).is_none());
-}
-
-#[test]
 fn a_failed_read_is_tried_again_later() {
     let rig = Rig::new(&[1], true, MockA11y::new());
     // A frame without an image: the read finds none.

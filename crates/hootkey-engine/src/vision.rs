@@ -147,8 +147,6 @@ enum Hold {
 struct MonitorState {
     cache: TileCache,
     hold: Hold,
-    /// The newest frame that was news (see [`TileCache::frame`]).
-    last_news: Timestamp,
 }
 
 struct Watched {
@@ -201,9 +199,7 @@ impl Shared {
         };
         let due = {
             let mut s = lock(&w.state);
-            if s.cache.frame(frame.presented_at, frame.dirty) {
-                s.last_news = s.last_news.max(frame.presented_at);
-            }
+            s.cache.frame(frame.presented_at, frame.dirty);
             if let Hold::Hidden { at } = s.hold
                 && frame.presented_at >= at.saturating_add(self.params.hide_margin)
             {
@@ -308,7 +304,6 @@ impl Vision {
                 state: Mutex::new(MonitorState {
                     cache,
                     hold: Hold::Free,
-                    last_news: now,
                 }),
             });
             let tap = tap(stream.as_ref());
@@ -373,14 +368,6 @@ impl Vision {
     /// The monitors, in the order given.
     pub fn monitors(&self) -> impl Iterator<Item = MonitorId> + '_ {
         self.shared.monitors.iter().map(|w| w.id)
-    }
-
-    /// How long since a frame on `monitor` was news: changed a watched tile
-    /// that is neither hot nor repeating. Counted from the start before the
-    /// first.
-    pub fn since_news(&self, monitor: MonitorId, now: Timestamp) -> Option<Duration> {
-        let w = self.shared.monitors.iter().find(|w| w.id == monitor)?;
-        Some(now.duration_since(lock(&w.state).last_news))
     }
 
     /// Each monitor's capture now.

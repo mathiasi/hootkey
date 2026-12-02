@@ -462,10 +462,7 @@ impl App {
                 .map(|(m, since)| (m, now.duration_since(since))),
             invoking: invoking || r.engine.is_showing(),
         };
-        let monitors: Vec<(MonitorId, Duration)> = vision
-            .monitors()
-            .map(|id| (id, vision.since_news(id, now).unwrap_or_default()))
-            .collect();
+        let monitors: Vec<MonitorId> = vision.monitors().collect();
         let plan = power::plan(&inputs, &monitors);
         let (capture, background) = (vision.capture(), vision.background());
         if plan.capture == capture && plan.background == background {

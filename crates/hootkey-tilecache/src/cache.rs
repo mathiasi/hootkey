@@ -115,8 +115,8 @@ pub enum Lookup {
 /// worth at up to 128 frames a second; at more, the newest 128.
 const FRAMES: u32 = u128::BITS;
 
-/// Reads in a row that found pixels a tile held before, from which its
-/// changes are no news (see [`TileCache::frame`]).
+/// Reads in a row that found pixels a tile held before, from which it
+/// counts as repeating (see [`TileCache::repeating`]).
 const REPEATING: u32 = 2;
 
 /// The times of the monitor's last [`FRAMES`] frames.
@@ -248,13 +248,6 @@ impl Tile {
     fn interval(&self, p: &Params) -> Duration {
         let doubled = p.read_interval.saturating_mul(1u32 << self.repeats.min(16));
         doubled.min(p.repeat_max.max(p.read_interval))
-    }
-
-    /// A change here is news: something that a background read would
-    /// learn from. Not when it is hot, since it is then read only on
-    /// demand, nor when it is repeating.
-    fn news(&self) -> bool {
-        self.watched && !self.hot && self.repeats < REPEATING
     }
 
     fn read(&mut self, at: Timestamp) {
@@ -389,12 +382,8 @@ impl TileCache {
     }
 
     /// A frame put on screen at `at` changed `dirty`, in the monitor's
-    /// physical pixels, move rects included. True if it was **news**: it
-    /// changed a watched tile that is neither hot nor repeating. A blinking
-    /// caret, a spinner or a playing video is then no news once its tile
-    /// is known to repeat or is hot, and a still screen with only those on
-    /// it can let capture go (PLAN.md, "Background loop and power").
-    pub fn frame(&mut self, at: Timestamp, dirty: &[Rect]) -> bool {
+    /// physical pixels, move rects included.
+    pub fn frame(&mut self, at: Timestamp, dirty: &[Rect]) {
         let s = f64::from(self.scale);
         self.dirty.clear();
         self.dirty
@@ -408,7 +397,6 @@ impl TileCache {
                 && i64::from(r.x) + i64::from(r.w) >= i64::from(w)
                 && i64::from(r.y) + i64::from(r.h) >= i64::from(h)
         });
-        let mut news = false;
         for t in &mut self.tiles {
             if self
                 .dirty
@@ -417,10 +405,8 @@ impl TileCache {
             {
                 t.changed(n, at, recent, &self.params);
                 t.whole = whole;
-                news |= t.news();
             }
         }
-        news
     }
 
     /// Tiles the background reads, and at the hotkey: those that overlap
@@ -471,8 +457,7 @@ impl TileCache {
     }
 
     /// Tiles that are repeating: their reads keep finding pixels they held
-    /// before, so they are read less and less often, and their changes are
-    /// no news.
+    /// before, so they are read less and less often.
     pub fn repeating(&self) -> usize {
         self.tiles.iter().filter(|t| t.repeats >= REPEATING).count()
     }

@@ -571,25 +571,21 @@ fn a_blinking_caret_is_read_less_and_less_often_and_searched_once() {
 }
 
 #[test]
-fn changes_are_news_until_the_tile_repeats() {
+fn a_tile_repeats_until_its_pixels_are_new() {
     let mut c = cache();
     clean(&mut c, 0);
     let caret = id_at(&c, 0, 0);
-    assert!(c.frame(ms(1000), &[CARET]));
+    c.frame(ms(1000), &[CARET]);
     // `clean` stored each tile's index as its hash.
     assert_eq!(c.lookup(caret, read(1200), 0), Lookup::Cached);
-    assert!(c.frame(ms(1300), &[CARET]));
+    assert_eq!(c.repeating(), 0);
+    c.frame(ms(1300), &[CARET]);
     assert_eq!(c.lookup(caret, read(2400), 0), Lookup::Cached);
-    assert!(!c.frame(ms(2500), &[CARET]));
     assert_eq!(c.repeating(), 1);
     // New pixels end it.
     assert_eq!(c.lookup(caret, read(3600), 99), Lookup::New);
     c.store(caret, read(3600), 99, Vec::new());
-    assert!(c.frame(ms(3700), &[CARET]));
     assert_eq!(c.repeating(), 0);
-    // Tiles nobody watches are no news either.
-    c.watch(&[Rect::new(1100, 700, 10, 10)]);
-    assert!(!c.frame(ms(5000), &[CARET]));
 }
 
 #[test]
@@ -600,7 +596,7 @@ fn opening_capture_again_does_not_make_still_tiles_repeat() {
     // The first image after each opening is all dirty, and finds the same
     // pixels.
     for k in 1..=5u64 {
-        assert!(c.frame(ms(k * 10_000), &[Rect::new(0, 0, 1280, 800)]));
+        c.frame(ms(k * 10_000), &[Rect::new(0, 0, 1280, 800)]);
         assert_eq!(c.lookup(still, read(k * 10_000 + 200), 0), Lookup::Cached);
     }
     assert_eq!(c.repeating(), 0);
@@ -610,15 +606,4 @@ fn opening_capture_again_does_not_make_still_tiles_repeat() {
     c.frame(ms(62_000), &[CARET]);
     assert_eq!(c.lookup(still, read(62_200), 0), Lookup::Cached);
     assert_eq!(c.repeating(), 1);
-}
-
-#[test]
-fn a_hot_tiles_changes_are_no_news() {
-    let mut c = cache();
-    clean(&mut c, 0);
-    let news: Vec<bool> = (0..20u64)
-        .map(|k| c.frame(ms(1000 + k * 16), &[CARET]))
-        .collect();
-    assert!(news[0]);
-    assert!(!news[19]);
 }

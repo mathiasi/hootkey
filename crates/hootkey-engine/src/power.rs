@@ -9,20 +9,24 @@
 //! | `vision = "on-demand"` | off | open |
 //! | `vision = "off"`, or the tray's switch | off | parked everywhere |
 //! | A full-screen app in front for [`FULLSCREEN_AFTER`] | as above | closed there, device kept; open from the hotkey until the hints go |
-//! | No input and no news on a monitor for [`IDLE`] | as above | parked there |
+//! | No input for [`IDLE`] | as above | parked everywhere |
 //! | `--measure` | as above | open everywhere, for t2 |
 //!
 //! A lock or a UAC prompt needs nothing here: capture loses access and
 //! tries again by itself, and with no input it is parked after [`IDLE`].
+//!
+//! Parking waits for no input alone, not also for a still screen: the
+//! taskbar's clock changes every minute on every monitor, so a screen is
+//! never still for a minute.
 
 use std::time::Duration;
 
 use hootkey_capture::Capture;
 use hootkey_core::MonitorId;
 
-/// After this long with no input and no news on a monitor, its capture
-/// lets its device go, and with it the NVIDIA driver's thread that wakes
-/// 65 times a second (D-034). The next input opens it again.
+/// After this long with no input, capture lets its devices go, and with
+/// them the NVIDIA driver's threads that wake 65 times a second each
+/// (D-034). The next input opens it again.
 pub const IDLE: Duration = Duration::from_secs(60);
 
 /// A full-screen app must be in front this long before capture closes on
@@ -65,21 +69,18 @@ pub struct PowerPlan {
     pub capture: Vec<(MonitorId, Capture)>,
 }
 
-/// The plan for `monitors`, each with how long since a frame there was
-/// news (see `TileCache::frame`).
-pub fn plan(inputs: &PowerInputs, monitors: &[(MonitorId, Duration)]) -> PowerPlan {
+/// The plan for `monitors`.
+pub fn plan(inputs: &PowerInputs, monitors: &[MonitorId]) -> PowerPlan {
     let background = inputs.mode == VisionMode::On && !inputs.battery_saver;
     let capture = monitors
         .iter()
-        .map(|&(id, since_news)| {
+        .map(|&id| {
             let fullscreen = inputs
                 .fullscreen
                 .is_some_and(|(m, held)| m == id && held >= FULLSCREEN_AFTER);
             let c = if inputs.measuring {
                 Capture::Open
-            } else if inputs.mode == VisionMode::Off
-                || (inputs.input_idle >= IDLE && since_news >= IDLE)
-            {
+            } else if inputs.mode == VisionMode::Off || inputs.input_idle >= IDLE {
                 Capture::Parked
             } else if fullscreen && !inputs.invoking {
                 Capture::Closed
@@ -113,8 +114,8 @@ mod tests {
         }
     }
 
-    fn busy() -> Vec<(MonitorId, Duration)> {
-        vec![(A, Duration::ZERO), (B, Duration::ZERO)]
+    fn busy() -> Vec<MonitorId> {
+        vec![A, B]
     }
 
     fn capture(p: &PowerPlan, id: MonitorId) -> Capture {
@@ -187,25 +188,33 @@ mod tests {
     }
 
     #[test]
-    fn a_still_monitor_with_no_input_is_parked() {
+    fn a_minute_without_input_parks_every_monitor() {
+        let almost = PowerInputs {
+            input_idle: IDLE - Duration::from_millis(1),
+            ..normal()
+        };
+        assert!(
+            plan(&almost, &busy())
+                .capture
+                .iter()
+                .all(|&(_, c)| c == Capture::Open)
+        );
         let idle = PowerInputs {
             input_idle: IDLE,
             ..normal()
         };
-        let monitors = [(A, IDLE), (B, Duration::from_secs(5))];
-        let p = plan(&idle, &monitors);
-        assert_eq!(capture(&p, A), Capture::Parked);
-        // Something new on B: it stays open.
-        assert_eq!(capture(&p, B), Capture::Open);
-        // Any input opens both.
-        let p = plan(&normal(), &monitors);
-        assert_eq!(capture(&p, A), Capture::Open);
+        let p = plan(&idle, &busy());
+        assert!(p.capture.iter().all(|&(_, c)| c == Capture::Parked));
+        // The loop stays on, for what came before.
+        assert!(p.background);
+        // Any input opens them again.
+        assert_eq!(capture(&plan(&normal(), &busy()), A), Capture::Open);
         // Parked wins over closed: the device goes too.
         let both = PowerInputs {
             fullscreen: Some((A, Duration::from_secs(90))),
             ..idle
         };
-        assert_eq!(capture(&plan(&both, &monitors), A), Capture::Parked);
+        assert_eq!(capture(&plan(&both, &busy()), A), Capture::Parked);
     }
 
     #[test]
@@ -216,7 +225,7 @@ mod tests {
             fullscreen: Some((A, Duration::from_secs(9))),
             ..normal()
         };
-        let p = plan(&inputs, &[(A, IDLE * 2)]);
+        let p = plan(&inputs, &[A]);
         assert_eq!(capture(&p, A), Capture::Open);
     }
 }
