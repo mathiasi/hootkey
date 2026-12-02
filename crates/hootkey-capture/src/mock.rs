@@ -104,6 +104,11 @@ impl MonitorStream for MockStream {
     }
 
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<Frame<'_>>, CaptureError> {
+        // Parked, a real stream lets its device and its copy of the screen
+        // go, so there is nothing to read until the next frame.
+        if self.switch.is_parked() {
+            *self.image.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        }
         if !self.switch.wait_open(timeout) {
             return Ok(None);
         }
@@ -238,6 +243,23 @@ mod tests {
         let a = buf.get(0).unwrap();
         assert_eq!(a.area, Rect::new(2, 1, 2, 1));
         assert_eq!(a.bgra, &[1, 2, 3, 4, 9, 9, 9, 255]);
+    }
+
+    #[test]
+    fn a_parked_stream_has_nothing_to_read() {
+        let capture = MockCapture::new(vec![monitor(1)])
+            .with_frames(MonitorId(1), vec![MockFrame::filled((4, 2), [1, 2, 3, 4])]);
+        let mut stream = capture.open(MonitorId(1)).unwrap();
+        let mut reader = stream.reader().unwrap();
+        let mut buf = PixelBuffer::default();
+        let _ = stream.next_frame(Duration::ZERO).unwrap();
+        assert!(reader.read(&[Rect::new(0, 0, 1, 1)], &mut buf).is_ok());
+        stream.switch().set(crate::Capture::Parked);
+        assert!(stream.next_frame(Duration::ZERO).unwrap().is_none());
+        assert!(matches!(
+            reader.read(&[Rect::new(0, 0, 1, 1)], &mut buf),
+            Err(CaptureError::NoImage)
+        ));
     }
 
     #[test]

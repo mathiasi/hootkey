@@ -10,7 +10,7 @@
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
-use hootkey_core::{Element, MonitorId, Timestamp};
+use hootkey_core::{Element, MonitorId, Rect, Timestamp};
 
 pub mod clickable;
 pub mod compose;
@@ -47,6 +47,15 @@ pub trait AccessibilityProvider: Send + Sync {
     /// Ask the worker to refresh soon; `None` means every monitor.
     fn invalidate(&self, monitor: Option<MonitorId>);
     fn subscribe(&self) -> Receiver<A11yEvent>;
+    /// Where accessibility is blind on `monitor`, in its physical pixels,
+    /// for vision's background loop (PLAN.md, "Gaps"). The loop asks at
+    /// most once a second, and a provider composes them again only after it
+    /// saw a change, without checking each element's window. `None` until a
+    /// provider has them (M2 step 8): then all of the monitor is a gap.
+    fn gaps(&self, monitor: MonitorId) -> Option<Arc<[Rect]>> {
+        let _ = monitor;
+        None
+    }
 }
 
 /// So the engine can own a provider that the app also keeps a handle to,
@@ -62,6 +71,10 @@ impl<T: AccessibilityProvider + ?Sized> AccessibilityProvider for Arc<T> {
 
     fn subscribe(&self) -> Receiver<A11yEvent> {
         (**self).subscribe()
+    }
+
+    fn gaps(&self, monitor: MonitorId) -> Option<Arc<[Rect]>> {
+        (**self).gaps(monitor)
     }
 }
 

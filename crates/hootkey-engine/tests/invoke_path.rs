@@ -525,3 +525,27 @@ fn an_invoke_records_its_step_times() {
     assert!(stats.labelled <= stats.shown);
     assert!(stats.oldest_snapshot <= stats.started);
 }
+
+/// Records what the engine tells vision.
+#[derive(Default)]
+struct Told(std::sync::Mutex<Vec<&'static str>>);
+
+impl hootkey_vision::VisionProvider for Told {
+    fn hints_shown(&self) {
+        self.0.lock().unwrap().push("shown");
+    }
+    fn hints_hidden(&self, _at: Timestamp) {
+        self.0.lock().unwrap().push("hidden");
+    }
+}
+
+#[test]
+fn vision_hears_when_hints_go_up_and_come_down() {
+    let told = std::sync::Arc::new(Told::default());
+    let mut rig = rig(3, 2, None);
+    rig.engine.set_vision(told.clone());
+    rig.hotkey();
+    assert_eq!(*told.0.lock().unwrap(), ["shown"]);
+    rig.press(PhysicalKey::Escape);
+    assert_eq!(*told.0.lock().unwrap(), ["shown", "hidden"]);
+}

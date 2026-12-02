@@ -13,8 +13,11 @@
 //!   until it has been still for a second.
 //!
 //! In the background, a tile is due once it is dirty, settled and not hot,
-//! and at most once a second. At the hotkey, every tile that isn't clean
-//! is read, nearest the cursor first.
+//! and at most once a second. A tile whose reads keep finding pixels it
+//! held before, such as a blinking caret, is **repeating**: each such read
+//! doubles the time to its next background read, up to 16 s, and a read
+//! with new pixels ends it. At the hotkey, every tile that isn't clean is
+//! read, nearest the cursor first.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -42,6 +45,12 @@ pub struct Params {
     pub hot_min: u32,
     /// At most one background read of a tile in this long.
     pub read_interval: Duration,
+    /// A repeating tile's background reads, `read_interval` apart at
+    /// first, are twice as far apart after each read that found pixels it
+    /// held before, up to this. A caret blinking in a tile is then read
+    /// once in this long, about 1 ms each (Spike G): 0.006% of a core at
+    /// 16 s, against 0.1% at once a second (PLAN.md, step 6).
+    pub repeat_max: Duration,
     /// Results kept per tile, by hash.
     pub results: usize,
 }
@@ -55,6 +64,7 @@ impl Default for Params {
             hot_window: Duration::from_secs(1),
             hot_min: 7,
             read_interval: Duration::from_secs(1),
+            repeat_max: Duration::from_secs(16),
             results: 4,
         }
     }
@@ -104,6 +114,10 @@ pub enum Lookup {
 /// Frames remembered for hot tiles, one bit each in a tile: a second's
 /// worth at up to 128 frames a second; at more, the newest 128.
 const FRAMES: u32 = u128::BITS;
+
+/// Reads in a row that found pixels a tile held before, from which it
+/// counts as repeating (see [`TileCache::repeating`]).
+const REPEATING: u32 = 2;
 
 /// The times of the monitor's last [`FRAMES`] frames.
 #[derive(Clone, Debug)]
@@ -162,6 +176,12 @@ struct Tile {
     changes: u128,
     frame: u64,
     hot: bool,
+    /// Reads in a row that found pixels it held before.
+    repeats: u32,
+    /// Its newest change came in a frame of the whole screen, such as the
+    /// first image after capture opened again. A read that then finds the
+    /// pixels it last had isn't a repeat: nothing changed here.
+    whole: bool,
     /// Newest first; the first is current.
     results: Vec<Entry>,
 }
@@ -217,9 +237,17 @@ impl Tile {
         let quiet = if self.hot { p.hot_window } else { p.settle };
         let mut at = self.last_change.map_or(since, |l| l.saturating_add(quiet));
         if let Some(r) = self.read_at {
-            at = at.max(r.saturating_add(p.read_interval));
+            at = at.max(r.saturating_add(self.interval(p)));
         }
         Some(at)
+    }
+
+    /// The least time between two background reads: a second, doubled for
+    /// each read in a row that found pixels seen before, up to
+    /// `repeat_max`.
+    fn interval(&self, p: &Params) -> Duration {
+        let doubled = p.read_interval.saturating_mul(1u32 << self.repeats.min(16));
+        doubled.min(p.repeat_max.max(p.read_interval))
     }
 
     fn read(&mut self, at: Timestamp) {
@@ -289,6 +317,8 @@ impl TileCache {
                 changes: 0,
                 frame: 0,
                 hot: false,
+                repeats: 0,
+                whole: false,
                 results: Vec::new(),
             })
             .collect();
@@ -360,6 +390,13 @@ impl TileCache {
             .extend(dirty.iter().filter_map(|r| logical(r, s, self.logical)));
         let n = self.frames.push(at);
         let recent = self.frames.within(at, self.params.hot_window);
+        let (w, h) = self.size_px;
+        let whole = dirty.iter().any(|r| {
+            r.x <= 0
+                && r.y <= 0
+                && i64::from(r.x) + i64::from(r.w) >= i64::from(w)
+                && i64::from(r.y) + i64::from(r.h) >= i64::from(h)
+        });
         for t in &mut self.tiles {
             if self
                 .dirty
@@ -367,6 +404,7 @@ impl TileCache {
                 .any(|r| r.intersection(&t.bounds).is_some())
             {
                 t.changed(n, at, recent, &self.params);
+                t.whole = whole;
             }
         }
     }
@@ -418,6 +456,12 @@ impl TileCache {
             .min()
     }
 
+    /// Tiles that are repeating: their reads keep finding pixels they held
+    /// before, so they are read less and less often.
+    pub fn repeating(&self) -> usize {
+        self.tiles.iter().filter(|t| t.repeats >= REPEATING).count()
+    }
+
     /// The tiles to read at the hotkey: watched and not clean, hot or
     /// unsettled ones too, nearest `cursor` (physical pixels) first.
     pub fn on_demand(&self, cursor: Point) -> Vec<TileId> {
@@ -443,13 +487,18 @@ impl TileCache {
 
     /// A read of the tile found pixels that hash to `hash`. If the tile
     /// held them before, among its last results, that result is current
-    /// again. Either way, the read counts for the rate limit.
+    /// again, and the tile is read less often from then on. Either way, the
+    /// read counts for the rate limit.
     pub fn lookup(&mut self, id: TileId, read: Read, hash: u64) -> Lookup {
         let t = &mut self.tiles[id.0];
         t.read(read.at);
         let Some(k) = t.results.iter().position(|e| e.hash == hash) else {
             return Lookup::New;
         };
+        if k > 0 || !t.whole {
+            t.repeats = t.repeats.saturating_add(1);
+        }
+        t.whole = false;
         if k > 0 {
             t.results[..=k].rotate_right(1);
             self.rejoin = true;
@@ -465,6 +514,8 @@ impl TileCache {
         let keep = self.params.results.max(1);
         let t = &mut self.tiles[id.0];
         t.read(read.at);
+        t.repeats = 0;
+        t.whole = false;
         t.results.retain(|e| e.hash != hash);
         t.results.insert(0, Entry { hash, detections });
         t.results.truncate(keep);

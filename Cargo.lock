@@ -316,6 +316,7 @@ dependencies = [
  "hootkey-gaze",
  "hootkey-input",
  "hootkey-overlay",
+ "hootkey-vision",
  "known-folders",
  "libc",
  "objc2",
@@ -379,10 +380,13 @@ name = "hootkey-engine"
 version = "0.0.0"
 dependencies = [
  "hootkey-a11y",
+ "hootkey-capture",
  "hootkey-core",
  "hootkey-gaze",
  "hootkey-input",
  "hootkey-overlay",
+ "hootkey-tilecache",
+ "hootkey-vision",
  "thiserror",
  "tracing",
  "tracing-subscriber",

@@ -26,7 +26,7 @@ pub mod win;
 
 pub use pixels::{AreaPixels, PixelBuffer};
 pub use retry::Retry;
-pub use switch::Switch;
+pub use switch::{Capture, Switch};
 pub use thread::CaptureThread;
 
 /// How long a capture thread waits for a frame at a time (PLAN.md, Capture):
@@ -50,7 +50,7 @@ pub trait MonitorStream: Send {
     /// Reads this monitor's pixels. Usable on another thread while
     /// `next_frame` waits.
     fn reader(&self) -> Result<Box<dyn PixelReader>, CaptureError>;
-    /// Closes and opens capture from another thread.
+    /// Opens, closes and parks capture from another thread.
     fn switch(&self) -> Switch;
 }
 

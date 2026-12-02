@@ -114,15 +114,34 @@ pub fn monitors() -> Result<Vec<Monitor>, OverlayError> {
     Ok(out)
 }
 
-/// The monitor a full-screen window in front covers, if any: the foreground
-/// window exactly covers one monitor and isn't the desktop, the taskbar or
-/// one of our overlays. The overlay on that monitor should be suspended.
-pub fn fullscreen_monitor(monitors: &[Monitor]) -> Option<MonitorId> {
+/// Window classes in front that are never a full-screen app: the desktop,
+/// the taskbars and our overlays, and the shell's own windows that cover a
+/// monitor for a moment, such as Alt-Tab's (M1 took Alt-Tab for one).
+const NOT_AN_APP: [&str; 9] = [
+    "Progman",
+    "WorkerW",
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "HootkeyOverlay",
+    // Alt-Tab and Task View, by Windows version.
+    "XamlExplorerHostIslandWindow",
+    "ForegroundStaging",
+    "MultitaskingViewFrame",
+    "TaskSwitcherWnd",
+];
+
+/// Whether a window of `class` in front can be a full-screen app.
+pub fn can_be_fullscreen(class: &str) -> bool {
+    !NOT_AN_APP.contains(&class)
+}
+
+/// The monitor a full-screen window in front covers, if any, and the
+/// window's class, for the log: the foreground window exactly covers one
+/// monitor and [can be a full-screen app](can_be_fullscreen). The overlay on
+/// that monitor should be suspended.
+pub fn fullscreen_monitor(monitors: &[Monitor]) -> Option<(MonitorId, String)> {
     let (r, class) = window::foreground()?;
-    if matches!(
-        class.as_str(),
-        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "HootkeyOverlay"
-    ) {
+    if !can_be_fullscreen(&class) {
         return None;
     }
     monitors
@@ -132,7 +151,7 @@ pub fn fullscreen_monitor(monitors: &[Monitor]) -> Option<MonitorId> {
             let (w, h) = (m.size_px.0 as i32, m.size_px.1 as i32);
             (r.left, r.top, r.right, r.bottom) == (x, y, x + w, y + h)
         })
-        .map(|m| m.id)
+        .map(|m| (m.id, class))
 }
 
 enum Command {
@@ -631,6 +650,18 @@ mod tests {
         // Nearly the right colour still counts.
         p[20..24].copy_from_slice(&[250, 4, 251, 255]);
         assert_eq!(marker_parity(&p), Some(0));
+    }
+
+    #[test]
+    fn the_shells_own_windows_are_no_full_screen_app() {
+        for class in [
+            "XamlExplorerHostIslandWindow",
+            "ForegroundStaging",
+            "Progman",
+        ] {
+            assert!(!can_be_fullscreen(class), "{class}");
+        }
+        assert!(can_be_fullscreen("Chrome_WidgetWin_1"));
     }
 
     #[test]

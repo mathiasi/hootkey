@@ -9,15 +9,20 @@ publish.workspace = true
 
 [dependencies]
 hootkey-a11y.workspace = true
+hootkey-capture.workspace = true
 hootkey-core.workspace = true
 hootkey-gaze.workspace = true
 hootkey-input.workspace = true
 hootkey-overlay.workspace = true
+hootkey-tilecache.workspace = true
+hootkey-vision.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 hootkey-a11y = { workspace = true, features = ["mock"] }
+hootkey-capture = { workspace = true, features = ["mock"] }
+hootkey-vision = { workspace = true, features = ["mock"] }
 hootkey-gaze = { workspace = true, features = ["mock"] }
 hootkey-input = { workspace = true, features = ["mock"] }
 hootkey-overlay = { workspace = true, features = ["mock"] }

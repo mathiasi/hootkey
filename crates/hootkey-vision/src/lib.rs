@@ -6,7 +6,7 @@
 
 #![forbid(unsafe_code)]
 
-use hootkey_core::{Point, Rect};
+use hootkey_core::{Point, Rect, Timestamp};
 
 pub mod classic;
 #[cfg(any(test, feature = "mock"))]
@@ -65,6 +65,27 @@ pub trait Detector: Send {
         scale: f32,
         out: &mut Vec<Detection>,
     ) -> Result<(), DetectError>;
+}
+
+/// What the engine tells vision, as it reads accessibility (PLAN.md,
+/// "Trait changes"). M2 step 7 has the hints; step 8 adds asking for
+/// elements at the hotkey.
+pub trait VisionProvider: Send + Sync {
+    /// Hints are about to be shown: our own labels are on screen, so the
+    /// background loop holds back until they are gone.
+    fn hints_shown(&self);
+    /// The hints were taken down at `at`: the loop goes on from the first
+    /// frame that can't show them.
+    fn hints_hidden(&self, at: Timestamp);
+}
+
+/// For `vision = "off"`, and for builds without vision.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoVision;
+
+impl VisionProvider for NoVision {
+    fn hints_shown(&self) {}
+    fn hints_hidden(&self, _at: Timestamp) {}
 }
 
 #[derive(Debug, thiserror::Error, PartialEq)]

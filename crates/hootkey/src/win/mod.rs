@@ -5,9 +5,11 @@
 //! display changes. The work runs there rather than after `GetMessage`, so
 //! it still runs while a nested loop (the tray menu) has the thread.
 //!
-//! Threads of their own: the keyboard hook, one renderer per monitor, and
-//! the accessibility worker with its WinEvent listener. With `--measure`,
-//! one capture thread per monitor.
+//! Threads of their own: the keyboard hook, one renderer per monitor, the
+//! accessibility worker with its WinEvent listener, and unless `vision` is
+//! off, one capture thread per monitor and vision's worker
+//! ([`hootkey_engine::vision`]). With `--measure`, the capture threads also
+//! watch for the overlay's marker.
 
 mod measure;
 mod sys;
@@ -20,22 +22,26 @@ use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hootkey_a11y::win::{
     Composed, Config as A11yConfig, WalkReport, WinA11y, foreground_exe, window_at,
 };
+use hootkey_capture::Capture;
 use hootkey_capture::win::{ReadDevice, WinCapture};
 use hootkey_core::{GlobalPoint, Monitor, MonitorId, Timestamp};
+use hootkey_engine::power::{self, PowerInputs, VisionMode};
+use hootkey_engine::vision::{Options as VisionOptions, Vision};
 use hootkey_engine::{Action, Engine, InvokeStats, Outcome, Parts};
 use hootkey_gaze::NoGaze;
 use hootkey_input::win::{WinInjector, WinKeyboard, WinLayout};
 use hootkey_input::{HookEvent, KeyboardGrab, KeyboardLayout};
 use hootkey_overlay::win::{Style, WinOverlay, fullscreen_monitor, monitors};
 use hootkey_overlay::{Presented, label_texts};
+use hootkey_vision::ClassicDetector;
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use tracing_subscriber::filter::{LevelFilter, Targets};
@@ -45,7 +51,7 @@ use crate::config::{self, HintStyle, Settings};
 use crate::exits::{self, ExitLine, RunFile, Stall, StallChange};
 use crate::invokes::{InvokeRecord, Target};
 use crate::paths::Paths;
-use measure::{MarkerObserver, MarkerSeen};
+use measure::{MarkerSeen, marker_tap};
 pub use sys::attach_console;
 use sys::{AppWindow, Message};
 use tray::{Command, Tray};
@@ -53,7 +59,7 @@ use walks::WalkStats;
 
 type HootEngine = Engine<Arc<WinA11y>, WinInjector, WinOverlay, WinKeyboard, NoGaze, WinLayout>;
 
-/// Every second: is a full-screen app in front?
+/// Every second: is a full-screen app in front, and the power plan.
 const TIMER_TICK: usize = 1;
 /// Half a second after the last display change: rebuild.
 const TIMER_DISPLAY: usize = 2;
@@ -62,9 +68,13 @@ const TIMER_WALKS: usize = 3;
 /// Half a second after another app came to the front: raise the overlays.
 const TIMER_RAISE: usize = 4;
 const LABEL_LEN_WARMED: usize = 3;
-/// Pixels are read on the overlay's device for each monitor (D-034), not
-/// on a device of their own.
+/// Pixels are read on the overlay's device for each monitor (D-034, D-036),
+/// not on a device of their own.
 const READ_ON_OVERLAY: bool = true;
+
+/// Whether battery saver is on, from [`Message::BatterySaver`]. Kept here
+/// rather than in the app, so a change isn't lost while the app is busy.
+static BATTERY_SAVER: AtomicBool = AtomicBool::new(false);
 
 /// Raised by the one-second timer, so it stands still if the main thread
 /// stops handling messages.
@@ -96,15 +106,18 @@ fn with_app(f: impl FnOnce(&mut App)) -> bool {
     ran
 }
 
-/// While running: the engine, which owns the hook and the overlays, and
-/// the provider. Fields drop in order, so the hook goes first.
+/// While running: the engine, which owns the hook and the overlays, the
+/// provider, and vision. Fields drop in order, so the hook goes first;
+/// [`App::stop`] takes vision out to drop it on a thread of its own.
 struct Running {
     engine: HootEngine,
     a11y: Arc<WinA11y>,
-    /// With `--measure`: watches the screen for the overlay's marker,
-    /// until dropped.
-    _observer: Option<MarkerObserver>,
-    suspended: Option<MonitorId>,
+    /// Capture and the background loop, and with `--measure` the marker's
+    /// watch. `None` with `vision = "off"`, or if capture couldn't start.
+    vision: Option<Vision>,
+    /// The monitor a full-screen app is in front on, since when. Its
+    /// overlay is suspended (D-011).
+    fullscreen: Option<(MonitorId, Timestamp)>,
 }
 
 /// An invoke whose hints are up, until a click or cancel ends it.
@@ -134,6 +147,10 @@ struct App {
     seen_rx: Receiver<MarkerSeen>,
     running: Option<Running>,
     paused: bool,
+    /// The tray's "Pause vision".
+    vision_paused: bool,
+    /// Visions being dropped, which takes up to a second each.
+    stopping: Vec<JoinHandle<()>>,
     problem: Option<String>,
     pending: Option<Pending>,
     invokes: Option<File>,
@@ -182,9 +199,15 @@ fn ms_between(a: Timestamp, b: Timestamp) -> f64 {
     b.duration_since(a).as_secs_f64() * 1000.0
 }
 
-/// Capture of every monitor, reading on the overlay's devices, for
-/// `--measure`.
-fn observe(engine: &HootEngine, seen: &Sender<MarkerSeen>) -> Result<MarkerObserver, String> {
+/// Capture of every monitor, reading on the overlay's devices, with
+/// vision's loop, and with `measure` the marker's watch on the same capture
+/// threads.
+fn start_vision(
+    engine: &HootEngine,
+    a11y: &Arc<WinA11y>,
+    background: bool,
+    measure: Option<&Sender<MarkerSeen>>,
+) -> Result<Vision, String> {
     let monitors = engine.monitors();
     let mut capture = WinCapture::new(monitors).map_err(|e| e.to_string())?;
     for m in monitors {
@@ -194,7 +217,43 @@ fn observe(engine: &HootEngine, seen: &Sender<MarkerSeen>) -> Result<MarkerObser
             capture.read_on(m.id, device);
         }
     }
-    MarkerObserver::start(&capture, seen).map_err(|e| e.to_string())
+    let options = VisionOptions {
+        background,
+        on_worker_start: Some(Box::new(sys::lower_this_threads_priority)),
+        ..VisionOptions::default()
+    };
+    let detector = Box::new(ClassicDetector::new(Default::default()));
+    Vision::start(
+        &capture,
+        monitors,
+        a11y.clone(),
+        detector,
+        options,
+        |stream| {
+            // Without the marker, invokes are still logged, only without t2.
+            marker_tap(stream, measure?)
+                .inspect_err(|e| tracing::warn!("measuring needs a reader: {e}"))
+                .ok()
+        },
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn capture_name(c: Capture) -> &'static str {
+    match c {
+        Capture::Open => "open",
+        Capture::Closed => "closed",
+        Capture::Parked => "parked",
+    }
+}
+
+/// `5:open 6:parked`: each monitor's capture, for the log.
+fn capture_summary(capture: &[(MonitorId, Capture)]) -> String {
+    capture
+        .iter()
+        .map(|(m, c)| format!("{}:{}", m.0, capture_name(*c)))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 impl App {
@@ -211,6 +270,8 @@ impl App {
 
     fn show_state(&self) {
         self.tray.show_state(self.paused, self.problem.as_deref());
+        let off = self.settings.vision == VisionMode::Off;
+        self.tray.show_vision(self.vision_paused, off);
     }
 
     fn command(&mut self, c: Command) {
@@ -223,6 +284,12 @@ impl App {
                 } else {
                     self.start();
                 }
+                self.show_state();
+            }
+            Command::ToggleVision => {
+                self.vision_paused = !self.vision_paused;
+                tracing::info!(paused = self.vision_paused, "vision switched from the tray");
+                self.apply_power(false);
                 self.show_state();
             }
             Command::OpenConfig => sys::open(&self.paths.config, true),
@@ -240,6 +307,7 @@ impl App {
                     self.stop();
                     self.start();
                 }
+                self.show_state();
             }
             Command::OpenLogs => sys::open(&self.paths.logs, false),
             Command::Quit => {
@@ -261,6 +329,7 @@ impl App {
                 self.running = Some(r);
                 self.problem = None;
                 self.check_fullscreen();
+                self.apply_power(false);
                 tracing::info!("hints are ready");
             }
             Err(e) => {
@@ -296,8 +365,8 @@ impl App {
             WinOverlay::new(style(&self.settings.style), Some(self.presented_tx.clone()));
         overlay.set_warm_up(label_texts(&glyphs, LABEL_LEN_WARMED));
         overlay.set_marker(self.measure);
-        // Only `--measure` reads pixels so far.
-        overlay.set_readable(self.measure && READ_ON_OVERLAY);
+        let vision_wanted = self.measure || self.settings.vision != VisionMode::Off;
+        overlay.set_readable(vision_wanted && READ_ON_OVERLAY);
 
         let window = self.window;
         let mut keyboard = WinKeyboard::with_waker(move || window.wake());
@@ -315,27 +384,99 @@ impl App {
             layout,
         };
         let count = monitors.len();
-        let engine = Engine::new(self.settings.engine.clone(), monitors, parts)
+        let mut engine = Engine::new(self.settings.engine.clone(), monitors, parts)
             .map_err(|e| e.to_string())?;
         tracing::info!(monitors = count, "engine started");
-        // Without the observer, invokes are still logged, only without t2.
-        let observer = self.measure.then(|| {
-            observe(&engine, &self.seen_tx)
-                .inspect(|_| tracing::info!("measuring: t2 from capture's frames"))
-                .inspect_err(|e| tracing::warn!("measuring needs capture: {e}"))
+        // Hints work without vision: capture failing isn't a problem to show.
+        let vision = vision_wanted.then(|| {
+            let measure = self.measure.then_some(&self.seen_tx);
+            start_vision(&engine, &a11y, false, measure)
+                .inspect(|_| {
+                    let mode = self.settings.vision;
+                    tracing::info!(?mode, measure = self.measure, "vision started");
+                })
+                .inspect_err(|e| tracing::warn!("vision couldn't start: {e}"))
                 .ok()
         });
+        let vision = vision.flatten();
+        if let Some(v) = &vision {
+            engine.set_vision(Arc::new(v.handle()));
+        }
         Ok(Running {
             engine,
             a11y,
-            _observer: observer.flatten(),
-            suspended: None,
+            vision,
+            fullscreen: None,
         })
     }
 
     fn stop(&mut self) {
-        self.running = None;
+        if let Some(mut r) = self.running.take() {
+            let vision = r.vision.take();
+            drop(r);
+            // Its capture threads take up to a second to end, which the main
+            // thread shouldn't wait for.
+            if let Some(v) = vision {
+                self.stopping.retain(|h| !h.is_finished());
+                let spawned = thread::Builder::new()
+                    .name("hootkey-vision-stop".into())
+                    .spawn(move || drop(v));
+                // If it couldn't spawn, `v` was dropped here instead.
+                if let Ok(h) = spawned {
+                    self.stopping.push(h);
+                }
+            }
+        }
         self.pending = None;
+    }
+
+    /// Waits for the visions being dropped.
+    fn join_stopping(&mut self) {
+        for h in self.stopping.drain(..) {
+            let _ = h.join();
+        }
+    }
+
+    /// Switches capture and the background loop as the power policy says
+    /// ([`hootkey_engine::power`]). `invoking`: the hotkey was just pressed.
+    fn apply_power(&mut self, invoking: bool) {
+        let Some(r) = &self.running else {
+            return;
+        };
+        let Some(vision) = &r.vision else {
+            return;
+        };
+        let now = Timestamp::now();
+        let mode = if self.vision_paused {
+            VisionMode::Off
+        } else {
+            self.settings.vision
+        };
+        let inputs = PowerInputs {
+            mode,
+            battery_saver: BATTERY_SAVER.load(Ordering::Relaxed),
+            measuring: self.measure,
+            input_idle: sys::input_idle(),
+            fullscreen: r
+                .fullscreen
+                .map(|(m, since)| (m, now.duration_since(since))),
+            invoking: invoking || r.engine.is_showing(),
+        };
+        let monitors: Vec<MonitorId> = vision.monitors().collect();
+        let plan = power::plan(&inputs, &monitors);
+        let (capture, background) = (vision.capture(), vision.background());
+        if plan.capture == capture && plan.background == background {
+            return;
+        }
+        vision.apply(&plan);
+        tracing::info!(
+            capture = %capture_summary(&plan.capture),
+            background = plan.background,
+            ?mode,
+            battery_saver = inputs.battery_saver,
+            input_idle_s = inputs.input_idle.as_secs(),
+            "vision's power changed"
+        );
     }
 
     fn hook_event(&mut self, e: HookEvent) {
@@ -344,6 +485,14 @@ impl App {
         };
         let result = r.engine.handle(e);
         let now = Timestamp::now();
+        // Capture opens where it was closed or parked, after the hints are
+        // up, so the invoke doesn't wait for it.
+        if matches!(e, HookEvent::Hotkey { .. }) {
+            self.apply_power(true);
+        }
+        let Some(r) = self.running.as_mut() else {
+            return;
+        };
         match result {
             Ok(Outcome::Shown { .. }) => {
                 if let Some(stats) = r.engine.last_invoke() {
@@ -453,27 +602,46 @@ impl App {
     }
 
     /// Suspends the overlay on a monitor where a full-screen app is in
-    /// front (D-011), and brings it back after.
+    /// front (D-011), and brings it back after. Explorer's windows are never
+    /// one: Alt-Tab and Task View are Explorer's, and M1 took Alt-Tab for a
+    /// full-screen app.
     fn check_fullscreen(&mut self) {
         let Some(r) = self.running.as_mut() else {
             return;
         };
-        let now = fullscreen_monitor(r.engine.monitors());
-        if now == r.suspended {
+        let was = r.fullscreen.map(|(m, _)| m);
+        let found = fullscreen_monitor(r.engine.monitors());
+        if found.as_ref().map(|(m, _)| *m) == was {
+            return;
+        }
+        let found = found.and_then(|(m, class)| {
+            let exe = foreground_exe().unwrap_or_default();
+            (!exe.eq_ignore_ascii_case("explorer.exe")).then_some((m, exe, class))
+        });
+        let now = found.as_ref().map(|(m, ..)| *m);
+        if now == was {
             return;
         }
         let overlay = &r.engine.parts().overlay;
-        if let Some(m) = r.suspended {
+        if let Some(m) = was {
             let _ = overlay.set_suspended(m, false);
         }
         if let Some(m) = now {
             let _ = overlay.set_suspended(m, true);
         }
-        match now {
-            Some(m) => tracing::info!(monitor = m.0, "a full-screen app is in front"),
+        match &found {
+            Some((m, exe, class)) => {
+                tracing::info!(monitor = m.0, %exe, %class, "a full-screen app is in front");
+            }
             None => tracing::info!("no full-screen app in front any more"),
         }
-        r.suspended = now;
+        r.fullscreen = now.map(|m| (m, Timestamp::now()));
+    }
+
+    /// Every second.
+    fn tick(&mut self) {
+        self.check_fullscreen();
+        self.apply_power(false);
     }
 
     /// Another app came to the front, and a taskbar may have come above the
@@ -481,6 +649,7 @@ impl App {
     /// this, so the overlays are raised half a second later.
     fn foreground_changed(&mut self) {
         self.check_fullscreen();
+        self.apply_power(false);
         self.window.set_timer(TIMER_RAISE, 500);
     }
 
@@ -518,9 +687,33 @@ impl App {
         self.walk_stats.log_and_clear();
     }
 
+    /// What vision did in the last minute: counts and times only.
+    fn log_vision(&self) {
+        let Some(v) = self.running.as_ref().and_then(|r| r.vision.as_ref()) else {
+            return;
+        };
+        let s = v.take_stats();
+        tracing::info!(
+            frames = s.frames,
+            wakes = s.wakes,
+            passes = s.passes,
+            reads = s.reads,
+            tiles_read = s.tiles_read,
+            searched = s.searched,
+            read_errors = s.read_errors,
+            read_ms = u64::try_from(s.read_time.as_millis()).unwrap_or(u64::MAX),
+            tile_ms = u64::try_from(s.tile_time.as_millis()).unwrap_or(u64::MAX),
+            repeating = v.repeating(),
+            background = v.background(),
+            capture = %capture_summary(&v.capture()),
+            "vision in the last minute"
+        );
+    }
+
     /// Once a minute: the walk summary, and that this run is still alive.
     fn minute(&mut self) {
         self.log_walks();
+        self.log_vision();
         log_traffic(&sys::take_traffic());
         if let Some(run) = &mut self.run_file
             && let Err(e) = run.alive(exits::unix_ms())
@@ -614,7 +807,7 @@ fn on_message(window: AppWindow, message: Message) {
         }
         Message::Timer(TIMER_TICK) => {
             BEAT.fetch_add(1, Ordering::Relaxed);
-            with_app(App::check_fullscreen);
+            with_app(App::tick);
         }
         Message::Timer(TIMER_WALKS) => {
             with_app(App::minute);
@@ -641,6 +834,14 @@ fn on_message(window: AppWindow, message: Message) {
             });
         }
         Message::EndSession(false) => {}
+        Message::BatterySaver(on) => {
+            let was = BATTERY_SAVER.swap(on, Ordering::Relaxed);
+            if was != on {
+                tracing::info!(on, "battery saver");
+            }
+            // If the app is busy, the next tick applies it.
+            with_app(|app| app.apply_power(false));
+        }
     }
 }
 
@@ -771,6 +972,8 @@ pub fn run(measure: bool) -> ExitCode {
         seen_rx,
         running: None,
         paused: false,
+        vision_paused: false,
+        stopping: Vec::new(),
         problem: None,
         pending: None,
         invokes: None,
@@ -783,6 +986,10 @@ pub fn run(measure: bool) -> ExitCode {
 
     window.set_timer(TIMER_TICK, 1000);
     window.set_timer(TIMER_WALKS, 60_000);
+    let battery_saver = window
+        .watch_battery_saver()
+        .inspect_err(|e| tracing::warn!("can't watch battery saver: {e}"))
+        .ok();
     let foreground = sys::watch_foreground();
     let sent = sys::watch_sent();
     if sent.is_none() {
@@ -792,9 +999,11 @@ pub fn run(measure: bool) -> ExitCode {
     sys::message_loop();
     drop(sent);
     drop(foreground);
+    drop(battery_saver);
 
     if let Some(mut app) = APP.with(|a| a.borrow_mut().take()) {
         app.stop();
+        app.join_stopping();
         app.log_walks();
         let why = match app.quit_why {
             "" => "the message loop ended",
