@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use hootkey_core::{Element, MonitorId, Timestamp};
+use hootkey_core::{Element, MonitorId, Rect, Timestamp};
 
 use crate::{A11yEvent, A11ySnapshot, AccessibilityProvider};
 
@@ -15,6 +15,8 @@ pub struct MockA11y {
     snapshots: Mutex<HashMap<MonitorId, Arc<A11ySnapshot>>>,
     subscribers: Mutex<Vec<Sender<A11yEvent>>>,
     invalidations: AtomicUsize,
+    gaps: Mutex<HashMap<MonitorId, Arc<[Rect]>>>,
+    gap_asks: AtomicUsize,
 }
 
 // A panicking test thread must not hide the mock's state from other asserts.
@@ -47,6 +49,16 @@ impl MockA11y {
     pub fn invalidations(&self) -> usize {
         self.invalidations.load(Ordering::Relaxed)
     }
+
+    /// What [`AccessibilityProvider::gaps`] returns for `monitor` from now.
+    pub fn set_gaps(&self, monitor: MonitorId, gaps: Vec<Rect>) {
+        lock(&self.gaps).insert(monitor, gaps.into());
+    }
+
+    /// How often [`AccessibilityProvider::gaps`] was called.
+    pub fn gap_asks(&self) -> usize {
+        self.gap_asks.load(Ordering::Relaxed)
+    }
 }
 
 impl AccessibilityProvider for MockA11y {
@@ -71,11 +83,16 @@ impl AccessibilityProvider for MockA11y {
         lock(&self.subscribers).push(tx);
         rx
     }
+
+    fn gaps(&self, monitor: MonitorId) -> Option<Arc<[Rect]>> {
+        self.gap_asks.fetch_add(1, Ordering::Relaxed);
+        lock(&self.gaps).get(&monitor).cloned()
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use hootkey_core::{Point, Rect, Role, Source};
+    use hootkey_core::{Point, Role, Source};
 
     use super::*;
 

@@ -1,16 +1,30 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Opening and closing a stream from another thread.
+//! Opening, closing and parking a stream from another thread.
 
 #![forbid(unsafe_code)]
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+/// What a stream should do, as its [`Switch`] says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Capture {
+    /// Capturing.
+    #[default]
+    Open,
+    /// The duplication goes and the device stays, so opening again gives a
+    /// first image in about 9 ms instead of about 120 ms on NVIDIA (D-034):
+    /// for a full-screen app in front, opened again at the hotkey.
+    Closed,
+    /// The device goes too, and with it the driver's thread that wakes 65
+    /// times a second on NVIDIA (PLAN.md, What we know): for a still screen
+    /// with no input, and for vision switched off. Opening again makes a new
+    /// device, 103–199 ms on NVIDIA (D-034).
+    Parked,
+}
+
 /// Whether a stream should capture, shared between its capture thread and
-/// whoever decides. Closed, a stream lets its duplication go and keeps its
-/// device, so opening again gives a first image in about 9 ms instead of
-/// about 120 ms on NVIDIA (D-034): for a full-screen app in front, opened
-/// again at the hotkey. Stopped, it ends its waits for good.
+/// whoever decides. Stopped, a stream ends its waits for good.
 #[derive(Clone, Debug, Default)]
 pub struct Switch(Arc<Inner>);
 
@@ -22,7 +36,7 @@ struct Inner {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct State {
-    closed: bool,
+    capture: Capture,
     stopped: bool,
 }
 
@@ -36,14 +50,28 @@ impl Switch {
         self.0.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn set_open(&self, open: bool) {
-        self.state().closed = !open;
+    pub fn set(&self, capture: Capture) {
+        self.state().capture = capture;
         self.0.changed.notify_all();
+    }
+
+    pub fn get(&self) -> Capture {
+        self.state().capture
+    }
+
+    /// Open, or closed with the device kept.
+    pub fn set_open(&self, open: bool) {
+        self.set(if open { Capture::Open } else { Capture::Closed });
     }
 
     pub fn is_open(&self) -> bool {
         let s = *self.state();
-        !s.closed && !s.stopped
+        s.capture == Capture::Open && !s.stopped
+    }
+
+    /// Parked: the device should go too.
+    pub fn is_parked(&self) -> bool {
+        self.state().capture == Capture::Parked
     }
 
     pub fn stop(&self) {
@@ -61,9 +89,21 @@ impl Switch {
         let (s, _) = self
             .0
             .changed
-            .wait_timeout_while(s, timeout, |s| s.closed && !s.stopped)
+            .wait_timeout_while(s, timeout, |s| s.capture != Capture::Open && !s.stopped)
             .unwrap_or_else(PoisonError::into_inner);
-        !s.closed && !s.stopped
+        s.capture == Capture::Open && !s.stopped
+    }
+
+    /// Waits up to `timeout` for the switch to change from `from`, or to
+    /// stop. True if it changed.
+    pub fn wait_change(&self, from: Capture, timeout: Duration) -> bool {
+        let s = self.state();
+        let (s, _) = self
+            .0
+            .changed
+            .wait_timeout_while(s, timeout, |s| s.capture == from && !s.stopped)
+            .unwrap_or_else(PoisonError::into_inner);
+        s.capture != from || s.stopped
     }
 
     /// Sleeps for `d`, or until stopped.
@@ -95,6 +135,7 @@ mod tests {
     fn a_new_switch_is_open() {
         let s = Switch::new();
         assert!(s.is_open());
+        assert_eq!(s.get(), Capture::Open);
         assert!(s.wait_open(Duration::ZERO));
     }
 
@@ -110,6 +151,34 @@ mod tests {
         });
         let start = Instant::now();
         assert!(s.wait_open(Duration::from_secs(5)));
+        assert!(start.elapsed() < Duration::from_secs(5));
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn parked_is_closed_too() {
+        let s = Switch::new();
+        s.set(Capture::Parked);
+        assert!(s.is_parked());
+        assert!(!s.is_open());
+        assert!(!s.wait_open(Duration::from_millis(5)));
+        s.set(Capture::Closed);
+        assert!(!s.is_parked());
+        assert!(!s.is_open());
+    }
+
+    #[test]
+    fn a_change_ends_the_wait_for_one() {
+        let s = Switch::new();
+        s.set(Capture::Parked);
+        assert!(!s.wait_change(Capture::Parked, Duration::from_millis(5)));
+        let other = s.clone();
+        let t = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            other.set(Capture::Closed);
+        });
+        let start = Instant::now();
+        assert!(s.wait_change(Capture::Parked, Duration::from_secs(5)));
         assert!(start.elapsed() < Duration::from_secs(5));
         t.join().unwrap();
     }

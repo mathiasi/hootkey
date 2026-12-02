@@ -4,11 +4,16 @@
 //!
 //! M0 runs it synchronously against the traits to prove they fit together.
 //! M1 moves the overlay behind a command channel to its UI thread, and M2
-//! merges in vision results.
+//! merges in vision results: its background loop is in [`vision`], and
+//! when it runs in [`power`].
 
 #![forbid(unsafe_code)]
 
+pub mod power;
+pub mod vision;
+
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use hootkey_a11y::AccessibilityProvider;
@@ -22,6 +27,7 @@ use hootkey_input::{
     HookEvent, InputError, InputInjector, KeyboardGrab, KeyboardLayout, MouseButton,
 };
 use hootkey_overlay::{Hint, OverlayError, OverlayRenderer};
+use hootkey_vision::{NoVision, VisionProvider};
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -195,6 +201,9 @@ pub struct Engine<A, I, O, K, G, L> {
     config: Config,
     monitors: Vec<Monitor>,
     parts: Parts<A, I, O, K, G, L>,
+    /// Told when hints show and go, so its background loop doesn't read
+    /// them.
+    vision: Arc<dyn VisionProvider>,
     state: State,
     last_invoke: Option<InvokeStats>,
 }
@@ -221,9 +230,16 @@ where
             config,
             monitors,
             parts,
+            vision: Arc::new(NoVision),
             state: State::Idle,
             last_invoke: None,
         })
+    }
+
+    /// Vision, to be told when hints show and go. None until this is
+    /// called.
+    pub fn set_vision(&mut self, vision: Arc<dyn VisionProvider>) {
+        self.vision = vision;
     }
 
     /// The backends, for platform calls the traits don't cover (such as
@@ -329,6 +345,7 @@ where
         };
         let labelled = Timestamp::now();
 
+        self.vision.hints_shown();
         for &id in &order {
             let hints: Vec<Hint> = labels
                 .iter()
@@ -453,6 +470,7 @@ where
 
     fn finish(&mut self) {
         self.parts.overlay.hide_all();
+        self.vision.hints_hidden(Timestamp::now());
         self.parts.keyboard.set_grabbed(false);
         self.state = State::Idle;
     }

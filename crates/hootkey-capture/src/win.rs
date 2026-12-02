@@ -18,7 +18,8 @@
 //!   through `E_ACCESSDENIED`. After an open, the first frame has no image,
 //!   and the first image is copied whole and reported all dirty.
 //! - **Closed** with the stream's [`crate::Switch`]: the duplication goes and
-//!   the device stays.
+//!   the device stays. **Parked**, the device and the shadow go too, and
+//!   readers have nothing to read until it opens again with a new device.
 //!
 //! Not handled: rotated monitors, whose image comes unrotated.
 
@@ -37,7 +38,8 @@ use windows::Win32::Graphics::Dxgi::{IDXGIAdapter1, IDXGIOutput, IDXGIOutputDupl
 
 use crate::rects::{Move, changed, clip, whole_image_pays};
 use crate::{
-    CaptureError, Frame, MonitorStream, PixelBuffer, PixelReader, Retry, ScreenCapture, Switch,
+    Capture, CaptureError, Frame, MonitorStream, PixelBuffer, PixelReader, Retry, ScreenCapture,
+    Switch,
 };
 use d3d::{DeviceLock, Gpu, Held, Metadata, SharedTexture};
 
@@ -233,6 +235,11 @@ impl ShadowState {
     fn set(&self, p: Published) {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(p);
     }
+
+    /// No shadow to read: the stream let its device go.
+    fn clear(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
 }
 
 /// QPC readings, which `LastPresentTime` is, as [`Timestamp`]s.
@@ -258,13 +265,29 @@ impl Clock {
     }
 }
 
+/// A capture device and the shadow on it.
+struct Dev {
+    gpu: Gpu,
+    shadow: SharedTexture,
+}
+
+impl Dev {
+    fn new(adapter: &IDXGIAdapter1, size: (u32, u32)) -> Result<Self, CaptureError> {
+        let gpu = d3d::device(adapter).map_err(os("D3D11CreateDevice"))?;
+        let shadow = d3d::shared_texture(&gpu.device, size).map_err(os("the shadow texture"))?;
+        Ok(Self { gpu, shadow })
+    }
+}
+
 /// One monitor's Desktop Duplication and its shadow.
 pub struct WinStream {
     monitor: MonitorId,
     adapter: IDXGIAdapter1,
     output: IDXGIOutput,
-    gpu: Gpu,
-    shadow: SharedTexture,
+    /// `None` while parked.
+    dev: Option<Dev>,
+    /// The shadow's size: the newest image's.
+    size: (u32, u32),
     generation: u64,
     image_at: Arc<AtomicU64>,
     published: Arc<ShadowState>,
@@ -288,8 +311,9 @@ impl std::fmt::Debug for WinStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WinStream")
             .field("monitor", &self.monitor)
-            .field("size", &self.shadow.size)
+            .field("size", &self.size)
             .field("open", &self.dup.is_some())
+            .field("device", &self.dev.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -301,12 +325,10 @@ impl WinStream {
         output: &IDXGIOutput,
         read_on: ReadDevice,
     ) -> Result<Self, CaptureError> {
-        let gpu = d3d::device(adapter).map_err(os("D3D11CreateDevice"))?;
-        let shadow =
-            d3d::shared_texture(&gpu.device, monitor.size_px).map_err(os("the shadow texture"))?;
+        let dev = Dev::new(adapter, monitor.size_px)?;
         // Opened once here, so an output that can't be duplicated at all
         // fails now rather than going quiet.
-        let (dup, retry) = match d3d::duplicate(output, &gpu.device) {
+        let (dup, retry) = match d3d::duplicate(output, &dev.gpu.device) {
             Ok(d) => (Some(d), None),
             Err(e) if d3d::passes(&e) => (None, Some(Retry::new(Instant::now()))),
             Err(e) => return Err(os("DuplicateOutput")(e)),
@@ -315,8 +337,8 @@ impl WinStream {
             monitor: monitor.id,
             adapter: adapter.clone(),
             output: output.clone(),
-            gpu,
-            shadow,
+            dev: Some(dev),
+            size: monitor.size_px,
             generation: 0,
             image_at: Arc::default(),
             published: Arc::default(),
@@ -340,10 +362,14 @@ impl WinStream {
     fn publish(&mut self) {
         self.generation += 1;
         self.image_at = Arc::default();
+        let Some(dev) = &self.dev else {
+            self.published.clear();
+            return;
+        };
         self.published.set(Published {
             generation: self.generation,
-            handle: self.shadow.handle,
-            size: self.shadow.size,
+            handle: dev.shadow.handle,
+            size: dev.shadow.size,
             image_at: self.image_at.clone(),
         });
     }
@@ -366,7 +392,24 @@ impl WinStream {
             self.retry = Some(retry);
             return false;
         }
-        match d3d::duplicate(&self.output, &self.gpu.device) {
+        if self.dev.is_none() {
+            let start = Instant::now();
+            if let Err(e) = self.renew_device() {
+                tracing::warn!(monitor = self.monitor.0, "capture: {e}");
+                retry.failed(now);
+                self.retry = Some(retry);
+                return false;
+            }
+            tracing::info!(
+                monitor = self.monitor.0,
+                ms = start.elapsed().as_millis() as u64,
+                "capture made its device again"
+            );
+        }
+        let Some(dev) = &self.dev else {
+            return false;
+        };
+        match d3d::duplicate(&self.output, &dev.gpu.device) {
             Ok(d) => {
                 if self.lost {
                     tracing::info!(
@@ -390,7 +433,7 @@ impl WinStream {
                         "capture can't open yet; trying again"
                     );
                 }
-                if let Some(why) = d3d::removed(&self.gpu.device) {
+                if let Some(why) = self.dev.as_ref().and_then(|d| d3d::removed(&d.gpu.device)) {
                     tracing::warn!(
                         monitor = self.monitor.0,
                         code = format!("{:#010x}", why.code().0),
@@ -408,10 +451,7 @@ impl WinStream {
     }
 
     fn renew_device(&mut self) -> Result<(), CaptureError> {
-        let gpu = d3d::device(&self.adapter).map_err(os("D3D11CreateDevice"))?;
-        self.shadow =
-            d3d::shared_texture(&gpu.device, self.shadow.size).map_err(os("the shadow texture"))?;
-        self.gpu = gpu;
+        self.dev = Some(Dev::new(&self.adapter, self.size)?);
         self.whole = true;
         self.publish();
         Ok(())
@@ -443,15 +483,18 @@ impl WinStream {
             return Ok(None);
         };
         let size = d3d::texture_size(&image);
-        if size != self.shadow.size {
+        if size != self.size {
             tracing::info!(
                 monitor = self.monitor.0,
                 width = size.0,
                 height = size.1,
                 "the captured image changed size"
             );
-            self.shadow =
-                d3d::shared_texture(&self.gpu.device, size).map_err(os("the shadow texture"))?;
+            if let Some(dev) = &mut self.dev {
+                dev.shadow =
+                    d3d::shared_texture(&dev.gpu.device, size).map_err(os("the shadow texture"))?;
+            }
+            self.size = size;
             self.whole = true;
             self.publish();
         }
@@ -468,7 +511,11 @@ impl WinStream {
         }
         let at = self.clock.at(held.info.LastPresentTime);
 
-        let (ctx, shadow) = (&self.gpu.ctx, &self.shadow);
+        // There is a duplication, so there is a device.
+        let Some(dev) = &self.dev else {
+            return Ok(None);
+        };
+        let (ctx, shadow) = (&dev.gpu.ctx, &dev.shadow);
         if !d3d::acquire_sync(&shadow.keyed, 0, SYNC_WAIT_MS).map_err(os("AcquireSync"))? {
             // A reader kept it: this image misses the shadow, so the next
             // one is copied whole.
@@ -504,13 +551,20 @@ impl MonitorStream for WinStream {
             if self.switch.is_stopped() {
                 return Ok(None);
             }
-            if !self.switch.is_open() {
+            let capture = self.switch.get();
+            if capture != Capture::Open {
                 if self.dup.take().is_some() {
                     tracing::debug!(monitor = self.monitor.0, "capture closed");
                 }
+                if capture == Capture::Parked && self.dev.take().is_some() {
+                    // Readers let their copy of the shadow go at their next
+                    // read, and the device goes with the last reference.
+                    self.publish();
+                    tracing::debug!(monitor = self.monitor.0, "capture let its device go");
+                }
                 self.retry = None;
                 self.lost = false;
-                if !self.switch.wait_open(left) {
+                if !self.switch.wait_change(capture, left) {
                     return Ok(None);
                 }
                 continue;
@@ -526,7 +580,10 @@ impl MonitorStream for WinStream {
                 self.switch.pause(wait);
                 continue;
             };
-            let ms = u32::try_from(left.as_millis()).unwrap_or(u32::MAX);
+            // A wait can't be cancelled, so it is never longer than
+            // `WAIT`, though the thread may have asked for longer while
+            // capture was closed.
+            let ms = u32::try_from(left.min(crate::WAIT).as_millis()).unwrap_or(u32::MAX);
             let held = match d3d::acquire(&dup, ms) {
                 Ok(Some(h)) => h,
                 Ok(None) => return Ok(None),
@@ -542,7 +599,7 @@ impl MonitorStream for WinStream {
                 Some(presented_at) if !self.dirty.is_empty() => Ok(Some(Frame {
                     monitor: self.monitor,
                     presented_at,
-                    size_px: self.shadow.size,
+                    size_px: self.size,
                     dirty: &self.dirty,
                 })),
                 _ => Ok(None),
@@ -588,7 +645,11 @@ impl std::fmt::Debug for WinReader {
 impl WinReader {
     /// Opens the shadow as it is now on this reader's device, if it is new.
     fn open(&mut self) -> Result<(), CaptureError> {
-        let p = self.published.get().ok_or(CaptureError::NoImage)?;
+        let Some(p) = self.published.get() else {
+            // The stream let its device go: so does this reader.
+            self.opened = None;
+            return Err(CaptureError::NoImage);
+        };
         if self.opened.as_ref().map(|o| o.generation) != Some(p.generation) {
             self.opened = None;
             let device = &self.device.gpu.device;

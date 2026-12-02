@@ -13,6 +13,10 @@ use crate::{Frame, MonitorStream, Switch};
 /// After an error the stream didn't handle itself, the thread waits this
 /// long before asking again.
 const AFTER_ERROR: Duration = Duration::from_millis(250);
+/// While capture is closed or parked, the stream is asked to wait this
+/// long, so a closed thread wakes once a minute instead of once a second.
+/// A change of its switch ends the wait.
+const CLOSED_WAIT: Duration = Duration::from_secs(60);
 
 /// Drives one stream on a thread of its own, named `hootkey-capture-<id>`,
 /// and hands every frame to `sink` there. The thread alone uses the
@@ -49,7 +53,12 @@ impl CaptureThread {
             .spawn(move || {
                 let mut last_error = String::new();
                 while !stopping.is_stopped() {
-                    match stream.next_frame(wait) {
+                    let timeout = if stopping.is_open() {
+                        wait
+                    } else {
+                        CLOSED_WAIT
+                    };
+                    match stream.next_frame(timeout) {
                         Ok(Some(frame)) => sink(&frame),
                         Ok(None) => {}
                         Err(e) => {
@@ -135,6 +144,25 @@ mod tests {
         assert_eq!(got[2].1, vec![Rect::new(2, 0, 1, 1)]);
         assert!(got.iter().all(|g| g.0 == MonitorId(3)));
         assert_eq!(got[0].2.as_deref(), Some("hootkey-capture-3"));
+    }
+
+    #[test]
+    fn a_closed_thread_opens_again_at_once() {
+        let frames = vec![MockFrame::dirty(vec![Rect::new(0, 0, 1, 1)])];
+        let capture = MockCapture::new(vec![monitor()]).with_frames(MonitorId(3), frames);
+        let stream = capture.open(MonitorId(3)).unwrap();
+        stream.switch().set(crate::Capture::Parked);
+        let (tx, rx) = channel();
+        let t = CaptureThread::spawn(stream, Duration::from_millis(5), move |f| {
+            let _ = tx.send(f.dirty.to_vec());
+        })
+        .unwrap();
+        thread::sleep(Duration::from_millis(30));
+        assert!(rx.try_recv().is_err());
+        let start = std::time::Instant::now();
+        t.switch().set_open(true);
+        assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

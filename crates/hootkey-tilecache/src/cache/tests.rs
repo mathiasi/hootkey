@@ -27,6 +27,15 @@ fn cache() -> TileCache {
     TileCache::new(&monitor(1280, 800, 1.0), Params::default(), ms(0)).unwrap()
 }
 
+/// Without the backoff for repeating tiles, for tests that read the same
+/// pixels again and again.
+fn no_backoff() -> Params {
+    Params {
+        repeat_max: Duration::from_secs(1),
+        ..Params::default()
+    }
+}
+
 fn id_at(c: &TileCache, x: i32, y: i32) -> TileId {
     c.ids()
         .find(|&id| (c.bounds(id).x, c.bounds(id).y) == (x, y))
@@ -246,7 +255,7 @@ fn a_tile_that_changes_in_few_of_many_frames_is_not_hot() {
 #[test]
 fn pixels_seen_before_cost_no_detection() {
     // A caret, on and off: two hashes, each detected once.
-    let mut c = cache();
+    let mut c = TileCache::new(&monitor(1280, 800, 1.0), no_backoff(), ms(0)).unwrap();
     clean(&mut c, 0);
     let first = id_at(&c, 0, 0);
     let mut detected = 0;
@@ -363,7 +372,7 @@ fn on_demand_is_nearest_the_cursor_first() {
 #[test]
 fn at_150_percent_physical_rects_map_to_logical_tiles() {
     // 1920 × 1200 at 150% is 1280 × 800 logical, the same grid.
-    let mut c = TileCache::new(&monitor(1920, 1200, 1.5), Params::default(), ms(0)).unwrap();
+    let mut c = TileCache::new(&monitor(1920, 1200, 1.5), no_backoff(), ms(0)).unwrap();
     assert_eq!(c.len(), 24);
     clean(&mut c, 0);
     // Physical 336 is logical 224, where the second column starts.
@@ -519,7 +528,7 @@ fn pass(c: &mut TileCache, screen: &[u8], w: u32, now: u64, detector: &mut Count
 }
 
 #[test]
-fn a_blinking_caret_costs_a_read_a_second_and_one_search() {
+fn a_blinking_caret_is_read_less_and_less_often_and_searched_once() {
     let (w, h) = (1280u32, 800u32);
     let mut screen = vec![200u8; (w * h * 4) as usize];
     let mut c = cache();
@@ -527,9 +536,9 @@ fn a_blinking_caret_costs_a_read_a_second_and_one_search() {
     assert_eq!(pass(&mut c, &screen, w, 0, &mut detector), 24);
     // Blank tiles all hash the same, but each tile has its own results.
     assert_eq!(detector.calls, 24);
-    let mut reads = 0;
+    let mut reads = Vec::new();
     let mut on = false;
-    for k in 0..20u64 {
+    for k in 0..60u64 {
         let t = 1000 + k * 530;
         on = !on;
         for y in CARET.y..CARET.y + CARET.h as i32 {
@@ -547,12 +556,69 @@ fn a_blinking_caret_costs_a_read_a_second_and_one_search() {
                 break;
             }
             now = now.max(due);
-            reads += pass(&mut c, &screen, w, now, &mut detector);
+            if pass(&mut c, &screen, w, now, &mut detector) > 0 {
+                reads.push(now);
+            }
         }
     }
-    // 20 blinks over 10.6 s: read about once a second, and searched once
-    // more, for the caret's first on. The screen without it was read at
-    // the start.
-    assert_eq!(reads, 10);
+    // 60 blinks over 31.8 s. The first read after the screen's found the
+    // caret on and searched it, and each read after that found pixels the
+    // tile held before: on or off. So they came about 1, 2, 4, 8 and 16 s
+    // apart, against a read a second without the backoff.
+    assert_eq!(reads, vec![1150, 2210, 4330, 8330, 16330, 32420]);
     assert_eq!(detector.calls, 24 + 1);
+    assert_eq!(c.repeating(), 1);
+}
+
+#[test]
+fn changes_are_news_until_the_tile_repeats() {
+    let mut c = cache();
+    clean(&mut c, 0);
+    let caret = id_at(&c, 0, 0);
+    assert!(c.frame(ms(1000), &[CARET]));
+    // `clean` stored each tile's index as its hash.
+    assert_eq!(c.lookup(caret, read(1200), 0), Lookup::Cached);
+    assert!(c.frame(ms(1300), &[CARET]));
+    assert_eq!(c.lookup(caret, read(2400), 0), Lookup::Cached);
+    assert!(!c.frame(ms(2500), &[CARET]));
+    assert_eq!(c.repeating(), 1);
+    // New pixels end it.
+    assert_eq!(c.lookup(caret, read(3600), 99), Lookup::New);
+    c.store(caret, read(3600), 99, Vec::new());
+    assert!(c.frame(ms(3700), &[CARET]));
+    assert_eq!(c.repeating(), 0);
+    // Tiles nobody watches are no news either.
+    c.watch(&[Rect::new(1100, 700, 10, 10)]);
+    assert!(!c.frame(ms(5000), &[CARET]));
+}
+
+#[test]
+fn opening_capture_again_does_not_make_still_tiles_repeat() {
+    let mut c = cache();
+    clean(&mut c, 0);
+    let still = id_at(&c, 0, 0);
+    // The first image after each opening is all dirty, and finds the same
+    // pixels.
+    for k in 1..=5u64 {
+        assert!(c.frame(ms(k * 10_000), &[Rect::new(0, 0, 1280, 800)]));
+        assert_eq!(c.lookup(still, read(k * 10_000 + 200), 0), Lookup::Cached);
+    }
+    assert_eq!(c.repeating(), 0);
+    // A change of its own that comes back to the same pixels still counts.
+    c.frame(ms(60_000), &[CARET]);
+    assert_eq!(c.lookup(still, read(60_200), 0), Lookup::Cached);
+    c.frame(ms(62_000), &[CARET]);
+    assert_eq!(c.lookup(still, read(62_200), 0), Lookup::Cached);
+    assert_eq!(c.repeating(), 1);
+}
+
+#[test]
+fn a_hot_tiles_changes_are_no_news() {
+    let mut c = cache();
+    clean(&mut c, 0);
+    let news: Vec<bool> = (0..20u64)
+        .map(|k| c.frame(ms(1000 + k * 16), &[CARET]))
+        .collect();
+    assert!(news[0]);
+    assert!(!news[19]);
 }
