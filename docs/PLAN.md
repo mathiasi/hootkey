@@ -315,13 +315,13 @@ Each step ends in commits that compile and pass CI, and every run that needs you
      - **Not tried:** a real Alt-Tab, full-screen app, lock, UAC prompt, battery saver switch or tray click. Each needs input.
      - **For step 8:** the app switches capture after the hotkey is handled, so a hotkey that reads tiles must open capture first, or use the cache. After a park, making the devices again took 10–61 ms, and the first image comes about 10 ms after that. The plan parks on no input before it looks at the hotkey, and whether the swallowed hotkey counts as input wasn't checked.
 8. **Gaps, merge and the invoke path**, with the log, the report and the double hints.
-   - **Done 2026-12-02** (D-040 to D-043, not yet accepted). One hands-off run, approved by you.
+   - **Done 2026-12-02** (D-040 to D-043, not yet accepted). Two hands-off runs, both approved by you: one before a fix to the deadline and one after it.
      - **Gaps and known areas:** each snapshot has both per monitor, cut by the windows above. Known areas are rule C's exact rectangles; gaps are whole 8 px cells (D-041). In the background they are composed at most once a second, when something changed: 9 times a minute in the run, 5–6 ms a minute in all.
      - **The hotkey:** the engine lists the cursor monitor's tiles that are in the gaps and not clean, and the worker reads them in one read while accessibility is composed. At 10 ms from the hotkey the engine takes what there is; tiles not done give their last result (D-042). Capture opens before the hotkey is handled, and after capture was closed or parked its tiles give nothing until read again (D-043).
      - **The merge:** vision hints only where accessibility is blind, ranked after its own at the same distance, at most 200 per monitor.
      - **Double hints:** an element inside a list item, tree item or tab gets no hint unless it has an action of its own (D-040).
      - **Log and report:** `invokes.jsonl` has the vision hints and boxes, the tiles wanted, read, hashed, searched and late with their times, and each action's source. `hootkey report` adds them, and the share of actions on vision hints per app.
-     - **Measure run,** `measure-run.ps1 -PerCase 10`, 90 invokes, all complete, all with their t2:
+     - **First measure run,** `measure-run.ps1 -PerCase 10`, 90 invokes, all complete, all with their t2:
 
        | | p50 | p95 | max | Budget or bar |
        | --- | --- | --- | --- | --- |
@@ -333,11 +333,32 @@ Each step ends in commits that compile and pass CI, and every run that needs you
        | Hotkey to screen (t2) | 25.9 | 41.8 | 65.6 | 100, aim 50; step 7: 26.5, 36.0 |
 
        Times in ms.
-     - **The read is what misses the budget.** Reads of 40 tiles or more (n = 32) took 10.0 ms at p50 and 14.6 at p95. They had t2 at 32.5 and 62.4 ms. All 25 invokes with late tiles were among them, and in 19 every wanted tile was late. Reads of fewer tiles (n = 42) took 1.0 ms at p50 and 3.9 at p95, and none was late. Hashing took 1.4 ms at p95 and searching 2.0.
+     - **The read is what misses the budget.** Reads of 40 tiles or more took 10.0 ms at p50 and 14.6 at p95 (n = 27: only reads that came back before the engine took the results are logged). The 32 invokes that wanted 40 tiles or more had t2 at 32.5 and 62.4 ms. All 25 invokes with late tiles were among them, and in 19 every wanted tile was late. Reads of fewer tiles (n = 42) took 1.0 ms at p50 and 3.9 at p95, and none was late. Hashing took 1.4 ms at p95 and searching 2.0.
      - **Many tiles were wanted on display 5:** 52 at p50 there, against 1 and 2 on the others. Most are probably the tiles under the last invoke's hints: the run invokes every 1–2 s, and D-039 makes those tiles back off in the background. Which tiles they were wasn't logged.
-     - **The engine met the deadline late.** Where the worker wasn't done by 10 ms, the engine took its boxes at 10.2–15.0 ms from the hotkey. Windows rounds a timed wait up to its clock tick. **Fixed after the run, not measured:** the engine now spins the wait. A read that would be thrown away because our hints may still be in the image is no longer made.
+     - **The engine met the deadline late.** Where the worker wasn't done by 10 ms, the engine took its boxes at 10.2–15.0 ms from the hotkey. Windows rounds a timed wait up to its clock tick. **Fixed after the run:** the engine now spins the wait. A read that would be thrown away because our hints may still be in the image is no longer made. Both are in the second run.
      - **Vision hints:** 70 per invoke at p50, 173 at most, over all three monitors, from 834 boxes at p50 before the merge.
      - **Accessibility's own hints fell in all 9 cases,** by 5–27%: with the window in front, from 832 in step 7's run to 663. The screen wasn't the same as in that run, so not all of it is D-040.
+     - **Second measure run,** after the fix, the same script, 90 invokes, all complete, all with their t2:
+
+       | | First run | Second run |
+       | --- | --- | --- |
+       | Hotkey to vision's end, p50 / p95 / max | 2.3 / 14.7 / 18.6 | 5.3 / 10.0 / 14.9 |
+       | Snapshots, p50 / p95 | 4.8 / 7.9 | 3.6 / 5.5 |
+       | Merge and labels, p95 | 0.8 | 0.6 |
+       | Hotkey to screen (t2), p50 / p95 / max | 25.9 / 41.8 / 65.6 | 24.2 / 35.3 / 47.0 |
+       | Invokes that wanted 40 tiles or more | 32 | 42 |
+       | Of them, read back within 10 ms of the hotkey | 13 | 25 |
+       | Their t2, p50 / p95 | 32.5 / 62.4 | 27.2 / 36.5 |
+       | Invokes with late tiles; with every wanted tile late | 25; 19 | 32; 17 |
+       | Tiles wanted on display 5, p50 | 52 | 79 |
+       | Vision hints, p50 / max | 70 / 173 | 51 / 153 |
+       | Hints, p50 | 796 | 634 |
+
+       Times in ms.
+     - **The deadline now holds.** 31 of the 32 invokes with late tiles ended at 10.0–10.1 ms from the hotkey. In the other, the snapshots took 18.4 ms, so the engine came to vision after the read had ended, at 14.9 ms.
+     - **A read of most of a monitor still often misses.** 16 of the 42 reads of 40 tiles or more hadn't come back by the deadline, so every wanted tile gave its last result. A read can't be stopped once it has started. Since only reads that came back in time are logged, read times aren't compared between the runs.
+     - **No read was skipped** because our hints might still be in the image (n = 90).
+     - **The screen wasn't the same in the two runs:** the second had fewer hints and more tiles wanted. So not all of the faster t2 is the fix's.
      - **Not measured:** the share of actions on vision hints, since the run cancels every invoke; the first hotkey after a park; the cost of the spin.
      - **Not done:** dropping an owned dialog's elements from its owner's walk (step 3's outcome). Accessibility's own 5 ms snapshot budget waits the same way as vision's did, so it may be met late too.
 9. **Measure and try:** the done table above, M1's 39-action check again with vision on (its driver isn't in the repository, so it is written again and committed), and then your daily use.

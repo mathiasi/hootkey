@@ -33,11 +33,11 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **With the background loop off** (`"on-demand"`, battery saver), gaps are asked after each hotkey's refresh, so the next hotkey reads only gaps.
   - **The merge** is per monitor, on the snapshot's gaps and known areas at the hotkey: `keep_vision` with the plan's starting rules (confidence 0.5, IoU 0.5, 200 per monitor). Only element boxes, not words. A vision hint has role `Other`, its box's confidence, and ranks after accessibility's at the same distance.
   - **The log and report** (`invokes.jsonl`, `hootkey report`): the vision hints and boxes; the tiles wanted, read, hashed, searched and late, with their times; and each action's source. The report adds the share of actions on vision hints per app acted on. No titles, text or pixels.
-- **Measurements:** step 8's measure run (PLAN.md, step 8), 90 invokes:
-  - **Hotkey to vision's end:** 2.3 ms at p50, 14.7 at p95. Merge and labels: 0.8 ms at p95. To the screen: 25.9 ms at p50 and 41.8 at p95 (step 7: 26.5 and 36.0).
-  - **The read is the cost.** Reads of 40 tiles or more took 10.0 ms at p50 and 14.6 at p95 (n = 32); fewer took 1.0 and 3.9 (n = 42). All 25 invokes with late tiles had 40 or more.
-  - **The deadline was met late,** at 10.2–15.0 ms from the hotkey: a timed wait on Windows rounds up to the clock tick. The engine now spins the wait instead. That change wasn't measured.
-- **Left for step 9:** a read of most of a monitor doesn't fit in 10 ms. One option is to read only the tiles nearest the cursor that fit. Another is to stop counting the frames of our own hints as changes, since most of what was read was probably under the last invoke's hints.
+- **Measurements:** step 8's two measure runs (PLAN.md, step 8), 90 invokes each, the second after the fix below:
+  - **Hotkey to vision's end:** 2.3 ms at p50 and 14.7 at p95 in the first run; 5.3 and 10.0 in the second. Merge and labels: 0.8 and 0.6 ms at p95. To the screen: 25.9 ms at p50 and 41.8 at p95 in the first, 24.2 and 35.3 in the second (step 7: 26.5 and 36.0).
+  - **The read is the cost.** In the first run, reads of 40 tiles or more took 10.0 ms at p50 and 14.6 at p95 (n = 27, the reads that came back before the engine took the results); fewer took 1.0 and 3.9 (n = 42). All 25 invokes with late tiles wanted 40 or more. In the second, 16 of the 42 reads of 40 tiles or more hadn't come back by the deadline.
+  - **The deadline was met late in the first run,** at 10.2–15.0 ms from the hotkey: a timed wait on Windows rounds up to the clock tick. The engine now spins the wait instead. In the second run, 31 of the 32 invokes with late tiles ended at 10.0–10.1 ms; the other came to vision after snapshots of 18.4 ms.
+- **Left for step 9:** a read of most of a monitor doesn't fit in 10 ms, and it can't be stopped once started. One option is to read only the tiles nearest the cursor that fit. Another is to stop counting the frames of our own hints as changes, since most of what was read was probably under the last invoke's hints.
 
 ## D-041 · 2026-12-02 · Gaps are whole 8 px cells, composed with the snapshot; known areas are exact
 
