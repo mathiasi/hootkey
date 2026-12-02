@@ -2,6 +2,22 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-044 · 2026-12-02 · The done check's actions are driven and read back by `scripts/check-run.ps1`
+
+- **Context:** M2's done table has a canvas page whose buttons must get a hint that clicks them, and step 9 runs M1's 39-action check again with vision on. M1's driver for those 39 actions was never committed (PLAN.md, step 9).
+- **Options:**
+  - Judge each action by the cursor alone. That says where the click went, not whether it hit, and on the canvas page accessibility has no boxes to compare with.
+  - Read each action back from the app: the page's own events, the selection, the folder, the menu, the tab. Chosen.
+- **Decision:**
+  - **One script, two checks:** `check-run.ps1 -Check canvas` clicks each of the canvas page's 100 buttons once on each monitor; `-Check actions` does M1's 39 actions: on each monitor, a click, a right click, a double click and a move in Chrome (`elements.html`), File Explorer and VS Code, each in a window and a profile of its own on throwaway files, and one click on the canvas page.
+  - **The label:** hints are ranked by distance from the cursor, so with the cursor a few pixels from the target's centre, its hint gets the first label. The driver types A, holding the action's modifier, until the cursor moves or the invoke is logged.
+  - **The pages are served on 127.0.0.1** with `check-page.js` added. It posts the page's boxes and what each click, double click and right click hit, by the page's own hit test. Nothing is drawn, and the browser's menu never opens.
+  - **A canvas button counts** if the page saw the click land on it. **An action counts** if it did what it should and landed within 1 px of its target's centre, as the app's accessibility reports it, since that is what Hootkey clicks. For Chrome, the difference from where the page drew it is logged apart.
+  - **A VS Code file row holds a group with an action of its own,** 8 px in from the left, so D-040 keeps its hint. A landing within 1 px of that group's centre counts, marked as inner.
+  - **Privacy:** it records counts, sizes, times and kinds of targets, never titles, names or text, and saves no pixels. It moves and closes only the windows it opened, and removes its folder under `%TEMP%` at the end.
+- **Measurements:** step 9's run (PLAN.md, step 9): 295 of 300 canvas buttons, and 39 of 39 actions. Chrome's boxes were up to 2 px off the page's at 150% (n = 4) and 1 px at 100% (n = 8). On the canvas page, clicks went to the centre of vision's box, not the button's: within 1 px of the button's centre in 140 of 200 at 100% and 53 of 95 at 150%, all on the button.
+- **Not yet accepted by the user.**
+
 ## D-043 · 2026-12-02 · The hotkey opens capture before it is handled; after capture stops, tiles give nothing until read again
 
 - **Context:** step 7 left three things for step 8 (PLAN.md, step 7's outcome):

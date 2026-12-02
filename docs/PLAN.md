@@ -1,6 +1,6 @@
 # M2 plan: vision where accessibility is blind
 
-Status: **approved 2026-11-25**, with the answers to its open questions at the end. Step 1 done 2026-11-27: 0.17% of a core idle, under the bar. Step 2 done 2026-11-27: `known` is rule C, and the done check's app is Bambu Studio (D-027). Step 3 done 2026-12-01: the classical detector and the bench, with two rules added after a look at Bambu Studio ([bench/classic-baseline.md](bench/classic-baseline.md)); you then chose to go on to step 4. Step 4 done 2026-12-01: a shadow copy on a capture device per monitor, read through a shared texture (D-034); it leaves the idle bar to step 7. Step 5 done 2026-12-02: the capture backend, with `--measure` on it; reads stay on the overlay's device (D-036). Step 6 done 2026-12-01: the tile cache; the tiles stay 256 / 32 (D-035). Step 7 done 2026-12-02: the background loop and the power table; capture parks after a minute without input, so a still screen costs what it did before vision (D-037 to D-039). M1's plan, done and signed off on 2026-11-24, is in [plans/M1.md](plans/M1.md), and M0's is in [plans/M0.md](plans/M0.md). Their core types, threads and pinned versions still hold unless this plan says otherwise.
+Status: **approved 2026-11-25**, with the answers to its open questions at the end. Step 1 done 2026-11-27: 0.17% of a core idle, under the bar. Step 2 done 2026-11-27: `known` is rule C, and the done check's app is Bambu Studio (D-027). Step 3 done 2026-12-01: the classical detector and the bench, with two rules added after a look at Bambu Studio ([bench/classic-baseline.md](bench/classic-baseline.md)); you then chose to go on to step 4. Step 4 done 2026-12-01: a shadow copy on a capture device per monitor, read through a shared texture (D-034); it leaves the idle bar to step 7. Step 5 done 2026-12-02: the capture backend, with `--measure` on it; reads stay on the overlay's device (D-036). Step 6 done 2026-12-01: the tile cache; the tiles stay 256 / 32 (D-035). Step 7 done 2026-12-02: the background loop and the power table; capture parks after a minute without input, so a still screen costs what it did before vision (D-037 to D-039). Step 8 done 2026-12-02: gaps, the merge and the invoke path, with a 10 ms deadline for vision at the hotkey (D-040 to D-043). Step 9 measured 2026-12-02: the canvas page (95, 100 and 100 of 100), the bench in CI, and the hotkey (36.0 ms at p95) pass, and so do M1's 39 actions with vision on; idle doesn't (0.361% of a core), and Bambu Studio and your daily use are still to come (D-044). M1's plan, done and signed off on 2026-11-24, is in [plans/M1.md](plans/M1.md), and M0's is in [plans/M0.md](plans/M0.md). Their core types, threads and pinned versions still hold unless this plan says otherwise.
 
 ## Goal
 
@@ -363,6 +363,45 @@ Each step ends in commits that compile and pass CI, and every run that needs you
      - **Not done:** dropping an owned dialog's elements from its owner's walk (step 3's outcome). Accessibility's own 5 ms snapshot budget waits the same way as vision's did, so it may be met late too.
 9. **Measure and try:** the done table above, M1's 39-action check again with vision on (its driver isn't in the repository, so it is written again and committed), and then your daily use.
    - Hands-off: about 25 minutes for the measured runs.
+   - **Measured 2026-12-02,** with step 8's merged build (badf9a8), vision on, in one hands-off run of about 23 minutes that you approved, after two short smoke runs. The new driver is `scripts/check-run.ps1` with `scripts/check-page.js` (D-044). Three of the four measured rows pass; idle doesn't. Bambu Studio and your daily use are still to come.
+
+     | Done table | Bar | Measured | |
+     | --- | --- | --- | --- |
+     | Canvas page | at least 95 of 100 buttons clicked on each monitor | 95, 100 and 100 (n = 100 each) | passes, just, on the 150% monitor |
+     | Bambu Studio | judged by you | not yet | yours |
+     | `hootkey-bench run` in CI | per-stage p50 and p95 on the committed fixtures | downscale, hash and search per tile, and the seams, on the 8 fixtures, on main at badf9a8 and on this step's PR | passes |
+     | Idle, 10 minutes | 0.2% of a core; vision at most 0.05 points more | 0.361% (n = 10 slices, all without input); vision's own threads about 0.01 | fails |
+     | Hotkey to screen (t2), p95 | under 100 ms, aim 50 | 36.0 ms (n = 90) | passes |
+
+     - **Canvas page,** `check-run.ps1 -Check canvas`: each button once on each monitor, in a Chrome app window with a viewport larger than 1280 × 800, so that rule C doesn't make the page known. All 295 buttons clicked were clicked on vision hints. Hotkey to compositor (t1): 12.6 ms at p95 (n = 300). t2 wasn't measured, since the check runs without `--measure`.
+     - **The 5 misses were all on display 1, at 150%,** in one row ("Icon and text": a faint fill, an icon and a word), every other column. Each click landed on the button below, one row (80.5 px) down, so vision had no box for those 5. Display 1 had 122 vision hints in each of its 100 invokes, so it isn't timing. A likely cause is the tile seams: the bench loses 5 of 121 detections at seams on the same page at 150%. Not checked.
+     - **Clicks go to the centre of vision's box,** not the button's: within 1 px of the button's centre in 140 of 200 at 100% and 53 of 95 at 150%, at most 62 px off, all on the button.
+     - **M1's 39 actions, vision on,** `check-run.ps1 -Check actions`: **39 of 39** did what they should and landed within 1 px of their target's centre: 12 clicks, 9 right clicks, 9 double clicks and 9 moves, in Chrome, File Explorer, VS Code and the canvas page, on all three monitors. Each was read back from the app. 3 were on vision hints (the canvas clicks), 36 on accessibility's. t1: 21.2 ms at p95 (n = 39).
+     - **Chrome's boxes aren't quite the page's:** Chrome's accessibility box for a page element was up to 2 px off where the page drew it at 150% (n = 4), and 1 px at 100% (n = 8). Hootkey clicks Chrome's box, so the check measures against it and logs the difference.
+     - **VS Code still has two hints on each file:** a row holds a group with an action of its own, 8 px in from the left, so D-040 keeps its hint. On displays 1 and 5, the first label went to that group's hint, and the actions landed within 1 px of its centre and did what the row's would (8 of 12). On display 6 they went to the row's (4 of 12).
+     - **Hotkey to screen,** `measure-run.ps1 -PerCase 10`, 90 invokes, all complete, all with their t2:
+
+       | | p50 | p95 | max | Step 8's second run, p50 / p95 |
+       | --- | --- | --- | --- | --- |
+       | Hotkey to engine | 0.1 | 0.3 | 0.6 | |
+       | Snapshots | 3.2 | 4.5 | 17.6 | 3.6 / 5.5 |
+       | Hotkey to vision's end | 1.5 | 10.0 | 10.0 | 5.3 / 10.0 |
+       | Merge and labels | 0.3 | 0.4 | 0.4 | 0.6 at p95 |
+       | Hotkey to screen (t2) | 21.5 | 36.0 | 76.9 | 24.2 / 35.3 |
+
+       Times in ms. Vision hints: 24 at p50, 71 at most. Hints: 622 at p50. Invokes with late tiles: 9, against 32 in step 8's second run; 12 wanted 40 tiles or more, against 42.
+     - **Idle,** `idle-run.ps1 -Minutes 10`, the everyday build: **0.361% of a core** over 600 s, all 10 slices without input. Over the bar.
+       - By slice: 1.702, 0.430, 0.236, 0.204, 0.229, 0.155, 0.164, 0.143, 0.194 and 0.152. The last 7: 0.177 on average, 0.143–0.229.
+       - The first two slices were mostly Chrome: windows of it that Hootkey doesn't walk raised 1,079 and then 96 events a minute, mostly renames, creations and removals, against 2–68 a minute from all apps later. In the first minute the worker listed windows 136 times, against about 30 later. Which Chrome window it was isn't known. Capture was open for the first slice's first 3 s, after an input before the run.
+       - By thread, over the whole run: the accessibility worker 0.12% (20.5 wakes a second), the event listener 0.11% (65.4), NVIDIA's driver threads 0.098% (two at 64.8), the main thread 0.01, vision 0.01, and the three capture threads under 0.005 each. Not split by slice. In step 1's baseline, the event listener took 0.02%.
+       - Vision on against off wasn't measured as a run, as you chose. By its threads, vision took about 0.01 points. Capture was parked from the first slice's fourth second on.
+     - **Reads at the hotkey still miss the budget** (D-042's open question). Over the three runs, 429 invokes:
+       - 69 of the 80 invokes that wanted 40 tiles or more had late tiles. In 61 of them the read hadn't come back by 10 ms, so nothing was hashed. 2 made no read, since our hints might still have been in the image.
+       - Reads that came back took 0.09–0.20 ms a tile at p50 by run (reads of 10 tiles or more, n = 127). At that rate, 74 tiles, the usual count on display 5, take 7–15 ms.
+       - 87 of the 156 invokes that wanted fewer than 40 had late tiles too, 86 of them on display 1, at 150%. There the read came back (5.2 ms at p50), but hashing took 0.4 ms a tile, so 10 of 30 tiles were hashed at p50. Why hashing costs that much there wasn't looked into.
+       - The check runs change the screen and invoke about once a second, so they want more tiles than daily use may. Daily use isn't measured.
+     - **Not measured:** Bambu Studio; your daily use; the share of actions on vision hints in daily use (only in the checks: 100% on the canvas page, 8% of the 39 actions); vision on against off as a run; the first hotkey after a park.
+     - **Still open from step 8:** accessibility's 5 ms snapshot wait still uses `Condvar::wait_timeout` (`hootkey-a11y/src/win/mod.rs`), so it may be met late, as vision's was. An owned dialog's elements still come in its owner's walk.
 
 **Left out unless it pays: scroll offsets.** The brief wants vertical shifts found by per-row hashes, so that detections move along with a scroll. Searching the tiles again after a scroll may cost so little that it isn't worth it. Step 3 gives that cost: if a whole monitor's tiles take more than 50 ms of one core, scroll offsets become a step between 6 and 7 (open question 4).
 
