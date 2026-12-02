@@ -2,6 +2,98 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-039 · 2026-12-02 · A tile whose reads keep finding old pixels is read less often, down to once in 16 s
+
+- **Context:** step 6 left the blinking caret to step 7. A caret blinking in a watched tile makes it dirty twice a second. It isn't hot (D-035), so it is read in the background once a second, about 1 ms each (Spike G). That is about 0.1% of a core while it blinks, more than the 0.05 points vision may add on a still screen. The cache already keeps a tile's last four results by hash, so the caret costs reads, not searches.
+- **Options:**
+  - Read it once a second, as step 6 left it.
+  - Make it hot. Hot tiles are read only at the hotkey, but the floor of 7 changes a second is there so that one change on a quiet monitor isn't "most frames".
+  - Read it less often while its reads keep finding pixels it held before.
+- **Decision:**
+  - **Each background read that finds pixels the tile held before doubles the time to its next background read,** from 1 s up to 16 s (`Params::repeat_max`). A read with new pixels ends it. A caret blinking in a tile then costs one read in 16 s, about 0.006% of a core, by Spike G's 1 ms a read.
+  - **At the hotkey nothing changes:** every tile that isn't clean is read, repeating or not. In the background, a real change in a repeating tile is seen up to 16 s late.
+  - **A frame of the whole screen doesn't count.** The first image after capture opens is all dirty (D-036). A read that then finds the pixels the tile last had isn't a repeat: nothing changed there. Without this, every opening after a park (D-037) would have made every still tile repeating.
+  - **Our own hints count.** The tiles under them are read again after the hide and find their old pixels, so they back off too. In the measure run (D-037), 90–122 tiles were repeating at a time.
+
+  Not yet accepted by the user.
+- **Not measured:** the cost of a real caret, in cycles. The backoff has unit tests (`a_tile_repeats_until_its_pixels_are_new`, `opening_capture_again_does_not_make_still_tiles_repeat`), and the idle run counted 35–69 repeating tiles, but no run had a caret blinking in view.
+
+## D-038 · 2026-12-02 · Capture closes 2 s into a full-screen app, device kept; the shell's own windows are never full-screen apps
+
+- **Context:** M1 suspends the overlay on a monitor whose window in front covers it (D-011), and the plan closes capture there too. M1's rule also counted Alt-Tab and Task View as full-screen apps (PLAN.md). Closing capture for those would leave every tile dirty after each Alt-Tab, since the first image after opening is all dirty (D-036).
+- **Measurements:** M1's logs from 2026-11-16 to today have 397 full-screen spells, each a start and an end. 232 lasted under 2 s, 86 lasted 2–10 s, and 79 lasted 10 s or more. The log doesn't say which window it was. The check runs once a second and at each change of window in front, so the times are good to about a second.
+- **Options:**
+  - Capture: keep it open under full-screen apps, close it at once, or close it after a while.
+  - The shell's windows: leave them out by window class, by executable, or both.
+- **Decision:**
+  - **The shell's own windows never count as full-screen apps,** for the overlay's suspension too:
+    - the desktop (`Progman`, `WorkerW`)
+    - the taskbars (`Shell_TrayWnd`, `Shell_SecondaryTrayWnd`)
+    - our overlay (`HootkeyOverlay`)
+    - Alt-Tab and Task View (`XamlExplorerHostIslandWindow`, `ForegroundStaging`, `MultitaskingViewFrame`, `TaskSwitcherWnd`)
+
+    Any window of explorer.exe doesn't count either, so a File Explorer window made full-screen with F11 no longer suspends the overlay.
+  - **Capture closes on that monitor once a full-screen app has been in front for 2 s** (`power::FULLSCREEN_AFTER`). It keeps the device. By M1's log, that leaves out more than half of the spells. The overlay's suspension stays immediate.
+  - **From the hotkey until the hints go, capture is open there again.** The first image comes 9–16 ms after opening (D-036). In step 7 the app switches capture after the hotkey has been handled, so the invoke path doesn't wait for it, and reads nothing yet. Step 8 moves it before.
+
+  Not yet accepted by the user.
+- **Not measured:** none of this was tried with a real Alt-Tab, Task View or full-screen app, since that needs input. Whether the class list is complete isn't known. Whether an open duplication costs a full-screen app its independent flip is still open (D-011, D-034).
+
+## D-037 · 2026-12-02 · Capture parks after a minute without input; the rest of the power table is as planned
+
+- **Context:** step 7 (PLAN.md, "Background loop and power"). The bar: on a still screen over 10 minutes, at most 0.2% of a core for all of Hootkey, and at most 0.05 points more with vision on than off. Step 1's baseline was 0.172%, which left vision 0.028 points. An open capture keeps a device per monitor (D-034), and NVIDIA's driver adds threads to each device that wake about 65 times a second.
+- **Options:**
+  - Keep capture open while vision is on, and pay for the devices.
+  - Let the devices go once the screen is still and there was no input for a minute, as D-034 suggested.
+  - Let them go after a minute without input, whatever the screen does.
+- **Why not "still":** the taskbar's clock, shown on every monitor here, changes every minute, so no monitor is ever still for a minute. That follows from how the clock is drawn, not from a run. The first version of this step waited for both, and was changed before any run.
+- **Measurements:**
+  - **Idle run,** `idle-run.ps1 -Minutes 10`, 2026-12-02 12:00–12:11. The everyday build, with vision on, on the three monitors:
+    - 9 of the 10 slices had no input. Over those 540 s it read **0.218% of a core, over the bar**.
+    - By slice: 0.219, 0.176, 0.160, one with input, 0.285, 0.151, 0.154, 0.157, 0.436 and 0.222.
+    - Capture parked 21 s after the start, before the first slice. It stayed parked except for 60 s after an input at 12:04:34.
+  - **What the costly slices were,** from the app's log:
+    - **First, 0.219:** the accessibility worker walked Claude's window 34 times, for 3.6 s. Claude was posting its last message as the run started. Not vision.
+    - **Fifth, 0.285:** capture was open for 49 s of it after the input, with its devices made again. That is what an open capture costs: about 0.13 points over the quiet slices. It's one slice, and the screen wasn't still in it: 39 frames came in the first 30 s capture was open.
+    - **Ninth and tenth, 0.436 and 0.222:** File Explorer raised about 200 events in a minute, and was walked 6 times for 0.75 s. Not vision: capture was parked, and vision read nothing.
+  - **The quiet slices, parked: 0.151–0.176% (n = 5).** Step 1's baseline was 0.14–0.18% by slice. NVIDIA's driver threads took 0.085% over the run, against 0.097% then: the overlay's two, as before.
+  - **Parked, vision costs about nothing.** In a 30 s sample after the run, vision's thread used 0 cycles, and each capture thread 22,000–32,000 cycles, under 0.001% of a core. Vision's log line had 0 frames, wakes and reads in each parked minute.
+  - **Opening after a park:** the devices were made again in 10, 32 and 61 ms, by monitor (n = 1 each). Spike G had about 110 ms for a new NVIDIA device. Input is checked once a second, so capture opens up to a second after the input, plus that.
+  - **Latency, `measure-run.ps1 -PerCase 10`,** 2026-12-02 12:14. 90 invokes, 832 hints at p50 (982 at most). All 90 got their t2, and no snapshot was incomplete. `--measure` keeps capture open, and the background loop ran, as it does every day. Against step 5's run the same morning (D-036), with 694 hints at p50:
+
+    | | step 5, p50 / p95 / max | step 7, p50 / p95 / max |
+    | --- | --- | --- |
+    | Hotkey to screen (t2) | 20.4 / 29.8 / 48.9 ms | 26.5 / 36.0 / 46.1 ms |
+    | Hotkey to compositor (t1) | 6.6 / 9.1 / 36.4 ms | 9.1 / 14.9 / 27.7 ms |
+    | Snapshot | 3.9 / 5.8 / 31.6 ms | 6.1 / 11.4 / 25.4 ms |
+    | of which, listing windows | 0.6 / 1.6 / 2.8 ms | 1.1 / 2.7 / 8.8 ms |
+    | of which, composing | 3.2 / 4.9 / 28.7 ms | 4.8 / 8.4 / 12.9 ms |
+
+    - **p95 to the screen is 36.0 ms,** under the 100 ms bar and the 50 ms aim, but 6.2 ms later than step 5's.
+    - **The loop was busy all through.** Each minute it made 95–97 passes and 136–163 reads, of 3,900–6,000 tiles, and searched 350–470 of them. Its reads took 0.8–1.0 s a minute, on the overlay's device, and its tile work 0.4–0.9 s. Each invoke dirties the tiles under the hints, and they're read again 150 ms after the hide.
+    - **Not all of it is the loop.** Listing windows, which vision doesn't touch, took twice as long too. There were 20% more hints, and other windows were open. One run each can't say how much is the loop. A run on this build with `vision = "on-demand"` would split it.
+- **Decision:**
+  - **Capture parks after 60 s without input,** on every monitor (`power::IDLE`). Parked means the capture devices are let go, and NVIDIA's threads with them. On a still screen with no input, vision then costs nothing measurable after the first minute. While capture is open it costs about 0.13 points (one slice), more than the 0.05 allowed. So vision stays within its 0.05 points because capture parks, not because an open capture is cheap. The run as a whole read over the bar because of other apps' events and that one open minute.
+  - **The rest of the table is as planned** (`hootkey_engine::power`):
+    - **Battery saver** stops the background loop. It comes as an event (`RegisterPowerSettingNotification` with `GUID_POWER_SAVING_STATUS`), not polled.
+    - **`vision`** in the config is `"on"`, `"on-demand"` or `"off"`. Anything else gets a note, and `"on"` is used.
+    - **The tray's "Pause vision"** means `"off"` until it is turned on again, and isn't saved. It is greyed out while the config says `"off"`.
+    - **A lock or a UAC prompt** needs nothing of its own. Capture loses access and tries again by itself (D-036), and with no input it parks after a minute.
+  - **The loop** is one worker thread, below normal priority:
+    - It sleeps until the next tile is due.
+    - It reads a monitor's due tiles in one read.
+    - Its passes start at least 250 ms apart.
+    - It holds back on every monitor from a show until a frame at least 20 ms after the hide, or 250 ms without one.
+    - It asks accessibility for gaps at most once a second, through a new `AccessibilityProvider::gaps(monitor)`. On Windows that returns "no gaps known" until step 8, so every tile is watched.
+  - **One capture thread per monitor** feeds both the loop and `--measure`'s marker.
+  - **Latency: no change now.** Step 8 changes the invoke path anyway; the run with `"on-demand"` belongs there or in step 9.
+
+  Not yet accepted by the user.
+- **Not measured:**
+  - **An open capture on a really still screen.** The fifth slice followed an input, and frames came in it.
+  - **A real lock, UAC prompt, battery saver switch, or click on "Pause vision".** Each needs input or a change of power settings. The config and the power table have unit tests, and the log showed `vision started mode=On`.
+  - **A hotkey right after a park.** The hook swallows the hotkey, and whether it still counts as input for `GetLastInputInfo` wasn't checked. If it doesn't, capture stays parked through the invoke, since the plan parks on no input before it looks at the hotkey. Nothing reads at the hotkey until step 8.
+
 ## D-036 · 2026-12-02 · Tiles are read on the overlay's device; `--measure` reads capture's frames
 
 - **Context:** D-034 left step 5 one question: do reads on the overlay's device and the overlay's drawing get in each other's way? If they did, the reader would get a device per GPU, and so one more waking driver thread on NVIDIA. Step 5 built the backend in `hootkey-capture` and moved `--measure` onto it.
