@@ -279,7 +279,7 @@ Each step ends in commits that compile and pass CI, and every run that needs you
      - **Idle:** that's two NVIDIA devices more than today, about 0.06 points by single samples, more than the 0.028 left. Left to step 7.
      - **Full-screen apps:** with its device kept, a duplication gives its first image 8–9 ms after opening at p50, 15.6 ms at most, under a full-screen window of ours too. So capture can close for full-screen apps and open at the hotkey. A new NVIDIA device takes about 110 ms. Whether that window was in independent flip isn't known.
 5. **Capture backend**, with `--measure` moved onto it.
-   - **Done 2026-12-02** (D-036). `hootkey-capture` has the Desktop Duplication backend:
+   - **Done 2026-12-02** (D-036, accepted by the user the same day). `hootkey-capture` has the Desktop Duplication backend:
      - a shadow per monitor, with a keyed mutex, on that monitor's own device
      - 1 s waits, and reopening that backs off
      - a switch that closes and opens capture, keeping the device

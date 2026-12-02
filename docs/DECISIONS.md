@@ -35,6 +35,8 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **`--measure` reads its marker from capture's frames,** on the capture thread right after the frame that touched it. This replaces D-020's duplication of its own, and its 14 `unsafe` blocks went with it.
   - **Capture has `unsafe` now** (D-017), in `win/d3d.rs` alone: 33 blocks, nearly all one call each. The rest of the crate has none, the shadow's logic and the reader included. The check's example has one, to keep the display on.
   - **Frames report only what changed,** with move rects at both ends, as the plan's Capture section has it. This replaces D-007's "keeps reporting move rects".
+
+  Accepted by the user on 2026-12-02.
 - **Not measured:**
   - **The idle cost.** So far capture starts only with `--measure`, so the everyday build has no new devices; that is by the code, not measured. With `--measure`, capture adds a device per monitor. The idle bar is step 7's.
   - Reads of 1 or 16 tiles against drawing. Only the whole frame was tried, since it holds the lock longest.
