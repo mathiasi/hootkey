@@ -1,6 +1,6 @@
 # M2 plan: vision where accessibility is blind
 
-Status: **approved 2026-11-25**, with the answers to its open questions at the end. Step 1 done 2026-11-27: 0.17% of a core idle, under the bar. Step 2 done 2026-11-27: `known` is rule C, and the done check's app is Bambu Studio (D-027). Step 3 done 2026-12-01: the classical detector and the bench, with two rules added after a look at Bambu Studio ([bench/classic-baseline.md](bench/classic-baseline.md)); you then chose to go on to step 4. Step 4 done 2026-12-01: a shadow copy on a capture device per monitor, read through a shared texture (D-034); it leaves the idle bar to step 7. Step 5 done 2026-12-02: the capture backend, with `--measure` on it; reads stay on the overlay's device (D-036). Step 6 done 2026-12-01: the tile cache; the tiles stay 256 / 32 (D-035). Step 7 done 2026-12-02: the background loop and the power table; capture parks after a minute without input, so a still screen costs what it did before vision (D-037 to D-039). Step 8 done 2026-12-02: gaps, the merge and the invoke path, with a 10 ms deadline for vision at the hotkey (D-040 to D-043). Step 9 measured 2026-12-02: the canvas page (95, 100 and 100 of 100), the bench in CI, and the hotkey (36.0 ms at p95) pass, and so do M1's 39 actions with vision on; idle passes on the minutes that are truly still (0.185% and 0.177% of a core, D-045), though not on every minute without input (0.361% and 0.288%), and Bambu Studio and your daily use are still to come (D-044). M1's plan, done and signed off on 2026-11-24, is in [plans/M1.md](plans/M1.md), and M0's is in [plans/M0.md](plans/M0.md). Their core types, threads and pinned versions still hold unless this plan says otherwise.
+Status: **approved 2026-11-25**, with the answers to its open questions at the end. Step 1 done 2026-11-27: 0.17% of a core idle, under the bar. Step 2 done 2026-11-27: `known` is rule C, and the done check's app is Bambu Studio (D-027). Step 3 done 2026-12-01: the classical detector and the bench, with two rules added after a look at Bambu Studio ([bench/classic-baseline.md](bench/classic-baseline.md)); you then chose to go on to step 4. Step 4 done 2026-12-01: a shadow copy on a capture device per monitor, read through a shared texture (D-034); it leaves the idle bar to step 7. Step 5 done 2026-12-02: the capture backend, with `--measure` on it; reads stay on the overlay's device (D-036). Step 6 done 2026-12-01: the tile cache; the tiles stay 256 / 32 (D-035). Step 7 done 2026-12-02: the background loop and the power table; capture parks after a minute without input, so a still screen costs what it did before vision (D-037 to D-039). Step 8 done 2026-12-02: gaps, the merge and the invoke path, with a 10 ms deadline for vision at the hotkey (D-040 to D-043). Step 9 measured 2026-12-02: the canvas page (95, 100 and 100 of 100), the bench in CI, and the hotkey (36.0 ms at p95) pass, and so do M1's 39 actions with vision on; idle passes on the minutes that are truly still (0.185% and 0.177% of a core, D-045), though not on every minute without input (0.361% and 0.288%), and Bambu Studio and your daily use are still to come (D-044). D-046, accepted 2026-12-03, follows up D-042: at the hotkey, vision reads the nearest tiles that fit, in chunks; invokes that wanted 40 tiles or more hashed 58% of them, against 33% in step 9's run, and the canvas page still gets 95, 100 and 100. The checks then wanted 2.4–3 times the tiles, because a read at the hotkey put off the background's next read of that tile. Now it leaves the background's schedule alone: the canvas page wants about step 9's tiles again, hashes 48% of them, and still gets 95, 100 and 100. M1's plan, done and signed off on 2026-11-24, is in [plans/M1.md](plans/M1.md), and M0's is in [plans/M0.md](plans/M0.md). Their core types, threads and pinned versions still hold unless this plan says otherwise.
 
 ## Goal
 
@@ -407,6 +407,59 @@ Each step ends in commits that compile and pass CI, and every run that needs you
        - Reads that came back took 0.09–0.20 ms a tile at p50 by run (reads of 10 tiles or more, n = 127). At that rate, 74 tiles, the usual count on display 5, take 7–15 ms.
        - 87 of the 156 invokes that wanted fewer than 40 had late tiles too, 86 of them on display 1, at 150%. There the read came back (5.2 ms at p50), but hashing took 0.4 ms a tile, so 10 of 30 tiles were hashed at p50. Why hashing costs that much there wasn't looked into.
        - The check runs change the screen and invoke about once a second, so they want more tiles than daily use may. Daily use isn't measured.
+     - **Follow-up of D-042: reads in chunks, nearest the cursor first** (D-046, accepted 2026-12-03). At the hotkey, vision now reads only the tiles nearest the cursor that it can read, hash and search by the deadline less 1 ms, in a few reads, the first planned in half the time. Tiles not read stay dirty. Measured 2026-12-03 with `measure-run.ps1 -PerCase 10` and the PR's build (392045a), in a hands-off run of about 3 minutes that you approved: 90 invokes, all complete, all with their t2.
+
+       | | Step 9's run | Step 8's second run | With D-046 | With the fix |
+       | --- | --- | --- | --- | --- |
+       | Invokes that wanted 40 tiles or more | 12 | 42 | 38 | 30 |
+       | of them, nothing hashed | 8 | 17 | 0 | 1 |
+       | of them, 8 tiles or more hashed | 4 | 19 | 35 | 28 |
+       | of them, tiles hashed | 297 of 904 | 1,086 of 2,783 | 1,419 of 2,429 | 775 of 1,867 |
+       | Invokes with a read not back by the deadline | 8 | 16 | 3 | 4 |
+       | Invokes with tiles late | 9 | 32 | 33 | 30 |
+       | Tiles wanted, all invokes | 1,075 | 2,914 | 2,607 | 1,960 |
+       | Vision hints, p50 / max | 24 / 71 | 51 / 153 | 26 / 148 | 66 / 82 |
+       | Hotkey to vision's end, p50 / p95 / max | 1.5 / 10.0 / 10.0 | 5.3 / 10.0 / 14.9 | 3.5 / 10.0 / 10.5 | 1.7 / 10.0 / 10.3 |
+       | Hotkey to screen (t2), p50 / p95 / max | 21.5 / 36.0 / 76.9 | 24.2 / 35.3 / 47.0 | 22.3 / 33.1 / 37.7 | 27.4 / 51.6 / 106.0 |
+
+       Times in ms; n = 90 invokes in each run, all complete. "With D-046" is its first build (392045a); "With the fix" is 251fc58, measured later the same day (below). Reads and hashing go nearest the cursor first, so 8 tiles hashed are the nearest 8.
+       - **A read not back** is the new log field (`tiles_reading`) here. In the earlier runs, which made one read, it is the invokes with late tiles and nothing read. The 3 were each a second read, of 15, 15 and 3 tiles. The first read came back in all 90 invokes.
+       - **This run wanted 2.4 times the tiles of step 9's,** about as many as step 8's second run. Display 5 wanted 52–84 tiles in all 30 of its invokes. Display 1 wanted all 40 in 8 of Edge's 10, where step 9's run wanted them once and then 2. The canvas check below wanted 3 times step 9's tiles on the same page, so this is likely this change's own doing, not the screen's. Vision's log had 2,632, 1,807 and 1,808 frames a minute, against 1,287, 1,624 and 888 in step 9's run.
+       - **Display 1, at 150%,** hashed 1–12 of its 40 tiles (n = 8). A tile costs 0.45 ms there at p50, for the downscale. 3 hashed fewer than 8. In one of them the worker was still in a background read and started at 7.4 ms.
+       - **Invokes that wanted 40 or more stopped at 8.6 ms at p50** (n = 31 with tiles late), when the next read no longer fitted before the 1 ms margin.
+       - **Fewer than 40 wanted:** 2 of 38 had late tiles, against 0 of 37 in step 9's run. One was on display 1 (9 of 20 hashed). One was on display 6, whose second read, of 3 tiles, wasn't back (12 of 15 hashed). One read of all 15 might have been back: each read costs about 1 ms of its own.
+       - **The 10.5 ms for vision's end** was an invoke that reached the engine at 9.8 ms and wanted no tiles.
+       - **Canvas page,** `check-run.ps1 -Check canvas`, the same day and build, in a hands-off run of about 6 minutes that you approved: **95, 100 and 100 of 100 buttons clicked, as in step 9,** all 295 on vision hints. The 5 misses were on display 1 again. t1: 12.5 ms at p95 (n = 300), against 12.6.
+
+         | At the hotkey, n = 300 | Step 9's canvas run | With D-046 | With the fix |
+         | --- | --- | --- | --- |
+         | Invokes that hashed nothing | 51 | 9 | 3 |
+         | Invokes with a read not back by the deadline | 51 | 10 | 4 |
+         | Tiles hashed | 1,218 of 6,549 (19%) | 7,175 of 19,555 (37%) | 3,293 of 6,894 (48%) |
+         | Tiles wanted, p50: displays 1, 5 and 6 | 26, 74 and 0 | 39, 84 and 82 | 32, 28 and 0 |
+         | Tiles wanted, mean: displays 1, 5 and 6 | 25, 39 and 1.7 | 37, 82 and 77 | 24, 26 and 19 |
+         | Invokes with tiles late | 132 | 280 | 136 |
+         | Vision hints, p50: displays 1, 5 and 6 | 122, 136 and 137 | 128, 136 and 192 | 175, 183 and 140 |
+
+         Step 9's are the first 300 Chrome invokes of its check run in the invoke log.
+       - **3 times the tiles were wanted on the same page.** Vision's background read about 3,700 tiles a minute, against 6,400–7,200 in step 9's canvas run. Tiles counted as repeating rose to 199 a minute, against at most 105.
+       - **Why: a loop.** A diagnostic build logged at each hotkey why each wanted tile hadn't been read in the background, in a canvas check on displays 1 and 6, 40 buttons each, that you approved. 2,479 of the 2,547 wanted on display 6, and 1,269 of the 1,275 on display 1, were waiting out the background's limit of one read a tile a second. Most of them were repeating, which doubles the limit. The hotkey's read of a tile counted toward that limit, and as a repeat when it found the pixels the tile had. So the background didn't read the tile before the next hotkey, which found it dirty again. In step 9's canvas run, the hotkey hashed no tile on display 6, so the loop couldn't start there.
+       - **The fix:** a read at the hotkey now cleans the tile and gives its result, but leaves the background's schedule alone (D-046). In the same check with it, which you approved: no tile was repeating at any hotkey, and 38 and 40 of 40 buttons were clicked.
+
+         | Tiles at the hotkey | Step 9's canvas run | Without the fix | With it |
+         | --- | --- | --- | --- |
+         | Display 6: wanted a hotkey, mean | 1.7 | 64 | 36 |
+         | Display 6: invokes with tiles late | 2 | 37 | 17 |
+         | Display 1: wanted a hotkey, mean | 25 | 32 | 40 |
+         | Display 1: invokes with tiles late | 81 | 39 | 39 |
+
+         n = 100 hotkeys a display in step 9's run, 40 without the fix, and 40 and 39 with it.
+       - **Two effects of our hints' frames remain** in the check, where hotkeys come 1.1 s apart. Each hotkey dirties every tile on its display, as our hints' frames count as changes. Display 6 wanted 75 to 84 tiles at every other hotkey: those tiles kept 1 repeat each, so the background reads them every 2 s. Display 1 was hot from its second hotkey on, as our hints' frames kept it from a second with no change, and hot tiles are read only at the hotkey. Both start by chance. D-046 has the details.
+       - **The measure run and the full canvas check with the fix** (251fc58), the same day, in hands-off runs of about 9 minutes that you approved. Their columns are in the two tables above.
+         - **Canvas page: 95, 100 and 100 of 100 buttons clicked,** as before, all 300 actions on vision hints. The tiles wanted are back to step 9's: 6,894, against 19,555 with the first build and 6,549 in step 9's run. 48% of them were hashed, against 37% and 19%. Display 5, which hashed 6% in step 9's run, hashed 70%. The background read 4,000–6,700 tiles a minute, against about 3,700 and 6,400–7,200, and repeating tiles were 29–66 a minute, against up to 199 and 105. The two effects showed again: display 5 wanted 39–58 tiles at every other hotkey, and display 6 wanted 84 at about every fourth or fifth.
+         - **Measure run:** 1,960 tiles wanted, against 2,607 with the first build. Of the 30 invokes that wanted 40 or more, 1 hashed nothing and 28 hashed 8 or more. Display 1 wanted all 40 in Edge's 10 invokes, and display 5 wanted 53–83 in 20 of its 30.
+         - **t2 was slower in the measure run:** 27.4 ms at p50 and 51.6 at p95, against 22.3 and 33.1. Not vision's: it ended by 10.3 ms in all 90 invokes. The screen had more on it, 938 hints at p50 against 648. The slow invokes were in the Claude app, where the accessibility snapshot took up to 84 ms and t2 was 100.2 ms at p95 (n = 30). In Explorer and Edge, t2 was 39.1 and 38.5 ms at p95 (n = 30 each), against 31.4 and 33.5.
+       - **Not measured:** daily use; how far the learned costs were from each read's; how often the two effects start; how much of the slower t2 was the screen's.
      - **Not measured:** Bambu Studio; your daily use; the share of actions on vision hints in daily use (only in the checks: 100% on the canvas page, 8% of the 39 actions); vision on against off as a run; the first hotkey after a park.
      - **Still open from step 8:** accessibility's 5 ms snapshot wait still uses `Condvar::wait_timeout` (`hootkey-a11y/src/win/mod.rs`), so it may be met late, as vision's was. An owned dialog's elements still come in its owner's walk.
 

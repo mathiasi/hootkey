@@ -90,8 +90,15 @@ pub struct RefreshRecord {
     /// In the gaps and not clean: those it meant to read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tiles_wanted: Option<u32>,
+    /// Reads that came back, each of the nearest tiles that fit (D-046).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reads: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tiles_read: Option<u32>,
+    /// In a read that hadn't come back by the time the engine took the
+    /// results: late.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tiles_reading: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tiles_hashed: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -140,9 +147,13 @@ const T1: (&str, Get) = ("hotkey to compositor (t1)", |r| r.t1_ms);
 const T2: (&str, Get) = ("hotkey to screen (t2)", |r| r.t2_ms);
 
 /// Tiles per invoke at the hotkey, and vision's part of the hints.
-const VISION: [(&str, Get); 7] = [
+const VISION: [(&str, Get); 9] = [
     ("tiles wanted", |r| r.refresh.tiles_wanted.map(f64::from)),
+    ("  reads", |r| r.refresh.reads.map(f64::from)),
     ("  read", |r| r.refresh.tiles_read.map(f64::from)),
+    ("  in a read not back", |r| {
+        r.refresh.tiles_reading.map(f64::from)
+    }),
     ("  hashed", |r| r.refresh.tiles_hashed.map(f64::from)),
     ("  searched", |r| r.refresh.tiles_searched.map(f64::from)),
     ("  late", |r| r.refresh.tiles_late.map(f64::from)),
@@ -324,9 +335,14 @@ pub fn report(text: &str) -> String {
             .iter()
             .filter(|r| r.refresh.tiles_late.is_some_and(|n| n > 0))
             .count();
+        let not_back = with_vision
+            .iter()
+            .filter(|r| r.refresh.tiles_reading.is_some_and(|n| n > 0))
+            .count();
         let _ = writeln!(
             out,
-            "  Invokes with a refresh: {refreshed} of {}; with tiles late: {late}.",
+            "  Invokes with a refresh: {refreshed} of {}; with tiles late: {late}; \
+             with a read not back by the deadline: {not_back}.",
             with_vision.len()
         );
     }
@@ -512,7 +528,9 @@ mod tests {
             vision_boxes: Some(vision_hints * 2),
             refresh: RefreshRecord {
                 tiles_wanted: Some(10),
+                reads: Some(1),
                 tiles_read: Some(10),
+                tiles_reading: Some(late),
                 tiles_hashed: Some(10 - late),
                 tiles_searched: Some(2),
                 tiles_late: Some(late),
@@ -557,9 +575,17 @@ mod tests {
             "waiting for vision 4.0 4.0 4.0 4"
         );
         assert_eq!(line("late"), "late 0.0 2.0 2.0 4");
+        assert_eq!(line("reads"), "reads 1.0 1.0 1.0 4");
+        assert_eq!(
+            line("in a read not back"),
+            "in a read not back 0.0 2.0 2.0 4"
+        );
         assert_eq!(line("vision hints"), "vision hints 30.0 30.0 30.0 4");
         assert!(
-            text.contains("Invokes with a refresh: 4 of 4; with tiles late: 1."),
+            text.contains(
+                "Invokes with a refresh: 4 of 4; with tiles late: 1; \
+                 with a read not back by the deadline: 1."
+            ),
             "{text}"
         );
         assert_eq!(line("all apps"), "all apps 4 2 50%");

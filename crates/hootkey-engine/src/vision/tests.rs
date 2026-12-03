@@ -47,7 +47,16 @@ fn params() -> Params {
         hide_margin: Duration::from_millis(10),
         hide_timeout: Duration::from_millis(300),
         retry_after: Duration::from_millis(100),
+        ..Params::default()
     }
+}
+
+/// What the fake reader was asked to read, read by read; and how long it
+/// takes per area.
+#[derive(Clone, Default)]
+struct Reads {
+    areas: Arc<Mutex<Vec<Vec<Rect>>>>,
+    per_area: Arc<Mutex<Duration>>,
 }
 
 /// One frame: what changed, and the screen after it if it changed.
@@ -63,6 +72,7 @@ struct FakeCapture {
     feeds: Mutex<HashMap<MonitorId, Receiver<Feed>>>,
     images: HashMap<MonitorId, Image>,
     reads: Arc<AtomicUsize>,
+    log: Reads,
 }
 
 impl ScreenCapture for FakeCapture {
@@ -81,6 +91,7 @@ impl ScreenCapture for FakeCapture {
             switch: Switch::new(),
             dirty: Vec::new(),
             reads: self.reads.clone(),
+            log: self.log.clone(),
         }))
     }
 }
@@ -92,6 +103,7 @@ struct FakeStream {
     switch: Switch,
     dirty: Vec<Rect>,
     reads: Arc<AtomicUsize>,
+    log: Reads,
 }
 
 impl MonitorStream for FakeStream {
@@ -124,6 +136,7 @@ impl MonitorStream for FakeStream {
         Ok(Box::new(FakeReader {
             image: self.image.clone(),
             reads: self.reads.clone(),
+            log: self.log.clone(),
         }))
     }
 
@@ -135,11 +148,17 @@ impl MonitorStream for FakeStream {
 struct FakeReader {
     image: Image,
     reads: Arc<AtomicUsize>,
+    log: Reads,
 }
 
 impl PixelReader for FakeReader {
     fn read(&mut self, areas: &[Rect], out: &mut PixelBuffer) -> Result<Timestamp, CaptureError> {
         out.clear();
+        lock(&self.log.areas).push(areas.to_vec());
+        let per_area = *lock(&self.log.per_area);
+        if !per_area.is_zero() {
+            thread::sleep(per_area * u32::try_from(areas.len()).unwrap());
+        }
         let image = lock(&self.image);
         let Some((bgra, at)) = image.as_ref() else {
             return Err(CaptureError::NoImage);
@@ -190,6 +209,7 @@ struct Rig {
     feeds: HashMap<MonitorId, Sender<Feed>>,
     screens: HashMap<MonitorId, Vec<u8>>,
     reads: Arc<AtomicUsize>,
+    log: Reads,
     searches: Arc<AtomicUsize>,
     a11y: Arc<MockA11y>,
 }
@@ -209,11 +229,13 @@ impl Rig {
             images.insert(m.id, Image::default());
         }
         let reads = Arc::new(AtomicUsize::new(0));
+        let log = Reads::default();
         let capture = FakeCapture {
             monitors: monitors.clone(),
             feeds: Mutex::new(rxs),
             images,
             reads: reads.clone(),
+            log: log.clone(),
         };
         let searches = Arc::new(AtomicUsize::new(0));
         let a11y = Arc::new(a11y);
@@ -240,6 +262,7 @@ impl Rig {
             feeds,
             screens,
             reads,
+            log,
             searches,
             a11y,
         }
@@ -288,6 +311,16 @@ impl Rig {
             *seen += self.vision.take_stats().frames;
             *seen >= n
         }));
+    }
+
+    /// The tiles the hotkey on monitor `id` would read now, with the cursor
+    /// at the top left.
+    fn on_demand(&self, id: u32) -> Vec<TileId> {
+        let shared = &self.vision.shared;
+        let i = shared.index(MonitorId(id)).unwrap();
+        lock(&shared.monitors[i].state)
+            .cache
+            .on_demand(Point::new(0, 0))
     }
 
     /// The hotkey on monitor 1, with the cursor at the top left, and as
@@ -516,8 +549,8 @@ fn the_hotkey_reads_every_tile_not_clean_and_gives_what_was_found() {
     let got = rig.hotkey();
     let r = got.refresh.unwrap();
     assert_eq!(
-        (r.wanted, r.read, r.hashed, r.searched, r.late),
-        (24, 24, 24, 24, 0),
+        (r.wanted, r.read, r.hashed, r.searched, r.late, r.reading),
+        (24, 24, 24, 24, 0, 0),
         "{r:?}"
     );
     assert!(r.started <= r.ended);
@@ -528,7 +561,12 @@ fn the_hotkey_reads_every_tile_not_clean_and_gives_what_was_found() {
         click_point: Point::new(5, 5),
         confidence: 0.5,
     }));
-    assert_eq!(rig.reads(), 1);
+    // Three quarters of this small screen is 11.7 of its 24 tiles, all
+    // 256 px square, and past that the reader would copy the whole image:
+    // reads of 11, 11 and 2.
+    assert_eq!((r.reads, rig.reads()), (3, 3));
+    let sizes: Vec<usize> = lock(&rig.log.areas).iter().map(Vec::len).collect();
+    assert_eq!(sizes, [11, 11, 2]);
 
     // Only what changed since.
     rig.change(1, CARET, 0);
@@ -543,7 +581,7 @@ fn the_hotkey_reads_every_tile_not_clean_and_gives_what_was_found() {
     let got = rig.hotkey();
     assert_eq!(got.refresh.unwrap().wanted, 0);
     assert_eq!(got.boxes.len(), 24);
-    assert_eq!(rig.reads(), 2);
+    assert_eq!(rig.reads(), 4);
     // Another monitor's snapshot has no refresh.
     assert_eq!(
         rig.vision.handle().snapshot(MonitorId(2)),
@@ -663,5 +701,167 @@ fn with_the_loop_off_gaps_are_asked_after_the_hotkey() {
     rig.change(1, FAR, 0);
     rig.change(1, CARET, 0);
     rig.frames(&mut frames, 3);
+    // The worker watches the gaps just after it asks for them. Both frames
+    // are in the cache, so one tile means FAR's is no longer watched.
+    assert!(until(|| rig.on_demand(1).len() == 1));
     assert_eq!(rig.hotkey().refresh.unwrap().wanted, 1);
+}
+
+fn ms(t: f64) -> Duration {
+    Duration::from_secs_f64(t / 1000.0)
+}
+
+fn near(a: f64, b: f64, by: f64) -> bool {
+    (a - b).abs() <= by
+}
+
+/// A read 1 ms, plus 0.1 ms a tile; a tile 0.4 ms more.
+fn half_ms_a_tile() -> Learned {
+    Learned::new(Costs {
+        fixed: ms(1.0),
+        per_tile: ms(0.1),
+        tile: ms(0.4),
+    })
+}
+
+#[test]
+fn the_cost_of_a_read_starts_as_given_and_follows_reads_of_different_sizes() {
+    let mut l = Learned::new(Costs::default());
+    let (fixed, per_tile) = l.line();
+    assert!(near(fixed, 1.5, 1e-9) && near(per_tile, 0.25, 1e-9));
+    for _ in 0..30 {
+        for n in [2, 10, 30] {
+            l.read(n, ms(1.0 + 0.1 * n as f64));
+        }
+    }
+    let (fixed, per_tile) = l.line();
+    assert!(
+        near(fixed, 1.0, 0.05) && near(per_tile, 0.1, 0.01),
+        "{fixed} {per_tile}"
+    );
+    // Newer reads count most.
+    for _ in 0..20 {
+        for n in [2, 10, 30] {
+            l.read(n, ms(1.0 + 0.3 * n as f64));
+        }
+    }
+    let (_, per_tile) = l.line();
+    assert!(near(per_tile, 0.3, 0.02), "{per_tile}");
+}
+
+#[test]
+fn reads_of_one_size_keep_a_slope_from_the_start() {
+    let mut l = Learned::new(Costs::default());
+    for _ in 0..50 {
+        l.read(1, ms(0.8));
+    }
+    let (fixed, per_tile) = l.line();
+    // A tile costs what was timed, and more tiles more.
+    assert!(near(fixed + per_tile, 0.8, 0.05), "{fixed} {per_tile}");
+    assert!(per_tile > 0.1, "{per_tile}");
+    // Reads that read nothing tell nothing.
+    let before = l;
+    l.read(0, ms(5.0));
+    assert_eq!(l, before);
+}
+
+#[test]
+fn a_tile_costs_what_tiles_cost_lately() {
+    let mut l = Learned::new(Costs::default());
+    for _ in 0..100 {
+        l.tile(ms(0.04));
+    }
+    assert!(near(l.tile, 0.04, 0.001), "{}", l.tile);
+}
+
+#[test]
+fn as_many_tiles_fit_as_the_time_allows() {
+    let l = half_ms_a_tile();
+    assert_eq!(l.fits(ms(10.2)), 18);
+    assert_eq!(l.fits(ms(1.6)), 1);
+    assert_eq!(l.fits(ms(1.2)), 0);
+    assert_eq!(l.fits(Duration::ZERO), 0);
+}
+
+#[test]
+fn the_first_read_at_the_hotkey_takes_what_fits_in_half_the_time() {
+    let l = half_ms_a_tile();
+    let small: Vec<Rect> = (0..40).map(|k| Rect::new(k * 10, 0, 10, 10)).collect();
+    let screen = (2560, 1440);
+    assert_eq!(chunk(&l, ms(9.2), false, &small, screen), 16);
+    assert_eq!(chunk(&l, ms(9.2), true, &small, screen), 7);
+    // At least one tile, if one fits at all.
+    assert_eq!(chunk(&l, ms(2.0), true, &small, screen), 1);
+    assert_eq!(chunk(&l, ms(1.2), true, &small, screen), 0);
+    // No more than there are.
+    assert_eq!(
+        chunk(&l, Duration::from_secs(1), true, &small[..5], screen),
+        5
+    );
+}
+
+#[test]
+fn a_read_at_the_hotkey_never_copies_the_whole_image() {
+    let l = half_ms_a_tile();
+    // Three quarters of a 2560×1440 monitor is 42.2 of these tiles.
+    let tiles: Vec<Rect> = (0..84).map(|k| Rect::new(k * 224, 0, 256, 256)).collect();
+    assert_eq!(
+        chunk(&l, Duration::from_secs(1), false, &tiles, (2560, 1440)),
+        42
+    );
+}
+
+/// The fake monitor's tiles, nearest (0, 0) first, as the hotkey reads
+/// them.
+fn nearest_first() -> Vec<Rect> {
+    let mut cache = TileCache::new(&monitor(1), params().cache, Timestamp::now()).unwrap();
+    cache.frame(Timestamp::now(), &[Rect::new(0, 0, W, H)]);
+    cache
+        .on_demand(Point::new(0, 0))
+        .into_iter()
+        .map(|id| cache.area_px(id))
+        .collect()
+}
+
+#[test]
+fn the_hotkey_reads_the_nearest_tiles_that_fit_and_leaves_the_rest_dirty() {
+    // Reads take 20 ms a tile, and are taken to: in half of 100 ms, less
+    // the margin, the first read fits 2 tiles.
+    let params = Params {
+        costs: Costs {
+            fixed: Duration::ZERO,
+            per_tile: Duration::from_millis(20),
+            tile: Duration::ZERO,
+        },
+        ..params()
+    };
+    let rig = Rig::with(&[1], false, MockA11y::new(), params);
+    *lock(&rig.log.per_area) = Duration::from_millis(20);
+    let mut frames = 0;
+    rig.first_image(1);
+    rig.frames(&mut frames, 1);
+    let deadline = Timestamp::now().saturating_add(Duration::from_millis(100));
+    let r = rig.hotkey_until(deadline).refresh.unwrap();
+
+    // Whatever the machine: the first read's size, and nearest first.
+    let reads = lock(&rig.log.areas).clone();
+    assert!(reads.first().is_none_or(|a| a.len() <= 2), "{reads:?}");
+    let asked = reads.concat();
+    assert_eq!(asked, nearest_first()[..asked.len()]);
+    assert!(asked.len() < 24, "{reads:?}");
+    let asked = u32::try_from(asked.len()).unwrap();
+    assert!(r.read + r.reading <= asked, "{r:?}");
+    assert!(r.reads <= u32::try_from(reads.len()).unwrap(), "{r:?}");
+    assert_eq!((r.wanted, r.late), (24, 24 - r.hashed), "{r:?}");
+
+    // What wasn't read stays dirty, and what was hashed in time is clean.
+    // (A tile hashed just as the engine took the results is clean but
+    // counted late.) The next hotkey, with time, does the rest.
+    *lock(&rig.log.per_area) = Duration::ZERO;
+    let next = rig.hotkey().refresh.unwrap();
+    assert!(
+        (24 - asked..=24 - r.hashed).contains(&next.wanted),
+        "{r:?} {next:?}"
+    );
+    assert_eq!((next.read, next.late), (next.wanted, 0), "{next:?}");
 }

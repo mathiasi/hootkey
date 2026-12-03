@@ -16,11 +16,13 @@
 //!   frames still go to the caches, so they know what is dirty at the
 //!   hotkey, but nothing is read in the background.
 //! - **At the hotkey** ([`VisionProvider::refresh`]), the worker drops
-//!   what it is doing and reads, in one read, every tile of the cursor's
-//!   monitor that is in a gap and not clean. It hashes and searches them
-//!   nearest the cursor first, until the deadline. Tiles not done by then
-//!   give their last result. With the background loop off, gaps are asked
-//!   after it, so the next hotkey has them.
+//!   what it is doing and reads the tiles of the cursor's monitor that are
+//!   in a gap and not clean, nearest the cursor first. A read can't be
+//!   stopped, so it reads them in chunks, each only as many as fit before
+//!   the deadline with their hashing and search, by what reads and tiles
+//!   have cost on that monitor (D-046). Tiles not done by the deadline give
+//!   their last result, and those not read stay dirty. With the background
+//!   loop off, gaps are asked after it, so the next hotkey has them.
 //!
 //! Capture itself is switched by the power policy ([`crate::power`]):
 //! [`Vision::apply`] sets each monitor's [`Switch`]. While a monitor's
@@ -33,6 +35,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use hootkey_a11y::AccessibilityProvider;
+use hootkey_capture::rects::whole_image_pays;
 use hootkey_capture::{
     Capture, CaptureError, CaptureThread, Frame, MonitorStream, PixelBuffer, PixelReader,
     ScreenCapture, Switch, WAIT,
@@ -62,6 +65,12 @@ pub struct Params {
     pub hide_timeout: Duration,
     /// After a failed read, a monitor is left alone this long.
     pub retry_after: Duration,
+    /// What reads and tiles are taken to cost on a monitor until the worker
+    /// has timed its own there.
+    pub costs: Costs,
+    /// A read at the hotkey is planned to be done, with its tiles' hashing
+    /// and search, this long before the deadline.
+    pub read_margin: Duration,
 }
 
 impl Default for Params {
@@ -73,7 +82,125 @@ impl Default for Params {
             hide_margin: Duration::from_millis(20),
             hide_timeout: Duration::from_millis(250),
             retry_after: Duration::from_secs(1),
+            costs: Costs::default(),
+            // Reads ran 0.6–1.5 ms over the line fitted to their monitor's
+            // reads at p90 in step 9's log. Past the margin, a slow read
+            // eats into its tiles' hashing, which stops at the deadline
+            // (D-046).
+            read_margin: Duration::from_millis(1),
         }
+    }
+}
+
+/// What a read and a tile cost (D-046): a read `fixed`, and `per_tile` for
+/// each tile in it; then each tile's downscaling, hashing and search
+/// `tile`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Costs {
+    pub fixed: Duration,
+    pub per_tile: Duration,
+    pub tile: Duration,
+}
+
+impl Default for Costs {
+    /// On the high side of step 9's log, so the first reads are small: a
+    /// read cost 0.8–1.5 ms and 0.10–0.20 ms a tile on the three monitors,
+    /// and a tile 0.04 ms, or 0.45 at 150%, where downscaling isn't a copy.
+    fn default() -> Self {
+        Self {
+            fixed: Duration::from_micros(1500),
+            per_tile: Duration::from_micros(250),
+            tile: Duration::from_micros(500),
+        }
+    }
+}
+
+fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
+}
+
+/// What reads and tiles cost on one monitor, learned from the worker's own
+/// reads there, in the background and at the hotkey. In ms.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Learned {
+    /// A line through the reads' times against their tile counts, fitted by
+    /// least squares, newer reads weighing more: the sums of the weights,
+    /// and of each weight times n, n², t and n·t.
+    sums: [f64; 5],
+    /// The line until reads have been timed.
+    start: (f64, f64),
+    /// A tile's downscaling, hashing and search, on average.
+    tile: f64,
+}
+
+impl Learned {
+    /// Each read or tile timed counts this much against all before it, so
+    /// the last 10 or so count most.
+    const NEW: f64 = 0.1;
+    /// The starting line counts as reads of 1 and 32 tiles, each of this
+    /// weight, so it holds until reads of different sizes have been timed.
+    const START: [(f64, f64); 2] = [(1.0, 0.05), (32.0, 0.05)];
+
+    fn new(c: Costs) -> Self {
+        Self {
+            sums: [0.0; 5],
+            start: (ms(c.fixed), ms(c.per_tile)),
+            tile: ms(c.tile),
+        }
+    }
+
+    fn add(sums: &mut [f64; 5], weight: f64, n: f64, t: f64) {
+        sums[0] += weight;
+        sums[1] += weight * n;
+        sums[2] += weight * n * n;
+        sums[3] += weight * t;
+        sums[4] += weight * n * t;
+    }
+
+    /// A read of `tiles` took `took`.
+    fn read(&mut self, tiles: usize, took: Duration) {
+        if tiles == 0 {
+            return;
+        }
+        for s in &mut self.sums {
+            *s *= 1.0 - Self::NEW;
+        }
+        Self::add(&mut self.sums, 1.0, tiles as f64, ms(took));
+    }
+
+    /// A tile's downscaling, hashing and search took `took`.
+    fn tile(&mut self, took: Duration) {
+        self.tile += Self::NEW * (ms(took) - self.tile);
+    }
+
+    /// A read's fixed cost and its cost per tile, in ms.
+    fn line(&self) -> (f64, f64) {
+        let mut s = self.sums;
+        let (fixed, per_tile) = self.start;
+        for (n, weight) in Self::START {
+            Self::add(&mut s, weight, n, fixed + per_tile * n);
+        }
+        // Never zero: the starting line has two tile counts.
+        let det = s[0] * s[2] - s[1] * s[1];
+        let per_tile = if det > 0.0 {
+            ((s[0] * s[4] - s[1] * s[3]) / det).max(0.0)
+        } else {
+            per_tile
+        };
+        let fixed = ((s[3] - per_tile * s[1]) / s[0]).max(0.0);
+        (fixed, per_tile)
+    }
+
+    /// How many tiles one read may take, for them to be read, hashed and
+    /// searched within `time`.
+    fn fits(&self, time: Duration) -> usize {
+        let (fixed, per_tile) = self.line();
+        let left = ms(time) - fixed;
+        if left <= 0.0 {
+            return 0;
+        }
+        // Saturates, if nothing seems to cost anything.
+        (left / (per_tile + self.tile)).floor() as usize
     }
 }
 
@@ -203,6 +330,8 @@ struct Answer {
     refresh: Refresh,
     /// Tiles whose new result is in.
     done: u32,
+    /// Tiles in the read under way, if one is.
+    reading: u32,
     /// The worker started on it.
     begun: bool,
     /// The worker is done with it.
@@ -323,6 +452,7 @@ impl Shared {
                     ..Refresh::default()
                 },
                 done: 0,
+                reading: 0,
                 begun: false,
                 finished: false,
                 taken: false,
@@ -360,6 +490,7 @@ impl Shared {
         let mut r = a.refresh;
         if !a.finished {
             r.ended = now.duration_since(ask.at);
+            r.reading = a.reading;
         }
         if !a.begun {
             // It never started: not before the end.
@@ -511,6 +642,7 @@ impl Vision {
             a11y,
             detector,
             readers,
+            learned: vec![Learned::new(options.params.costs); monitors.len()],
             failed_until: vec![None; monitors.len()],
             last_error: String::new(),
             gaps: vec![None; monitors.len()],
@@ -643,6 +775,8 @@ struct Worker {
     a11y: Arc<dyn AccessibilityProvider>,
     detector: Box<dyn Detector>,
     readers: Vec<Box<dyn PixelReader>>,
+    /// What reads and tiles cost on each monitor.
+    learned: Vec<Learned>,
     /// A monitor whose read failed is left alone until then.
     failed_until: Vec<Option<Timestamp>>,
     last_error: String,
@@ -884,8 +1018,13 @@ impl Worker {
         let start = Instant::now();
         let image = self.readers[i].read(areas, &mut self.buf)?;
         let read_time = start.elapsed();
+        self.timed(i, areas, read_time);
         self.failed_until[i] = None;
-        let read = Read { at: now, image };
+        let read = Read {
+            at: now,
+            image,
+            at_hotkey: false,
+        };
         let start = Instant::now();
         let (mut tiles, mut searched) = (0, 0);
         for (&id, area) in due.iter().zip(areas) {
@@ -932,6 +1071,7 @@ impl Worker {
         let cached = lock(&w.state).cache.lookup(id, read, hash) == Lookup::Cached;
         let hashed = start.elapsed();
         if cached {
+            self.learned[i].tile(hashed);
             return Some(TileWork {
                 hash: hashed,
                 search: None,
@@ -953,10 +1093,31 @@ impl Worker {
         }
         let found = std::mem::take(&mut self.found);
         lock(&w.state).cache.store(id, read, hash, found);
+        let searched = start.elapsed();
+        self.learned[i].tile(hashed + searched);
         Some(TileWork {
             hash: hashed,
-            search: Some(start.elapsed()),
+            search: Some(searched),
         })
+    }
+
+    /// A read of `areas` on monitor `i` took `took`. One that copied the
+    /// whole image doesn't count: its time doesn't follow the tiles in it.
+    fn timed(&mut self, i: usize, areas: &[Rect], took: Duration) {
+        let screen = self.shared.monitors[i].screen;
+        if !whole_image_pays(areas, (screen.w, screen.h)) {
+            self.learned[i].read(self.buf.len(), took);
+        }
+    }
+
+    /// How many of `areas`, monitor `i`'s next tiles to read at the
+    /// hotkey, the next read takes ([`chunk`]).
+    fn chunk(&self, i: usize, areas: &[Rect], deadline: Timestamp, first: bool) -> usize {
+        let left = deadline
+            .duration_since(Timestamp::now())
+            .saturating_sub(self.shared.params.read_margin);
+        let screen = self.shared.monitors[i].screen;
+        chunk(&self.learned[i], left, first, areas, (screen.w, screen.h))
     }
 
     /// Changes the answer to ask `n` with `f`, unless the engine took it
@@ -982,8 +1143,10 @@ impl Worker {
     }
 
     /// The hotkey's refresh: `ids`, the monitor's tiles that are watched
-    /// and not clean, in one read, then hashed and searched in that order
-    /// until the deadline, or until the engine took what there was.
+    /// and not clean, nearest the cursor first. They are read in chunks of
+    /// what fits ([`Worker::chunk`]), each hashed and searched in that order,
+    /// until the deadline, or until the engine took what there was. Tiles
+    /// not read stay dirty.
     fn answer(&mut self, ask: Ask, ids: &[TileId]) {
         let i = ask.monitor;
         let now = Timestamp::now();
@@ -1006,63 +1169,110 @@ impl Worker {
             Hold::Hidden { at } => now < at.saturating_add(self.shared.params.hide_timeout),
             Hold::Shown => true,
         };
-        if hints || !go_on || ids.is_empty() {
+        if hints || !go_on {
             self.finish(&ask);
             return;
         }
-        if Timestamp::now() >= ask.deadline {
-            self.finish(&ask);
-            return;
-        }
-        let at = Timestamp::now();
-        let start = Instant::now();
-        let result = self.readers[i].read(&areas, &mut self.buf);
-        let read_time = start.elapsed();
-        let image = match result {
-            Ok(image) if lost.is_none_or(|l| image > l) => image,
-            // From before capture last stopped, as a closed stream keeps
-            // it: nothing it shows is new.
-            Ok(_) => {
-                self.finish(&ask);
-                return;
-            }
-            Err(e) => {
-                // Such as just after capture opened again, without an image
-                // yet. The background has its own retries.
-                tracing::debug!(
-                    monitor = self.shared.monitors[i].id.0,
-                    "vision: no read at the hotkey: {e}"
-                );
-                self.shared.stats().read_errors += 1;
-                self.finish(&ask);
-                return;
-            }
-        };
-        let read_tiles = u32::try_from(self.buf.len()).unwrap_or(u32::MAX);
-        let mut go_on = self.progress(ask.n, |a| {
-            a.refresh.read = read_tiles;
-            a.refresh.read_time = read_time;
-        });
-        let read = Read { at, image };
-        for (&id, area) in ids.iter().zip(&areas) {
-            if !go_on || Timestamp::now() >= ask.deadline {
+        let mut next = 0;
+        while next < ids.len() {
+            let n = self.chunk(i, &areas[next..], ask.deadline, next == 0);
+            if n == 0 {
                 break;
             }
-            let Some(work) = self.tile(i, id, area, read) else {
-                continue;
+            let chunk = next..next + n;
+            let reading = u32::try_from(n).unwrap_or(u32::MAX);
+            if !self.progress(ask.n, |a| a.reading = reading) {
+                break;
+            }
+            let at = Timestamp::now();
+            let start = Instant::now();
+            let result = self.readers[i].read(&areas[chunk.clone()], &mut self.buf);
+            let read_time = start.elapsed();
+            let image = match result {
+                Ok(image) => {
+                    self.timed(i, &areas[chunk.clone()], read_time);
+                    // From before capture last stopped, as a closed stream
+                    // keeps it: nothing it shows is new.
+                    lost.is_none_or(|l| image > l).then_some(image)
+                }
+                Err(e) => {
+                    // Such as just after capture opened again, without an
+                    // image yet. The background has its own retries.
+                    tracing::debug!(
+                        monitor = self.shared.monitors[i].id.0,
+                        "vision: no read at the hotkey: {e}"
+                    );
+                    self.shared.stats().read_errors += 1;
+                    None
+                }
             };
-            go_on = self.progress(ask.n, |a| {
-                a.done += 1;
-                a.refresh.hashed += 1;
-                a.refresh.hash_time += work.hash;
-                if let Some(t) = work.search {
-                    a.refresh.searched += 1;
-                    a.refresh.search_time += t;
+            let read_tiles = u32::try_from(self.buf.len()).unwrap_or(u32::MAX);
+            let mut go_on = self.progress(ask.n, |a| {
+                a.reading = 0;
+                if image.is_some() {
+                    a.refresh.reads += 1;
+                    a.refresh.read += read_tiles;
+                    a.refresh.read_time += read_time;
                 }
             });
+            let Some(image) = image else {
+                break;
+            };
+            let read = Read {
+                at,
+                image,
+                at_hotkey: true,
+            };
+            for (&id, area) in ids[chunk.clone()].iter().zip(&areas[chunk]) {
+                if !go_on || Timestamp::now() >= ask.deadline {
+                    go_on = false;
+                    break;
+                }
+                let Some(work) = self.tile(i, id, area, read) else {
+                    continue;
+                };
+                go_on = self.progress(ask.n, |a| {
+                    a.done += 1;
+                    a.refresh.hashed += 1;
+                    a.refresh.hash_time += work.hash;
+                    if let Some(t) = work.search {
+                        a.refresh.searched += 1;
+                        a.refresh.search_time += t;
+                    }
+                });
+            }
+            if !go_on {
+                break;
+            }
+            next += n;
         }
         self.finish(&ask);
     }
+}
+
+/// How many of `areas`, the next tiles to read at the hotkey on a monitor
+/// of `screen` pixels, the next read takes (D-046): those that fit in
+/// `left`, with their hashing and search. The first read takes what fits in
+/// half of it, so the nearest tiles are in even if it runs long, but at
+/// least one tile if one fits at all. Never so many that the reader would
+/// copy the whole image, whose time doesn't follow the tiles in it.
+fn chunk(
+    learned: &Learned,
+    left: Duration,
+    first: bool,
+    areas: &[Rect],
+    screen: (u32, u32),
+) -> usize {
+    let n = if first {
+        learned.fits(left / 2).max(learned.fits(left).min(1))
+    } else {
+        learned.fits(left)
+    };
+    let mut n = n.min(areas.len());
+    while n > 0 && whole_image_pays(&areas[..n], screen) {
+        n -= 1;
+    }
+    n
 }
 
 /// What one tile cost.
