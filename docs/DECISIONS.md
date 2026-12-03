@@ -42,9 +42,9 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **Still no hint on the window's minimise button,** in either image.
 - **Decision:** D. Hootkey's `known` (`crates/hootkey-a11y/src/known.rs`) uses it, and the bench's chosen rule is D, with C kept to compare. The corpus's old annotations get D's key when loaded, exactly, from C's key, the kind and whether the element is clickable. The bench cuts them to their page in its gap masks, as `known` does.
 
-  Proposed 2026-12-03, for you to accept.
+  Accepted by the user on 2026-12-03, after trying this build in Bambu Studio: 5 actions in it, all on vision hints (`docs/PLAN.md`, step 9).
 - **Not measured:**
-  - this build live in Bambu Studio (your trial);
+  - Bambu Studio past that minute of use, and which controls were clicked, since the log keeps no names;
   - Bambu Studio's Preview and Device tabs, and its other dialogs;
   - other apps that draw their own controls;
   - what the cut costs per walk. It's one pass over the pages per element; the leaf test is already a pass over the elements.
@@ -524,6 +524,7 @@ Chosen by the user on 2026-12-02, and the rule's numbers accepted the same day.
   - B covers Bambu Studio's settings panel as one container, and hides the icons in it that the app doesn't report.
   - Two elements were reported far larger than what is drawn. One made 0.27 MP of Bambu Studio's plate count as known: an owned dialog's elements come in the owner's walk too.
 - **Decision:** C, chosen by the user on 2026-11-27. It is A where A works, and the only rule of the three that keeps vision off a large text area. What B adds is mostly background, which costs vision little, and in Bambu Studio it hides controls. **The done check is Bambu Studio,** chosen the same day: its tree leaves real buttons out, where Fusion 360's gap is mostly the 3D model.
+- **Later:** rule D replaced C on 2026-12-03 (D-047). A small pane with no action is no longer known, and a page's elements are cut to the page.
 - **Not measured:** what vision finds in the gaps, and how many wrong hints that gives (step 3); other states of the apps; a remote desktop or canvas app; how Chrome reports a page's `<canvas>`; whether one `FindAll` returns elements in tree order, which dropping an owned dialog's elements from the owner's walk needs.
 
 ## D-026 · 2026-11-26 · A window that only renames things waits up to 10 s
