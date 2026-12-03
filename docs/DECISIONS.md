@@ -30,7 +30,7 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
     - With `uiAccess`, `EnumWindows` returns every top-level window (715–724, n = 9). Without it, it left out 73 to 77 of 709 to 722 (n = 9).
     - Hootkey's walk finds each popup's items from either build: Start 35, Search 32, quick settings 17, a notification 5, the notification centre 90.
   - **The taskbar preview:**
-    - It is below the `uiAccess` overlay. Its thumbnails hid 21 to 26 of 880 markers from the plain build (5 samples), and never one from the probe (15 samples).
+    - It is below the `uiAccess` overlay. Its thumbnails hid 21 to 26 of 880 markers from the plain build (5 samples), and never one from the probe (15 samples). You saw the same by eye.
     - While a thumbnail is hovered, every marker on the monitor goes, with or without `uiAccess` (8 samples). Peek is the likely cause.
     - Accessibility has no thumbnails. The preview's tree had 2 to 12 elements, and at most 1 item (n = 7).
   - **The lock screen:** the overlay looks drawn over it (2 accidental locks; every marker read back). The hook counted 4 keys typed there.
@@ -47,7 +47,7 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **The taskbar preview needs work of its own.** `uiAccess` draws above it, but accessibility gives no thumbnails, so only vision could hint them.
 
   Not yet accepted.
-- **Not measured:** the preview by eye, and vision on it; the tray click; the default build's walk over an elevated window; the lock screen on purpose; starting from the Run key, the Startup folder or Task Scheduler; Hootkey's DirectComposition overlay in band 2; other monitors, apps and Windows versions; idle cost. The spike's report lists them.
+- **Not measured:** vision on the preview; the tray click; the default build's walk over an elevated window; the lock screen on purpose; starting from the Run key, the Startup folder or Task Scheduler; Hootkey's DirectComposition overlay in band 2; other monitors, apps and Windows versions; idle cost. The spike's report lists them.
 
 ## D-047 · 2026-12-03 · A pane with no action is a gap, and a page's elements are cut to the page
 

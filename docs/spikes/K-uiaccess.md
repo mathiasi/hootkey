@@ -62,6 +62,7 @@ Markers seen, of those inside the popup's window. Sums over all samples.
 - **With the plain build, the thumbnails hid some markers:** 854 to 859 of 880 were seen in 5 of 6 samples. The thumbnails covered 21 to 26.
 - **With `uiAccess`, no thumbnail ever hid a marker.** In 15 of 22 samples, every marker on the monitor was seen (880 of 880). In the other 7, none was seen. No sample was in between. Once, the preview's band-7 tooltip was up as well, and its 5 markers were seen too.
 - **Every marker on the monitor disappeared** while a thumbnail was hovered (1 of 6 samples with the plain build, 7 of 22 with `uiAccess`). Each time, the tooltip (`Xaml_WindowedPopupClass`, 309×41 to 320×57) came up with it. Something hides any overlay then, with or without `uiAccess`. Peek, which hides the other windows while a thumbnail is hovered, is the likely cause; that is a guess.
+- **By eye, it is the same** (you, in probe 4). The dots were on top of the thumbnails, and they disappeared when you hovered over one.
 - **Accessibility shows no thumbnails.** These are the control types of everything Hootkey's query found in the preview (plain build; 2 walks with the preview up, 1 while a thumbnail was hovered):
   - With the preview up: 2 elements, a window and a pane.
   - While a thumbnail was hovered: 5 elements. The tooltip, a text and another pane were added.
@@ -97,7 +98,7 @@ So `uiAccess` draws hints above the preview, except while a thumbnail is hovered
 - **Task Manager**, elevated at High integrity, was in front, and you typed Caps Lock twice. The probe's hook saw both presses (2 of 2).
 - **Its walk** returned 45 and 54 items. The first took 1.85 s. The second took 1.20 s, after waiting 1.5 s for the first.
 - **The overlay was above it:** 742 of 743 markers inside the items were seen.
-- **Without `uiAccess`, the hook saw nothing over it.** In plain 3, Task Manager was in front while you pressed keys. The hook counted keys over 3 programs, and Task Manager wasn't one of them (n = 1). That matches M1's plan.
+- **Without `uiAccess`, the hook saw nothing over it.** In plain 3, Task Manager was in front while you pressed keys, as you confirmed. The hook counted keys over 3 programs, and Task Manager wasn't one of them (n = 1). That matches M1's plan.
 
 In all, the probe's hook saw 6 typed presses in probe 3 and 3 in probe 4, and each was handled. The 4 not over Task Manager took 4–89 ms from the press to the end of the walk.
 
@@ -147,7 +148,7 @@ Lenovo's `tposd.exe` already has a band-2 window, so another `uiAccess` program 
 
 ## Not measured
 
-- **The taskbar preview by eye,** and whether vision finds its thumbnails.
+- **Vision on the taskbar preview:** whether it finds the thumbnails.
 - **The plain build's walk over an elevated window.** Only its hook was tried.
 - **The tray icon:** whether a click reaches a `uiAccess` Hootkey (section 7).
 - **The lock screen:** on purpose and by eye, and with the plain build.
