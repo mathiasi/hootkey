@@ -1020,7 +1020,11 @@ impl Worker {
         let read_time = start.elapsed();
         self.timed(i, areas, read_time);
         self.failed_until[i] = None;
-        let read = Read { at: now, image };
+        let read = Read {
+            at: now,
+            image,
+            at_hotkey: false,
+        };
         let start = Instant::now();
         let (mut tiles, mut searched) = (0, 0);
         for (&id, area) in due.iter().zip(areas) {
@@ -1214,7 +1218,11 @@ impl Worker {
             let Some(image) = image else {
                 break;
             };
-            let read = Read { at, image };
+            let read = Read {
+                at,
+                image,
+                at_hotkey: true,
+            };
             for (&id, area) in ids[chunk.clone()].iter().zip(&areas[chunk]) {
                 if !go_on || Timestamp::now() >= ask.deadline {
                     go_on = false;

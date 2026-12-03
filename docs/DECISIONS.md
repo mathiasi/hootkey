@@ -23,10 +23,11 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **What reads and tiles cost is learned per monitor,** from every read and tile the worker does, in the background and at the hotkey. A read's cost is a line through the reads' times against their tile counts, by least squares, each new read counting a tenth against all before it. A tile's is a running mean, the same way. Until reads of different sizes have been timed, the line holds to a starting one: 1.5 ms plus 0.25 ms a tile, and 0.5 ms a tile for hashing and search, on the high side of the log, so the first reads are small.
   - **No read at the hotkey copies the whole image:** a chunk stops short of ¾ of the screen, as the reader's rule has it. Reads that did copy it, in the background, aren't learned from.
   - **Tiles not read stay dirty,** as tiles not hashed do, and give their last result.
+  - **A read at the hotkey leaves the background's schedule alone.** It cleans the tile and gives its result like any other. But it doesn't count toward the tile's limit of one background read a second, or as a repeat, which doubles that limit. New pixels still end a tile's repeats. Without this, the checks wanted 3 times the tiles (below).
   - **The log:** each refresh's reads that came back (`reads`), and the tiles in a read that hadn't come back when the engine took the results (`tiles_reading`), in `invokes.jsonl` and the report.
 
   Not yet accepted.
-- **Measurements,** `measure-run.ps1 -PerCase 10` on 2026-12-03 with this change's build, 90 invokes, all complete (PLAN.md, step 9, has the table). Against step 9's run (n = 90) and step 8's second (n = 90), which wanted about as many tiles as this one:
+- **Measurements,** `measure-run.ps1 -PerCase 10` on 2026-12-03 with this change's first build (392045a), which didn't have the decision's last bullet yet. 90 invokes, all complete (PLAN.md, step 9, has the table). Against step 9's run (n = 90) and step 8's second (n = 90), which wanted about as many tiles as this one:
   - **Invokes that wanted 40 tiles or more** (n = 38): none hashed nothing, against 8 of 12 and 17 of 42. 35 hashed 8 tiles or more, nearest the cursor first, against 4 and 19. They hashed 58% of the tiles they wanted, against 33% and 39%.
   - **A read not back by 10 ms:** in 3 invokes, against 8 and 16. Each was a second read. The first read came back in all 90.
   - **Display 1, at 150%,** hashed 1–12 of its 40 tiles (n = 8), at 0.45 ms a tile.
@@ -38,9 +39,25 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **But 3 times the tiles were wanted:** 19,555 against 6,549, 81 at p50 against 7. So 280 invokes had tiles late, against 132. Display 6 wanted 0 tiles at p50 in step 9's run and 82 in this one, and display 1 wanted 39 against 26.
   - Vision's background read about 3,700 tiles a minute, against 6,400–7,200 in step 9's canvas run. Tiles counted as repeating rose to 199 a minute, against at most 105.
   - Hotkey to compositor (t1): 12.5 ms at p95, against 12.6.
-- **Why more tiles are wanted** isn't measured. A likely cause: the hotkey's reads now come back, and a read at the hotkey counts toward the tile's limit of one background read a second, doubled for each read that found the pixels it had before. The checks invoke every 1.09 s at p50, so the background can't read those tiles again before the next hotkey. Before, display 6 wanted nothing and display 5's one read wasn't back, so the hotkey rarely read and stored tiles. Daily use invokes less often, so it may matter less there. Not measured.
-- **Not measured:** daily use; how far the learned costs were from each read's; the cause of the extra tiles wanted.
-- **Still open:** D-042's other option, not counting our own hints' frames as changes, would cut the tiles wanted. Whether a read at the hotkey should count toward a tile's background limit and its repeats.
+- **Why more tiles were wanted: a loop.** A diagnostic build, the first build plus one log line, logged at each hotkey why each wanted tile hadn't been read in the background. The canvas check on displays 1 and 6, 40 buttons each, on 2026-12-03:
+  - No wanted tile was hot or still settling. 2,479 of the 2,547 on display 6, and 1,269 of the 1,275 on display 1, were waiting out the background's limit.
+  - Most of them were repeating: 60 tiles at p50 on display 6, and 35 on display 1.
+  - **The loop:** the hotkey reads a dirty tile. That read counted toward the tile's limit and, as it found the pixels the tile had, as a repeat. So the background didn't read the tile before the next hotkey, which found it dirty again. In step 9's canvas run, the hotkey hashed no tile on display 6, so the loop couldn't start there.
+- **With reads at the hotkey leaving the schedule alone,** the same check, the same day: no tile was repeating at any hotkey. Buttons clicked: 38 and 40 of 40, as without it.
+
+  | Tiles at the hotkey | Step 9's canvas run | Without | With |
+  | --- | --- | --- | --- |
+  | Display 6: wanted a hotkey, mean | 1.7 | 64 | 36 |
+  | Display 6: invokes with tiles late | 2 | 37 | 17 |
+  | Display 1: wanted a hotkey, mean | 25 | 32 | 40 |
+  | Display 1: invokes with tiles late | 81 | 39 | 39 |
+
+  n = 100 hotkeys a display in step 9's run, 40 in the run without, and 40 and 39 with.
+- **Two effects of our hints' frames remain.** Every frame counts as a change, our hints' too, so each hotkey dirties every tile on its display. The background reads them all again after each hotkey. Both effects start by chance, and both last only while hotkeys come less than a second apart:
+  - **Display 6 wanted 75 to 84 tiles at every other hotkey** from its third on, and 0 or 2 in between. Those tiles had 1 repeat each, so the background waits 2 s between their reads, and the hotkeys came 1.1 s apart. A read after a frame of the whole screen neither adds a repeat nor clears one. Our hints' hiding is such a frame, at every hotkey, so the 1 repeat stays.
+  - **Display 1 was hot from its second hotkey on,** all 40 tiles at each. It had 7 frames in a second then. A hot tile cools after a second with no change, and our hints' frames came more often than that. Hot tiles are read only at the hotkey. In the run without, display 1 never had 7 frames in a second.
+- **Not measured:** daily use; how far the learned costs were from each read's; the measure run and the full canvas check since reads at the hotkey leave the schedule alone; how often the two effects above start, with one run each.
+- **Still open:** D-042's other option, not counting our own hints' frames as changes, would cut the tiles wanted, and would end both effects above.
 
 ## D-045 · 2026-12-02 · The idle bar counts only minutes that are truly still
 

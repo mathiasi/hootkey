@@ -46,6 +46,15 @@ fn read(at: u64) -> Read {
     Read {
         at: ms(at),
         image: ms(at),
+        at_hotkey: false,
+    }
+}
+
+fn at_hotkey(at: u64) -> Read {
+    Read {
+        at: ms(at),
+        image: ms(at),
+        at_hotkey: true,
     }
 }
 
@@ -307,6 +316,7 @@ fn a_read_of_an_older_image_leaves_the_tile_dirty_since_what_it_missed() {
     let older = Read {
         at: ms(2400),
         image: ms(2050),
+        at_hotkey: false,
     };
     assert_eq!(c.lookup(first, older, 7), Lookup::New);
     c.store(first, older, 7, Vec::new());
@@ -320,6 +330,7 @@ fn a_read_of_an_older_image_leaves_the_tile_dirty_since_what_it_missed() {
     let newer = Read {
         at: ms(3400),
         image: ms(2200),
+        at_hotkey: false,
     };
     c.store(first, newer, 8, Vec::new());
     assert_eq!(c.state(first, ms(3400)), TileState::Clean);
@@ -333,6 +344,7 @@ fn a_frame_that_comes_after_a_read_of_its_image_changes_nothing() {
     let r = Read {
         at: ms(2010),
         image: ms(2000),
+        at_hotkey: false,
     };
     c.store(first, r, 7, Vec::new());
     c.frame(ms(1990), &[CARET]);
@@ -589,6 +601,52 @@ fn a_tile_repeats_until_its_pixels_are_new() {
 }
 
 #[test]
+fn a_read_at_the_hotkey_cleans_the_tile_but_leaves_the_background_schedule() {
+    let mut c = cache();
+    clean(&mut c, 0);
+    let caret = id_at(&c, 0, 0);
+    c.frame(ms(1000), &[CARET]);
+    assert_eq!(c.lookup(caret, at_hotkey(1500), 0), Lookup::Cached);
+    assert_eq!(c.state(caret, ms(1500)), TileState::Clean);
+    // The next change is due once it settles, as the background last read
+    // the tile at 0, not at 1500.
+    c.frame(ms(1600), &[CARET]);
+    assert_eq!(c.next_due(), Some(ms(1750)));
+    // Finding the same pixels at the hotkey again and again isn't a repeat.
+    for k in 2..=5u64 {
+        c.frame(ms(k * 1000), &[CARET]);
+        assert_eq!(
+            c.lookup(caret, at_hotkey(k * 1000 + 200), 0),
+            Lookup::Cached
+        );
+    }
+    assert_eq!(c.repeating(), 0);
+    c.frame(ms(6000), &[CARET]);
+    assert_eq!(c.next_due(), Some(ms(6150)));
+}
+
+#[test]
+fn new_pixels_read_at_the_hotkey_end_the_repeats() {
+    let mut c = cache();
+    clean(&mut c, 0);
+    let caret = id_at(&c, 0, 0);
+    c.frame(ms(1000), &[CARET]);
+    assert_eq!(c.lookup(caret, read(1200), 0), Lookup::Cached);
+    c.frame(ms(1300), &[CARET]);
+    assert_eq!(c.lookup(caret, read(2400), 0), Lookup::Cached);
+    assert_eq!(c.repeating(), 1);
+    c.frame(ms(2500), &[CARET]);
+    assert_eq!(c.lookup(caret, at_hotkey(2700), 99), Lookup::New);
+    c.store(caret, at_hotkey(2700), 99, Vec::new());
+    assert_eq!(c.repeating(), 0);
+    assert_eq!(c.state(caret, ms(2700)), TileState::Clean);
+    // A second from the background's read at 2400, not four, and not from
+    // the hotkey's.
+    c.frame(ms(2800), &[CARET]);
+    assert_eq!(c.next_due(), Some(ms(3400)));
+}
+
+#[test]
 fn opening_capture_again_does_not_make_still_tiles_repeat() {
     let mut c = cache();
     clean(&mut c, 0);
@@ -639,5 +697,6 @@ fn read_of(at: u64, image: u64) -> Read {
     Read {
         at: ms(at),
         image: ms(image),
+        at_hotkey: false,
     }
 }

@@ -17,7 +17,8 @@
 //! held before, such as a blinking caret, is **repeating**: each such read
 //! doubles the time to its next background read, up to 16 s, and a read
 //! with new pixels ends it. At the hotkey, every tile that isn't clean is
-//! read, nearest the cursor first.
+//! read, nearest the cursor first. Those reads leave the background's
+//! schedule alone.
 //!
 //! While capture is closed, changes go unseen: [`TileCache::lost`] makes
 //! every tile dirty, and **blind** until a read of an image from after it,
@@ -104,6 +105,13 @@ pub struct Read {
     /// When the image it read was put on screen, as the reader returns it.
     /// Changes up to then are in what it read.
     pub image: Timestamp,
+    /// Made at the hotkey. Such a read cleans the tile and gives its result
+    /// like any other, but leaves the background's schedule alone: it
+    /// counts neither for the rate limit nor as a repeat. Otherwise each
+    /// hotkey would put off the background's next read of the tiles it
+    /// read, and with hotkeys a second apart the background would never
+    /// get to them (D-046).
+    pub at_hotkey: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -534,18 +542,24 @@ impl TileCache {
 
     /// A read of the tile found pixels that hash to `hash`. If the tile
     /// held them before, among its last results, that result is current
-    /// again, and the tile is read less often from then on. Either way, the
-    /// read counts for the rate limit.
+    /// again. A background read that finds them counts as a repeat, unless
+    /// they are its current result and its newest change was a frame of
+    /// the whole screen. A background read counts for the rate limit either
+    /// way; a read at the hotkey counts for neither.
     pub fn lookup(&mut self, id: TileId, read: Read, hash: u64) -> Lookup {
         let t = &mut self.tiles[id.0];
-        t.read(read.at);
+        if !read.at_hotkey {
+            t.read(read.at);
+        }
         let Some(k) = t.results.iter().position(|e| e.hash == hash) else {
             return Lookup::New;
         };
-        if k > 0 || !t.whole {
-            t.repeats = t.repeats.saturating_add(1);
+        if !read.at_hotkey {
+            if k > 0 || !t.whole {
+                t.repeats = t.repeats.saturating_add(1);
+            }
+            t.whole = false;
         }
-        t.whole = false;
         if k > 0 {
             t.results[..=k].rotate_right(1);
             self.rejoin = true;
@@ -557,13 +571,16 @@ impl TileCache {
 
     /// What the detector found in the tile's pixels, in its own logical
     /// pixels: now the tile's current result. The oldest of its results
-    /// goes when it has more than four.
+    /// goes when it has more than four. New pixels end its repeats, from a
+    /// read at the hotkey too. A background read counts for the rate limit.
     pub fn store(&mut self, id: TileId, read: Read, hash: u64, detections: Vec<Detection>) {
         let keep = self.params.results.max(1);
         let t = &mut self.tiles[id.0];
-        t.read(read.at);
+        if !read.at_hotkey {
+            t.read(read.at);
+            t.whole = false;
+        }
         t.repeats = 0;
-        t.whole = false;
         t.results.retain(|e| e.hash != hash);
         t.results.insert(0, Entry { hash, detections });
         t.results.truncate(keep);
