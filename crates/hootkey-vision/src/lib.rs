@@ -110,11 +110,32 @@ pub struct VisionSnapshot {
     pub refresh: Option<Refresh>,
 }
 
+/// Why the tiles wanted at the hotkey weren't clean: each in the first of
+/// these that holds for it (D-049). Counts only.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Wanted {
+    /// Capture stopped since its newest result, as when it was parked.
+    pub blind: u32,
+    /// Changed only in frames our own hints may have been in.
+    pub ours: u32,
+    /// Changing in most frames: read only at the hotkey.
+    pub hot: u32,
+    /// Changed less than 150 ms ago.
+    pub unsettled: u32,
+    /// Read in the background lately: waiting out the time until its next
+    /// read, a second or more if its reads kept finding old pixels.
+    pub waiting: u32,
+    /// Due, and the background hadn't got to it.
+    pub due: u32,
+}
+
 /// What one refresh at the hotkey did. Times count from the hotkey.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Refresh {
     /// Tiles in the gaps that weren't clean: those it meant to read.
     pub wanted: u32,
+    /// Why they weren't clean.
+    pub why: Wanted,
     /// Reads that came back, each of the nearest tiles that fit in the time
     /// left (D-046).
     pub reads: u32,

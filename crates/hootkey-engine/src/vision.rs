@@ -11,7 +11,9 @@
 //! - **Gaps** are asked of accessibility at most once a second, on a pass;
 //!   until it has them, every tile is watched.
 //! - **Our own hints:** from a show until the first frame that can't show
-//!   them any more, the worker leaves every monitor alone.
+//!   them any more, the worker leaves every monitor alone. The frames in
+//!   between dirty their tiles, but don't make them hot or put them behind
+//!   a repeating tile's wait (D-049).
 //! - **Off:** with the background loop off (battery saver, `on-demand`),
 //!   frames still go to the caches, so they know what is dirty at the
 //!   hotkey, but nothing is read in the background.
@@ -377,10 +379,19 @@ impl Shared {
         };
         let due = {
             let mut s = lock(&w.state);
-            s.cache.frame(frame.presented_at, frame.dirty);
-            if let Hold::Hidden { at } = s.hold
-                && frame.presented_at >= at.saturating_add(self.params.hide_margin)
-            {
+            // Our hints may be in it: from the show until a frame put on
+            // screen `hide_margin` after the hide, which frees the monitor.
+            let ours = match s.hold {
+                Hold::Free => false,
+                Hold::Shown => true,
+                Hold::Hidden { at } => {
+                    frame.presented_at < at.saturating_add(self.params.hide_margin)
+                }
+            };
+            if ours {
+                s.cache.frame_under_hints(frame.presented_at, frame.dirty);
+            } else {
+                s.cache.frame(frame.presented_at, frame.dirty);
                 s.hold = Hold::Free;
             }
             match s.hold {
@@ -435,7 +446,12 @@ impl Shared {
         let cursor = cursor.unwrap_or_else(|| w.screen.center());
         // Here rather than on the worker, which may be busy: so that what it
         // meant to read is known even if it never gets to it.
-        let ids = lock(&w.state).cache.on_demand(cursor);
+        let (ids, why) = {
+            let s = lock(&w.state);
+            let ids = s.cache.on_demand(cursor);
+            let why = s.cache.why(&ids, at);
+            (ids, why)
+        };
         {
             let mut d = lock(&self.demand);
             d.asks += 1;
@@ -449,6 +465,7 @@ impl Shared {
                 ask,
                 refresh: Refresh {
                     wanted: u32::try_from(ids.len()).unwrap_or(u32::MAX),
+                    why,
                     ..Refresh::default()
                 },
                 done: 0,

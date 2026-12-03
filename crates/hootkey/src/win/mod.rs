@@ -567,6 +567,12 @@ impl App {
             .refresh
             .map_or_else(RefreshRecord::default, |r| RefreshRecord {
                 tiles_wanted: Some(r.wanted),
+                wanted_blind: Some(r.why.blind),
+                wanted_ours: Some(r.why.ours),
+                wanted_hot: Some(r.why.hot),
+                wanted_unsettled: Some(r.why.unsettled),
+                wanted_waiting: Some(r.why.waiting),
+                wanted_due: Some(r.why.due),
                 reads: Some(r.reads),
                 tiles_read: Some(r.read),
                 tiles_reading: Some(r.reading),

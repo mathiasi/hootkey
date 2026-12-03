@@ -90,6 +90,26 @@ pub struct RefreshRecord {
     /// In the gaps and not clean: those it meant to read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tiles_wanted: Option<u32>,
+    /// Why they weren't clean, each by the first reason that held
+    /// (D-049): capture had stopped since their last read...
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wanted_blind: Option<u32>,
+    /// ...changed only in frames our own hints may have been in...
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wanted_ours: Option<u32>,
+    /// ...changing in most frames...
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wanted_hot: Option<u32>,
+    /// ...changed less than 150 ms before...
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wanted_unsettled: Option<u32>,
+    /// ...read in the background lately, and waiting out the time to its
+    /// next read...
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wanted_waiting: Option<u32>,
+    /// ...or due, and the background hadn't got to it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wanted_due: Option<u32>,
     /// Reads that came back, each of the nearest tiles that fit (D-046).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reads: Option<u32>,
@@ -147,8 +167,22 @@ const T1: (&str, Get) = ("hotkey to compositor (t1)", |r| r.t1_ms);
 const T2: (&str, Get) = ("hotkey to screen (t2)", |r| r.t2_ms);
 
 /// Tiles per invoke at the hotkey, and vision's part of the hints.
-const VISION: [(&str, Get); 9] = [
+const VISION: [(&str, Get); 15] = [
     ("tiles wanted", |r| r.refresh.tiles_wanted.map(f64::from)),
+    ("  as capture had stopped", |r| {
+        r.refresh.wanted_blind.map(f64::from)
+    }),
+    ("  changed under our hints", |r| {
+        r.refresh.wanted_ours.map(f64::from)
+    }),
+    ("  hot", |r| r.refresh.wanted_hot.map(f64::from)),
+    ("  just changed", |r| {
+        r.refresh.wanted_unsettled.map(f64::from)
+    }),
+    ("  waiting to be read again", |r| {
+        r.refresh.wanted_waiting.map(f64::from)
+    }),
+    ("  due", |r| r.refresh.wanted_due.map(f64::from)),
     ("  reads", |r| r.refresh.reads.map(f64::from)),
     ("  read", |r| r.refresh.tiles_read.map(f64::from)),
     ("  in a read not back", |r| {
@@ -528,6 +562,8 @@ mod tests {
             vision_boxes: Some(vision_hints * 2),
             refresh: RefreshRecord {
                 tiles_wanted: Some(10),
+                wanted_ours: Some(4),
+                wanted_due: Some(6),
                 reads: Some(1),
                 tiles_read: Some(10),
                 tiles_reading: Some(late),
@@ -539,6 +575,7 @@ mod tests {
                 hash_ms: Some(1.0),
                 search_ms: Some(3.0),
                 refresh_end_ms: Some(7.0),
+                ..RefreshRecord::default()
             },
             source: Some(source.into()),
             target: Target {
@@ -576,6 +613,13 @@ mod tests {
         );
         assert_eq!(line("late"), "late 0.0 2.0 2.0 4");
         assert_eq!(line("reads"), "reads 1.0 1.0 1.0 4");
+        assert_eq!(
+            line("changed under our hints"),
+            "changed under our hints 4.0 4.0 4.0 4"
+        );
+        assert_eq!(line("due"), "due 6.0 6.0 6.0 4");
+        // Reasons no invoke logged have no row.
+        assert_eq!(line("hot "), "");
         assert_eq!(
             line("in a read not back"),
             "in a read not back 0.0 2.0 2.0 4"
