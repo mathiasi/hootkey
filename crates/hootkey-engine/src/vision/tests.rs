@@ -313,6 +313,16 @@ impl Rig {
         }));
     }
 
+    /// The tiles the hotkey on monitor `id` would read now, with the cursor
+    /// at the top left.
+    fn on_demand(&self, id: u32) -> Vec<TileId> {
+        let shared = &self.vision.shared;
+        let i = shared.index(MonitorId(id)).unwrap();
+        lock(&shared.monitors[i].state)
+            .cache
+            .on_demand(Point::new(0, 0))
+    }
+
     /// The hotkey on monitor 1, with the cursor at the top left, and as
     /// long as it takes.
     fn hotkey(&self) -> VisionSnapshot {
@@ -691,6 +701,9 @@ fn with_the_loop_off_gaps_are_asked_after_the_hotkey() {
     rig.change(1, FAR, 0);
     rig.change(1, CARET, 0);
     rig.frames(&mut frames, 3);
+    // The worker watches the gaps just after it asks for them. Both frames
+    // are in the cache, so one tile means FAR's is no longer watched.
+    assert!(until(|| rig.on_demand(1).len() == 1));
     assert_eq!(rig.hotkey().refresh.unwrap().wanted, 1);
 }
 
