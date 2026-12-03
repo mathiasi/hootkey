@@ -6,8 +6,40 @@ use hootkey_core::Role;
 
 use crate::geom::ScreenRect;
 
+/// What an element is, as far as hints and the known rule (D-027) care.
+/// Each backend maps its own types to it: UI Automation's control types
+/// ([`control_type::kind`]), the Mac's roles (`mac::roles`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Kind {
+    /// Gets a hint whatever its actions. An edit field is [`Kind::Edit`],
+    /// never `Interactive(Role::Edit)`.
+    Interactive(Role),
+    Text,
+    /// A text field: interactive, and text under the known rule.
+    Edit,
+    Image,
+    /// A web page or other document.
+    Document,
+    Other,
+}
+
+impl Kind {
+    /// The role of an interactive kind, or `None` for the others.
+    pub fn role(self) -> Option<Role> {
+        match self {
+            Kind::Interactive(role) => Some(role),
+            Kind::Edit => Some(Role::Edit),
+            Kind::Text | Kind::Image | Kind::Document | Kind::Other => None,
+        }
+    }
+}
+
 /// UI Automation control type IDs (`UIA_*ControlTypeId`).
 pub mod control_type {
+    use hootkey_core::Role;
+
+    use super::Kind;
+
     pub const BUTTON: i32 = 50000;
     pub const CHECK_BOX: i32 = 50002;
     pub const COMBO_BOX: i32 = 50003;
@@ -26,46 +58,50 @@ pub mod control_type {
     pub const SPLIT_BUTTON: i32 = 50031;
     pub const PANE: i32 = 50033;
     pub const HEADER_ITEM: i32 = 50035;
+
+    /// The kind of a control type: M1's interactive ones by their role.
+    pub fn kind(control_type_id: i32) -> Kind {
+        let role = match control_type_id {
+            BUTTON | SPLIT_BUTTON => Role::Button,
+            CHECK_BOX => Role::CheckBox,
+            COMBO_BOX => Role::ComboBox,
+            EDIT => return Kind::Edit,
+            HYPERLINK => Role::Link,
+            LIST_ITEM | DATA_ITEM => Role::ListItem,
+            MENU_ITEM => Role::MenuItem,
+            RADIO_BUTTON => Role::RadioButton,
+            TAB_ITEM => Role::Tab,
+            TREE_ITEM => Role::TreeItem,
+            HEADER_ITEM => Role::Other,
+            TEXT => return Kind::Text,
+            IMAGE => return Kind::Image,
+            DOCUMENT => return Kind::Document,
+            _ => return Kind::Other,
+        };
+        Kind::Interactive(role)
+    }
 }
 
 /// What one element's cache holds: everything "clickable" needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RawElement {
     pub bounds: ScreenRect,
-    pub control_type: i32,
+    pub kind: Kind,
     pub enabled: bool,
-    /// Invoke, Toggle, SelectionItem or ExpandCollapse is available: the
-    /// element has an action of its own, whatever its control type.
-    pub has_pattern: bool,
+    /// The element has an action of its own, whatever its kind: Invoke,
+    /// Toggle, SelectionItem or ExpandCollapse on Windows; `AXPress`,
+    /// `AXConfirm`, `AXOpen` or `AXPick` on the Mac.
+    pub has_action: bool,
 }
 
-/// A clickable element, clipped to its window, in global screen pixels.
+/// A clickable element, clipped to its window, in global screen units.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Item {
     pub bounds: ScreenRect,
     pub role: Role,
-    /// It has an action of its own ([`RawElement::has_pattern`]), rather
-    /// than being clickable by its control type alone.
+    /// It has an action of its own ([`RawElement::has_action`]), rather
+    /// than being clickable by its kind alone.
     pub own_action: bool,
-}
-
-/// The role of an interactive control type, or `None` for the others.
-pub fn interactive_role(control_type_id: i32) -> Option<Role> {
-    use self::control_type as ct;
-    Some(match control_type_id {
-        ct::BUTTON | ct::SPLIT_BUTTON => Role::Button,
-        ct::CHECK_BOX => Role::CheckBox,
-        ct::COMBO_BOX => Role::ComboBox,
-        ct::EDIT => Role::Edit,
-        ct::HYPERLINK => Role::Link,
-        ct::LIST_ITEM | ct::DATA_ITEM => Role::ListItem,
-        ct::MENU_ITEM => Role::MenuItem,
-        ct::RADIO_BUTTON => Role::RadioButton,
-        ct::TAB_ITEM => Role::Tab,
-        ct::TREE_ITEM => Role::TreeItem,
-        ct::HEADER_ITEM => Role::Other,
-        _ => return None,
-    })
 }
 
 /// Edges closer than this count as the same rectangle when deduping.
@@ -94,8 +130,8 @@ fn inside(inner: &ScreenRect, outer: &ScreenRect) -> bool {
 }
 
 /// The clickable elements of one window walk, in walk order: an
-/// interactive control type or one of the patterns, enabled, with an area
-/// inside `window`.
+/// interactive kind or an action of its own, enabled, with an area inside
+/// `window`.
 /// - Elements in the same place (each edge within [`SAME_EDGE_PX`]) get one
 ///   hint: a container exactly covering its only clickable child is one
 ///   target. A specific role wins over [`Role::Other`]; otherwise the
@@ -108,16 +144,16 @@ pub fn clickable(raw: &[RawElement], window: ScreenRect) -> Vec<Item> {
         .iter()
         .filter(|e| e.enabled)
         .filter_map(|e| {
-            let role = match interactive_role(e.control_type) {
+            let role = match e.kind.role() {
                 Some(role) => role,
-                None if e.has_pattern => Role::Other,
+                None if e.has_action => Role::Other,
                 None => return None,
             };
             let bounds = e.bounds.intersect(&window)?;
             Some(Item {
                 bounds,
                 role,
-                own_action: e.has_pattern,
+                own_action: e.has_action,
             })
         })
         .collect();
@@ -178,10 +214,24 @@ mod tests {
     fn el(control_type: i32, l: i32, t: i32, r: i32, b: i32) -> RawElement {
         RawElement {
             bounds: ScreenRect::new(l, t, r, b),
-            control_type,
+            kind: ct::kind(control_type),
             enabled: true,
-            has_pattern: false,
+            has_action: false,
         }
+    }
+
+    #[test]
+    fn control_types_map_to_kinds() {
+        assert_eq!(ct::kind(ct::SPLIT_BUTTON), Kind::Interactive(Role::Button));
+        assert_eq!(ct::kind(ct::DATA_ITEM), Kind::Interactive(Role::ListItem));
+        assert_eq!(ct::kind(ct::HEADER_ITEM), Kind::Interactive(Role::Other));
+        assert_eq!(ct::kind(ct::EDIT), Kind::Edit);
+        assert_eq!(ct::kind(ct::TEXT), Kind::Text);
+        assert_eq!(ct::kind(ct::IMAGE), Kind::Image);
+        assert_eq!(ct::kind(ct::DOCUMENT), Kind::Document);
+        assert_eq!(ct::kind(ct::PANE), Kind::Other);
+        assert_eq!(Kind::Edit.role(), Some(Role::Edit));
+        assert_eq!(Kind::Text.role(), None);
     }
 
     #[test]
@@ -197,9 +247,9 @@ mod tests {
     }
 
     #[test]
-    fn a_pattern_makes_any_control_type_clickable() {
+    fn an_action_makes_any_kind_clickable() {
         let raw = [RawElement {
-            has_pattern: true,
+            has_action: true,
             ..el(ct::GROUP, 0, 0, 10, 10)
         }];
         assert_eq!(clickable(&raw, WINDOW)[0].role, Role::Other);
@@ -242,7 +292,7 @@ mod tests {
     fn a_specific_role_beats_other_in_the_same_place() {
         let raw = [
             RawElement {
-                has_pattern: true,
+                has_action: true,
                 ..el(ct::GROUP, 10, 10, 110, 30)
             },
             el(ct::HYPERLINK, 11, 11, 109, 29),
@@ -270,7 +320,7 @@ mod tests {
 
     fn with_action(e: RawElement) -> RawElement {
         RawElement {
-            has_pattern: true,
+            has_action: true,
             ..e
         }
     }

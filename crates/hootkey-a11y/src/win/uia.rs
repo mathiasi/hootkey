@@ -24,7 +24,7 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::core::Interface;
 
-use crate::clickable::RawElement;
+use crate::clickable::{RawElement, control_type};
 use crate::geom::ScreenRect;
 
 const PATTERNS: [UIProperty; 4] = [
@@ -130,6 +130,11 @@ impl Query {
 
     /// Every on-screen control element of the window, as plain data.
     pub fn walk(&self, hwnd: HWND) -> Result<Vec<RawElement>, WalkError> {
+        Ok(self.walk_typed(hwnd)?.into_iter().map(|(e, _)| e).collect())
+    }
+
+    /// The same, each with its control type ID, for tools that record it.
+    pub fn walk_typed(&self, hwnd: HWND) -> Result<Vec<(RawElement, i32)>, WalkError> {
         let fail = |e: uiautomation::Error| {
             if e.code() == UIA_E_TIMEOUT as i32 {
                 WalkError::Timeout
@@ -155,16 +160,17 @@ fn cached_bool(el: &UIElement, p: UIProperty) -> bool {
         .unwrap_or(false)
 }
 
-fn raw(el: &UIElement) -> Option<RawElement> {
+fn raw(el: &UIElement) -> Option<(RawElement, i32)> {
     let r = el.get_cached_bounding_rectangle().ok()?;
     let control_type = el.get_cached_control_type().ok()? as i32;
     // Read from the cache, so no call into the app: whether an interactive
     // element has an action of its own decides the double hints (D-040).
-    let has_pattern = PATTERNS.iter().any(|&p| cached_bool(el, p));
-    Some(RawElement {
+    let has_action = PATTERNS.iter().any(|&p| cached_bool(el, p));
+    let raw = RawElement {
         bounds: ScreenRect::new(r.get_left(), r.get_top(), r.get_right(), r.get_bottom()),
-        control_type,
+        kind: control_type::kind(control_type),
         enabled: cached_bool(el, UIProperty::IsEnabled),
-        has_pattern,
-    })
+        has_action,
+    };
+    Some((raw, control_type))
 }

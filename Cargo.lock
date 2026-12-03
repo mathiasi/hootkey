@@ -337,6 +337,10 @@ name = "hootkey-a11y"
 version = "0.0.0"
 dependencies = [
  "hootkey-core",
+ "libc",
+ "objc2-application-services",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
  "thiserror",
  "tracing",
  "uiautomation",
@@ -379,6 +383,7 @@ dependencies = [
 name = "hootkey-engine"
 version = "0.0.0"
 dependencies = [
+ "enigo",
  "hootkey-a11y",
  "hootkey-capture",
  "hootkey-core",
@@ -387,6 +392,10 @@ dependencies = [
  "hootkey-overlay",
  "hootkey-tilecache",
  "hootkey-vision",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
  "thiserror",
  "tracing",
  "tracing-subscriber",
@@ -657,6 +666,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "69282c2b5bc58fba07cb9de2113619532eb551e98efe3d8d695509ef45fbd53b"
 dependencies = [
  "bitflags",
+ "libc",
  "objc2-core-foundation",
 ]
 

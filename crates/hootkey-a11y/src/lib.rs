@@ -17,6 +17,8 @@ pub mod compose;
 pub mod gaps;
 pub mod geom;
 pub mod known;
+#[cfg(target_os = "macos")]
+pub mod mac;
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
 pub mod schedule;

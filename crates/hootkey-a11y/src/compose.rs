@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::Arc;
 
-use hootkey_core::{Element, Monitor, MonitorId, Source, Timestamp};
+use hootkey_core::{Element, Monitor, MonitorId, Point, Rect, Source, Timestamp};
 
 use crate::A11ySnapshot;
 use crate::clickable::Item;
@@ -37,38 +37,72 @@ pub struct WindowSnapshot {
     pub complete: bool,
 }
 
-/// A monitor in global pixels.
+/// A monitor in global units: physical pixels on Windows, points on the
+/// Mac.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MonitorArea {
     pub id: MonitorId,
     pub rect: ScreenRect,
     /// The side of a gap cell in its pixels ([`crate::gaps`]).
     pub cell_px: u32,
+    /// Its physical pixels per global unit: 1 on Windows, the display's
+    /// scale on the Mac (1 or 2).
+    pub px_per_unit: u32,
 }
 
 impl MonitorArea {
-    /// For platforms whose global space is physical pixels (Windows, X11).
+    /// The monitor's area in global space, whose units are
+    /// [`Monitor::px_per_global`] of its pixels. Macs have no fractional
+    /// scales, so that is rounded to a whole number.
     pub fn from_monitor(m: &Monitor) -> Self {
+        let k = if m.px_per_global.is_finite() && m.px_per_global >= 1.0 {
+            m.px_per_global.round()
+        } else {
+            1.0
+        };
         let left = m.origin.x.round() as i32;
         let top = m.origin.y.round() as i32;
-        let w = i32::try_from(m.size_px.0).unwrap_or(i32::MAX);
-        let h = i32::try_from(m.size_px.1).unwrap_or(i32::MAX);
+        let w = (f64::from(m.size_px.0) / k).round() as i32;
+        let h = (f64::from(m.size_px.1) / k).round() as i32;
         Self {
             id: m.id,
             rect: ScreenRect::new(left, top, left.saturating_add(w), top.saturating_add(h)),
             cell_px: cell_px(m.scale),
+            px_per_unit: k as u32,
         }
     }
 
-    fn origin(&self) -> (i32, i32) {
-        (self.rect.left, self.rect.top)
-    }
-
+    /// Its size in its pixels.
     fn size(&self) -> (u32, u32) {
-        let w = u32::try_from(self.rect.width()).unwrap_or(u32::MAX);
-        let h = u32::try_from(self.rect.height()).unwrap_or(u32::MAX);
+        let k = i64::from(self.px_per_unit.max(1));
+        let w = u32::try_from(self.rect.width() * k).unwrap_or(u32::MAX);
+        let h = u32::try_from(self.rect.height() * k).unwrap_or(u32::MAX);
         (w, h)
     }
+
+    /// `r`, in global units, as a rectangle in this monitor's pixels.
+    fn local(&self, r: &ScreenRect) -> Rect {
+        let k = i64::from(self.px_per_unit.max(1));
+        let scaled = |v: i32, origin: i32| (i64::from(v) - i64::from(origin)) * k;
+        let (left, top) = (scaled(r.left, self.rect.left), scaled(r.top, self.rect.top));
+        Rect::new(
+            clamp_i32(left),
+            clamp_i32(top),
+            u32::try_from(r.width() * k).unwrap_or(u32::MAX),
+            u32::try_from(r.height() * k).unwrap_or(u32::MAX),
+        )
+    }
+
+    /// A global point as this monitor's pixel.
+    fn local_point(&self, x: i32, y: i32) -> Point {
+        let k = i32::try_from(self.px_per_unit.max(1)).unwrap_or(1);
+        let p = to_local_point(x, y, (self.rect.left, self.rect.top));
+        Point::new(p.x.saturating_mul(k), p.y.saturating_mul(k))
+    }
+}
+
+fn clamp_i32(v: i64) -> i32 {
+    i32::try_from(v).unwrap_or(if v < 0 { i32::MIN } else { i32::MAX })
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -142,7 +176,7 @@ pub fn compose<K: Copy + Eq + Hash>(
         for (j, m) in monitors.iter().enumerate() {
             let pieces = visible_pieces(&rects, i, &m.rect);
             for p in &pieces {
-                cells[j].shown(&p.to_local(m.origin()));
+                cells[j].shown(&m.local(p));
             }
             if !pieces.is_empty() {
                 shows_on.push(j);
@@ -185,7 +219,7 @@ pub fn compose<K: Copy + Eq + Hash>(
                 for &j in &shows_on {
                     let m = &monitors[j];
                     if let Some(on) = piece.intersect(&m.rect) {
-                        let local = on.to_local(m.origin());
+                        let local = m.local(&on);
                         cells[j].known(&local);
                         out.monitors[j].1.known.push(local);
                     }
@@ -210,11 +244,10 @@ pub fn compose<K: Copy + Eq + Hash>(
                 out.occluded += 1;
                 continue;
             }
-            let origin = (monitors[j].rect.left, monitors[j].rect.top);
             out.monitors[j].1.elements.push(Element {
                 monitor: monitors[j].id,
-                bounds: on_monitor.to_local(origin),
-                click_point: to_local_point(x, y, origin),
+                bounds: monitors[j].local(&on_monitor),
+                click_point: monitors[j].local_point(x, y),
                 source: Source::Accessibility,
                 confidence: 1.0,
                 role: item.role,
@@ -229,7 +262,7 @@ pub fn compose<K: Copy + Eq + Hash>(
 
 #[cfg(test)]
 mod tests {
-    use hootkey_core::{GlobalPoint, Point, Rect, Role};
+    use hootkey_core::{GlobalPoint, Role};
 
     use super::*;
 
@@ -237,11 +270,13 @@ mod tests {
         id: MonitorId(1),
         rect: ScreenRect::new(0, 0, 2560, 1600),
         cell_px: 12,
+        px_per_unit: 1,
     };
     const LEFT: MonitorArea = MonitorArea {
         id: MonitorId(6),
         rect: ScreenRect::new(-2560, 0, 0, 1440),
         cell_px: 8,
+        px_per_unit: 1,
     };
 
     fn r(l: i32, t: i32, rt: i32, b: i32) -> ScreenRect {
@@ -478,6 +513,58 @@ mod tests {
             primary: false,
         };
         assert_eq!(MonitorArea::from_monitor(&m), LEFT);
+    }
+
+    /// The Dell beside this Mac's built-in display: global space is points,
+    /// and each display has 2 pixels per point.
+    fn mac_monitors() -> [MonitorArea; 2] {
+        let monitor = |id, px: (u32, u32), at: (f64, f64)| Monitor {
+            id: MonitorId(id),
+            name: String::new(),
+            size_px: px,
+            scale: 2.0,
+            origin: GlobalPoint::new(at.0, at.1),
+            px_per_global: 2.0,
+            primary: id == 1,
+        };
+        [
+            MonitorArea::from_monitor(&monitor(1, (6016, 3384), (0.0, 0.0))),
+            MonitorArea::from_monitor(&monitor(2, (3360, 2100), (3008.0, 642.0))),
+        ]
+    }
+
+    #[test]
+    fn monitor_area_from_a_mac_display_is_in_points() {
+        let [dell, built_in] = mac_monitors();
+        assert_eq!(dell.rect, r(0, 0, 3008, 1692));
+        assert_eq!(built_in.rect, r(3008, 642, 4688, 1692));
+        assert_eq!(built_in.px_per_unit, 2);
+        assert_eq!(built_in.cell_px, 16);
+        assert_eq!(built_in.size(), (3360, 2100));
+    }
+
+    #[test]
+    fn mac_elements_and_gaps_are_in_each_displays_pixels() {
+        let [dell, built_in] = mac_monitors();
+        // At (96, 64) points on the built-in display: whole 16 px cells.
+        let windows = [WindowNow {
+            key: 1,
+            rect: r(3104, 706, 3904, 1306),
+        }];
+        let snapshots = HashMap::from([(
+            1,
+            snap(windows[0].rect, vec![button(r(3208, 802, 3308, 832))], 1),
+        )]);
+        let c = compose_all(&windows, &snapshots, &[dell, built_in]);
+        let e = elements(&c, built_in.id);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].bounds, Rect::new(400, 320, 200, 60));
+        assert_eq!(e[0].click_point, Point::new(500, 350));
+        let s = c.get(built_in.id).cloned().unwrap_or_default();
+        assert_eq!(s.known, vec![Rect::new(400, 320, 200, 60)]);
+        // The button touches 13 × 4 cells.
+        assert_eq!(gap_area(&c, built_in.id), 1600 * 1200 - 208 * 64);
+        assert_eq!(gap_area(&c, dell.id), 0);
     }
 
     #[test]

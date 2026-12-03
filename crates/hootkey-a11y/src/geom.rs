@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Rectangles in global screen pixels, as window and accessibility APIs
+//! Rectangles in global screen units, as window and accessibility APIs
 //! report them, and cutting them up to find what is still visible.
 
 use hootkey_core::{Point, Rect};
 
-/// A rectangle in the OS's global desktop space: physical pixels on Windows.
+/// A rectangle in the OS's global desktop space: physical pixels on Windows,
+/// points on the Mac.
 /// `right` and `bottom` are exclusive. An empty one has `right <= left` or
 /// `bottom <= top`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

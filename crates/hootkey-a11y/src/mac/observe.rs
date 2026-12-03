@@ -1,0 +1,448 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The listener thread: one `AXObserver` per app, on the thread's own run
+//! loop, telling the worker which app sent what. A notification names an
+//! element, not its window, and asking for the window would cost a message
+//! to the app each time (M3 plan), so only the app is passed on.
+
+#![allow(
+    unsafe_code,
+    reason = "AXObserver calls, their callback, and a run loop source"
+)]
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::ptr::{self, NonNull};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread::{self, JoinHandle};
+
+use hootkey_core::Timestamp;
+use objc2_application_services::{AXError, AXObserver, AXUIElement};
+use objc2_core_foundation::{
+    CFRetained, CFRunLoop, CFRunLoopSource, CFRunLoopSourceContext, CFString, kCFRunLoopDefaultMode,
+};
+
+use super::Msg;
+use super::ax::{self, SendElement};
+use crate::A11yError;
+
+/// Notification kinds as the scheduler takes them: codes like WinEvents'.
+/// What happens to windows and apps is below 0x8000; what happens inside
+/// them from 0x8000, and `AXTitleChanged` is 0x800C, a rename to D-026.
+pub mod kind {
+    pub const APP_ACTIVATED: u32 = 0x0003;
+    pub const MENU_OPENED: u32 = 0x0006;
+    pub const MENU_CLOSED: u32 = 0x0007;
+    pub const MINIATURIZED: u32 = 0x0016;
+    pub const DEMINIATURIZED: u32 = 0x0017;
+    pub const FOCUSED_WINDOW: u32 = 0x0019;
+    pub const MAIN_WINDOW: u32 = 0x001A;
+    pub const WINDOW_CREATED: u32 = 0x001B;
+    pub const WINDOW_MOVED: u32 = 0x001C;
+    pub const WINDOW_RESIZED: u32 = 0x001D;
+    pub const DESTROYED: u32 = 0x8001;
+    pub const ROW_COUNT: u32 = 0x8004;
+    pub const FOCUS: u32 = 0x8005;
+    pub const TITLE: u32 = 0x800C;
+    pub const VALUE: u32 = 0x800E;
+    pub const LAYOUT_COMPLETE: u32 = 0x8015;
+    pub const LOAD_COMPLETE: u32 = 0x8016;
+
+    /// Kinds about what is inside a window, which want a walk.
+    pub fn is_content(kind: u32) -> bool {
+        kind >= 0x8000
+    }
+}
+
+/// The notifications asked for: D-030's useful ones, the window and menu
+/// ones, and what tells which app is in front. `AXLoadComplete` is
+/// WebKit's and Chromium's, for pages.
+pub const NOTIFICATIONS: [(&str, u32); 17] = [
+    ("AXApplicationActivated", kind::APP_ACTIVATED),
+    ("AXMenuOpened", kind::MENU_OPENED),
+    ("AXMenuClosed", kind::MENU_CLOSED),
+    ("AXWindowMiniaturized", kind::MINIATURIZED),
+    ("AXWindowDeminiaturized", kind::DEMINIATURIZED),
+    ("AXFocusedWindowChanged", kind::FOCUSED_WINDOW),
+    ("AXMainWindowChanged", kind::MAIN_WINDOW),
+    ("AXWindowCreated", kind::WINDOW_CREATED),
+    ("AXWindowMoved", kind::WINDOW_MOVED),
+    ("AXWindowResized", kind::WINDOW_RESIZED),
+    ("AXUIElementDestroyed", kind::DESTROYED),
+    ("AXRowCountChanged", kind::ROW_COUNT),
+    ("AXFocusedUIElementChanged", kind::FOCUS),
+    ("AXTitleChanged", kind::TITLE),
+    ("AXValueChanged", kind::VALUE),
+    ("AXLayoutComplete", kind::LAYOUT_COMPLETE),
+    ("AXLoadComplete", kind::LOAD_COMPLETE),
+];
+
+/// The name of a kind, for logs.
+pub fn name_of(kind: u32) -> &'static str {
+    NOTIFICATIONS
+        .iter()
+        .find(|(_, k)| *k == kind)
+        .map_or("?", |(n, _)| n)
+}
+
+/// What an app is watched for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// Everything: an app with windows on screen.
+    All,
+    /// Its menus opening and closing, and the windows and focus its
+    /// status items' menus bring, which may not be menus to accessibility:
+    /// Control Center's raise no `AXMenuOpened`. An app with status items,
+    /// or that shows their menus, and no window.
+    Menus,
+}
+
+impl Scope {
+    fn wants(self, kind: u32) -> bool {
+        self == Scope::All
+            || matches!(
+                kind,
+                kind::MENU_OPENED
+                    | kind::MENU_CLOSED
+                    | kind::WINDOW_CREATED
+                    | kind::FOCUSED_WINDOW
+                    | kind::FOCUS
+            )
+    }
+}
+
+/// One notification, for the worker.
+#[derive(Debug)]
+pub struct Notice {
+    pub pid: i32,
+    pub kind: u32,
+    pub at: Timestamp,
+    /// The menu, for `AXMenuOpened`: an open menu's window is found by it.
+    pub menu: Option<SendElement>,
+}
+
+enum Cmd {
+    Watch(i32, Scope),
+    Unwatch(i32),
+    Stop,
+}
+
+/// What wakes the listener's run loop from another thread.
+struct Wake {
+    run_loop: CFRetained<CFRunLoop>,
+    source: CFRetained<CFRunLoopSource>,
+}
+
+// SAFETY: CFRunLoopSourceSignal and CFRunLoopWakeUp may be called from any
+// thread, and retain and release of CF objects are thread-safe. Nothing
+// else is called through these from another thread.
+unsafe impl Send for Wake {}
+// SAFETY: as above.
+unsafe impl Sync for Wake {}
+
+impl Wake {
+    fn signal(&self) {
+        // A signalled source stays signalled until its run loop handles
+        // it, so a wake while the loop isn't running isn't lost.
+        self.source.signal();
+        self.run_loop.wake_up();
+    }
+}
+
+/// Tells the listener which apps to watch. Cheap to clone.
+#[derive(Clone)]
+pub struct Watcher {
+    tx: Sender<Cmd>,
+    wake: Arc<Wake>,
+}
+
+impl std::fmt::Debug for Watcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Watcher")
+    }
+}
+
+impl Watcher {
+    pub fn watch(&self, pid: i32, scope: Scope) {
+        if self.tx.send(Cmd::Watch(pid, scope)).is_ok() {
+            self.wake.signal();
+        }
+    }
+
+    pub fn unwatch(&self, pid: i32) {
+        if self.tx.send(Cmd::Unwatch(pid)).is_ok() {
+            self.wake.signal();
+        }
+    }
+}
+
+pub struct Listener {
+    watcher: Watcher,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for Listener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Listener")
+    }
+}
+
+impl Listener {
+    /// `menu_opened` is set as soon as an app says a menu opened, so the
+    /// worker's walk of a window can stop for it.
+    pub fn start(to_worker: Sender<Msg>, menu_opened: Arc<AtomicBool>) -> Result<Self, A11yError> {
+        let (tx, rx) = channel();
+        let (ready_tx, ready_rx) = channel();
+        let thread = thread::Builder::new()
+            .name("hootkey-a11y-ax".into())
+            .spawn(move || listen(&rx, to_worker, menu_opened, &ready_tx))
+            .map_err(|e| A11yError::Os(format!("spawning the listener: {e}")))?;
+        match ready_rx.recv() {
+            Ok(Some(wake)) => Ok(Self {
+                watcher: Watcher {
+                    tx,
+                    wake: Arc::new(wake),
+                },
+                thread: Some(thread),
+            }),
+            _ => {
+                let _ = thread.join();
+                Err(A11yError::Os("the listener has no run loop".into()))
+            }
+        }
+    }
+
+    pub fn watcher(&self) -> Watcher {
+        self.watcher.clone()
+    }
+
+    pub fn stop(&mut self) {
+        if self.watcher.tx.send(Cmd::Stop).is_ok() {
+            self.watcher.wake.signal();
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+thread_local! {
+    /// Where the callbacks send what they hear. They run on the listener
+    /// thread, whose run loop holds the observers' sources.
+    static SINK: RefCell<Option<Sender<Msg>>> = const { RefCell::new(None) };
+    static MENU_OPENED: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// The observers' callback. `refcon` is the app's process ID.
+unsafe extern "C-unwind" fn on_notification(
+    _: NonNull<AXObserver>,
+    element: NonNull<AXUIElement>,
+    name: NonNull<CFString>,
+    refcon: *mut c_void,
+) {
+    let at = Timestamp::now();
+    // SAFETY: the system passes a valid string for the length of the call.
+    let name = unsafe { name.as_ref() }.to_string();
+    let Some(&(_, kind)) = NOTIFICATIONS.iter().find(|(n, _)| *n == name) else {
+        return;
+    };
+    let pid = i32::try_from(refcon.addr()).unwrap_or(-1);
+    if kind == kind::MENU_OPENED {
+        MENU_OPENED.with_borrow(|flag| {
+            if let Some(flag) = flag {
+                flag.store(true, Ordering::Relaxed);
+            }
+        });
+    }
+    let menu = (kind == kind::MENU_OPENED).then(|| {
+        // SAFETY: the element is valid for the call; retaining it keeps it
+        // alive after.
+        SendElement(unsafe { CFRetained::retain(element) })
+    });
+    SINK.with_borrow(|sink| {
+        if let Some(tx) = sink {
+            let _ = tx.send(Msg::Notice(Notice {
+                pid,
+                kind,
+                at,
+                menu,
+            }));
+        }
+    });
+}
+
+/// The wake source's callback: makes the run loop return, so the listener
+/// reads its commands.
+unsafe extern "C-unwind" fn on_wake(_: *mut c_void) {
+    if let Some(run_loop) = CFRunLoop::current() {
+        run_loop.stop();
+    }
+}
+
+/// Notifications from one app, for as long as it is watched.
+struct Observer {
+    scope: Scope,
+    source: CFRetained<CFRunLoopSource>,
+    _observer: CFRetained<AXObserver>,
+}
+
+impl Observer {
+    fn new(pid: i32, scope: Scope, run_loop: &CFRunLoop) -> Result<Self, AXError> {
+        let mut observer: *mut AXObserver = ptr::null_mut();
+        // SAFETY: the callback has the documented type, and `observer`
+        // outlives the call.
+        let status =
+            unsafe { AXObserver::create(pid, Some(on_notification), NonNull::from(&mut observer)) };
+        if status != AXError::Success {
+            return Err(status);
+        }
+        let observer = NonNull::new(observer).ok_or(AXError::Failure)?;
+        // SAFETY: after success, the create call returns an owned observer.
+        let observer = unsafe { CFRetained::from_raw(observer) };
+        let app = ax::application(pid);
+        let refcon = ptr::without_provenance_mut::<c_void>(usize::try_from(pid).unwrap_or(0));
+        let mut added = 0;
+        for (name, kind) in NOTIFICATIONS {
+            if !scope.wants(kind) {
+                continue;
+            }
+            // SAFETY: the refcon is a plain number that the callback reads
+            // as one, never as a pointer.
+            let status = unsafe {
+                observer.add_notification(&app, &CFString::from_static_str(name), refcon)
+            };
+            added += usize::from(status == AXError::Success);
+        }
+        if added == 0 {
+            return Err(AXError::NotificationUnsupported);
+        }
+        // SAFETY: the observer is alive.
+        let source = unsafe { observer.run_loop_source() };
+        // SAFETY: a constant of the system's.
+        run_loop.add_source(Some(&source), unsafe { kCFRunLoopDefaultMode });
+        Ok(Self {
+            scope,
+            source,
+            _observer: observer,
+        })
+    }
+
+    fn remove(self, run_loop: &CFRunLoop) {
+        // SAFETY: a constant of the system's.
+        run_loop.remove_source(Some(&self.source), unsafe { kCFRunLoopDefaultMode });
+    }
+}
+
+fn listen(
+    rx: &Receiver<Cmd>,
+    to_worker: Sender<Msg>,
+    menu_opened: Arc<AtomicBool>,
+    ready: &Sender<Option<Wake>>,
+) {
+    let Some(run_loop) = CFRunLoop::current() else {
+        let _ = ready.send(None);
+        return;
+    };
+    let mut context = CFRunLoopSourceContext {
+        version: 0,
+        info: ptr::null_mut(),
+        retain: None,
+        release: None,
+        copyDescription: None,
+        equal: None,
+        hash: None,
+        schedule: None,
+        cancel: None,
+        perform: Some(on_wake),
+    };
+    // SAFETY: the context is a valid version 0 context, which the call
+    // copies.
+    let Some(source) = (unsafe { CFRunLoopSource::new(None, 0, &raw mut context) }) else {
+        let _ = ready.send(None);
+        return;
+    };
+    // SAFETY: a constant of the system's.
+    let mode = unsafe { kCFRunLoopDefaultMode };
+    run_loop.add_source(Some(&source), mode);
+    SINK.set(Some(to_worker));
+    MENU_OPENED.set(Some(menu_opened));
+    let _ = ready.send(Some(Wake {
+        run_loop: run_loop.clone(),
+        source,
+    }));
+
+    let mut observers: HashMap<i32, Observer> = HashMap::new();
+    loop {
+        for cmd in rx.try_iter() {
+            match cmd {
+                Cmd::Stop => {
+                    for (_, o) in observers.drain() {
+                        o.remove(&run_loop);
+                    }
+                    return;
+                }
+                Cmd::Unwatch(pid) => {
+                    if let Some(o) = observers.remove(&pid) {
+                        o.remove(&run_loop);
+                    }
+                }
+                Cmd::Watch(pid, scope) => {
+                    if observers
+                        .get(&pid)
+                        .is_some_and(|o| o.scope == Scope::All || o.scope == scope)
+                    {
+                        continue;
+                    }
+                    if let Some(o) = observers.remove(&pid) {
+                        o.remove(&run_loop);
+                    }
+                    match Observer::new(pid, scope, &run_loop) {
+                        Ok(o) => {
+                            observers.insert(pid, o);
+                        }
+                        Err(e) => tracing::debug!(
+                            exe = %super::desk::exe_of(pid),
+                            error = ax::code(e),
+                            "no observer"
+                        ),
+                    }
+                }
+            }
+        }
+        // Until the wake source says there are commands.
+        CFRunLoop::run_in_mode(mode, 1e9, false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kinds_are_distinct_and_titles_are_renames() {
+        for (i, (_, a)) in NOTIFICATIONS.iter().enumerate() {
+            for (_, b) in &NOTIFICATIONS[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        assert_eq!(kind::TITLE, 0x800C);
+        assert!(kind::is_content(kind::VALUE));
+        assert!(!kind::is_content(kind::WINDOW_MOVED));
+    }
+
+    #[test]
+    fn status_item_owners_hear_only_their_menus() {
+        assert!(Scope::Menus.wants(kind::MENU_OPENED));
+        assert!(Scope::Menus.wants(kind::WINDOW_CREATED));
+        assert!(!Scope::Menus.wants(kind::VALUE));
+        assert!(Scope::All.wants(kind::VALUE));
+    }
+}
