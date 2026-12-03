@@ -48,7 +48,7 @@ fn outline(rgb: &mut [u8], w: usize, h: usize, r: &Rect, c: [u8; 3], thick: i32)
     }
 }
 
-/// The screenshot with the gaps under rule C tinted, accessibility's
+/// The screenshot with the gaps under the run's rule tinted, accessibility's
 /// targets in green if found and red if not, every element detection at
 /// the threshold in thin blue, and the hints the merge keeps in thick
 /// orange, a dot at each click point.

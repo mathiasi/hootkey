@@ -7,7 +7,8 @@ use hootkey_a11y::geom::{ScreenRect, uncovered};
 use hootkey_core::merge::Area;
 use hootkey_core::{Point, Rect};
 
-use crate::coco::{Dataset, Image};
+use crate::coco::{Annotation, Dataset, Image};
+use crate::rules::{DOCUMENT, Rule};
 
 pub const NOBODY: u16 = u16::MAX;
 
@@ -86,8 +87,33 @@ pub struct Gaps {
     pub known_rects: Vec<Rect>,
 }
 
+/// Under rule D, an element that starts inside a page (a Document) is cut
+/// to the page, the largest if pages nest, as `hootkey_a11y::known::prepare`
+/// does (D-047). The corpus keeps each element's own bounds, so the bench
+/// cuts them here.
+fn cut_to_page(ds: &Dataset, image: &Image, a: &Annotation) -> Option<ScreenRect> {
+    let r = a.rect();
+    let page = ds
+        .annotations
+        .iter()
+        .filter(|p| {
+            p.image_id == image.id
+                && p.window == a.window
+                && p.id != a.id
+                && p.control_type == DOCUMENT
+        })
+        .map(Annotation::rect)
+        .filter(|p| p.contains(r.left, r.top))
+        .max_by_key(ScreenRect::area);
+    match page {
+        Some(p) => r.intersect(&p),
+        None => Some(r),
+    }
+}
+
 impl Gaps {
     pub fn new(ds: &Dataset, image: &Image, rule: &str) -> Self {
+        let cut = rule == Rule::Named.key();
         let monitor = image.rect();
         let windows: Vec<ScreenRect> = ds.windows.iter().map(|w| w.rect()).collect();
         let owner = Owner::new(monitor, &windows);
@@ -101,7 +127,15 @@ impl Gaps {
             if ds.windows.get(a.window).is_none_or(|w| w.blind) {
                 continue;
             }
-            let global = a.rect().offset(monitor.left, monitor.top);
+            let rect = if cut {
+                let Some(r) = cut_to_page(ds, image, a) else {
+                    continue;
+                };
+                r
+            } else {
+                a.rect()
+            };
+            let global = rect.offset(monitor.left, monitor.top);
             for piece in uncovered(global, &windows[..a.window.min(windows.len())]) {
                 known_rects.push(piece.to_local((monitor.left, monitor.top)));
             }
@@ -202,6 +236,26 @@ mod tests {
         assert!(!g.is_gap(60, 15));
         assert_eq!(g.known_rects, vec![Rect::new(50, 10, 20, 10)]);
         assert_eq!(g.gap_px(), 100 * 50 - 20 * 10);
+    }
+
+    #[test]
+    fn under_d_what_starts_inside_a_page_is_cut_to_it() {
+        let page = Annotation {
+            id: 1,
+            control_type: DOCUMENT,
+            ..known(1, 0, [0, 0, 100, 20])
+        };
+        let text = Annotation {
+            id: 2,
+            known: vec!["c-text".into(), "d-named".into()],
+            ..known(1, 0, [10, 10, 50, 30])
+        };
+        let (ds, image) = dataset(vec![window(0, [-100, 0, 0, 50], false)], vec![page, text]);
+        let c = Gaps::new(&ds, &image, "c-text");
+        let d = Gaps::new(&ds, &image, "d-named");
+        assert!(!c.is_gap(20, 30), "under C the text runs past the page");
+        assert!(d.is_gap(20, 30));
+        assert!(!d.is_gap(20, 15));
     }
 
     #[test]

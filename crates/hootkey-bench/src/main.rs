@@ -6,12 +6,15 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use hootkey_bench::rules::{CHOSEN, Rule};
 use hootkey_bench::{fixtures, gate, run};
 
 const USAGE: &str = "usage:
   hootkey-bench run [--fixtures DIR] [--corpus DIR]... [--rounds N] [--threshold X] [--tile PX] [--overlap PX]
-                    [--json] [--draw DIR]
+                    [--json] [--draw DIR] [--rule KEY]
       With neither --fixtures nor --corpus, runs the committed fixtures.
+      --rule makes the gaps with another known rule, to compare: a-leaf, b-any, c-text or
+      d-named, Hootkey's.
   hootkey-bench gate --base BIN [--head BIN] [--fixtures DIR] [--turns N] [--tolerance X]
   hootkey-bench collect [--label NAME] [--delay-s N] [--timeout-ms N] [--walks N] [--corpus DIR]
       Windows only. Saves screenshots of every monitor into the git-ignored corpus.
@@ -81,6 +84,7 @@ fn run_cmd(mut args: Args) -> Result<ExitCode, String> {
         rounds: 3,
         config: Default::default(),
         draw: None,
+        rule: CHOSEN.key(),
     };
     let mut json = false;
     while let Some((name, v)) = args.next_pair()? {
@@ -91,6 +95,11 @@ fn run_cmd(mut args: Args) -> Result<ExitCode, String> {
             "--tile" => opts.config.tile = num(&name, &v)?,
             "--overlap" => opts.config.overlap = num(&name, &v)?,
             "--draw" => opts.draw = Some(PathBuf::from(v)),
+            "--rule" => {
+                opts.rule = Rule::from_key(&v)
+                    .ok_or_else(|| format!("--rule: no rule {v}\n{USAGE}"))?
+                    .key();
+            }
             "--json" => json = true,
             _ => return Err(format!("bad option {name}\n{USAGE}")),
         }
@@ -176,7 +185,7 @@ fn collect_cmd(mut args: Args) -> Result<ExitCode, String> {
     let dir = corpus.join(format!("{}-{}", ds.info.unix_time, opts.label));
     collect::write(&dir, &ds, &shots)?;
     println!(
-        "| Window | Elements | Clickable | Visible | Gap under C |\n| --- | --- | --- | --- | --- |"
+        "| Window | Elements | Clickable | Visible | Gap under D |\n| --- | --- | --- | --- | --- |"
     );
     for (z, w) in ds.windows.iter().enumerate() {
         let (all, clickable) = ds
@@ -184,7 +193,7 @@ fn collect_cmd(mut args: Args) -> Result<ExitCode, String> {
             .iter()
             .filter(|a| a.window == z)
             .fold((0, 0), |(a, c), x| (a + 1, c + usize::from(x.clickable)));
-        let known = w.known_px.get("c-text").copied().unwrap_or(0);
+        let known = w.known_px.get(CHOSEN.key()).copied().unwrap_or(0);
         let gap = if w.visible_px > 0 {
             100.0 * w.visible_px.saturating_sub(known) as f64 / w.visible_px as f64
         } else {

@@ -12,7 +12,9 @@ use std::path::Path;
 use hootkey_a11y::geom::ScreenRect;
 use serde::{Deserialize, Serialize};
 
-use crate::rules::CATEGORIES;
+use hootkey_a11y::clickable::{Kind, control_type};
+
+use crate::rules::{CATEGORIES, Rule};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Dataset {
@@ -158,7 +160,27 @@ impl Window {
 
 pub fn load(path: &Path) -> Result<Dataset, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+    let mut ds: Dataset =
+        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    add_rule_d(&mut ds);
+    Ok(ds)
+}
+
+/// Rule D's key on annotations collected before it (D-047). C counts a
+/// leaf of no named kind without an action only as a small leaf, and D
+/// doesn't, so D is C less those: exact from what was stored.
+pub fn add_rule_d(ds: &mut Dataset) {
+    let (c, d) = (Rule::Text.key(), Rule::Named.key());
+    if ds.info.rules.iter().any(|r| r == d) {
+        return;
+    }
+    for a in &mut ds.annotations {
+        let unnamed = control_type::kind(a.control_type) == Kind::Other && !a.clickable;
+        if a.is_known(c) && !unnamed {
+            a.known.push(d.into());
+        }
+    }
+    ds.info.rules.push(d.into());
 }
 
 pub fn save(path: &Path, ds: &Dataset) -> Result<(), String> {
@@ -179,6 +201,42 @@ mod tests {
         let a: Annotation = serde_json::from_str(json).unwrap();
         assert_eq!(a.rect(), ScreenRect::new(0, 1392, 2560, 1440));
         assert!(!a.is_known("c-text"));
+    }
+
+    #[test]
+    fn rule_d_is_added_to_old_annotations_as_c_less_unnamed_leaves() {
+        let ann = |control_type, clickable| Annotation {
+            control_type,
+            clickable,
+            leaf: true,
+            known: vec!["a-leaf".into(), "c-text".into()],
+            ..Annotation::default()
+        };
+        let mut ds = Dataset {
+            info: Info {
+                rules: vec!["c-text".into()],
+                ..Info::default()
+            },
+            annotations: vec![
+                ann(control_type::PANE, false),
+                ann(control_type::PANE, true),
+                ann(control_type::TEXT, false),
+                Annotation::default(),
+            ],
+            ..Dataset::default()
+        };
+        add_rule_d(&mut ds);
+        let d: Vec<bool> = ds
+            .annotations
+            .iter()
+            .map(|a| a.is_known("d-named"))
+            .collect();
+        assert_eq!(d, vec![false, true, true, false]);
+        assert!(ds.info.rules.contains(&"d-named".to_string()));
+        // Once there, it is left alone.
+        ds.annotations[0].known.push("d-named".into());
+        add_rule_d(&mut ds);
+        assert!(ds.annotations[0].is_known("d-named"));
     }
 
     #[test]

@@ -34,8 +34,8 @@ pub struct A11ySnapshot {
     pub elements: Vec<Element>,
     /// False when the refresh hit its time limit and some windows are missing.
     pub complete: bool,
-    /// What accessibility accounts for, clickable or not ([`known`], rule C
-    /// of D-027), in z-order with what other windows cover cut away. A
+    /// What accessibility accounts for, clickable or not ([`known`], rule D
+    /// of D-047), in z-order with what other windows cover cut away. A
     /// window whose newest walk failed keeps its older ones.
     pub known: Vec<Rect>,
     /// Where it is blind: the visible area of each window, less `known`, in
