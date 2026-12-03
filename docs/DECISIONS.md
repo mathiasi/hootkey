@@ -36,7 +36,7 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **The lock screen:** the overlay looks drawn over it (2 accidental locks; every marker read back). The hook counted 4 keys typed there.
   - **It runs at High integrity,** not elevated, and only when started with `ShellExecute` from Program Files. Medium processes can't post to it or stop it. `hootkey quit`, as it is, fails with 0x80070005. Once `ChangeWindowMessageFilterEx` lets the message through, it works (306 ms, n = 1).
   - **No tray click reached either build,** so the tray is unknown.
-- **Decision (proposed):** C.
+- **Decision:** C.
   - **What the build adds:**
     1. Hide the hints and ignore the hotkey while the session is locked.
     2. Let the quit message through with `ChangeWindowMessageFilterEx`, and the tray's too. First check that a tray click arrives at all.
@@ -46,7 +46,7 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
     - You copy each signed build into Program Files as an administrator.
   - **The taskbar preview needs work of its own.** `uiAccess` draws above it, but accessibility gives no thumbnails, so only vision could hint them.
 
-  Not yet accepted.
+  Accepted by the user on 2026-12-03.
 - **Not measured:** vision on the preview; the tray click; the default build's walk over an elevated window; the lock screen on purpose; starting from the Run key, the Startup folder or Task Scheduler; Hootkey's DirectComposition overlay in band 2; other monitors, apps and Windows versions; idle cost. The spike's report lists them.
 
 ## D-047 · 2026-12-03 · A pane with no action is a gap, and a page's elements are cut to the page
