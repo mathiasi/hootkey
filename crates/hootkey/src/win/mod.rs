@@ -185,6 +185,7 @@ fn target(monitors: &[Monitor], at: GlobalPoint) -> Target {
         target_monitor: monitor.map(|m| m.id.0),
         target_exe: exe,
         target_class: class,
+        ..Target::default()
     }
 }
 

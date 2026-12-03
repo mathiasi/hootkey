@@ -20,7 +20,10 @@ tracing.workspace = true
 libc.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2.workspace = true
 dispatch2.workspace = true
+hootkey-a11y.workspace = true
+hootkey-gaze.workspace = true
 hootkey-overlay.workspace = true
 objc2.workspace = true
 objc2-app-kit = { workspace = true, features = [
@@ -38,12 +41,44 @@ objc2-app-kit = { workspace = true, features = [
     "NSWindow",
     "NSWorkspace",
 ] }
+objc2-core-foundation = { workspace = true, features = [
+    "CFArray",
+    "CFCGTypes",
+    "CFDictionary",
+    "CFNumber",
+    "CFString",
+] }
+objc2-core-graphics = { workspace = true, features = ["CGColorSpace", "CGDirectDisplay", "CGWindow"] }
+objc2-core-media = { workspace = true, features = [
+    "CMBase",
+    "CMSampleBuffer",
+    "CMTime",
+    "objc2-core-video",
+] }
+objc2-core-video = { workspace = true, features = [
+    "CVBase",
+    "CVBuffer",
+    "CVImageBuffer",
+    "CVPixelBuffer",
+    "CVReturn",
+] }
 objc2-foundation = { workspace = true, features = [
+    "NSArray",
+    "NSError",
     "NSGeometry",
     "NSNotification",
     "NSObject",
     "NSString",
     "NSURL",
+] }
+objc2-screen-capture-kit = { workspace = true, features = [
+    "SCShareableContent",
+    "SCStream",
+    "block2",
+    "dispatch2",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-core-media",
 ] }
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true

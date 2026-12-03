@@ -29,6 +29,7 @@ enigo.workspace = true
 objc2-application-services = { workspace = true, features = ["AXUIElement"] }
 objc2-core-foundation = { workspace = true, features = [
     "CFBase",
+    "CFCGTypes",
     "CFDate",
     "CFDictionary",
     "CFMachPort",

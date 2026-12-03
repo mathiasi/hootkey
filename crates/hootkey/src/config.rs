@@ -222,6 +222,10 @@ pub struct Settings {
     pub hotkey: Hotkey,
     pub engine: hootkey_engine::Config,
     pub style: HintStyle,
+    #[cfg_attr(
+        not(windows),
+        allow(dead_code, reason = "vision comes to the Mac in M3 Part B")
+    )]
     pub vision: VisionMode,
     /// A `tracing` filter, such as `info,hootkey_a11y=debug`.
     pub log: String,

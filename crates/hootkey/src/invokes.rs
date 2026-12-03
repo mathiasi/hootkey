@@ -80,6 +80,40 @@ pub struct Target {
     pub target_exe: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_class: Option<String>,
+    /// What the element acted on is: `button`, `link`, `menu_item` and so
+    /// on. The Mac only, so far.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_role: Option<String>,
+    /// The element's visible part, in global points: left, top, width and
+    /// height. The Mac only, so far.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_rect: Option<[f64; 4]>,
+    /// Where the action went, in global points. The Mac only, so far.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub click_at: Option<[f64; 2]>,
+    /// What reached the apps of a click: the Mac's click watch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub click_seen: Option<ClickSeenRecord>,
+}
+
+/// A click's button events as they passed the session, on their way to an
+/// app.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ClickSeenRecord {
+    /// Hootkey's button downs and ups that passed.
+    pub downs: u32,
+    pub ups: u32,
+    /// From the label key to the first down passing, in ms.
+    pub after_ms: Option<f64>,
+    /// From the first down to the first up after it, in ms.
+    pub held_ms: Option<f64>,
+    /// How far the first down was from where the action went, in points.
+    pub off: Option<f64>,
+    /// The app the window server sent the first down to.
+    pub to: Option<String>,
+    /// Each down's click count: `[1]` for a click, `[1, 2]` for a double.
+    pub counts: Vec<i64>,
 }
 
 /// Vision's refresh of the cursor's monitor at the hotkey: tiles, and
@@ -471,6 +505,7 @@ mod tests {
                 target_monitor: Some(target_monitor),
                 target_exe: Some(exe.into()),
                 target_class: Some(class.into()),
+                ..Target::default()
             },
             ..rec("claude.exe", f64::from(monitor), 100)
         }

@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The Mac app (M3 step 6). So far it runs the menu bar item, the
-//! Accessibility window and the overlay's empty panels; the hotkey and the
-//! hints come after M2 step 8.
+//! The Mac app (M3 step 6): the menu bar item, the Accessibility window,
+//! and the hints from the engine with the Mac's backends.
 
 mod access;
 mod app;
+mod clicks;
 mod displays;
+mod measure;
 mod menu;
 pub mod signals;
 mod timer;
+mod walks;
+mod watched;
 
 pub use app::run;

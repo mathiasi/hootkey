@@ -57,13 +57,9 @@ pub fn front_exe() -> Option<String> {
     front(&desk::list()).map(|l| desk::exe_of(l.pid).to_string())
 }
 
-/// The executable name of the app whose window is topmost at a point, and
-/// what that window is, for logs.
-pub fn window_at(x: i32, y: i32) -> Option<(String, What)> {
-    desk::list()
-        .into_iter()
-        .find(|l| l.rect.contains(x, y))
-        .map(|l| (desk::exe_of(l.pid).to_string(), l.what))
+/// The executable name of a process, as [`front_exe`] gives it, for logs.
+pub fn exe_of(pid: i32) -> String {
+    desk::exe_of(pid).to_string()
 }
 
 #[derive(Clone, Debug)]
@@ -370,6 +366,16 @@ fn windows_now(listed: &[Listed], dock_area: Option<ScreenRect>) -> Vec<WindowNo
         .collect()
 }
 
+/// The topmost window at a point. The Dock counts only where its items are,
+/// as in [`windows_now`]: its window covers its whole display, above apps'
+/// windows, and took every click there (seen 2026-12-03).
+fn topmost_at(listed: &[Listed], dock_area: Option<ScreenRect>, x: i32, y: i32) -> Option<&Listed> {
+    listed.iter().find(|l| match l.what {
+        What::Dock => dock_area.is_some_and(|a| a.contains(x, y)),
+        _ => l.rect.contains(x, y),
+    })
+}
+
 /// The front window: the topmost normal one. Menus and other windows above
 /// the normal layer never are.
 fn front(listed: &[Listed]) -> Option<&Listed> {
@@ -441,6 +447,15 @@ impl MacA11y {
         *lock(&self.last) = None;
         *lock(&self.background) = None;
         let _ = self.tx.send(Msg::Relist);
+    }
+
+    /// The executable name of the app whose window is topmost at a point,
+    /// and what that window is, for logs. None on the desktop, which is in
+    /// no listed window, and on the Dock until a walk has found its items.
+    pub fn window_at(&self, x: i32, y: i32) -> Option<(String, What)> {
+        let dock_area = lock(&self.shared.state).dock_area;
+        topmost_at(&desk::list(), dock_area, x, y)
+            .map(|l| (desk::exe_of(l.pid).to_string(), l.what))
     }
 
     /// The background compositions since the last call, for the log.
@@ -781,6 +796,22 @@ mod tests {
         let area = ScreenRect::new(300, 740, 700, 800);
         let with = windows_now(&list, Some(area));
         assert_eq!(with[1], WindowNow { key: 2, rect: area });
+    }
+
+    #[test]
+    fn a_point_is_the_docks_only_on_its_items() {
+        let list = [
+            listed(1, 24, What::MenuBar, ScreenRect::new(0, 0, 1000, 24)),
+            listed(2, 20, What::Dock, ScreenRect::new(0, 0, 1000, 800)),
+            listed(3, 0, What::Window, ScreenRect::new(10, 30, 500, 500)),
+        ];
+        let dock = Some(ScreenRect::new(300, 740, 700, 800));
+        let at = |x, y, dock| topmost_at(&list, dock, x, y).map(|l| l.id);
+        assert_eq!(at(100, 100, dock), Some(3), "in a window");
+        assert_eq!(at(500, 760, dock), Some(2), "on the Dock's items");
+        assert_eq!(at(800, 600, dock), None, "on the desktop");
+        assert_eq!(at(500, 10, dock), Some(1), "on the menu bar");
+        assert_eq!(at(500, 760, None), None, "the Dock not walked yet");
     }
 
     #[test]
