@@ -90,18 +90,22 @@ pub fn dataset(raws: &[Raw]) -> Result<Dataset, String> {
             blind: r.page == "canvas",
             ..Window::default()
         });
+        let control_types: Vec<i32> = r
+            .elements
+            .iter()
+            .map(|b| control_type(&b.kind))
+            .collect::<Result<_, String>>()?;
         let raw: Vec<RawElement> = r
             .elements
             .iter()
-            .map(|b| {
-                Ok(RawElement {
-                    bounds: ScreenRect::new(left + b.x, b.y, left + b.x + b.w, b.y + b.h),
-                    control_type: control_type(&b.kind)?,
-                    enabled: true,
-                    has_pattern: false,
-                })
+            .zip(&control_types)
+            .map(|(b, &t)| RawElement {
+                bounds: ScreenRect::new(left + b.x, b.y, left + b.x + b.w, b.y + b.h),
+                kind: ct::kind(t),
+                enabled: true,
+                has_action: false,
             })
-            .collect::<Result<_, String>>()?;
+            .collect();
         for e in rules::prepare(&raw, rect) {
             let c = e.bounds;
             annotations.push(Annotation {
@@ -117,7 +121,7 @@ pub fn dataset(raws: &[Raw]) -> Result<Dataset, String> {
                 area: c.area(),
                 iscrowd: 0,
                 window: i,
-                control_type: e.control_type,
+                control_type: control_types[e.index],
                 clickable: e.clickable,
                 leaf: e.leaf,
                 known: RULES

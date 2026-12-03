@@ -8,19 +8,23 @@
 //! - a Document of any size with nothing inside. A Document with elements
 //!   inside is a page, which may hold a canvas, so it isn't.
 //!
-//! Each decides from what one walk already caches: bounds, control type,
-//! enabled and the patterns. "Inside" is by bounds, since the walk is one
-//! flat `FindAll`, without parents, so none of it costs a UI Automation call.
+//! Each decides from what one walk already caches: bounds, kind, enabled
+//! and the actions. "Inside" is by bounds, since a walk on Windows is one
+//! flat `FindAll`, without parents, so none of it costs a UI Automation
+//! call. The Mac's walk has parents, but is judged the same way.
 
-use crate::clickable::{RawElement, control_type as ct, interactive_role};
+use crate::clickable::{Kind, RawElement};
 use crate::geom::ScreenRect;
 
 /// One element of a walk, clipped to its window, with what the rules ask.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Prepared {
+    /// Its place in the walk given to [`prepare`], for tools that keep
+    /// more about each element.
+    pub index: usize,
     pub bounds: ScreenRect,
-    pub control_type: i32,
-    /// What M1 hints: an interactive control type or a pattern, enabled.
+    pub kind: Kind,
+    /// What M1 hints: an interactive kind or an action, enabled.
     pub clickable: bool,
     /// No other element with a smaller area lies inside it.
     pub leaf: bool,
@@ -36,10 +40,10 @@ impl Prepared {
 
     /// Text of any size, under rule C.
     pub fn is_text(&self) -> bool {
-        match self.control_type {
-            ct::TEXT | ct::EDIT => true,
-            ct::DOCUMENT => self.leaf,
-            _ => false,
+        match self.kind {
+            Kind::Text | Kind::Edit => true,
+            Kind::Document => self.leaf,
+            Kind::Interactive(_) | Kind::Image | Kind::Other => false,
         }
     }
 
@@ -50,7 +54,7 @@ impl Prepared {
 }
 
 pub fn is_clickable(e: &RawElement) -> bool {
-    e.enabled && (interactive_role(e.control_type).is_some() || e.has_pattern)
+    e.enabled && (e.kind.role().is_some() || e.has_action)
 }
 
 fn inside(inner: &ScreenRect, outer: &ScreenRect) -> bool {
@@ -65,11 +69,13 @@ pub fn prepare(raw: &[RawElement], window: ScreenRect) -> Vec<Prepared> {
     let quarter = window.area() / 4;
     let mut out: Vec<Prepared> = raw
         .iter()
-        .filter_map(|e| {
+        .enumerate()
+        .filter_map(|(index, e)| {
             let bounds = e.bounds.intersect(&window)?;
             Some(Prepared {
+                index,
                 bounds,
-                control_type: e.control_type,
+                kind: e.kind,
                 clickable: is_clickable(e),
                 leaf: true,
                 small: bounds.area() < quarter,
@@ -115,15 +121,16 @@ pub fn known(raw: &[RawElement], window: ScreenRect) -> Vec<ScreenRect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clickable::control_type as ct;
 
     const WINDOW: ScreenRect = ScreenRect::new(0, 0, 1000, 800);
 
     fn el(control_type: i32, l: i32, t: i32, r: i32, b: i32) -> RawElement {
         RawElement {
             bounds: ScreenRect::new(l, t, r, b),
-            control_type,
+            kind: ct::kind(control_type),
             enabled: true,
-            has_pattern: false,
+            has_action: false,
         }
     }
 

@@ -28,5 +28,14 @@ hootkey-input = { workspace = true, features = ["mock"] }
 hootkey-overlay = { workspace = true, features = ["mock"] }
 tracing-subscriber.workspace = true
 
+# The `live` example runs an app and its run loop on the Mac.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+enigo.workspace = true
+objc2.workspace = true
+objc2-app-kit = { workspace = true, features = ["NSApplication", "NSRunningApplication"] }
+objc2-core-foundation = { workspace = true, features = ["CFDate", "CFRunLoop", "CFString"] }
+# Its quiet run marks the minutes with input, as idle runs leave them out.
+objc2-core-graphics = { workspace = true, features = ["CGEventSource", "CGEventTypes"] }
+
 [lints]
 workspace = true

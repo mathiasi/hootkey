@@ -1,0 +1,797 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The macOS accessibility provider: D-013 with D-030's changes.
+//!
+//! - A worker thread keeps one snapshot per on-screen window. It lists the
+//!   windows from the window server in z-order and walks only what can be
+//!   seen of those that show ([`walk`]). A window is walked when it first
+//!   shows, after its app's notifications (debounced and rate-capped per
+//!   window, [`Policy`]), and, for the front window, again after a while
+//!   without any.
+//! - A listener thread holds one `AXObserver` per app and tells the worker
+//!   which app sent what. A notification names an element, not its window,
+//!   so it schedules all of that app's visible windows.
+//! - Open menus, the menu bar (the front app's menus and the status items,
+//!   first level only) and the Dock are walked too.
+//! - [`AccessibilityProvider::snapshot`] never walks: it composes the
+//!   newest per-window snapshots into per-monitor ones, in z-order. The
+//!   window order alone decides what covers what (D-030).
+//!
+//! Accessibility and the window list give global points, from the top left
+//! of the main display; snapshots are in each display's pixels (D-001).
+//! Logs and [`WalkReport`]s carry executable names, roles, counts and
+//! times: never window titles, element names or text.
+
+mod ax;
+mod desk;
+mod observe;
+pub mod roles;
+mod walk;
+mod worker;
+
+use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError, channel, sync_channel};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use hootkey_core::{Monitor, MonitorId, Rect, Timestamp};
+
+use crate::compose::{Composition, MonitorArea, WindowNow, WindowSnapshot, compose};
+use crate::geom::ScreenRect;
+use crate::schedule::{Policy, Reason};
+use crate::{A11yError, A11yEvent, A11ySnapshot, AccessibilityProvider};
+use desk::{Listed, NORMAL_LAYER};
+pub use desk::{What, process_cycles};
+use observe::{Listener, Notice};
+pub use walk::{Limits, Woke};
+
+/// Whether this process may use accessibility.
+pub fn is_trusted() -> bool {
+    ax::is_trusted()
+}
+
+/// The executable name of the front window's app, such as `Finder`, for
+/// logs. Never the window title.
+pub fn front_exe() -> Option<String> {
+    front(&desk::list()).map(|l| desk::exe_of(l.pid).to_string())
+}
+
+/// The executable name of the app whose window is topmost at a point, and
+/// what that window is, for logs.
+pub fn window_at(x: i32, y: i32) -> Option<(String, What)> {
+    desk::list()
+        .into_iter()
+        .find(|l| l.rect.contains(x, y))
+        .map(|l| (desk::exe_of(l.pid).to_string(), l.what))
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub policy: Policy,
+    /// How long one message to an app may take (D-030: 2 s, since a walk
+    /// stalled for up to 1.0 s in Spike H).
+    pub messaging_timeout: Duration,
+    /// The window list is read again at least this often, in case a
+    /// notification was missed.
+    pub relist_every: Duration,
+    /// The gaps for vision's background loop are composed again at most
+    /// this often, and only after something changed.
+    pub gaps_every: Duration,
+    /// The front window is walked again after this long without a walk
+    /// (D-030)...
+    pub poll_every: Duration,
+    /// ...and after `poll_calm_after` of those walks in a row found
+    /// nothing, the wait doubles each time, up to this (M3 plan, open
+    /// question 5).
+    pub max_poll_gap: Duration,
+    pub poll_calm_after: u32,
+    /// After this long without input, as capture parks (D-037), the front
+    /// window isn't walked without a notification, and calm windows back
+    /// off to `policy.idle_calm_gap`. At the next input, seen at the next
+    /// listing, both go back and the front window is walked once (M3 plan,
+    /// open question 6).
+    pub idle_after: Duration,
+    /// Apps whose trees are switched on, by bundle identifier (D-030).
+    pub wake: Vec<String>,
+    /// Apps that show other apps' status item menus, by bundle identifier:
+    /// watched for menus from the start, like the apps with status items.
+    /// Otherwise the first such menu waits for the window list, up to
+    /// `relist_every`: Control Center shows MenuBarAgent's (M3 step 5).
+    pub menu_hosts: Vec<String>,
+    pub limits: Limits,
+    /// Gets one report per walk, for logs.
+    pub walks: Option<Sender<WalkReport>>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            policy: Policy::default(),
+            messaging_timeout: Duration::from_secs(2),
+            relist_every: Duration::from_secs(2),
+            gaps_every: Duration::from_secs(1),
+            poll_every: Duration::from_secs(2),
+            max_poll_gap: Duration::from_secs(10),
+            poll_calm_after: 3,
+            idle_after: Duration::from_secs(60),
+            wake: vec!["com.google.Chrome".to_owned()],
+            menu_hosts: vec!["com.apple.controlcenter".to_owned()],
+            limits: Limits {
+                max_time: Duration::from_secs(5),
+                max_elements: 20_000,
+            },
+            walks: None,
+        }
+    }
+}
+
+/// The background compositions for the gaps, since the last ask.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GapStats {
+    pub composed: u32,
+    pub time: Duration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WalkOutcome {
+    Ok,
+    /// The app didn't answer in time; the window keeps its older snapshot.
+    Timeout,
+    /// No accessibility element was found for the window.
+    NotFound,
+    /// Its element went while it was walked.
+    Gone,
+    /// It moved or changed size while it was being walked; it is listed
+    /// and walked again.
+    Moved,
+    /// A menu opened, so the walk stopped for it. The window keeps its
+    /// snapshot and is walked again.
+    Interrupted,
+    Failed,
+}
+
+/// What one walk did. No titles, names or text.
+#[derive(Clone, Debug)]
+pub struct WalkReport {
+    pub exe: Arc<str>,
+    pub what: What,
+    /// The window's subrole, such as `AXStandardWindow`.
+    pub subrole: Option<Arc<str>>,
+    pub reason: Reason,
+    /// The notifications that wanted this walk, by name, since the
+    /// window's walk before.
+    pub notices: Vec<(&'static str, u32)>,
+    pub started: Timestamp,
+    pub duration: Duration,
+    pub outcome: WalkOutcome,
+    /// Elements read, and messages sent to the app for them.
+    pub elements: usize,
+    pub messages: u64,
+    pub clickable: usize,
+    /// Clickable elements that appeared, moved or went since the last walk.
+    pub changed: usize,
+    /// Stopped at a limit, so the snapshot is incomplete.
+    pub truncated: bool,
+    pub web_area: bool,
+    /// The app's tree was switched on after this walk.
+    pub woke: Option<Woke>,
+    /// For an open menu, how its element was found: `notice` (named by
+    /// `AXMenuOpened`), `position` (at the window's centre, among the app's
+    /// windows) or `elsewhere` (at the centre, another app's, as for a
+    /// status item's menu).
+    pub found: Option<&'static str>,
+}
+
+/// What [`MacA11y::compose_now`] found, with its cost.
+#[derive(Clone, Debug)]
+pub struct Composed {
+    pub monitors: Vec<(MonitorId, Arc<A11ySnapshot>)>,
+    pub windows: usize,
+    pub unwalked: usize,
+    /// Open menus listed, and those of them with a walk.
+    pub menus: usize,
+    pub menus_walked: usize,
+    pub list_time: Duration,
+    pub compose_time: Duration,
+}
+
+/// Where the `live` example's drill clicks, in points: the front app's menu
+/// titles, every app's status items with the app's executable name and
+/// which known item it is (Wi-Fi, Bluetooth, battery), and the front
+/// window. Never on the hotkey path.
+#[derive(Clone, Debug, Default)]
+pub struct DrillTargets {
+    pub titles: Vec<ScreenRect>,
+    pub status: Vec<(Arc<str>, Option<&'static str>, ScreenRect)>,
+    pub front: Option<ScreenRect>,
+}
+
+/// Per app with status items, what each item says about itself without
+/// what it says ([`walk::status_shapes`]). For the `live` example's scan.
+pub fn status_shapes() -> Vec<(Arc<str>, Vec<String>)> {
+    let names = walk::Names::default();
+    let me = i32::try_from(std::process::id()).ok();
+    desk::processes()
+        .into_iter()
+        .filter(|&pid| Some(pid) != me && desk::is_app(pid))
+        .filter_map(|pid| {
+            let bar = walk::extras_menu_bar(pid, &names).ok().flatten()?;
+            Some((desk::exe_of(pid), walk::status_shapes(&bar, &names)))
+        })
+        .collect()
+}
+
+/// The open menus' windows now, by window number and frame. For the `live`
+/// example's drill, which times when a menu shows. Never on the hotkey path.
+pub fn menu_windows() -> Vec<(u32, ScreenRect)> {
+    desk::list()
+        .into_iter()
+        .filter(|l| l.what == What::Menu)
+        .map(|l| (l.id, l.rect))
+        .collect()
+}
+
+/// Finds the [`DrillTargets`] now, on the calling thread.
+pub fn drill_targets() -> DrillTargets {
+    let names = walk::Names::default();
+    let titles = walk::focused_app(&names)
+        .and_then(|pid| walk::menu_bar(pid, &names).ok())
+        .map(|bar| walk::children_frames(&bar, &names))
+        .unwrap_or_default();
+    let me = i32::try_from(std::process::id()).ok();
+    let status = desk::processes()
+        .into_iter()
+        .filter(|&pid| Some(pid) != me && desk::is_app(pid))
+        .filter_map(|pid| {
+            let bar = walk::extras_menu_bar(pid, &names).ok().flatten()?;
+            Some((desk::exe_of(pid), bar))
+        })
+        .flat_map(|(exe, bar)| {
+            walk::status_items(&bar, &names)
+                .into_iter()
+                .map(move |(kind, f)| (exe.clone(), kind, f))
+        })
+        .collect();
+    DrillTargets {
+        titles,
+        status,
+        front: front(&desk::list()).map(|l| l.rect),
+    }
+}
+
+/// A fresh walk of the front window against its snapshot: how stale its
+/// hints are. For measurements only: [`MacA11y::check_front`] walks on the
+/// calling thread.
+#[derive(Clone, Debug)]
+pub struct Freshness {
+    pub exe: Arc<str>,
+    /// How old the snapshot was; `None` without one.
+    pub age: Option<Duration>,
+    /// Clickable elements in the snapshot, and in the fresh walk.
+    pub stored: usize,
+    pub fresh: usize,
+    /// Those in one but not the other: appeared, moved or gone.
+    pub differ: usize,
+    pub walk_time: Duration,
+}
+
+impl Composed {
+    fn get(&self, monitor: MonitorId) -> Option<Arc<A11ySnapshot>> {
+        self.monitors
+            .iter()
+            .find(|(id, _)| *id == monitor)
+            .map(|(_, s)| s.clone())
+    }
+}
+
+/// What the worker walks: a window by its window server number, or the
+/// menu bar, which is one walk for every display's strip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum Target {
+    Window(u32),
+    MenuBar,
+}
+
+enum Msg {
+    Notice(Notice),
+    Invalidate(Option<MonitorId>),
+    /// The monitors changed: list the windows again.
+    Relist,
+    Stop,
+}
+
+#[derive(Default)]
+struct State {
+    /// By window server number. The menu bar's strips each have their own.
+    snapshots: HashMap<u32, Arc<WindowSnapshot>>,
+    walking: Option<Target>,
+    monitors: Vec<MonitorArea>,
+    generation: u64,
+    /// Raised when a window's elements or known areas changed, or it went.
+    changes: u64,
+    /// The worker's newest listing, topmost first, and a count raised each
+    /// time it differed from the one before.
+    listing: Arc<Vec<WindowNow<u32>>>,
+    layout: u64,
+    /// What the Dock's items take up. Its window covers the whole display.
+    dock_area: Option<ScreenRect>,
+}
+
+impl State {
+    fn gaps_key(&self) -> (u64, u64) {
+        (self.changes, self.layout)
+    }
+}
+
+/// The newest background composition, for [`AccessibilityProvider::gaps`].
+struct Background {
+    key: (u64, u64),
+    at: Timestamp,
+    gaps: Vec<(MonitorId, Arc<[Rect]>)>,
+}
+
+#[derive(Default)]
+struct Shared {
+    state: Mutex<State>,
+    /// Signalled whenever a walk ends.
+    walked: Condvar,
+    subscribers: Mutex<Vec<SyncSender<A11yEvent>>>,
+    /// Set by the listener when an app says a menu opened; a walk of a
+    /// window stops for it.
+    menu_opened: Arc<AtomicBool>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Shared {
+    fn emit(&self, event: A11yEvent) {
+        lock(&self.subscribers).retain(|tx| match tx.try_send(event) {
+            Ok(()) | Err(TrySendError::Full(_)) => true,
+            Err(TrySendError::Disconnected(_)) => false,
+        });
+    }
+}
+
+/// The windows as compose takes them. The Dock counts only where its
+/// items are, once a walk found them.
+fn windows_now(listed: &[Listed], dock_area: Option<ScreenRect>) -> Vec<WindowNow<u32>> {
+    listed
+        .iter()
+        .filter_map(|l| {
+            let rect = match l.what {
+                What::Dock => dock_area?,
+                _ => l.rect,
+            };
+            Some(WindowNow { key: l.id, rect })
+        })
+        .collect()
+}
+
+/// The front window: the topmost normal one. Menus and other windows above
+/// the normal layer never are.
+fn front(listed: &[Listed]) -> Option<&Listed> {
+    listed
+        .iter()
+        .find(|l| l.what == What::Window && l.layer == NORMAL_LAYER)
+}
+
+pub struct MacA11y {
+    shared: Arc<Shared>,
+    tx: Sender<Msg>,
+    worker: Option<JoinHandle<()>>,
+    listener: Listener,
+    /// The engine asks once per monitor with the same deadline, so one
+    /// composition serves the whole invoke.
+    last: Mutex<Option<(Timestamp, Arc<Composed>)>>,
+    gaps_every: Duration,
+    background: Mutex<Option<Background>>,
+    gap_stats: Mutex<GapStats>,
+}
+
+impl std::fmt::Debug for MacA11y {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = lock(&self.shared.state);
+        f.debug_struct("MacA11y")
+            .field("windows", &state.snapshots.len())
+            .field("generation", &state.generation)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MacA11y {
+    /// Starts the worker and the listener. Only one should run per process:
+    /// the messaging timeout is the process's.
+    pub fn start(monitors: &[Monitor], config: Config) -> Result<Self, A11yError> {
+        if !ax::is_trusted() {
+            return Err(A11yError::Os(
+                "Accessibility is off for this app (Privacy & Security)".into(),
+            ));
+        }
+        ax::set_timeout(config.messaging_timeout);
+        let shared = Arc::new(Shared::default());
+        lock(&shared.state).monitors = monitors.iter().map(MonitorArea::from_monitor).collect();
+        let (tx, rx) = channel();
+        let listener = Listener::start(tx.clone(), shared.menu_opened.clone())?;
+        let watcher = listener.watcher();
+        let worker_shared = shared.clone();
+        let gaps_every = config.gaps_every;
+        let worker = thread::Builder::new()
+            .name("hootkey-a11y".into())
+            .spawn(move || worker::run(worker_shared, &rx, config, watcher))
+            .map_err(|e| A11yError::Os(format!("spawning the worker: {e}")))?;
+        Ok(Self {
+            shared,
+            tx,
+            worker: Some(worker),
+            listener,
+            last: Mutex::new(None),
+            gaps_every,
+            background: Mutex::new(None),
+            gap_stats: Mutex::new(GapStats::default()),
+        })
+    }
+
+    /// After a display change.
+    pub fn set_monitors(&self, monitors: &[Monitor]) {
+        lock(&self.shared.state).monitors =
+            monitors.iter().map(MonitorArea::from_monitor).collect();
+        *lock(&self.last) = None;
+        *lock(&self.background) = None;
+        let _ = self.tx.send(Msg::Relist);
+    }
+
+    /// The background compositions since the last call, for the log.
+    pub fn take_gap_stats(&self) -> GapStats {
+        std::mem::take(&mut *lock(&self.gap_stats))
+    }
+
+    /// Composes the gaps from the worker's newest listing. `None` before
+    /// the first listing.
+    fn compose_background(&self, now: Timestamp) -> Option<Background> {
+        let (windows, snapshots, monitors, generation, key) = {
+            let state = lock(&self.shared.state);
+            if state.listing.is_empty() {
+                return None;
+            }
+            let windows = state.listing.clone();
+            let snapshots: HashMap<u32, Arc<WindowSnapshot>> = windows
+                .iter()
+                .filter_map(|w| state.snapshots.get(&w.key).map(|s| (w.key, s.clone())))
+                .collect();
+            (
+                windows,
+                snapshots,
+                state.monitors.clone(),
+                state.generation,
+                state.gaps_key(),
+            )
+        };
+        let t = Instant::now();
+        let c = compose(
+            &windows,
+            &snapshots,
+            &monitors,
+            generation,
+            now,
+            |_, _, _| true,
+        );
+        let mut stats = lock(&self.gap_stats);
+        stats.composed += 1;
+        stats.time += t.elapsed();
+        Some(Background {
+            key,
+            at: now,
+            gaps: c
+                .monitors
+                .into_iter()
+                .map(|(id, s)| (id, Arc::from(s.gaps)))
+                .collect(),
+        })
+    }
+
+    /// Lists the windows and composes every monitor's snapshot now, on the
+    /// calling thread, without waiting for a walk.
+    pub fn compose_now(&self) -> Composed {
+        let t = Instant::now();
+        let listed = desk::list();
+        self.compose_listed(&listed, t, t.elapsed())
+    }
+
+    fn compose_listed(&self, listed: &[Listed], t: Instant, list_time: Duration) -> Composed {
+        // A menu's window can show another menu, as when sliding along the
+        // menu bar ([`walk::same_menu`]).
+        let menus_at: HashMap<u32, ScreenRect> = listed
+            .iter()
+            .filter(|l| l.what == What::Menu)
+            .map(|l| (l.id, l.rect))
+            .collect();
+        let (windows, snapshots, monitors, generation) = {
+            let state = lock(&self.shared.state);
+            let windows = windows_now(listed, state.dock_area);
+            let snapshots: HashMap<u32, Arc<WindowSnapshot>> = windows
+                .iter()
+                .filter_map(|w| {
+                    let s = state.snapshots.get(&w.key)?;
+                    let here = menus_at
+                        .get(&w.key)
+                        .is_none_or(|r| walk::same_menu(&s.rect, r));
+                    here.then(|| (w.key, s.clone()))
+                })
+                .collect();
+            (windows, snapshots, state.monitors.clone(), state.generation)
+        };
+        let menus: Vec<u32> = listed
+            .iter()
+            .filter(|l| l.what == What::Menu)
+            .map(|l| l.id)
+            .collect();
+        let menus_walked = menus.iter().filter(|id| snapshots.contains_key(id)).count();
+        let Composition {
+            monitors: per_monitor,
+            unwalked,
+            ..
+        } = compose(
+            &windows,
+            &snapshots,
+            &monitors,
+            generation,
+            Timestamp::now(),
+            |_, _, _| true,
+        );
+        Composed {
+            monitors: per_monitor
+                .into_iter()
+                .map(|(id, s)| (id, Arc::new(s)))
+                .collect(),
+            windows: windows.len(),
+            unwalked,
+            menus: menus.len(),
+            menus_walked,
+            list_time,
+            compose_time: t.elapsed().saturating_sub(list_time),
+        }
+    }
+
+    /// Walks the front window now, on the calling thread, and compares
+    /// what it finds with the window's snapshot. For the `live` example's
+    /// measure of stale hints; never on the hotkey path.
+    pub fn check_front(&self) -> Option<Freshness> {
+        let listed = desk::list();
+        let f = front(&listed)?;
+        let nth = listed
+            .iter()
+            .take_while(|l| l.id != f.id)
+            .filter(|l| l.what == What::Window && l.pid == f.pid && l.rect == f.rect)
+            .count();
+        let names = walk::Names::default();
+        let t = Instant::now();
+        let root = walk::find_window(f.pid, f.rect, nth, &names).ok()?;
+        let limits = Config::default().limits;
+        let found = walk::walk(&root, f.rect, Some(f.rect), 200, limits, None, &names).ok()?;
+        let walk_time = t.elapsed();
+        let fresh = crate::clickable::clickable(&found.raw, f.rect);
+        let stored = lock(&self.shared.state).snapshots.get(&f.id).cloned();
+        let now = Timestamp::now();
+        let (age, stored) = match stored {
+            Some(s) => {
+                // As compose does: a window that only moved takes its
+                // elements along.
+                let (dx, dy) = if s.rect.same_size(&f.rect) {
+                    (f.rect.left - s.rect.left, f.rect.top - s.rect.top)
+                } else {
+                    (0, 0)
+                };
+                let items: Vec<_> = s
+                    .items
+                    .iter()
+                    .map(|i| crate::clickable::Item {
+                        bounds: i.bounds.offset(dx, dy),
+                        ..*i
+                    })
+                    .collect();
+                (Some(now.duration_since(s.taken_at)), items)
+            }
+            None => (None, Vec::new()),
+        };
+        Some(Freshness {
+            exe: desk::exe_of(f.pid),
+            age,
+            stored: stored.len(),
+            fresh: fresh.len(),
+            differ: worker::changed_count(&stored, &fresh),
+            walk_time,
+        })
+    }
+
+    /// Walks each open menu now, on the calling thread, and compares what it
+    /// finds with the walk a hotkey press would use. For the `live`
+    /// example's drill; never on the hotkey path.
+    pub fn check_menus(&self) -> Vec<Freshness> {
+        let listed = desk::list();
+        let names = walk::Names::default();
+        let limits = Config::default().limits;
+        listed
+            .iter()
+            .filter(|l| l.what == What::Menu)
+            .map(|l| {
+                let t = Instant::now();
+                let fresh = walk::find_menu(l.pid, l.rect, &[], &names)
+                    .ok()
+                    .and_then(|(menu, _, frame)| {
+                        let clip = walk::menu_area(l.rect, frame);
+                        walk::walk(&menu, clip, frame, 200, limits, None, &names).ok()
+                    })
+                    .map(|found| crate::clickable::clickable(&found.raw, l.rect))
+                    .unwrap_or_default();
+                let walk_time = t.elapsed();
+                let stored = lock(&self.shared.state)
+                    .snapshots
+                    .get(&l.id)
+                    .filter(|s| walk::same_menu(&s.rect, &l.rect))
+                    .cloned();
+                let now = Timestamp::now();
+                let (age, stored) = match stored {
+                    Some(s) => (Some(now.duration_since(s.taken_at)), s.items.to_vec()),
+                    None => (None, Vec::new()),
+                };
+                Freshness {
+                    exe: desk::exe_of(l.pid),
+                    age,
+                    stored: stored.len(),
+                    fresh: fresh.len(),
+                    differ: worker::changed_count(&stored, &fresh),
+                    walk_time,
+                }
+            })
+            .collect()
+    }
+
+    /// The composition the newest invoke used, for its log line.
+    pub fn last_composed(&self) -> Option<Arc<Composed>> {
+        lock(&self.last).as_ref().map(|(_, c)| c.clone())
+    }
+
+    /// Waits until `deadline` at most while the front window, or a menu or
+    /// other window above it, is being walked, so a walk that is nearly
+    /// done can still be used.
+    fn wait_for_walks(&self, listed: &[Listed], deadline: Timestamp) {
+        let Some(front) = listed
+            .iter()
+            .position(|l| l.what == What::Window && l.layer == NORMAL_LAYER)
+        else {
+            return;
+        };
+        let above: Vec<u32> = listed[..=front].iter().map(|l| l.id).collect();
+        let waits =
+            |t: Option<Target>| matches!(t, Some(Target::Window(id)) if above.contains(&id));
+        let mut state = lock(&self.shared.state);
+        while waits(state.walking) {
+            let now = Timestamp::now();
+            if now >= deadline {
+                break;
+            }
+            state = self
+                .shared
+                .walked
+                .wait_timeout(state, deadline.duration_since(now))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+impl AccessibilityProvider for MacA11y {
+    fn snapshot(&self, monitor: MonitorId, deadline: Timestamp) -> Arc<A11ySnapshot> {
+        let cached = lock(&self.last)
+            .as_ref()
+            .filter(|(d, _)| *d == deadline)
+            .map(|(_, c)| c.clone());
+        let composed = match cached {
+            Some(c) => c,
+            None => {
+                let t = Instant::now();
+                let listed = desk::list();
+                let list_time = t.elapsed();
+                self.wait_for_walks(&listed, deadline);
+                let c = Arc::new(self.compose_listed(&listed, t, list_time));
+                if c.menus_walked < c.menus {
+                    // Walked for the next press, not this one (D-013).
+                    let _ = self.tx.send(Msg::Relist);
+                }
+                *lock(&self.last) = Some((deadline, c.clone()));
+                c
+            }
+        };
+        composed.get(monitor).unwrap_or_else(|| {
+            Arc::new(A11ySnapshot {
+                taken_at: Timestamp::now(),
+                complete: true,
+                ..A11ySnapshot::default()
+            })
+        })
+    }
+
+    fn invalidate(&self, monitor: Option<MonitorId>) {
+        let _ = self.tx.send(Msg::Invalidate(monitor));
+    }
+
+    fn subscribe(&self) -> Receiver<A11yEvent> {
+        let (tx, rx) = sync_channel(64);
+        lock(&self.shared.subscribers).push(tx);
+        rx
+    }
+
+    fn gaps(&self, monitor: MonitorId) -> Option<Arc<[Rect]>> {
+        let mut background = lock(&self.background);
+        let now = Timestamp::now();
+        let key = lock(&self.shared.state).gaps_key();
+        let again = background
+            .as_ref()
+            .is_none_or(|b| b.key != key && now >= b.at.saturating_add(self.gaps_every));
+        if again && let Some(b) = self.compose_background(now) {
+            *background = Some(b);
+        }
+        background
+            .as_ref()?
+            .gaps
+            .iter()
+            .find(|(id, _)| *id == monitor)
+            .map(|(_, g)| g.clone())
+    }
+}
+
+impl Drop for MacA11y {
+    fn drop(&mut self) {
+        self.listener.stop();
+        let _ = self.tx.send(Msg::Stop);
+        if let Some(worker) = self.worker.take() {
+            // At most one message long: the messaging timeout.
+            let _ = worker.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn listed(id: u32, layer: i32, what: What, rect: ScreenRect) -> Listed {
+        Listed {
+            id,
+            pid: 1,
+            layer,
+            rect,
+            what,
+        }
+    }
+
+    #[test]
+    fn the_dock_counts_only_where_its_items_are() {
+        let display = ScreenRect::new(0, 0, 1000, 800);
+        let list = [
+            listed(1, 24, What::MenuBar, ScreenRect::new(0, 0, 1000, 24)),
+            listed(2, 20, What::Dock, display),
+            listed(3, 0, What::Window, ScreenRect::new(10, 30, 500, 500)),
+        ];
+        let without: Vec<u32> = windows_now(&list, None).iter().map(|w| w.key).collect();
+        assert_eq!(without, [1, 3]);
+        let area = ScreenRect::new(300, 740, 700, 800);
+        let with = windows_now(&list, Some(area));
+        assert_eq!(with[1], WindowNow { key: 2, rect: area });
+    }
+
+    #[test]
+    fn menus_and_the_dock_are_never_the_front_window() {
+        let r = ScreenRect::new(0, 0, 100, 100);
+        let list = [
+            listed(1, 101, What::Menu, r),
+            listed(2, 20, What::Dock, r),
+            listed(3, 3, What::Window, r),
+            listed(4, 0, What::Window, r),
+        ];
+        assert_eq!(front(&list).map(|l| l.id), Some(4));
+    }
+}

@@ -185,6 +185,7 @@ pub fn take(opts: &Options) -> Result<(Dataset, Vec<Bgra>), String> {
             foreground: w.foreground,
             outcome: "ok".into(),
             elements: Vec::new(),
+            control_types: Vec::new(),
         })
         .collect();
     for round in 0..opts.walks.max(1) {
@@ -197,7 +198,7 @@ pub fn take(opts: &Options) -> Result<(Dataset, Vec<Bgra>), String> {
             match walker.walk(w.key) {
                 // The newest walk that worked, as Hootkey keeps it.
                 Ok(raw) => {
-                    out.elements = raw;
+                    (out.elements, out.control_types) = raw.into_iter().unzip();
                     out.outcome = "ok".into();
                 }
                 Err(WalkError::Timeout) => out.outcome = "timeout".into(),

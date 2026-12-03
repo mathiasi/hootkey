@@ -1,0 +1,378 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! What is on the screen, from the window server, and the processes behind
+//! it. None of this needs a permission: window titles would, and they are
+//! never asked for.
+
+#![allow(unsafe_code, reason = "the window list and process calls")]
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use objc2_core_foundation::{
+    CFArray, CFBundle, CFDictionary, CFNumber, CFRetained, CFString, CFType, CFURL, CFURLPathStyle,
+};
+use objc2_core_graphics::{
+    CGEventSource, CGEventSourceStateID, CGEventType, CGWindowListCopyWindowInfo,
+    CGWindowListOption, kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer, kCGWindowNumber,
+    kCGWindowOwnerPID,
+};
+
+use crate::geom::ScreenRect;
+
+/// The layer of normal windows.
+pub const NORMAL_LAYER: i32 = 0;
+/// The Dock's window, which covers the whole display it is on.
+const DOCK_LAYER: i32 = 20;
+/// The menu bar: one strip per display, the window server's own.
+const MENU_BAR_LAYER: i32 = 24;
+/// Open menus, from the menu bar or a context menu.
+pub const MENU_LAYER: i32 = 101;
+
+/// Owners whose windows are never walked and never cover anything:
+/// Stage Manager's, and notification banners, which have no clickable
+/// roles (M3 plan).
+const SKIPPED: [&str; 2] = ["WindowManager", "NotificationCenter"];
+
+/// What a listed window is, which decides how it is walked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum What {
+    /// A window of an app, matched to one of its `AXWindows`.
+    Window,
+    /// An open menu, at the menu layer.
+    Menu,
+    /// The menu bar of one display: the front app's menus and the status
+    /// items, walked as one.
+    MenuBar,
+    /// The Dock, walked from its app.
+    Dock,
+}
+
+/// One window, as the window server lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listed {
+    /// The window server's number for it.
+    pub id: u32,
+    pub pid: i32,
+    pub layer: i32,
+    pub rect: ScreenRect,
+    pub what: What,
+}
+
+fn number(d: &CFDictionary<CFString, CFType>, key: &CFString) -> Option<f64> {
+    d.get(key)?.downcast_ref::<CFNumber>()?.as_f64()
+}
+
+/// The keys a listing reads, made once per listing: making them for each
+/// window was half of a listing's CPU time.
+struct Keys {
+    id: &'static CFString,
+    pid: &'static CFString,
+    layer: &'static CFString,
+    alpha: &'static CFString,
+    bounds: &'static CFString,
+    edges: [CFRetained<CFString>; 4],
+}
+
+impl Keys {
+    fn new() -> Self {
+        // SAFETY: CoreGraphics' documented window list keys, constant for
+        // the process's life.
+        let (id, pid, layer, alpha, bounds) = unsafe {
+            (
+                kCGWindowNumber,
+                kCGWindowOwnerPID,
+                kCGWindowLayer,
+                kCGWindowAlpha,
+                kCGWindowBounds,
+            )
+        };
+        Self {
+            id,
+            pid,
+            layer,
+            alpha,
+            bounds,
+            edges: ["X", "Y", "Width", "Height"].map(CFString::from_static_str),
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Executable names by process, so a listing at the hotkey asks the
+/// system only about processes it hasn't seen.
+static EXES: Mutex<Option<HashMap<i32, Arc<str>>>> = Mutex::new(None);
+
+/// The executable's file name, such as `Google Chrome`: all that logs say
+/// about an app.
+pub fn exe_of(pid: i32) -> Arc<str> {
+    if let Some(exe) = lock(&EXES).get_or_insert_default().get(&pid) {
+        return exe.clone();
+    }
+    let exe: Arc<str> = match path_of(pid) {
+        Some(path) => match path.rsplit('/').next() {
+            Some(name) if !name.is_empty() => name.into(),
+            _ => format!("pid {pid}").into(),
+        },
+        None => format!("pid {pid}").into(),
+    };
+    lock(&EXES).get_or_insert_default().insert(pid, exe.clone());
+    exe
+}
+
+/// Forgets the names of processes not in `alive`.
+pub fn forget_exes_except(alive: &dyn Fn(i32) -> bool) {
+    if let Some(exes) = lock(&EXES).as_mut() {
+        exes.retain(|&pid, _| alive(pid));
+    }
+}
+
+/// The path of the process's executable.
+pub fn path_of(pid: i32) -> Option<String> {
+    let mut buffer = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: the buffer is as long as the length passed.
+    let len = unsafe {
+        libc::proc_pidpath(
+            pid,
+            buffer.as_mut_ptr().cast::<c_void>(),
+            buffer.len() as u32,
+        )
+    };
+    let len = usize::try_from(len).ok().filter(|&n| n > 0)?;
+    Some(String::from_utf8_lossy(&buffer[..len]).into_owned())
+}
+
+/// The bundle a process runs from, such as `/Applications/Google
+/// Chrome.app`: the innermost one, so a helper app is its own. Chrome runs
+/// from a copy for its updater, a folder ending in `.app.bundle`, so any
+/// folder holding `Contents/MacOS` counts.
+fn bundle_path(path: &str) -> Option<&str> {
+    let end = path.rfind("/Contents/MacOS/")?;
+    (end > 0).then(|| &path[..end])
+}
+
+/// The bundle identifier of the app a process runs from, such as
+/// `com.google.Chrome`.
+pub fn bundle_id(pid: i32) -> Option<String> {
+    let path = path_of(pid)?;
+    let path = CFString::from_str(bundle_path(&path)?);
+    let url =
+        CFURL::with_file_system_path(None, Some(&path), CFURLPathStyle::CFURLPOSIXPathStyle, true)?;
+    let bundle = CFBundle::new(None, Some(&url))?;
+    Some(bundle.identifier()?.to_string())
+}
+
+/// The calling thread's CPU time so far; zero if it can't be read.
+pub fn thread_cpu() -> Duration {
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `t` is a valid timespec for the call to fill.
+    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) } != 0 {
+        return Duration::ZERO;
+    }
+    Duration::new(
+        u64::try_from(t.tv_sec).unwrap_or(0),
+        u32::try_from(t.tv_nsec).unwrap_or(0),
+    )
+}
+
+/// This process's CPU cycles and instructions so far, from the kernel's
+/// counters; `None` if they can't be read. Idle is judged by cycles, as on
+/// Windows: in step 5's runs the worker ran on efficiency cores, where its
+/// CPU time was about 2.5 times its cycles at a performance core's pace.
+pub fn process_cycles() -> Option<(u64, u64)> {
+    let mut ri = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
+    let pid = libc::c_int::try_from(std::process::id()).ok()?;
+    // SAFETY: the buffer is a `rusage_info_v4`, which the V4 flavor fills.
+    let r = unsafe {
+        libc::proc_pid_rusage(
+            pid,
+            libc::RUSAGE_INFO_V4,
+            ri.as_mut_ptr().cast::<libc::rusage_info_t>(),
+        )
+    };
+    if r != 0 {
+        return None;
+    }
+    // SAFETY: the call succeeded, so it filled the struct, which was
+    // zeroed before.
+    let ri = unsafe { ri.assume_init() };
+    Some((ri.ri_cycles, ri.ri_instructions))
+}
+
+/// Seconds since the last input of any kind, from the hardware or posted
+/// by an app: about 2 µs of CPU.
+pub fn seconds_since_input() -> f64 {
+    /// `kCGAnyInputEventType`.
+    const ANY_INPUT: u32 = !0;
+    CGEventSource::seconds_since_last_event_type(
+        CGEventSourceStateID::CombinedSessionState,
+        CGEventType(ANY_INPUT),
+    )
+}
+
+/// Whether a process runs from a bundle: only those can have status
+/// items.
+pub fn is_app(pid: i32) -> bool {
+    path_of(pid).is_some_and(|p| bundle_path(&p).is_some())
+}
+
+/// Every process's ID.
+pub fn processes() -> Vec<i32> {
+    // SAFETY: a null buffer asks for the count only.
+    let n = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    let Ok(n) = usize::try_from(n) else {
+        return Vec::new();
+    };
+    // Room for some that start in between.
+    let mut pids = vec![0i32; n + 64];
+    let bytes = i32::try_from(pids.len() * size_of::<i32>()).unwrap_or(i32::MAX);
+    // SAFETY: the buffer holds `bytes` bytes.
+    let n = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast::<c_void>(), bytes) };
+    pids.truncate(usize::try_from(n).unwrap_or(0));
+    pids.retain(|&p| p > 0);
+    pids
+}
+
+/// The on-screen windows of other processes, topmost first, without the
+/// desktop, windows with no alpha or below the normal layer, and the
+/// skipped owners' windows.
+pub fn list() -> Vec<Listed> {
+    let option =
+        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
+    let Some(list) = CGWindowListCopyWindowInfo(option, 0) else {
+        return Vec::new();
+    };
+    // SAFETY: the call documents an array of dictionaries with CFString
+    // keys.
+    let list: CFRetained<CFArray<CFDictionary<CFString, CFType>>> =
+        unsafe { CFRetained::cast_unchecked(list) };
+    let me = i32::try_from(std::process::id()).unwrap_or(-1);
+    let keys = Keys::new();
+    let mut out = Vec::new();
+    let mut dock_seen = false;
+    for d in list.iter() {
+        // The layer first: most windows below the normal one go at that.
+        let Some(layer) = number(&d, keys.layer).map(|l| l as i32) else {
+            continue;
+        };
+        if layer < NORMAL_LAYER {
+            continue;
+        }
+        let (Some(id), Some(pid)) = (number(&d, keys.id), number(&d, keys.pid)) else {
+            continue;
+        };
+        let (id, pid) = (id as u32, pid as i32);
+        if pid == me || number(&d, keys.alpha) == Some(0.0) {
+            continue;
+        }
+        let Some(rect) = bounds(&d, &keys) else {
+            continue;
+        };
+        let exe = exe_of(pid);
+        let what = match (layer, &*exe) {
+            (MENU_BAR_LAYER, "WindowServer") => What::MenuBar,
+            (_, "WindowServer") => continue,
+            (DOCK_LAYER, "Dock") if !dock_seen => {
+                dock_seen = true;
+                What::Dock
+            }
+            (_, "Dock") => continue,
+            (_, exe) if SKIPPED.contains(&exe) => continue,
+            (MENU_LAYER, _) => What::Menu,
+            _ => What::Window,
+        };
+        out.push(Listed {
+            id,
+            pid,
+            layer,
+            rect,
+            what,
+        });
+    }
+    out
+}
+
+fn bounds(d: &CFDictionary<CFString, CFType>, keys: &Keys) -> Option<ScreenRect> {
+    let bounds = d.get(keys.bounds)?;
+    let bounds = bounds.downcast_ref::<CFDictionary>()?;
+    // SAFETY: the bounds are documented as a dictionary that
+    // CGRectMakeWithDictionaryRepresentation reads: CFString keys.
+    let bounds = unsafe { &*std::ptr::from_ref(bounds).cast::<CFDictionary<CFString, CFType>>() };
+    let [x, y, width, height] = keys
+        .edges
+        .each_ref()
+        .map(|k| number(bounds, k).unwrap_or(0.0));
+    let r = super::ax::rect(x, y, width, height);
+    (!r.is_empty()).then_some(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a listing costs this thread, against the window server's call
+    /// alone. A measurement: `scripts/mac-test.sh -p hootkey-a11y --
+    /// --ignored --nocapture listing_cost`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn listing_cost() {
+        let option =
+            CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
+        let n = 300;
+        let per = |f: &dyn Fn() -> usize| {
+            let (cpu, t) = (thread_cpu(), std::time::Instant::now());
+            let mut count = 0;
+            for _ in 0..n {
+                count += f();
+            }
+            (
+                (thread_cpu() - cpu) / n,
+                t.elapsed() / n,
+                count / n as usize,
+            )
+        };
+        for _ in 0..2 {
+            let raw =
+                per(&|| CGWindowListCopyWindowInfo(option, 0).map_or(0, |l| l.count() as usize));
+            let ours = per(&|| list().len());
+            println!(
+                "call alone: {:?} cpu, {:?} wall, {} windows",
+                raw.0, raw.1, raw.2
+            );
+            println!(
+                "list(): {:?} cpu, {:?} wall, {} kept",
+                ours.0, ours.1, ours.2
+            );
+        }
+    }
+
+    #[test]
+    fn the_innermost_bundle_is_the_app() {
+        assert_eq!(
+            bundle_path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            Some("/Applications/Google Chrome.app")
+        );
+        assert_eq!(
+            bundle_path("/Applications/A.app/Contents/Library/LoginItems/B.app/Contents/MacOS/B"),
+            Some("/Applications/A.app/Contents/Library/LoginItems/B.app")
+        );
+        assert_eq!(
+            bundle_path(
+                "/private/var/folders/x/X/com.google.Chrome.code_sign_clone/code_sign_clone.a/\
+                 Google Chrome.app.bundle/Contents/MacOS/Google Chrome"
+            ),
+            Some(
+                "/private/var/folders/x/X/com.google.Chrome.code_sign_clone/code_sign_clone.a/\
+                 Google Chrome.app.bundle"
+            )
+        );
+        assert_eq!(bundle_path("/usr/libexec/trustd"), None);
+    }
+}

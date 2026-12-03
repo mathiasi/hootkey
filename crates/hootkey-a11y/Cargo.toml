@@ -26,5 +26,31 @@ windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
+objc2-application-services = { workspace = true, features = [
+    "AXError",
+    "AXUIElement",
+    "AXValue",
+    "libc",
+] }
+objc2-core-foundation = { workspace = true, features = [
+    "CFArray",
+    "CFBase",
+    "CFBundle",
+    "CFCGTypes",
+    "CFDate",
+    "CFDictionary",
+    "CFNumber",
+    "CFRunLoop",
+    "CFString",
+    "CFURL",
+] }
+objc2-core-graphics = { workspace = true, features = [
+    "CGEventSource",
+    "CGEventTypes",
+    "CGWindow",
+] }
+
 [lints]
 workspace = true

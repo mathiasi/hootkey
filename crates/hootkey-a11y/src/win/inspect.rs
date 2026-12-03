@@ -62,7 +62,8 @@ impl Walker {
         super::uia::Query::new(connection, transaction).map(Self)
     }
 
-    pub fn walk(&self, key: isize) -> Result<Vec<RawElement>, WalkError> {
-        self.0.walk(desk::hwnd(key))
+    /// Each element with its UI Automation control type ID.
+    pub fn walk(&self, key: isize) -> Result<Vec<(RawElement, i32)>, WalkError> {
+        self.0.walk_typed(desk::hwnd(key))
     }
 }

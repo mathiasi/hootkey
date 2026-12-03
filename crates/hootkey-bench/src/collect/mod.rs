@@ -36,6 +36,8 @@ pub struct Walked {
     /// `ok`, `timeout`, `failed` or `hung`: the last walk's.
     pub outcome: String,
     pub elements: Vec<RawElement>,
+    /// Each element's UI Automation control type, in the same order.
+    pub control_types: Vec<i32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,7 +106,7 @@ pub fn dataset(
                     area: c.area(),
                     iscrowd: 0,
                     window: wi,
-                    control_type: e.control_type,
+                    control_type: windows[wi].control_types.get(e.index).copied().unwrap_or(0),
                     clickable: e.clickable,
                     leaf: e.leaf,
                     known: RULES
@@ -222,9 +224,9 @@ mod tests {
     fn el(control_type: i32, l: i32, t: i32, r: i32, b: i32) -> RawElement {
         RawElement {
             bounds: ScreenRect::new(l, t, r, b),
-            control_type,
+            kind: ct::kind(control_type),
             enabled: true,
-            has_pattern: false,
+            has_action: false,
         }
     }
 
@@ -250,6 +252,7 @@ mod tests {
                 foreground: true,
                 outcome: "ok".into(),
                 elements: vec![],
+                control_types: vec![],
             },
             Walked {
                 exe: "app.exe".into(),
@@ -263,6 +266,7 @@ mod tests {
                     // Across both monitors: one box on each.
                     el(ct::TEXT, -20, 50, 20, 60),
                 ],
+                control_types: vec![ct::BUTTON, ct::TEXT],
             },
         ];
         let ds = dataset("t", 0, false, &monitors, &windows);
@@ -273,6 +277,7 @@ mod tests {
             .collect();
         assert_eq!(boxes, vec![(1, [80, 50, 20, 10]), (2, [0, 50, 20, 10])]);
         assert!(ds.annotations.iter().all(|a| a.is_known("c-text")));
+        assert!(ds.annotations.iter().all(|a| a.control_type == ct::TEXT));
         assert_eq!(ds.windows[1].visible_px, 50 * 100 + 100 * 100);
         assert_eq!(ds.windows[1].known_px["c-text"], 2 * 20 * 10);
     }

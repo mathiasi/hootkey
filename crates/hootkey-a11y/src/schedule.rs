@@ -36,6 +36,13 @@ pub struct Policy {
     /// rarely adds or moves anything that can be clicked, and any other kind
     /// of event brings back the normal pace at once (D-026).
     pub max_rename_gap: Duration,
+    /// Both caps while nobody uses the computer ([`Scheduler::set_idle`]):
+    /// a window that keeps changing on a still screen is walked less (M3
+    /// plan, open question 6). A change found while idle doesn't bring
+    /// back the normal pace, so a window that changes once a minute, such
+    /// as a list of times shown as minutes ago, isn't walked after each of
+    /// its usual events again.
+    pub idle_calm_gap: Duration,
 }
 
 impl Default for Policy {
@@ -49,6 +56,7 @@ impl Default for Policy {
             calm_after: 3,
             max_calm_gap: Duration::from_secs(3),
             max_rename_gap: Duration::from_secs(10),
+            idle_calm_gap: Duration::from_secs(30),
         }
     }
 }
@@ -66,6 +74,9 @@ pub enum Reason {
     Requested,
     /// The last walk failed.
     Retry,
+    /// The front window, walked again after a while without a change
+    /// signal: on the Mac, one change in five comes without one (D-030).
+    Poll,
 }
 
 /// What a kind of event looks like to the scheduler, as one bit of a set. It
@@ -127,6 +138,8 @@ struct Slot {
     cause: Cause,
     /// Walks in a row that followed events and found no change...
     calm: u32,
+    /// A gap of its own ([`Scheduler::set_gap`]).
+    gap: Option<Duration>,
     /// ...the kinds of event that led to them, and the largest burst.
     usual_kinds: u64,
     usual_burst: u32,
@@ -155,6 +168,7 @@ pub struct Scheduler<K> {
     policy: Policy,
     slots: HashMap<K, Slot>,
     foreground: Option<K>,
+    idle: bool,
 }
 
 impl<K: Copy + Eq + Hash + Ord> Scheduler<K> {
@@ -163,7 +177,14 @@ impl<K: Copy + Eq + Hash + Ord> Scheduler<K> {
             policy,
             slots: HashMap::new(),
             foreground: None,
+            idle: false,
         }
+    }
+
+    /// While idle, calm windows back off up to `idle_calm_gap` instead of
+    /// their usual cap, and stay calm when a walk finds a change.
+    pub fn set_idle(&mut self, idle: bool) {
+        self.idle = idle;
     }
 
     pub fn contains(&self, k: K) -> bool {
@@ -207,6 +228,16 @@ impl<K: Copy + Eq + Hash + Ord> Scheduler<K> {
         self.slots.get(&k).is_some_and(|s| s.visible)
     }
 
+    /// `k` is walked again `gap` after its last walk started, however calm
+    /// it is, and a failed walk is retried after `gap`, doubled for each
+    /// further failure up to the backoff: for a menu, which is soon gone and
+    /// whose window changes as the pointer slides along the menu bar.
+    pub fn set_gap(&mut self, k: K, gap: Duration) {
+        if let Some(slot) = self.slots.get_mut(&k) {
+            slot.gap = Some(gap);
+        }
+    }
+
     /// The foreground window goes first when several are due.
     pub fn set_foreground(&mut self, k: Option<K>) {
         self.foreground = k;
@@ -230,6 +261,17 @@ impl<K: Copy + Eq + Hash + Ord> Scheduler<K> {
     /// Walk `k` as soon as its gap allows.
     pub fn request(&mut self, k: K, now: Timestamp) {
         self.want(k, now, Reason::Requested, true, 0);
+    }
+
+    /// Walk `k` again as soon as its gap allows, without a signal. Like a
+    /// request, it doesn't count towards calming the window.
+    pub fn poll(&mut self, k: K, now: Timestamp) {
+        self.want(k, now, Reason::Poll, true, 0);
+    }
+
+    /// Whether `k` wants a walk it hasn't started yet.
+    pub fn is_pending(&self, k: K) -> bool {
+        self.slots.get(&k).is_some_and(|s| s.pending.is_some())
     }
 
     fn want(&mut self, k: K, at: Timestamp, reason: Reason, urgent: bool, kinds: u64) {
@@ -271,6 +313,13 @@ impl<K: Copy + Eq + Hash + Ord> Scheduler<K> {
 
     /// The least time from the start of `slot`'s last walk to the next.
     fn gap(&self, slot: &Slot, p: &Pending) -> Duration {
+        if let Some(gap) = slot.gap {
+            if slot.failures == 0 {
+                return gap;
+            }
+            let doublings = (slot.failures - 1).min(16);
+            return gap.saturating_mul(1 << doublings).min(self.policy.backoff);
+        }
         if slot.failures > 0 {
             let doublings = (slot.failures - 1).min(16);
             return self
@@ -285,7 +334,9 @@ impl<K: Copy + Eq + Hash + Ord> Scheduler<K> {
         let doublings = (slot.calm - self.policy.calm_after + 1).min(16);
         // Events that aren't unusual are of the usual kinds, so these are
         // renames too.
-        let cap = if slot.usual_kinds == RENAME {
+        let cap = if self.idle {
+            self.policy.idle_calm_gap
+        } else if slot.usual_kinds == RENAME {
             self.policy.max_rename_gap
         } else {
             self.policy.max_calm_gap
@@ -358,6 +409,7 @@ impl<K: Copy + Eq + Hash + Ord> Scheduler<K> {
     /// The walk of `k` ended. A failed walk is retried after the backoff;
     /// a successful one is repeated if the window asked for repeats.
     pub fn finished(&mut self, k: K, how: Walked) {
+        let idle = self.idle;
         let Some(slot) = self.slots.get_mut(&k) else {
             return;
         };
@@ -369,6 +421,7 @@ impl<K: Copy + Eq + Hash + Ord> Scheduler<K> {
                 self.want(k, start, Reason::Retry, true, 0);
                 return;
             }
+            Walked::Changed if idle => {}
             Walked::Changed => slot.stir(),
             Walked::Same if slot.cause.from_events => slot.settle(),
             Walked::Same => {}
@@ -544,6 +597,34 @@ mod tests {
     }
 
     #[test]
+    fn a_window_with_its_own_gap_keeps_it_and_backs_off_from_it() {
+        let mut s = sched();
+        walked(&mut s, 1);
+        s.set_gap(1, Duration::from_millis(100));
+        s.request(1, t(10));
+        assert_eq!(s.due_at(1), Some(t(100)));
+        // However calm: events that find nothing don't stretch the gap.
+        let mut at = 100;
+        for _ in 0..6 {
+            s.event(1, REORDER, t(at));
+            at = s.due_at(1).map_or(0, |d| d.0 / MS);
+            s.started(1, t(at));
+            s.finished(1, Walked::Same);
+        }
+        s.request(1, t(at));
+        assert_eq!(s.due_at(1), Some(t(at + 100)));
+        // Failures double it, up to the backoff.
+        let mut gaps = Vec::new();
+        for _ in 0..8 {
+            at = s.due_at(1).map_or(0, |d| d.0 / MS);
+            s.started(1, t(at));
+            s.finished(1, Walked::Failed);
+            gaps.push(s.due_at(1).map_or(0, |d| d.0 / MS) - at);
+        }
+        assert_eq!(gaps, [100, 200, 400, 800, 1600, 3200, 5000, 5000]);
+    }
+
+    #[test]
     fn hidden_windows_wait_until_they_show() {
         let mut s = sched();
         walked(&mut s, 1);
@@ -669,6 +750,61 @@ mod tests {
         assert_eq!(largest_default_gap(&[REORDER]), 3000);
     }
 
+    /// The same while idle, for 150 ticks: the scheduler, and the gaps
+    /// between its walks.
+    fn idle_ticking(kinds: &[u32]) -> (Scheduler<u32>, Vec<u64>) {
+        let mut s = Scheduler::new(Policy::default());
+        s.set_idle(true);
+        let (s, walks) = ticking_in(s, 150, kinds);
+        let gaps = walks.windows(2).map(|w| w[1] - w[0]).collect();
+        (s, gaps)
+    }
+
+    #[test]
+    fn while_idle_a_calm_page_waits_up_to_thirty_seconds() {
+        assert_eq!(Policy::default().idle_calm_gap, Duration::from_secs(30));
+        for kinds in [&[REORDER][..], &[NAMECHANGE], &[NAMECHANGE, REORDER]] {
+            let (_, gaps) = idle_ticking(kinds);
+            assert!(gaps.is_sorted(), "{gaps:?}");
+            assert_eq!(gaps.last(), Some(&30_000), "{kinds:?}: {gaps:?}");
+        }
+    }
+
+    #[test]
+    fn idle_doesnt_slow_the_first_walks_or_an_unusual_event() {
+        let (mut s, gaps) = idle_ticking(&[REORDER]);
+        assert_eq!(gaps[..3], [1000, 1000, 1000], "{gaps:?}");
+        let last = s.slots[&1].last_start.map_or(0, |t| t.0 / MS);
+        s.event(1, SHOW, t(last + 2000));
+        assert_eq!(s.due_at(1), Some(t(last + 2150)));
+    }
+
+    #[test]
+    fn back_from_idle_the_usual_cap_holds_at_once() {
+        let (mut s, _) = idle_ticking(&[REORDER]);
+        let last = s.slots[&1].last_start.map_or(0, |t| t.0 / MS);
+        s.set_idle(false);
+        s.event(1, REORDER, t(last + 1000));
+        assert_eq!(s.due_at(1), Some(t(last + 3000)));
+    }
+
+    #[test]
+    fn while_idle_a_change_doesnt_bring_back_the_normal_pace() {
+        for idle in [true, false] {
+            let (mut s, _) = idle_ticking(&[REORDER]);
+            let last = s.slots[&1].last_start.map_or(0, |t| t.0 / MS);
+            s.set_idle(idle);
+            s.event(1, SHOW, t(last + 40_000));
+            let start = last + 40_150;
+            assert_eq!(s.due_at(1), Some(t(start)), "an unusual event, at once");
+            s.started(1, t(start));
+            s.finished(1, Walked::Changed);
+            s.event(1, REORDER, t(start + 1000));
+            let due = if idle { start + 30_000 } else { start + 1150 };
+            assert_eq!(s.due_at(1), Some(t(due)), "idle: {idle}");
+        }
+    }
+
     #[test]
     fn another_kind_on_a_page_that_only_renames_is_walked_at_once() {
         let policy = Policy::default();
@@ -760,6 +896,18 @@ mod tests {
         s.event(1, NAMECHANGE, t(last + 1000));
         s.request(1, t(last + 1200));
         assert_eq!(s.due_at(1), Some(t(last + 1000)));
+    }
+
+    #[test]
+    fn a_poll_is_walked_after_the_gap_and_said_so() {
+        let mut s = sched();
+        walked(&mut s, 1);
+        assert!(!s.is_pending(1));
+        s.poll(1, t(200));
+        assert!(s.is_pending(1));
+        assert_eq!(s.due_at(1), Some(t(500)));
+        assert_eq!(s.started(1, t(500)).map(|w| w.reason), Some(Reason::Poll));
+        assert!(!s.is_pending(1));
     }
 
     #[test]

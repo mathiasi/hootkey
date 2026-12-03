@@ -2,11 +2,11 @@
 //! The rules for which elements count as `known` (docs/PLAN.md, "Gaps"),
 //! from Spike F: C was chosen (D-027); the others stay in the corpus's
 //! annotations so a run can be compared under each. Each decides from what
-//! one walk already caches: bounds, control type, enabled and the patterns.
+//! one walk already caches: bounds, kind, enabled and the actions.
 //! None needs another UI Automation call. What they decide from is
 //! `hootkey_a11y::known`'s, which Hootkey composes its gaps with.
 
-use hootkey_a11y::clickable::{control_type as ct, interactive_role};
+use hootkey_a11y::clickable::{Kind, control_type as ct};
 use hootkey_a11y::geom::ScreenRect;
 pub use hootkey_a11y::known::{Prepared, prepare};
 use hootkey_core::Role;
@@ -93,7 +93,7 @@ pub const CATEGORIES: [&str; 15] = [
 /// The category's id, counting from 1 as COCO does.
 pub fn category(e: &Prepared) -> u32 {
     let i = if e.clickable {
-        match interactive_role(e.control_type).unwrap_or(Role::Other) {
+        match e.kind.role().unwrap_or(Role::Other) {
             Role::Button => 0,
             Role::Link => 1,
             Role::MenuItem => 2,
@@ -106,9 +106,9 @@ pub fn category(e: &Prepared) -> u32 {
             Role::TreeItem => 9,
             Role::Other => 10,
         }
-    } else if e.control_type == ct::TEXT {
+    } else if e.kind == Kind::Text {
         11
-    } else if e.control_type == IMAGE {
+    } else if e.kind == Kind::Image {
         12
     } else if e.leaf {
         13
@@ -130,9 +130,9 @@ mod tests {
     fn el(control_type: i32, l: i32, t: i32, r: i32, b: i32) -> RawElement {
         RawElement {
             bounds: ScreenRect::new(l, t, r, b),
-            control_type,
+            kind: ct::kind(control_type),
             enabled: true,
-            has_pattern: false,
+            has_action: false,
         }
     }
 
