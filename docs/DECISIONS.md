@@ -26,7 +26,7 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **A read at the hotkey leaves the background's schedule alone.** It cleans the tile and gives its result like any other. But it doesn't count toward the tile's limit of one background read a second, or as a repeat, which doubles that limit. New pixels still end a tile's repeats. Without this, the checks wanted 3 times the tiles (below).
   - **The log:** each refresh's reads that came back (`reads`), and the tiles in a read that hadn't come back when the engine took the results (`tiles_reading`), in `invokes.jsonl` and the report.
 
-  Not yet accepted.
+  Accepted by the user on 2026-12-03.
 - **Measurements,** `measure-run.ps1 -PerCase 10` on 2026-12-03 with this change's first build (392045a), which didn't have the decision's last bullet yet. 90 invokes, all complete (PLAN.md, step 9, has the table). Against step 9's run (n = 90) and step 8's second (n = 90), which wanted about as many tiles as this one:
   - **Invokes that wanted 40 tiles or more** (n = 38): none hashed nothing, against 8 of 12 and 17 of 42. 35 hashed 8 tiles or more, nearest the cursor first, against 4 and 19. They hashed 58% of the tiles they wanted, against 33% and 39%.
   - **A read not back by 10 ms:** in 3 invokes, against 8 and 16. Each was a second read. The first read came back in all 90.
