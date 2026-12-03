@@ -7,6 +7,12 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# A test switch for M3 step 6's hang check: on the Mac, SIGUSR1 holds the
+# main thread for `mac::app::STALL`, as a hung main thread would. Never in a
+# build for use.
+stall = []
+
 [dependencies]
 hootkey-core.workspace = true
 hootkey-engine.workspace = true

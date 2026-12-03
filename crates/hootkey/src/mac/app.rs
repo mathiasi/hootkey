@@ -756,6 +756,28 @@ impl App {
 
 /// From the display watch, inside AppKit's notification: on to the app
 /// once that is done.
+/// How long SIGUSR1 holds the main thread, with the `stall` feature.
+#[cfg(feature = "stall")]
+pub const STALL: Duration = Duration::from_secs(20);
+
+/// The `stall` feature: SIGUSR1 holds the main thread for [`STALL`], to see
+/// the watchdog release a grab and end a Hootkey with hints up (D-033).
+#[cfg(feature = "stall")]
+fn stall_on_signal() {
+    let stall = |_| {
+        tracing::warn!(
+            seconds = STALL.as_secs(),
+            "SIGUSR1: holding the main thread"
+        );
+        std::thread::sleep(STALL);
+        tracing::info!("the main thread goes on after SIGUSR1");
+    };
+    match signals::on_signals(&[libc::SIGUSR1], DispatchQueue::main(), stall) {
+        Ok(()) => tracing::warn!("built with the stall feature: SIGUSR1 holds the main thread"),
+        Err(e) => tracing::warn!("can't take SIGUSR1: {e}"),
+    }
+}
+
 fn on_screens_changed() {
     DispatchQueue::main().exec_async(|| {
         with_app(App::screens_changed);
@@ -970,6 +992,8 @@ pub fn run(measure: bool) -> ExitCode {
     if let Err(e) = signals::on_signals(&signals::QUIT, DispatchQueue::main(), quit_signal) {
         tracing::warn!("can't take the quit signals: {e}");
     }
+    #[cfg(feature = "stall")]
+    stall_on_signal();
     // Blocks on the main queue run once the run loop does.
     DispatchQueue::main().exec_async(|| {
         with_app(App::launch);
