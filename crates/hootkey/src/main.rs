@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Hootkey: press the hotkey, type the label on what you want to click.
 //!
-//!   hootkey                  runs in the tray
+//!   hootkey                  runs in the tray, or the menu bar on the Mac
 //!   hootkey --measure        the same, and logs when hints are on screen
-//!                            (t2), watching a marker with Desktop Duplication
+//!                            (t2), watching a marker with Desktop
+//!                            Duplication, or ScreenCaptureKit on the Mac
 //!   hootkey report [file]    p50, p95 and max of each invoke step, from
 //!                            invokes.jsonl in the log folder by default
 //!   hootkey quit             asks the running Hootkey to quit
@@ -12,8 +13,9 @@
 //! `report` it borrows the console of the terminal it was started from.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-// Only the Windows app reads the config and writes invoke lines, for now.
-#[cfg_attr(not(windows), allow(dead_code))]
+// Only the apps on Windows and the Mac read the config and write invoke
+// lines; Linux has none yet.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 mod config;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod exits;
@@ -21,14 +23,14 @@ mod exits;
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod instance;
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 mod invokes;
 #[cfg(target_os = "macos")]
 mod mac;
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 mod paths;
-// The Mac app's, once it has the engine (M3 step 6, after M2 step 8).
-#[allow(dead_code)]
+// The Mac app's (D-033), and platform-free so that it is tested everywhere.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod watchdog;
 #[cfg(windows)]
 mod win;

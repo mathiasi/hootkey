@@ -1,23 +1,46 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The Mac app so far (M3 step 6): AppKit's run loop with the menu bar item
-//! and the Accessibility window, the overlay's empty panels, made again when
-//! the displays change, one Hootkey at a time, its config, logs and run
-//! record, and a normal quit from the menu, `hootkey quit` or Ctrl+C. The
-//! hotkey and the hints come with the engine, after M2 step 8.
+//! The Mac app (M3 step 6): AppKit's run loop with the menu bar item and the
+//! Accessibility window and, once Accessibility is on, the engine with its
+//! four backends: the event tap ([`MacKeyboard`]), the accessibility worker
+//! ([`MacA11y`]), one overlay panel per display ([`MacOverlay`]) and clicks
+//! ([`MacInjector`]). Vision is Part B's, so the engine has none. Also one
+//! Hootkey at a time, its config, logs, invoke lines and run record,
+//! `--measure`, the watchdog, and a normal quit from the menu, `hootkey
+//! quit` or Ctrl+C.
 //!
-//! Everything here runs on the main thread. Menu commands, signals and the
-//! once-a-second check reach the app through the main dispatch queue.
+//! Everything here runs on the main thread. Key events, menu commands,
+//! signals, the watchdog's questions and the once-a-second check reach the
+//! app through the main dispatch queue. The tap's waker queues a block for
+//! each key event it reports, and unparks the watchdog, so that a grab is
+//! watched at the busy pace at once.
+//!
+//! The accessibility worker is kept when the engine starts again after a
+//! reload or a display change, since a new one walks every window again
+//! and wakes Chrome's trees. Pausing, losing Accessibility and quitting end
+//! it, on a thread of its own: it takes up to the messaging timeout.
 
 use std::cell::RefCell;
+use std::fs::{File, OpenOptions};
+use std::io::Write as _;
 use std::path::Path;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread::{self, JoinHandle, Thread};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dispatch2::{DispatchQueue, DispatchTime};
-use hootkey_core::Monitor;
-use hootkey_input::mac::{accessibility_trusted, secure_input};
+use hootkey_a11y::mac::{Composed, Config as A11yConfig, MacA11y, WalkReport, exe_of, front_exe};
+use hootkey_core::{GlobalPoint, Monitor, Source, Timestamp};
+use hootkey_engine::{Action, Engine, InvokeStats, Outcome, Parts};
+use hootkey_gaze::NoGaze;
+use hootkey_input::mac::{
+    ClickSeen, ClickWatch, GrabRelease, MacInjector, MacKeyboard, MacLayout, TapState,
+    accessibility_trusted, secure_input,
+};
+use hootkey_input::{HookEvent, KeyboardGrab, KeyboardLayout};
 use hootkey_overlay::mac::{MacOverlay, monitors};
-use hootkey_overlay::{OverlayRenderer, Style};
+use hootkey_overlay::{Presented, Style, label_texts};
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventModifierFlags, NSEventType,
@@ -29,13 +52,23 @@ use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::prelude::*;
 
 use super::access::AccessWindow;
+use super::clicks::{self, Checks};
 use super::displays::{self, SETTLE, Settle, Watch};
+use super::measure::{self, MarkerSeen, Measure};
 use super::menu::{Command, MenuBar, State};
+use super::walks::{WalkStats, what_name};
+use super::watched::{self, Slot, Watching};
 use super::{signals, timer};
 use crate::config::{self, HintStyle, Settings};
 use crate::exits::{self, RunFile};
 use crate::instance;
+use crate::invokes::{InvokeRecord, RefreshRecord, Target};
 use crate::paths::Paths;
+
+type MacEngine = Engine<Arc<MacA11y>, MacInjector, MacOverlay, MacKeyboard, NoGaze, MacLayout>;
+
+/// Labels this long or shorter get their glyphs made before the first show.
+const LABEL_LEN_WARMED: usize = 3;
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -50,7 +83,63 @@ fn with_app(f: impl FnOnce(&mut App)) -> bool {
     })
 }
 
-#[derive(Debug)]
+/// The tap's events, from the main queue. If the app is busy further up
+/// the main thread's stack, it tries again a moment later; the events wait
+/// in their channel.
+fn pump() {
+    APP.with(|a| match a.try_borrow_mut() {
+        Ok(mut app) => {
+            if let Some(app) = app.as_mut() {
+                app.pump();
+            }
+        }
+        Err(_) => {
+            let when = DispatchTime::NOW.time(1_000_000);
+            let _ = DispatchQueue::main().after(when, pump);
+        }
+    });
+}
+
+/// Writes the click invoke lines whose wait for their events is over, as
+/// `pump` does: a moment later if the app is busy.
+fn settle() {
+    APP.with(|a| match a.try_borrow_mut() {
+        Ok(mut app) => {
+            if let Some(app) = app.as_mut() {
+                app.settle_clicks(false);
+            }
+        }
+        Err(_) => {
+            let when = DispatchTime::NOW.time(1_000_000);
+            let _ = DispatchQueue::main().after(when, settle);
+        }
+    });
+}
+
+/// While the hints can work: the engine, which owns the tap and the panels,
+/// the provider, and with `--measure` the marker's watch.
+struct Running {
+    engine: MacEngine,
+    a11y: Arc<MacA11y>,
+    /// The tap's grab, to tell when something other than the engine ended
+    /// it: the watchdog, or Accessibility going.
+    grab: GrabRelease,
+    measure: Option<Measure>,
+    /// Reports whether Hootkey's clicks reached an app.
+    _clicks: Option<ClickWatch>,
+}
+
+/// An invoke whose hints are up, until a click or cancel ends it.
+struct Pending {
+    stats: InvokeStats,
+    composed: Option<Arc<Composed>>,
+    exe: String,
+    unix_ms: u64,
+    keys: u32,
+    /// Where the hint acted on came from.
+    source: Option<Source>,
+}
+
 struct App {
     mtm: MainThreadMarker,
     paths: Paths,
@@ -58,12 +147,6 @@ struct App {
     /// Made once the run loop runs, as tray-icon asks.
     menu: Option<MenuBar>,
     access: AccessWindow,
-    /// One panel per display, always up and empty until the engine shows
-    /// hints in them (D-031).
-    overlay: MacOverlay,
-    overlay_style: Style,
-    /// The displays the panels were made for.
-    monitors: Vec<Monitor>,
     settle: Settle,
     _displays: Watch,
     state: State,
@@ -71,10 +154,64 @@ struct App {
     run_file: Option<RunFile>,
     /// Why the app is quitting, for the log and the run file.
     quit_why: &'static str,
+    /// `hootkey --measure`: log when hints are on screen (t2).
+    measure: bool,
+    hook_tx: Sender<HookEvent>,
+    hook_rx: Receiver<HookEvent>,
+    presented_tx: Sender<Presented>,
+    presented_rx: Receiver<Presented>,
+    walks_tx: Sender<WalkReport>,
+    walks_rx: Receiver<WalkReport>,
+    seen_tx: Sender<MarkerSeen>,
+    seen_rx: Receiver<MarkerSeen>,
+    clicks_tx: Sender<ClickSeen>,
+    clicks_rx: Receiver<ClickSeen>,
+    /// Click invoke lines waiting for what reached the apps.
+    checks: Checks,
+    running: Option<Running>,
+    pending: Option<Pending>,
+    invokes: Option<File>,
+    walk_stats: WalkStats,
+    /// What the watchdog checks, and its thread, which the tap's waker
+    /// unparks.
+    watched: Slot,
+    watchdog: Option<Thread>,
+    /// Providers being ended.
+    stopping: Vec<JoinHandle<()>>,
+}
+
+fn action_name(a: Action) -> &'static str {
+    match a {
+        Action::Click => "click",
+        Action::RightClick => "right_click",
+        Action::DoubleClick => "double_click",
+        Action::Move => "move",
+    }
+}
+
+fn ms_between(a: Timestamp, b: Timestamp) -> f64 {
+    b.duration_since(a).as_secs_f64() * 1000.0
+}
+
+/// The window an action went to, for its log line: its app, and whether it
+/// is a window, a menu, the menu bar or the Dock.
+fn target(a11y: &MacA11y, monitors: &[Monitor], at: GlobalPoint) -> Target {
+    let monitor = monitors.iter().find(|m| m.to_local(at).is_some());
+    // The same rounding as the click's.
+    let window = a11y.window_at(at.x.round() as i32, at.y.round() as i32);
+    let (exe, what) = window.unzip();
+    Target {
+        target_monitor: monitor.map(|m| m.id.0),
+        target_exe: exe,
+        target_class: what.map(|w| what_name(w).into()),
+        ..Target::default()
+    }
 }
 
 impl App {
-    fn start(&mut self) {
+    /// Once the run loop runs: the menu bar item, the Accessibility window
+    /// if it is needed, and the hints if they can start.
+    fn launch(&mut self) {
         let commands = |c: Command| {
             // Out of AppKit's menu handling first.
             DispatchQueue::main().exec_async(move || {
@@ -89,30 +226,391 @@ impl App {
                 return;
             }
         }
-        self.prepare_panels();
         if !self.state.trusted {
             self.access.show(self.mtm);
         }
+        self.start(None);
     }
 
-    /// Makes the overlay's panels for `self.monitors`.
-    fn prepare_panels(&mut self) {
-        match self.overlay.prepare(&self.monitors) {
-            Ok(()) => {
-                tracing::info!(displays = self.monitors.len(), "panels ready");
-                for m in &self.monitors {
-                    tracing::info!(
-                        id = m.id.0,
-                        width = m.size_px.0,
-                        height = m.size_px.1,
-                        scale = m.scale,
-                        x = m.origin.x,
-                        y = m.origin.y,
-                        "display"
-                    );
+    fn a11y_config(&self) -> A11yConfig {
+        A11yConfig {
+            walks: Some(self.walks_tx.clone()),
+            ..A11yConfig::default()
+        }
+    }
+
+    /// Starts the hints, with `kept` as the provider if given, unless they
+    /// run already, are paused, or Accessibility is off.
+    fn start(&mut self, kept: Option<Arc<MacA11y>>) {
+        if self.running.is_some() {
+            return;
+        }
+        if self.state.paused || !self.state.trusted {
+            if let Some(a11y) = kept {
+                self.retire(a11y);
+            }
+            return;
+        }
+        let monitors = monitors(self.mtm);
+        let a11y = match kept {
+            Some(a11y) => {
+                a11y.set_monitors(&monitors);
+                Ok(a11y)
+            }
+            None => MacA11y::start(&monitors, self.a11y_config())
+                .map(Arc::new)
+                .map_err(|e| format!("accessibility: {e}")),
+        };
+        let built = a11y.and_then(|a11y| {
+            self.build(monitors, a11y.clone())
+                .inspect_err(|_| self.retire(a11y))
+        });
+        match built {
+            Ok(r) => {
+                self.running = Some(r);
+                self.set_state(State {
+                    failed: false,
+                    ..self.state
+                });
+                tracing::info!("hints are ready");
+            }
+            Err(e) => {
+                tracing::error!("couldn't start the hints: {e}");
+                self.set_state(State {
+                    failed: true,
+                    ..self.state
+                });
+            }
+        }
+    }
+
+    fn build(&self, monitors: Vec<Monitor>, a11y: Arc<MacA11y>) -> Result<Running, String> {
+        let dog = self.watchdog.clone();
+        let waker = move || {
+            DispatchQueue::main().exec_async(pump);
+            if let Some(dog) = &dog {
+                dog.unpark();
+            }
+        };
+        let mut keyboard = MacKeyboard::with_waker(waker).map_err(|e| format!("keyboard: {e}"))?;
+        keyboard
+            .start(self.settings.hotkey, self.hook_tx.clone())
+            .map_err(|e| format!("keyboard tap: {e}"))?;
+        let layout = MacLayout::new(keyboard.last_keyboard())
+            .map_err(|e| format!("keyboard layout: {e}"))?;
+        let glyphs: Vec<char> = self
+            .settings
+            .engine
+            .alphabet
+            .iter()
+            .map(|&k| {
+                layout
+                    .label(k)
+                    .and_then(|c| c.to_uppercase().next())
+                    .unwrap_or('?')
+            })
+            .collect();
+        let mut overlay = MacOverlay::new(
+            self.mtm,
+            style(&self.settings.style),
+            Some(self.presented_tx.clone()),
+        );
+        overlay.set_warm_up(label_texts(&glyphs, LABEL_LEN_WARMED));
+        overlay.set_marker(self.measure);
+        let injector = MacInjector::new().map_err(|e| format!("mouse input: {e}"))?;
+        let grab = keyboard.grab_release();
+        let watching = Watching {
+            grab: grab.clone(),
+            shown: overlay.shown(),
+        };
+
+        let parts = Parts {
+            a11y: a11y.clone(),
+            injector,
+            overlay,
+            keyboard,
+            gaze: NoGaze,
+            layout,
+        };
+        let engine = Engine::new(self.settings.engine.clone(), monitors, parts)
+            .map_err(|e| e.to_string())?;
+        for m in engine.monitors() {
+            tracing::info!(
+                id = m.id.0,
+                width = m.size_px.0,
+                height = m.size_px.1,
+                scale = m.scale,
+                x = m.origin.x,
+                y = m.origin.y,
+                "display"
+            );
+        }
+        self.watched.set(Some(watching));
+        let measure = self
+            .measure
+            .then(|| Measure::start(engine.monitors(), self.seen_tx.clone()));
+        let clicks = ClickWatch::start(self.clicks_tx.clone())
+            .inspect_err(|e| {
+                tracing::warn!(
+                    "the click watch: {e}; clicks are logged without what reached the apps"
+                );
+            })
+            .ok();
+        Ok(Running {
+            engine,
+            a11y,
+            grab,
+            measure,
+            _clicks: clicks,
+        })
+    }
+
+    /// Stops the hints, ending an invoke that is up, and gives back the
+    /// provider to keep or end.
+    fn stop(&mut self) -> Option<Arc<MacA11y>> {
+        if self.running.as_ref().is_some_and(|r| r.engine.is_showing()) {
+            if let Some(r) = &mut self.running {
+                r.engine.cancel();
+            }
+            self.finish_invoke("cancel", Timestamp::now(), Target::default(), None);
+        }
+        self.settle_clicks(true);
+        self.watched.set(None);
+        let r = self.running.take()?;
+        self.pending = None;
+        // The panels and the tap go with the engine.
+        drop(r.engine);
+        drop(r.measure);
+        Some(r.a11y)
+    }
+
+    /// Stops the hints and ends the provider.
+    fn shut(&mut self) {
+        if let Some(a11y) = self.stop() {
+            self.retire(a11y);
+        }
+    }
+
+    /// Starts the hints again, with the same provider.
+    fn restart(&mut self) {
+        let kept = self.stop();
+        self.start(kept);
+    }
+
+    /// Ends a provider on a thread of its own: its worker may be in the
+    /// middle of a message to an app, for up to the messaging timeout.
+    fn retire(&mut self, a11y: Arc<MacA11y>) {
+        self.stopping.retain(|h| !h.is_finished());
+        let spawned = thread::Builder::new()
+            .name("hootkey-a11y-stop".into())
+            .spawn(move || drop(a11y));
+        // If it couldn't spawn, the provider was ended here instead.
+        if let Ok(h) = spawned {
+            self.stopping.push(h);
+        }
+    }
+
+    /// Waits for the providers being ended.
+    fn join_stopping(&mut self) {
+        for h in self.stopping.drain(..) {
+            let _ = h.join();
+        }
+    }
+
+    fn pump(&mut self) {
+        let events: Vec<HookEvent> = self.hook_rx.try_iter().collect();
+        for e in events {
+            self.hook_event(e);
+        }
+    }
+
+    fn hook_event(&mut self, e: HookEvent) {
+        let Some(r) = self.running.as_mut() else {
+            return;
+        };
+        let before = Timestamp::now();
+        let result = r.engine.handle(e);
+        let now = Timestamp::now();
+        match result {
+            Ok(Outcome::Shown { .. }) => {
+                if let Some(stats) = r.engine.last_invoke() {
+                    let ago = now.duration_since(stats.at);
+                    let unix_ms = SystemTime::now()
+                        .checked_sub(ago)
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0));
+                    self.pending = Some(Pending {
+                        stats,
+                        composed: r.a11y.last_composed(),
+                        exe: front_exe().unwrap_or_else(|| "?".into()),
+                        unix_ms,
+                        keys: 0,
+                        source: None,
+                    });
                 }
             }
-            Err(e) => tracing::warn!("couldn't make the panels: {e}"),
+            Ok(Outcome::Narrowed { .. } | Outcome::NoMatch) => {
+                if let Some(p) = &mut self.pending {
+                    p.keys += 1;
+                }
+            }
+            Ok(Outcome::Clicked { at, action, source }) => {
+                let mut target = target(&r.a11y, r.engine.monitors(), at);
+                if let Some(e) = r.engine.last_target() {
+                    clicks::describe(&mut target, &e, r.engine.monitors(), at);
+                }
+                if let Some(p) = &mut self.pending {
+                    p.keys += 1;
+                    p.source = Some(source);
+                }
+                let check = (action != Action::Move).then_some((before, at));
+                self.finish_invoke(action_name(action), now, target, check);
+            }
+            Ok(Outcome::Cancelled) => self.finish_invoke("cancel", now, Target::default(), None),
+            Ok(Outcome::NothingToHint) => tracing::info!("hotkey: nothing to hint"),
+            Ok(Outcome::Ignored) => {}
+            Err(e) => {
+                tracing::warn!("invoke failed: {e}");
+                self.finish_invoke("error", now, Target::default(), None);
+            }
+        }
+    }
+
+    /// Hints are up, but the keyboard isn't grabbed: the watchdog released
+    /// it while the main thread hung, or Accessibility went. Keys reach the
+    /// apps again, so the hints go too.
+    fn released(&mut self) {
+        let Some(r) = &mut self.running else {
+            return;
+        };
+        if r.engine.is_showing() && !r.grab.is_grabbed() {
+            r.engine.cancel();
+            tracing::warn!("the keyboard was released with hints up; they're taken down");
+            self.finish_invoke("released", Timestamp::now(), Target::default(), None);
+        }
+    }
+
+    /// Logs the invoke and appends its line to `invokes.jsonl`. The same as
+    /// Windows' (`win/mod.rs`), less vision, until the two can share it. A
+    /// click's line, `check` being when it was sent after and where, waits
+    /// for what reached the apps.
+    fn finish_invoke(
+        &mut self,
+        outcome: &str,
+        end: Timestamp,
+        target: Target,
+        check: Option<(Timestamp, GlobalPoint)>,
+    ) {
+        let presented: Vec<Presented> = self.presented_rx.try_iter().collect();
+        let seen: Vec<MarkerSeen> = self.seen_rx.try_iter().collect();
+        let Some(p) = self.pending.take() else {
+            return;
+        };
+        let s = p.stats;
+        // This invoke's frame on the cursor's monitor, not an older one.
+        let frame = presented
+            .iter()
+            .filter(|x| x.monitor == s.target && x.at >= s.labelled)
+            .min_by_key(|x| x.at);
+        let t1 = frame.map(|x| x.at);
+        // On screen: the first frame with this show's marker colour.
+        let t2 = frame.and_then(|f| {
+            seen.iter()
+                .filter(|m| m.monitor == s.target && m.parity == f.show % 2 && m.at >= s.at)
+                .map(|m| m.at)
+                .min()
+        });
+        let c = p.composed.as_deref();
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        let record = InvokeRecord {
+            unix_ms: p.unix_ms,
+            exe: p.exe,
+            monitor: Some(s.target.0),
+            hints: s.hints,
+            complete: s.complete,
+            snapshot_age_ms: ms_between(s.oldest_snapshot, s.at),
+            queue_ms: ms_between(s.at, s.started),
+            snapshot_ms: ms_between(s.started, s.snapshots),
+            vision_ms: None,
+            labels_ms: ms_between(s.vision, s.labelled),
+            show_ms: ms_between(s.labelled, s.shown),
+            t1_ms: t1.map(|t| ms_between(s.at, t)),
+            t2_ms: t2.map(|t| ms_between(s.at, t)),
+            list_ms: c.map(|c| ms(c.list_time)),
+            compose_ms: c.map(|c| ms(c.compose_time)),
+            occluded: None,
+            unwalked: c.map(|c| c.unwalked),
+            vision_hints: None,
+            vision_boxes: None,
+            refresh: RefreshRecord::default(),
+            source: p.source.map(|x| {
+                match x {
+                    Source::Accessibility => "a11y",
+                    Source::Vision => "vision",
+                }
+                .into()
+            }),
+            outcome: outcome.into(),
+            keys: p.keys,
+            total_ms: ms_between(s.at, end),
+            target,
+        };
+        tracing::info!(
+            exe = %record.exe,
+            hints = record.hints,
+            menus = c.map(|c| c.menus),
+            menus_walked = c.map(|c| c.menus_walked),
+            t1_ms = record.t1_ms.map(|t| format!("{t:.1}")),
+            t2_ms = record.t2_ms.map(|t| format!("{t:.1}")),
+            outcome,
+            "invoke"
+        );
+        match check {
+            Some((from, at)) => {
+                self.checks.add(record, from, at);
+                let wait = clicks::WAIT + Duration::from_millis(20);
+                let when =
+                    DispatchTime::NOW.time(i64::try_from(wait.as_nanos()).unwrap_or(i64::MAX));
+                let _ = DispatchQueue::main().after(when, settle);
+            }
+            None => self.write_invoke(&record),
+        }
+    }
+
+    /// The click lines whose wait is over, or all of them, with what reached
+    /// the apps.
+    fn settle_clicks(&mut self, all: bool) {
+        let new: Vec<ClickSeen> = self.clicks_rx.try_iter().collect();
+        for record in self.checks.settle(new, Timestamp::now(), all, exe_of) {
+            if let Some(s) = &record.target.click_seen {
+                tracing::info!(
+                    downs = s.downs,
+                    ups = s.ups,
+                    off = s.off.map(|o| format!("{o:.1}")),
+                    to = s.to.as_deref(),
+                    after_ms = s.after_ms.map(|t| format!("{t:.1}")),
+                    "click seen"
+                );
+            }
+            self.write_invoke(&record);
+        }
+    }
+
+    fn write_invoke(&mut self, record: &InvokeRecord) {
+        if self.invokes.is_none() {
+            match OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.paths.invokes())
+            {
+                Ok(f) => self.invokes = Some(f),
+                Err(e) => tracing::warn!("can't open invokes.jsonl: {e}"),
+            }
+        }
+        if let Some(f) = &mut self.invokes
+            && writeln!(f, "{}", record.to_line()).is_err()
+        {
+            self.invokes = None;
         }
     }
 
@@ -129,40 +627,34 @@ impl App {
         });
     }
 
+    /// Docking, undocking, resolution and scale changes. The hints start
+    /// again with the new displays; the provider is kept.
     fn displays_changed(&mut self) {
+        let Some(r) = &self.running else {
+            return;
+        };
         let now = monitors(self.mtm);
-        if !displays::differ(&self.monitors, &now) {
+        if !displays::differ(r.engine.monitors(), &now) {
             tracing::info!("the screens changed, but the displays are the same");
             return;
         }
-        tracing::info!(displays = now.len(), "the displays changed");
-        self.monitors = now;
-        self.prepare_panels();
+        tracing::info!(displays = now.len(), "the displays changed; starting again");
+        self.restart();
     }
 
-    /// The overlay again with the config's style, if that changed.
-    fn restyle(&mut self) {
-        let style = style(&self.settings.style);
-        if style == self.overlay_style {
-            return;
-        }
-        let _ = self.overlay.prepare(&[]);
-        self.overlay = MacOverlay::new(self.mtm, style, None);
-        self.overlay_style = style;
-        tracing::info!("the hint style changed");
-        self.prepare_panels();
-    }
-
-    /// Once a second: Accessibility and secure input, as M3.md says, and
-    /// once a minute the run record.
+    /// Once a second: Accessibility and secure input, as M3.md says, a grab
+    /// that something else ended, and once a minute the walks and the run
+    /// record.
     fn tick(&mut self) {
-        let now = State {
+        let mut now = State {
             trusted: accessibility_trusted(),
             secure_input: secure_input(),
             ..self.state
         };
         if now.trusted != self.state.trusted {
             tracing::info!(on = now.trusted, "Accessibility");
+            // A start that failed is tried again.
+            now.failed = false;
             if now.trusted {
                 self.access.hide();
             }
@@ -170,13 +662,42 @@ impl App {
         if now.secure_input != self.state.secure_input {
             tracing::info!(on = now.secure_input, "secure input");
         }
+        let lost = self
+            .running
+            .as_ref()
+            .is_some_and(|r| r.engine.parts().keyboard.state() == TapState::LostAccess);
+        self.released();
         self.set_state(now);
-        self.ticks += 1;
-        if self.ticks.is_multiple_of(60)
-            && let Some(run) = &mut self.run_file
-        {
-            let _ = run.alive(exits::unix_ms());
+        if lost || !now.trusted {
+            if self.running.is_some() {
+                tracing::warn!("Accessibility went; the hints stop");
+                self.shut();
+            }
+        } else if self.running.is_none() && !now.paused && !now.failed {
+            // Switched on: the hints start without a restart.
+            self.start(None);
         }
+        self.ticks += 1;
+        if self.ticks.is_multiple_of(60) {
+            self.minute();
+        }
+    }
+
+    /// Once a minute: the walk summary, and that this run is still alive.
+    fn minute(&mut self) {
+        self.log_walks();
+        if let Some(run) = &mut self.run_file
+            && let Err(e) = run.alive(exits::unix_ms())
+        {
+            tracing::warn!("can't update run.json: {e}");
+        }
+    }
+
+    fn log_walks(&mut self) {
+        for r in self.walks_rx.try_iter() {
+            self.walk_stats.add(&r);
+        }
+        self.walk_stats.log_and_clear();
     }
 
     fn set_state(&mut self, state: State) {
@@ -189,12 +710,18 @@ impl App {
     fn command(&mut self, c: Command) {
         match c {
             Command::TogglePause => {
-                let state = State {
-                    paused: !self.state.paused,
+                let paused = !self.state.paused;
+                tracing::info!(paused, "pause");
+                self.set_state(State {
+                    paused,
+                    failed: false,
                     ..self.state
-                };
-                tracing::info!(paused = state.paused, "pause");
-                self.set_state(state);
+                });
+                if paused {
+                    self.shut();
+                } else {
+                    self.start(None);
+                }
             }
             Command::OpenConfig => open(&self.paths.config, true),
             Command::ReloadConfig => {
@@ -207,7 +734,11 @@ impl App {
                 }
                 self.settings = settings;
                 tracing::info!("config reloaded");
-                self.restyle();
+                self.set_state(State {
+                    failed: false,
+                    ..self.state
+                });
+                self.restart();
             }
             Command::OpenLogs => open(&self.paths.logs, false),
             Command::Quit => self.quit("quit from the menu bar"),
@@ -225,6 +756,28 @@ impl App {
 
 /// From the display watch, inside AppKit's notification: on to the app
 /// once that is done.
+/// How long SIGUSR1 holds the main thread, with the `stall` feature.
+#[cfg(feature = "stall")]
+pub const STALL: Duration = Duration::from_secs(20);
+
+/// The `stall` feature: SIGUSR1 holds the main thread for [`STALL`], to see
+/// the watchdog release a grab and end a Hootkey with hints up (D-033).
+#[cfg(feature = "stall")]
+fn stall_on_signal() {
+    let stall = |_| {
+        tracing::warn!(
+            seconds = STALL.as_secs(),
+            "SIGUSR1: holding the main thread"
+        );
+        std::thread::sleep(STALL);
+        tracing::info!("the main thread goes on after SIGUSR1");
+    };
+    match signals::on_signals(&[libc::SIGUSR1], DispatchQueue::main(), stall) {
+        Ok(()) => tracing::warn!("built with the stall feature: SIGUSR1 holds the main thread"),
+        Err(e) => tracing::warn!("can't take SIGUSR1: {e}"),
+    }
+}
+
 fn on_screens_changed() {
     DispatchQueue::main().exec_async(|| {
         with_app(App::screens_changed);
@@ -353,9 +906,6 @@ pub fn run(measure: bool) -> ExitCode {
     for n in notes.iter().chain(log_note.iter()) {
         tracing::warn!("config: {n}");
     }
-    if measure {
-        tracing::warn!("--measure comes with the hints, later in M3 step 6");
-    }
 
     let _instance = match instance::take(&paths.instance()) {
         Ok(Some(instance)) => Some(instance),
@@ -371,6 +921,13 @@ pub fn run(measure: bool) -> ExitCode {
     // Only for the one instance that runs: these files are its record.
     exits::install_panic_hook(paths.exits());
     let run_file = begin_run(&paths);
+    if measure && !measure::allowed() {
+        // Lists Hootkey under Screen Recording, switched off.
+        measure::ask();
+        tracing::warn!(
+            "--measure needs Screen Recording: switch Hootkey on under Privacy & Security, Screen Recording, and start it again"
+        );
+    }
 
     let ns_app = NSApplication::sharedApplication(mtm);
     ns_app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
@@ -378,24 +935,49 @@ pub fn run(measure: bool) -> ExitCode {
         paused: false,
         trusted: accessibility_trusted(),
         secure_input: secure_input(),
+        failed: false,
     };
     tracing::info!(on = state.trusted, "Accessibility");
-    let overlay_style = style(&settings.style);
+    let watched = Slot::default();
+    let watchdog = watched::start(paths.exits(), watched.clone(), || {
+        with_app(App::released);
+    });
+    let (hook_tx, hook_rx) = channel();
+    let (presented_tx, presented_rx) = channel();
+    let (walks_tx, walks_rx) = channel();
+    let (seen_tx, seen_rx) = channel();
+    let (clicks_tx, clicks_rx) = channel();
     let app = App {
         mtm,
         paths,
         settings,
         menu: None,
         access: AccessWindow::new(mtm),
-        overlay: MacOverlay::new(mtm, overlay_style, None),
-        overlay_style,
-        monitors: monitors(mtm),
         settle: Settle::default(),
         _displays: Watch::new(mtm, on_screens_changed),
         state,
         ticks: 0,
         run_file,
         quit_why: "",
+        measure,
+        hook_tx,
+        hook_rx,
+        presented_tx,
+        presented_rx,
+        walks_tx,
+        walks_rx,
+        seen_tx,
+        seen_rx,
+        clicks_tx,
+        clicks_rx,
+        checks: Checks::default(),
+        running: None,
+        pending: None,
+        invokes: None,
+        walk_stats: WalkStats::default(),
+        watched,
+        watchdog,
+        stopping: Vec::new(),
     };
     APP.with(|a| *a.borrow_mut() = Some(app));
 
@@ -410,9 +992,11 @@ pub fn run(measure: bool) -> ExitCode {
     if let Err(e) = signals::on_signals(&signals::QUIT, DispatchQueue::main(), quit_signal) {
         tracing::warn!("can't take the quit signals: {e}");
     }
+    #[cfg(feature = "stall")]
+    stall_on_signal();
     // Blocks on the main queue run once the run loop does.
     DispatchQueue::main().exec_async(|| {
-        with_app(App::start);
+        with_app(App::launch);
     });
     timer::every(Duration::from_secs(1), DispatchQueue::main(), || {
         with_app(App::tick);
@@ -425,9 +1009,11 @@ pub fn run(measure: bool) -> ExitCode {
         if !app.quit_why.is_empty() {
             why = app.quit_why;
         }
-        // Takes the item out of the menu bar, and the panels down.
+        // The tap and the panels go, then the item in the menu bar.
+        app.shut();
+        app.join_stopping();
+        app.log_walks();
         drop(app.menu.take());
-        let _ = app.overlay.prepare(&[]);
         app.access.hide();
         if let Some(mut run) = app.run_file.take() {
             let _ = run.end(why, exits::unix_ms());

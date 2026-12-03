@@ -230,6 +230,8 @@ pub struct Engine<A, I, O, K, G, L> {
     vision: Arc<dyn VisionProvider>,
     state: State,
     last_invoke: Option<InvokeStats>,
+    /// The element the last label went to, for the latency log.
+    last_target: Option<Element>,
 }
 
 impl<A, I, O, K, G, L> Engine<A, I, O, K, G, L>
@@ -257,6 +259,7 @@ where
             vision: Arc::new(NoVision),
             state: State::Idle,
             last_invoke: None,
+            last_target: None,
         })
     }
 
@@ -279,6 +282,12 @@ where
     /// The step times of the newest invoke that showed hints.
     pub fn last_invoke(&self) -> Option<InvokeStats> {
         self.last_invoke
+    }
+
+    /// The element the last typed label went to: where it is, what it is,
+    /// and its click point.
+    pub fn last_target(&self) -> Option<Element> {
+        self.last_target
     }
 
     pub fn is_showing(&self) -> bool {
@@ -528,6 +537,7 @@ where
     }
 
     fn act(&mut self, element: Element, action: Action) -> Result<Outcome, EngineError> {
+        self.last_target = Some(element);
         // Hide first so the target app sees its own window, not ours.
         self.finish();
         let monitor = self

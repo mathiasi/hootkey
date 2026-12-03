@@ -22,6 +22,10 @@
 //! - Carbon's keyboard calls abort the process off the main thread (Spike
 //!   I), so [`MacKeyboard::new`] and [`MacLayout`] check that they're on it.
 //!
+//! [`ClickWatch`] is a second, listen-only tap, for the mouse buttons only:
+//! it reports whether the clicks [`MacInjector`] sends reach an app, for
+//! the invoke log.
+//!
 //! With secure input on (a password field has the keyboard), macOS shows a
 //! tap almost no keys, so the hotkey can't work; [`secure_input`] says when.
 
@@ -37,6 +41,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use enigo::{Button, Coordinate, Direction, Enigo, Mouse, NewConError, Settings};
 use hootkey_core::{GlobalPoint, PhysicalKey, Timestamp};
@@ -643,6 +648,12 @@ impl Drop for MacLayout {
 /// within the double-click interval of the one before, wherever it lands.
 /// macOS counts only clicks close together, so a click somewhere new starts
 /// a fresh enigo, and with it a fresh count.
+///
+/// enigo clicks wherever it reads the cursor to be, and right after a move
+/// the window server may not have moved it yet: one click of three went to
+/// the click before's place, 79 points away (2026-12-03, seen by
+/// [`ClickWatch`]). So a move isn't done until the cursor is there, for up
+/// to [`MOVE_WAIT`].
 pub struct MacInjector {
     enigo: Enigo,
     /// Where the newest click went, in whole points.
@@ -657,16 +668,43 @@ impl std::fmt::Debug for MacInjector {
     }
 }
 
+/// Marks the mouse events [`MacInjector`] sends, so that [`ClickWatch`]
+/// knows them: "Hoot" in ASCII.
+pub const CLICK_MARKER: i64 = 0x486F_6F74;
+
 fn new_enigo() -> Result<Enigo, InputError> {
     let settings = Settings {
         // Hootkey explains Accessibility itself before asking for it.
         open_prompt_to_get_permissions: false,
+        event_source_user_data: Some(CLICK_MARKER),
         ..Settings::default()
     };
     Enigo::new(&settings).map_err(|e| match e {
         NewConError::NoPermission => InputError::NotAllowed,
         other => InputError::Os(other.to_string()),
     })
+}
+
+/// The longest a move waits for the cursor to get there.
+pub const MOVE_WAIT: Duration = Duration::from_millis(50);
+
+/// Reads the cursor until it is within a point of `to`, for up to `wait`.
+/// True if it got there.
+fn wait_until_at(
+    to: (i32, i32),
+    wait: Duration,
+    mut read: impl FnMut() -> Option<(i32, i32)>,
+) -> bool {
+    let start = Instant::now();
+    loop {
+        if read().is_some_and(|(x, y)| (x - to.0).abs() <= 1 && (y - to.1).abs() <= 1) {
+            return true;
+        }
+        if start.elapsed() >= wait {
+            return false;
+        }
+        thread::sleep(Duration::from_micros(250));
+    }
 }
 
 fn input_error<E: std::fmt::Display>(e: E) -> InputError {
@@ -692,7 +730,10 @@ impl InputInjector for MacInjector {
         let (x, y) = (to.x.round() as i32, to.y.round() as i32);
         self.enigo
             .move_mouse(x, y, Coordinate::Abs)
-            .map_err(input_error)
+            .map_err(input_error)?;
+        let enigo = &self.enigo;
+        wait_until_at((x, y), MOVE_WAIT, || enigo.location().ok());
+        Ok(())
     }
 
     fn click(&mut self, button: MouseButton, count: u8) -> Result<(), InputError> {
@@ -712,5 +753,214 @@ impl InputInjector for MacInjector {
                 .map_err(input_error)?;
         }
         Ok(())
+    }
+}
+
+/// A mouse button event that [`MacInjector`] sent, as it passed the
+/// session: where it was, its click count, and the process the window server
+/// sent it to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClickSeen {
+    pub at: Timestamp,
+    pub down: bool,
+    pub button: MouseButton,
+    /// In global points.
+    pub point: GlobalPoint,
+    /// The click count macOS gave it: 2 for a double click's second.
+    pub count: i64,
+    /// The process it went to; 0 if the window server didn't say.
+    pub to_pid: i32,
+}
+
+/// Reports whether each of Hootkey's clicks reached an app: a listen-only
+/// tap for the mouse buttons, on a thread of its own, at the annotated
+/// session level, where each event says which process it goes to. Only the
+/// events [`MacInjector`] sent are reported; the user's own clicks pass
+/// unread. It never holds an event up, and it sees no mouse moves.
+pub struct ClickWatch {
+    stop: Arc<AtomicBool>,
+    thread: Option<(RunLoopRef, JoinHandle<()>)>,
+}
+
+impl std::fmt::Debug for ClickWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClickWatch")
+            .field("running", &self.thread.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// What the watch's callback works with. It lives on the watch's thread.
+struct WatchContext {
+    seen: Sender<ClickSeen>,
+    me: i64,
+    port: OnceCell<CFRetained<CFMachPort>>,
+}
+
+impl ClickWatch {
+    /// Needs Accessibility, as the keyboard's tap does.
+    pub fn start(seen: Sender<ClickSeen>) -> Result<Self, InputError> {
+        if !accessibility_trusted() {
+            return Err(InputError::NotAllowed);
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        let (ready_tx, ready_rx) = channel();
+        let spawned = thread::Builder::new()
+            .name("hootkey-clicks".into())
+            .spawn(move || {
+                let ctx = WatchContext {
+                    seen,
+                    me: i64::from(std::process::id()),
+                    port: OnceCell::new(),
+                };
+                run_watch(&ctx, &ready_tx, &stopping);
+            })
+            .map_err(|e| InputError::Os(format!("spawning the click watch: {e}")))?;
+        match ready_rx.recv() {
+            Ok(Ok(run_loop)) => Ok(Self {
+                stop,
+                thread: Some((run_loop, spawned)),
+            }),
+            Ok(Err(e)) => {
+                let _ = spawned.join();
+                Err(e)
+            }
+            Err(_) => {
+                let _ = spawned.join();
+                Err(InputError::Os("the click watch's thread died".into()))
+            }
+        }
+    }
+}
+
+impl Drop for ClickWatch {
+    fn drop(&mut self) {
+        if let Some((run_loop, handle)) = self.thread.take() {
+            self.stop.store(true, Ordering::Release);
+            run_loop.0.stop();
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_watch(
+    ctx: &WatchContext,
+    ready: &Sender<Result<RunLoopRef, InputError>>,
+    stop: &AtomicBool,
+) {
+    let mask: CGEventMask = [
+        CGEventType::LeftMouseDown,
+        CGEventType::LeftMouseUp,
+        CGEventType::RightMouseDown,
+        CGEventType::RightMouseUp,
+        CGEventType::OtherMouseDown,
+        CGEventType::OtherMouseUp,
+    ]
+    .iter()
+    .fold(0, |m, t| m | (1 << t.0));
+    let info = ptr::from_ref(ctx).cast_mut().cast::<c_void>();
+    // SAFETY: the callback has the tap callback's type, and `info` points at
+    // `ctx`, which outlives the tap: the tap is gone before this returns.
+    let port = unsafe {
+        CGEvent::tap_create(
+            CGEventTapLocation::AnnotatedSessionEventTap,
+            CGEventTapPlacement::TailAppendEventTap,
+            CGEventTapOptions::ListenOnly,
+            mask,
+            Some(watch_callback),
+            info,
+        )
+    };
+    let Some(port) = port else {
+        let _ = ready.send(Err(InputError::NotAllowed));
+        return;
+    };
+    let (Some(source), Some(run_loop)) = (
+        CFMachPort::new_run_loop_source(None, Some(&port), 0),
+        CFRunLoop::current(),
+    ) else {
+        port.invalidate();
+        let _ = ready.send(Err(InputError::Os(
+            "no run loop for the click watch".into(),
+        )));
+        return;
+    };
+    // SAFETY: a constant of Core Foundation's.
+    let mode = unsafe { kCFRunLoopDefaultMode };
+    run_loop.add_source(Some(&source), mode);
+    let _ = ctx.port.set(port.clone());
+    CGEvent::tap_enable(&port, true);
+    if ready.send(Ok(RunLoopRef(run_loop.clone()))).is_ok() {
+        while !stop.load(Ordering::Acquire) {
+            CFRunLoop::run_in_mode(mode, 1.0, false);
+        }
+    }
+    CGEvent::tap_enable(&port, false);
+    run_loop.remove_source(Some(&source), mode);
+    port.invalidate();
+}
+
+unsafe extern "C-unwind" fn watch_callback(
+    _proxy: CGEventTapProxy,
+    kind: CGEventType,
+    event: NonNull<CGEvent>,
+    info: *mut c_void,
+) -> *mut CGEvent {
+    // SAFETY: `info` is the WatchContext the tap was made with. It is alive
+    // until the tap is gone, and only this thread uses it.
+    let ctx = unsafe { &*info.cast::<WatchContext>() };
+    let pass = event.as_ptr();
+    if kind == CGEventType::TapDisabledByTimeout || kind == CGEventType::TapDisabledByUserInput {
+        if let Some(port) = ctx.port.get() {
+            CGEvent::tap_enable(port, true);
+        }
+        return pass;
+    }
+    let (down, button) = match kind {
+        CGEventType::LeftMouseDown => (true, MouseButton::Left),
+        CGEventType::LeftMouseUp => (false, MouseButton::Left),
+        CGEventType::RightMouseDown => (true, MouseButton::Right),
+        CGEventType::RightMouseUp => (false, MouseButton::Right),
+        CGEventType::OtherMouseDown => (true, MouseButton::Middle),
+        CGEventType::OtherMouseUp => (false, MouseButton::Middle),
+        _ => return pass,
+    };
+    // SAFETY: the event is valid for the length of the call.
+    let e = Some(unsafe { event.as_ref() });
+    let field = |f| CGEvent::integer_value_field(e, f);
+    let ours = field(CGEventField::EventSourceUserData) == CLICK_MARKER
+        || field(CGEventField::EventSourceUnixProcessID) == ctx.me;
+    if ours {
+        let p = CGEvent::location(e);
+        let _ = ctx.seen.send(ClickSeen {
+            at: Timestamp::now(),
+            down,
+            button,
+            point: GlobalPoint::new(p.x, p.y),
+            count: field(CGEventField::MouseEventClickState),
+            to_pid: i32::try_from(field(CGEventField::EventTargetUnixProcessID)).unwrap_or(0),
+        });
+    }
+    pass
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_move_waits_until_the_cursor_is_there() {
+        let mut reads = [(10, 10), (10, 10), (99, 51)].into_iter();
+        assert!(wait_until_at((100, 50), MOVE_WAIT, || reads.next()));
+        assert_eq!(reads.next(), None, "read until it got there, and no more");
+    }
+
+    #[test]
+    fn a_move_that_never_gets_there_gives_up() {
+        let start = Instant::now();
+        let wait = Duration::from_millis(5);
+        assert!(!wait_until_at((100, 50), wait, || Some((10, 10))));
+        assert!(start.elapsed() >= wait);
     }
 }

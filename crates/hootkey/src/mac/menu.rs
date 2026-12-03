@@ -33,17 +33,21 @@ pub struct State {
     pub paused: bool,
     pub trusted: bool,
     pub secure_input: bool,
+    /// The hints couldn't start; the log says why.
+    pub failed: bool,
 }
 
 impl State {
     /// Paused, or something stops the hotkey: the icon shows an outline.
     pub fn dimmed(self) -> bool {
-        self.paused || !self.trusted || self.secure_input
+        self.paused || !self.trusted || self.secure_input || self.failed
     }
 
     pub fn tooltip(self) -> &'static str {
         if !self.trusted {
             "Hootkey: Accessibility is off"
+        } else if self.failed {
+            "Hootkey: the hints couldn't start; the log says why"
         } else if self.secure_input {
             "Hootkey: secure input is on, so the hotkey can't work"
         } else if self.paused {
@@ -245,6 +249,7 @@ mod tests {
             paused: false,
             trusted: true,
             secure_input: false,
+            failed: false,
         };
         assert!(!fine.dimmed());
         assert_eq!(fine.tooltip(), "Hootkey");
@@ -266,9 +271,26 @@ mod tests {
             "Hootkey: secure input is on, so the hotkey can't work"
         );
 
+        let failed = State {
+            failed: true,
+            ..secure
+        };
+        assert!(failed.dimmed());
+        assert_eq!(
+            failed.tooltip(),
+            "Hootkey: the hints couldn't start; the log says why"
+        );
+        assert!(
+            State {
+                failed: true,
+                ..fine
+            }
+            .dimmed()
+        );
+
         let off = State {
             trusted: false,
-            ..secure
+            ..failed
         };
         assert!(off.dimmed());
         assert_eq!(off.tooltip(), "Hootkey: Accessibility is off");
