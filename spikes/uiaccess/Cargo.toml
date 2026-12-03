@@ -1,0 +1,48 @@
+[package]
+name = "uiaccess"
+description = "Spike K: whether uiAccess puts hints above Windows' own popups and elevated apps, and what it costs."
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+# A throwaway spike: its own workspace, not built in CI (DECISIONS.md D-003).
+[workspace]
+
+# One source, two programs that differ only in their manifest:
+# `uiaccess-probe` asks for uiAccess, `uiaccess-plain` doesn't (build.rs).
+[[bin]]
+name = "uiaccess-probe"
+path = "src/bin/probe.rs"
+
+[[bin]]
+name = "uiaccess-plain"
+path = "src/bin/plain.rs"
+
+[dependencies]
+# Hootkey's own walk and "clickable" rule, so a count of items is a count
+# of the hints Hootkey would show.
+hootkey-a11y = { path = "../../crates/hootkey-a11y" }
+serde_json = "1.0.154"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+embed-resource = "3.0.12"
+
+[profile.release]
+debug = "line-tables-only"
