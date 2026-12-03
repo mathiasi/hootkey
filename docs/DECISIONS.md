@@ -31,9 +31,16 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **A read not back by 10 ms:** in 3 invokes, against 8 and 16. Each was a second read. The first read came back in all 90.
   - **Display 1, at 150%,** hashed 1–12 of its 40 tiles (n = 8), at 0.45 ms a tile.
   - **Hotkey to screen (t2):** 22.3 ms at p50 and 33.1 at p95, against 21.5 and 36.0.
-  - **The screen wasn't the same:** this run wanted 2,607 tiles in all, against 1,075 in step 9's and 2,914 in step 8's second. So 33 invokes had tiles late, against 9 and 32. Why it wanted more isn't known.
-- **Not measured:** the canvas page with this change; daily use; how far the learned costs were from each read's.
-- **Still open:** D-042's other option, not counting our own hints' frames as changes, would cut the tiles wanted.
+  - **More tiles were wanted:** 2,607 in all, against 1,075 in step 9's run and 2,914 in step 8's second. So 33 invokes had tiles late, against 9 and 32. The canvas check below wanted 3 times step 9's tiles on the same page, so this is likely this change's own doing, not the screen's.
+- **Canvas page,** `check-run.ps1 -Check canvas` on 2026-12-03 with the same build (n = 100 a monitor): **95, 100 and 100 of 100 buttons clicked, as in step 9,** all 295 on vision hints. The 5 misses were on display 1 again. At the hotkey (n = 300):
+  - 9 invokes hashed nothing, against 51 in step 9's canvas run. In 10 a read wasn't back by 10 ms, against 51.
+  - 37% of the tiles wanted were hashed, against 19%: 7,175 against 1,218.
+  - **But 3 times the tiles were wanted:** 19,555 against 6,549, 81 at p50 against 7. So 280 invokes had tiles late, against 132. Display 6 wanted 0 tiles at p50 in step 9's run and 82 in this one, and display 1 wanted 39 against 26.
+  - Vision's background read about 3,700 tiles a minute, against 6,400–7,200 in step 9's canvas run. Tiles counted as repeating rose to 199 a minute, against at most 105.
+  - Hotkey to compositor (t1): 12.5 ms at p95, against 12.6.
+- **Why more tiles are wanted** isn't measured. A likely cause: the hotkey's reads now come back, and a read at the hotkey counts toward the tile's limit of one background read a second, doubled for each read that found the pixels it had before. The checks invoke every 1.09 s at p50, so the background can't read those tiles again before the next hotkey. Before, display 6 wanted nothing and display 5's one read wasn't back, so the hotkey rarely read and stored tiles. Daily use invokes less often, so it may matter less there. Not measured.
+- **Not measured:** daily use; how far the learned costs were from each read's; the cause of the extra tiles wanted.
+- **Still open:** D-042's other option, not counting our own hints' frames as changes, would cut the tiles wanted. Whether a read at the hotkey should count toward a tile's background limit and its repeats.
 
 ## D-045 · 2026-12-02 · The idle bar counts only minutes that are truly still
 
