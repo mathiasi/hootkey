@@ -11,7 +11,7 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **A:** no `uiAccess`, as now.
   - **B:** `uiAccess` in the one build. Then an unsigned build doesn't start at all: `ShellExecute` refuses it (0x8007202B), and `CreateProcess` gives error 740. Every build, dev builds included, would need signing and an administrator's copy into Program Files.
   - **C:** a second build from the same code, with `uiAccess` in its manifest, signed, and copied by you into Program Files. The default build stays as it is.
-- **Measurements:** Spike K ([K-uiaccess.md](spikes/K-uiaccess.md)), 5 runs on 2026-12-03, 2 of them by hand. The overlay was a marker grid with Hootkey's window styles. A marker read back from the screen means the overlay is above that point.
+- **Measurements:** Spike K ([K-uiaccess.md](spikes/K-uiaccess.md)), 7 runs on 2026-12-03, 4 of them by hand. The overlay was a marker grid with Hootkey's window styles. A marker read back from the screen means the overlay is above that point.
   - **With `uiAccess`, the overlay is in band 2, above every popup tried:**
 
     | Popup | Without `uiAccess` | With it |
@@ -20,33 +20,34 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
     | Start | 0 of 168 inside its items | 2,640 of 2,640 |
     | Search | 0 of 588, twice | 588 of 588, twice |
     | Quick settings | 0 of 23 inside its items | 49,896 of 49,896, over 400 s |
-    | Notification centre | not measured | 87 of 87 inside its items |
+    | Notification centre | 0 of 87 inside its items | 87 of 87 inside its items |
 
   - **Elevated windows:**
-    - Task Manager was in front, elevated. The hook saw 2 of 2 typed Caps Lock presses.
+    - Task Manager was in front, elevated. The hook saw 2 of 2 typed Caps Lock presses. Without `uiAccess`, it counted no key at all over Task Manager (n = 1).
     - The walk found 45 and 54 items, in 1.2–1.9 s.
     - 742 of 743 markers inside the items were seen.
   - **Finding popups:**
-    - With `uiAccess`, `EnumWindows` returns every top-level window (718–724 of 718–724, n = 6). Without it, it left out 73 of 709 (n = 4).
+    - With `uiAccess`, `EnumWindows` returns every top-level window (715–724, n = 9). Without it, it left out 73 to 77 of 709 to 722 (n = 9).
     - Hootkey's walk finds each popup's items from either build: Start 35, Search 32, quick settings 17, a notification 5, the notification centre 90.
   - **The taskbar preview:**
-    - Probably below the overlay: 9 of 14 samples saw every marker on its monitor.
-    - While a thumbnail was hovered, the whole overlay on that monitor was hidden (5 of 14 samples). Peek is the likely cause; nobody looked.
-    - Its thumbnails aren't items: the walk found 0 and 1 items (n = 2).
+    - It is below the `uiAccess` overlay. Its thumbnails hid 21 to 26 of 880 markers from the plain build (5 samples), and never one from the probe (15 samples).
+    - While a thumbnail is hovered, every marker on the monitor goes, with or without `uiAccess` (8 samples). Peek is the likely cause.
+    - Accessibility has no thumbnails. The preview's tree had 2 to 12 elements, and at most 1 item (n = 7).
   - **The lock screen:** the overlay looks drawn over it (2 accidental locks; every marker read back). The hook counted 4 keys typed there.
-  - **It runs at High integrity,** not elevated, and only when started with `ShellExecute` from Program Files. Medium processes can't post to it or stop it. `hootkey quit`, as it is, fails with 0x80070005.
+  - **It runs at High integrity,** not elevated, and only when started with `ShellExecute` from Program Files. Medium processes can't post to it or stop it. `hootkey quit`, as it is, fails with 0x80070005. Once `ChangeWindowMessageFilterEx` lets the message through, it works (306 ms, n = 1).
+  - **No tray click reached either build,** so the tray is unknown.
 - **Decision (proposed):** C.
-  - **Before it's built:**
-    1. Measure the spike's `--allow-messages` run: do `quit` and a tray click get through once `ChangeWindowMessageFilterEx` allows them?
-    2. Hide the hints and ignore the hotkey while the session is locked.
+  - **What the build adds:**
+    1. Hide the hints and ignore the hotkey while the session is locked.
+    2. Let the quit message through with `ChangeWindowMessageFilterEx`, and the tray's too. First check that a tray click arrives at all.
   - **Signing works like the spike's, and like D-029 on the Mac:**
     - A self-signed code-signing certificate, made on the host. Its key is non-exportable in your certificate store and is used there with `Set-AuthenticodeSignature`.
     - You trust the certificate in `LocalMachine\Root` once, as an administrator. After that, Windows trusts whatever its key signs.
     - You copy each signed build into Program Files as an administrator.
-  - **The taskbar preview needs work of its own.** `uiAccess` alone doesn't give its thumbnails hints.
+  - **The taskbar preview needs work of its own.** `uiAccess` draws above it, but accessibility gives no thumbnails, so only vision could hint them.
 
   Not yet accepted.
-- **Not measured:** the preview by eye, and why its thumbnails aren't items; the default build over an elevated window; `--allow-messages`; the lock screen on purpose; starting from the Run key, the Startup folder or Task Scheduler; Hootkey's DirectComposition overlay in band 2; other monitors, apps and Windows versions; idle cost. The spike's report lists them.
+- **Not measured:** the preview by eye, and vision on it; the tray click; the default build's walk over an elevated window; the lock screen on purpose; starting from the Run key, the Startup folder or Task Scheduler; Hootkey's DirectComposition overlay in band 2; other monitors, apps and Windows versions; idle cost. The spike's report lists them.
 
 ## D-047 · 2026-12-03 · A pane with no action is a gap, and a page's elements are cut to the page
 

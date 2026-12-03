@@ -19,10 +19,10 @@ M1 and M2 left `uiAccess` out because it needs code signing (M1.md, Risks; PLAN.
   - **Markers.** It draws a marker grid on every monitor: magenta squares of 8×8 px, one every 64 px. They sit on layered windows with Hootkey's overlay styles (topmost, tool window, no-activate, layered, click-through, D-016's `NonRudeHWND`).
   - **Popups.** Every 250 ms it lists the top-level windows with `FindWindowEx`. Another process's window counts as a popup if it is outside band 1 or missing from `EnumWindows`.
   - **Samples.** It reads the screen (`BitBlt` with `CAPTUREBLT`) at the centre of every marker inside a popup, 300 ms after the popup appears and then once a second. A magenta centre means the overlay is above that window at that point. Only the count is kept.
-  - **The control.** At the start and end of every run, every marker on the bare desktop was seen: 2,760 of 2,760, in 10 of 10 checks.
+  - **The control.** At the start and end of every run, every marker on the bare desktop was seen: 2,760 of 2,760, in 14 of 14 checks.
 - **Walks:**
   - A typed Caps Lock walks every popup with Hootkey's own query (`hootkey_a11y`'s `Walker` and `clickable`). It also walks the window in front if that window is elevated.
-  - `--walk-popups` does the same for each popup, 700 ms after it appears.
+  - `--walk-popups` does the same for each popup, 700 ms after it appears. In plain 3, each walk also logged its elements' control types.
   - Each walk logs elements, items (what would get hints) and the markers seen inside the items. It outlines the items in green for 4 s. Those outlines are drawn on the same overlay and can cover a marker.
 - **The runs,** all on 2026-12-03:
 
@@ -33,12 +33,14 @@ M1 and M2 left `uiAccess` out because it needs code signing (M1.md, Risks; PLAN.
   | probe 1 | probe | Claude | 300 s | nothing that showed (notifications were held back); the machine locked once |
   | probe 2 | probe | Claude | 600 s | a notification, Start, Search twice, quick settings (left open for 400 s) |
   | probe 3 | probe | you, by hand | 480 s | the notification centre, the overflow flyout, the taskbar preview 3 times, an elevated Task Manager; the machine locked once |
+  | plain 3 | plain, `--walk-popups`, with control types | you, by hand | 177 s, stopped with `quit` | the taskbar preview, an elevated Task Manager, the overflow flyout, the notification centre |
+  | probe 4 | probe, `--allow-messages` | you, by hand | 50 s, stopped with `quit` | the overflow flyout and its tray icon, the taskbar preview |
 
 ## What it shows
 
 ### 1. The `uiAccess` overlay is above Windows' own popups
 
-The plain build's overlay and a window with Hootkey's exact styles were in band 1. The probe's were in band 2 (`ZBID_UIACCESS`), in all 3 probe runs.
+The plain build's overlay and a window with Hootkey's exact styles were in band 1. The probe's were in band 2 (`ZBID_UIACCESS`), in all 4 probe runs.
 
 Markers seen, of those inside the popup's window. Sums over all samples.
 
@@ -48,31 +50,30 @@ Markers seen, of those inside the popup's window. Sums over all samples.
 | Start | StartMenuExperienceHost, 2560×1392 | 6 | 1,944 of 2,640 (3 samples); 0 of 168 inside its 35 items | 2,640 of 2,640 (3 samples) |
 | Search | SearchHost, 858×890 | 6 | 0 of 588, twice (3 samples each) | 588 of 588, twice |
 | Quick settings | ShellHost `ControlCenterWindow`, 384×1392 | 4 | 78 of 132 (first sample); 0 of 23 inside its 17 items | 49,896 of 49,896 (378 samples, open for 400 s) |
-| Notification centre | ShellExperienceHost, 360×1392 | 4 | not measured | 753 of 792 (6 samples); 87 of 87 inside its 90 items |
+| Notification centre | ShellExperienceHost, 360×1392 | 4 | 35 of 660 (5 samples); 0 of 87 inside its 90 items | 753 of 792 (6 samples); 87 of 87 inside its 90 items |
 
 - **Start's and quick settings' windows are larger than what they draw.** Outside the panel they are clear, so the plain build's markers show there. Inside the items, which is where hints go, the plain build had none.
 - **The notification centre's 39 unseen markers** were all in the 3 samples taken while the walk's green outlines were up (119 of 132 each). The 3 samples before them saw all 132.
 - **The taskbar moves to band 6** while Start, Search or quick settings is open (6 of 6 openings). No marker centre falls inside its 48 px, so this spike says nothing about drawing over it.
 
-### 2. The taskbar preview: probably below the overlay, but the thumbnails aren't items
+### 2. The taskbar preview: under the overlay, but its thumbnails aren't in the tree
 
-- **Hovering a taskbar button** showed explorer's `XamlExplorerHostIslandWindow` in band 7. It covers the whole 2560×1440 monitor and is clear except for the preview (3 times, probe 3).
-- **In 9 of its 14 samples, every marker on that monitor was seen** (880 of 880). That includes 5 samples in a row, over 4 s, while the first preview was up. A preview drawn above the overlay would have hidden the markers under its thumbnails.
-- **In the other 5 samples, no marker on the monitor was seen** (0 of 880). In all 5, a small band-7 window had appeared too (`Xaml_WindowedPopupClass`, 309×41, 320×57 or 314×57). It appeared 3 times, and each time every marker on the monitor went. Its own markers were unseen too (0 of 20, over 4 samples).
-  - Being covered can't explain this. These windows are small, and the large one is clear.
-  - Something hid the whole overlay on that monitor. The likeliest cause is peek, which hides the other windows while a thumbnail is hovered. That is a guess: nobody looked at the screen.
-- **Hootkey's walk doesn't make hints of the thumbnails:**
-  - With the preview up: 8 elements and no item (n = 1).
-  - While a thumbnail was hovered: 12 elements and 1 item, a 32×32 button (n = 1). That is probably the thumbnail's close button.
-  - Why the thumbnails don't pass the rule isn't measured. The spike now logs each walked element's control type, but that build hasn't been run on a preview.
+- **Hovering a taskbar button** shows explorer's `XamlExplorerHostIslandWindow` in band 7. It covers the whole 2560×1440 monitor and is clear except for the preview. It appeared 4 times with the probe and once with the plain build.
+- **With the plain build, the thumbnails hid some markers:** 854 to 859 of 880 were seen in 5 of 6 samples. The thumbnails covered 21 to 26.
+- **With `uiAccess`, no thumbnail ever hid a marker.** In 15 of 22 samples, every marker on the monitor was seen (880 of 880). In the other 7, none was seen. No sample was in between. Once, the preview's band-7 tooltip was up as well, and its 5 markers were seen too.
+- **Every marker on the monitor disappeared** while a thumbnail was hovered (1 of 6 samples with the plain build, 7 of 22 with `uiAccess`). Each time, the tooltip (`Xaml_WindowedPopupClass`, 309×41 to 320×57) came up with it. Something hides any overlay then, with or without `uiAccess`. Peek, which hides the other windows while a thumbnail is hovered, is the likely cause; that is a guess.
+- **Accessibility shows no thumbnails.** These are the control types of everything Hootkey's query found in the preview (plain build; 2 walks with the preview up, 1 while a thumbnail was hovered):
+  - With the preview up: 2 elements, a window and a pane.
+  - While a thumbnail was hovered: 5 elements. The tooltip, a text and another pane were added.
+  - None of them has an action. In probe 3, the preview had 8 and 12 elements. The only item among them was a 32×32 button, probably a thumbnail's close button.
 
-So `uiAccess` probably solves the drawing for the preview, apart from peek. But the preview still gets no hints until the walk or vision finds the thumbnails.
+So `uiAccess` draws hints above the preview, except while a thumbnail is hovered. But accessibility gives nothing to hint there. Only vision could find the thumbnails, and that wasn't tried.
 
 ### 3. Finding the popups
 
 - **With `uiAccess`, `EnumWindows` leaves nothing out.**
-  - Plain build: it returned 636 of the 709 top-level windows that `FindWindowEx` found (4 of 4 hotkeys).
-  - Probe: it returned all of them, 718 to 724 (6 of 6 hotkeys).
+  - Plain build: it returned 636 to 645 of the 709 to 722 top-level windows that `FindWindowEx` found. That leaves out 73 to 77 (9 of 9 hotkeys).
+  - Probe: it returned all of them, 715 to 724 (9 of 9 hotkeys).
   - It listed the windows in bands 4, 6, 7, 14 and 17. The plain build's `EnumWindows` left out every band-4 and band-6 window it met.
 - **`FindWindowEx` over the whole desktop** took 0.3–1.3 ms in the plain build (n = 4) and 0.2–1.0 ms in the probe (n = 5). Once it took 12.3 ms, while Task Manager was starting.
 - **Hootkey's query walks every popup from either build:**
@@ -83,9 +84,9 @@ So `uiAccess` probably solves the drawing for the preview, apart from peek. But 
   | Start | 48 | 35 | 122 ms | plain, 1 |
   | Search | 74 | 32 | 90 ms | plain, 1 |
   | Quick settings | 38 | 17 | 23 ms | plain, 1 |
-  | Notification centre | 127 | 90 | 64 ms | probe, 1 |
+  | Notification centre | 127 | 90 | 43–64 ms | both, 4 |
   | Taskbar, while Start or Search is open | 34 | 27 | 21–58 ms | plain, 3 |
-  | Taskbar preview | 8–12 | 0–1 | 13–16 ms | probe, 2 |
+  | Taskbar preview | 2–12 | 0–1 | 6–16 ms | both, 7 |
   | Task Manager, elevated | 198–233 | 45–54 | 1.2–1.9 s | probe, 2 |
 
   - Once, Search was walked 0.7 s after it opened and had only 2 elements, before its content had loaded. A walk at the hotkey, as Hootkey does, would come later.
@@ -96,9 +97,9 @@ So `uiAccess` probably solves the drawing for the preview, apart from peek. But 
 - **Task Manager**, elevated at High integrity, was in front, and you typed Caps Lock twice. The probe's hook saw both presses (2 of 2).
 - **Its walk** returned 45 and 54 items. The first took 1.85 s. The second took 1.20 s, after waiting 1.5 s for the first.
 - **The overlay was above it:** 742 of 743 markers inside the items were seen.
-- **The plain build over an elevated window wasn't measured.** M1's plan says its hook sees nothing there; this spike didn't check.
+- **Without `uiAccess`, the hook saw nothing over it.** In plain 3, Task Manager was in front while you pressed keys. The hook counted keys over 3 programs, and Task Manager wasn't one of them (n = 1). That matches M1's plan.
 
-In all, the probe's hook saw 6 typed presses in probe 3, and each was handled. The 4 not over Task Manager took 4–89 ms from the press to the end of the walk.
+In all, the probe's hook saw 6 typed presses in probe 3 and 3 in probe 4, and each was handled. The 4 not over Task Manager took 4–89 ms from the press to the end of the walk.
 
 ### 5. The lock screen (by accident)
 
@@ -123,9 +124,10 @@ Each case was tried once.
 ### 7. Quitting it, and its tray icon
 
 - **`quit` as Hootkey does it** (`FindWindow`, then a posted `WM_APP` message) failed from a medium process with 0x80070005. That is UIPI: messages from a lower integrity level are dropped.
-- **`Stop-Process` from a medium shell** was denied too. Each probe run had to run to its time limit.
-- **Its tray icon was added** (3 of 3 runs). No click on it reached the probe in probe 3. The log doesn't show whether you clicked it. Explorer runs at medium, so its callback is a message from medium to High, which UIPI drops too.
-- **The spike's `--allow-messages`** lets those messages through with `ChangeWindowMessageFilterEx`. It wasn't run.
+- **`Stop-Process` from a medium shell** was denied too. So probes 1 to 3 had to run to their time limit.
+- **With `--allow-messages`, `quit` works.** That option lets the quit, tray and `TaskbarCreated` messages through with `ChangeWindowMessageFilterEx`. A medium `quit` then reached the probe, and it ended 306 ms later (probe 4, n = 1). It took 307 ms for the plain build (plain 3).
+- **The tray icon was added** in 4 of 4 probe runs. Explorer runs at medium, so a click on it is a message from medium to High, as `quit` is.
+- **The tray test didn't work.** No click reached either build: not the plain build in plain 3, and not the probe in probes 3 and 4. The plain build should have had one. Either the click wasn't made on the spike's icon, or the spike reads clicks wrong. So nothing is known about the tray.
 
 ### Also seen
 
@@ -138,16 +140,16 @@ Lenovo's `tposd.exe` already has a band-2 window, so another `uiAccess` program 
   - **The key must last** to sign every build. D-029 keeps the Mac's key in a container volume. Whoever can use the key can sign programs this machine trusts.
 - **An administrator's copy into Program Files** for every build.
 - **A High-integrity process:**
-  - Medium tools can't message it or stop it. That includes `hootkey quit`, unless it lets the messages through, and the tray icon, the same way.
+  - Medium tools can't message it or stop it. `hootkey quit` works once it lets its message through (section 7). The tray icon probably needs the same.
   - Scripts that start it with `CreateProcess` get error 740.
 - **It must not act over the lock screen** (section 5).
 - **Two builds** if the default stays as it is: the plain one, and the signed one for Program Files.
 
 ## Not measured
 
-- **The taskbar preview,** by eye: whether hints show over the thumbnails, and whether peek hides them. Also why its thumbnails aren't items, from the element types the spike now logs.
-- **The plain build over an elevated window:** its hook and its walk.
-- **`--allow-messages`:** whether `quit` and a tray click get through.
+- **The taskbar preview by eye,** and whether vision finds its thumbnails.
+- **The plain build's walk over an elevated window.** Only its hook was tried.
+- **The tray icon:** whether a click reaches a `uiAccess` Hootkey (section 7).
 - **The lock screen:** on purpose and by eye, and with the plain build.
 - **Other ways to start it:** the Run key, the Startup folder, Task Scheduler, and `AttachConsole` for the command line in a program started with `ShellExecute`.
 - **Hootkey's real overlay:** a DirectComposition window (D-011, D-021) in band 2, and D-023's raise, there. The spike's overlay is a layered window, and a window with Hootkey's styles got band 2, but nothing was drawn through DirectComposition.
