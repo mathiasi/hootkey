@@ -204,6 +204,87 @@ pub fn clickable(raw: &[RawElement], window: ScreenRect) -> Vec<Item> {
     items
 }
 
+/// An element whose own frame is smaller than this on both sides stands
+/// in for a control drawn elsewhere. Web pages hide a checkbox's input
+/// and draw their own; Chrome gives the hidden one a 1×1 frame at the
+/// drawn box's corner, and a click there misses it (M3 step 6).
+pub const TINY: i32 = 4;
+/// How many elements up a tiny element's box may come from.
+pub const TINY_CLIMB: usize = 3;
+
+/// Where a walked element sits, beside its [`RawElement`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Place {
+    /// The nearest element above it in the walk with an area, by index.
+    pub parent: Option<usize>,
+    /// Its own frame, before clipping, is under [`TINY`] on both sides.
+    pub tiny: bool,
+}
+
+fn counts(e: &RawElement) -> bool {
+    e.enabled && (e.kind.role().is_some() || e.has_action)
+}
+
+/// A control of its own that a tiny element mustn't take the place of:
+/// one with a role, not a group that only has an action, such as a label.
+fn rivals(e: &RawElement) -> bool {
+    e.enabled && e.kind.role().is_some_and(|r| r != Role::Other)
+}
+
+/// `r` holds the point, give or take [`SAME_EDGE_PX`]: a page's hidden
+/// input can sit a point outside what holds it.
+fn holds(r: &ScreenRect, (x, y): (i32, i32)) -> bool {
+    let e = SAME_EDGE_PX;
+    ScreenRect::new(r.left - e, r.top - e, r.right + e, r.bottom + e).contains(x, y)
+}
+
+/// Gives each tiny clickable element the box of the nearest element above
+/// it, at most [`TINY_CLIMB`] up, that isn't tiny itself and holds the
+/// tiny one's centre, if that box holds no other control's centre
+/// ([`rivals`]). Elements on the way up and those holding the box don't
+/// count as others. The hint and the click then go to what the page drew:
+/// a page that hides a checkbox's input usually draws the box in the
+/// label beside it, and the box holding both is the one to click (M3 step
+/// 6). A tiny element without such a box keeps its own. `places` matches
+/// `raw`, index for index.
+pub fn grow_tiny(raw: &mut [RawElement], places: &[Place]) {
+    let mut grown = Vec::new();
+    for (i, (e, place)) in raw.iter().zip(places).enumerate() {
+        if !place.tiny || !counts(e) {
+            continue;
+        }
+        let centre = e.bounds.center();
+        let mut chain = vec![i];
+        let mut up = place.parent;
+        for _ in 0..TINY_CLIMB {
+            let Some(a) = up.filter(|&a| a < raw.len()) else {
+                break;
+            };
+            chain.push(a);
+            up = places.get(a).and_then(|p| p.parent);
+            let held = raw[a].bounds;
+            if places.get(a).is_some_and(|p| p.tiny) || !holds(&held, centre) {
+                continue;
+            }
+            let rival = raw.iter().enumerate().any(|(j, o)| {
+                rivals(o)
+                    && !chain.contains(&j)
+                    && !inside(&held, &o.bounds)
+                    && held.contains(o.bounds.center().0, o.bounds.center().1)
+            });
+            if !rival {
+                grown.push((i, held));
+            }
+            break;
+        }
+    }
+    for (i, bounds) in grown {
+        if let Some(e) = raw.get_mut(i) {
+            e.bounds = bounds;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::control_type as ct;
@@ -370,5 +451,145 @@ mod tests {
             el(ct::EDIT, 90, 0, 200, 20),
         ];
         assert_eq!(clickable(&raw, WINDOW).len(), 2);
+    }
+
+    fn place(parent: Option<usize>, tiny: bool) -> Place {
+        Place { parent, tiny }
+    }
+
+    #[test]
+    fn a_tiny_checkbox_takes_its_labels_box() {
+        // A row holding a label holding a hidden 1×1 checkbox at the corner
+        // of the box the page drew.
+        let mut raw = [
+            el(ct::GROUP, 0, 0, 600, 40),
+            el(ct::GROUP, 100, 10, 160, 30),
+            el(ct::CHECK_BOX, 100, 10, 101, 11),
+            el(ct::TEXT, 120, 12, 160, 28),
+        ];
+        let places = [
+            place(None, false),
+            place(Some(0), false),
+            place(Some(1), true),
+            place(Some(1), false),
+        ];
+        grow_tiny(&mut raw, &places);
+        assert_eq!(raw[2].bounds, ScreenRect::new(100, 10, 160, 30));
+        let items = clickable(&raw, WINDOW);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].role, Role::CheckBox);
+    }
+
+    #[test]
+    fn a_hidden_input_beside_its_label_takes_their_box() {
+        // dba.dk: a fieldset holding the input, hidden as 1×1 a point left
+        // of it, and a label beside it that draws the box and has an
+        // action of its own.
+        let mut raw = [
+            el(ct::GROUP, 1000, 460, 1711, 498),
+            el(ct::GROUP, 1446, 476, 1468, 498),
+            el(ct::CHECK_BOX, 1445, 476, 1446, 477),
+            with_action(el(ct::GROUP, 1446, 477, 1466, 499)),
+            el(ct::CHECK_BOX, 1525, 476, 1526, 477),
+        ];
+        let places = [
+            place(None, false),
+            place(Some(0), false),
+            place(Some(1), true),
+            place(Some(1), false),
+            place(Some(0), true),
+        ];
+        grow_tiny(&mut raw, &places);
+        assert_eq!(raw[2].bounds, ScreenRect::new(1446, 476, 1468, 498));
+        let items = clickable(&raw, ScreenRect::new(0, 0, 3000, 2000));
+        let roles: Vec<Role> = items.iter().map(|i| i.role).collect();
+        assert_eq!(roles, [Role::CheckBox, Role::CheckBox]);
+    }
+
+    #[test]
+    fn a_label_with_an_action_gives_way_to_its_checkbox() {
+        let mut raw = [
+            with_action(el(ct::GROUP, 100, 10, 160, 30)),
+            el(ct::CHECK_BOX, 100, 10, 101, 11),
+        ];
+        grow_tiny(&mut raw, &[place(None, false), place(Some(0), true)]);
+        let items = clickable(&raw, WINDOW);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].role, Role::CheckBox);
+    }
+
+    #[test]
+    fn a_tiny_element_climbs_past_tiny_and_distant_holders() {
+        let mut raw = [
+            el(ct::GROUP, 0, 0, 50, 50),
+            el(ct::GROUP, 200, 200, 210, 210),
+            el(ct::GROUP, 1, 1, 3, 3),
+            el(ct::RADIO_BUTTON, 1, 1, 2, 2),
+        ];
+        let places = [
+            place(None, false),
+            place(Some(0), false),
+            place(Some(1), true),
+            place(Some(2), true),
+        ];
+        grow_tiny(&mut raw, &places);
+        assert_eq!(raw[3].bounds, ScreenRect::new(0, 0, 50, 50));
+    }
+
+    #[test]
+    fn a_tiny_element_beside_another_control_keeps_its_box() {
+        // Three hidden checkboxes in one row, without labels of their own.
+        let mut raw = [
+            el(ct::GROUP, 0, 0, 300, 20),
+            el(ct::CHECK_BOX, 10, 5, 11, 6),
+            el(ct::CHECK_BOX, 110, 5, 111, 6),
+            el(ct::CHECK_BOX, 210, 5, 211, 6),
+        ];
+        let places = [
+            place(None, false),
+            place(Some(0), true),
+            place(Some(0), true),
+            place(Some(0), true),
+        ];
+        let before = raw;
+        grow_tiny(&mut raw, &places);
+        assert_eq!(raw, before);
+    }
+
+    #[test]
+    fn a_tiny_element_goes_no_higher_than_the_limit() {
+        let mut raw = [
+            el(ct::GROUP, 0, 0, 100, 100),
+            el(ct::GROUP, 0, 0, 2, 2),
+            el(ct::GROUP, 0, 0, 2, 2),
+            el(ct::GROUP, 0, 0, 2, 2),
+            el(ct::CHECK_BOX, 0, 0, 1, 1),
+        ];
+        let places = [
+            place(None, false),
+            place(Some(0), true),
+            place(Some(1), true),
+            place(Some(2), true),
+            place(Some(3), true),
+        ];
+        grow_tiny(&mut raw, &places);
+        assert_eq!(raw[4].bounds, ScreenRect::new(0, 0, 1, 1));
+    }
+
+    #[test]
+    fn only_tiny_clickable_elements_grow() {
+        let mut raw = [
+            el(ct::GROUP, 0, 0, 100, 100),
+            el(ct::TEXT, 0, 0, 1, 1),
+            el(ct::BUTTON, 10, 10, 30, 30),
+        ];
+        let places = [
+            place(None, false),
+            place(Some(0), true),
+            place(Some(0), false),
+        ];
+        let before = raw;
+        grow_tiny(&mut raw, &places);
+        assert_eq!(raw, before);
     }
 }

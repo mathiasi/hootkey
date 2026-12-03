@@ -19,7 +19,7 @@ use objc2_core_foundation::{CFArray, CFRetained, CFString};
 
 use super::ax::{self, Element};
 use super::roles;
-use crate::clickable::{Kind, RawElement};
+use crate::clickable::{self, Kind, Place, RawElement};
 use crate::geom::ScreenRect;
 
 /// Edges closer than this are the same: the window server and
@@ -117,7 +117,8 @@ impl From<AXError> for WalkError {
 #[derive(Clone, Debug, Default)]
 pub struct Walked {
     /// Every element with an area inside what clips it, in walk order,
-    /// with bounds clipped to that.
+    /// with bounds clipped to that. A tiny clickable one has its label's
+    /// box instead, where it can ([`clickable::grow_tiny`]).
     pub raw: Vec<RawElement>,
     /// Elements read, with an area or not.
     pub elements: usize,
@@ -222,12 +223,14 @@ fn union(a: Option<ScreenRect>, b: ScreenRect) -> ScreenRect {
 }
 
 /// One stacked element: its depth, what clips it (`None`: nothing of its
-/// clip is left), and whether a row, cell or tab holds it.
+/// clip is left), whether a row, cell or tab holds it, and the nearest
+/// element above it with an area, by its index in [`Walked::raw`].
 struct Pending {
     element: Element,
     depth: usize,
     clip: Option<ScreenRect>,
     held: bool,
+    parent: Option<usize>,
 }
 
 /// Walks what can be seen below `root`, inside `clip`. With `expect`, the
@@ -251,7 +254,9 @@ pub fn walk(
         depth: 0,
         clip: Some(clip),
         held: false,
+        parent: None,
     }];
+    let mut places: Vec<Place> = Vec::new();
     let max_depth = max_depth.min(MAX_DEPTH);
     while let Some(p) = stack.pop() {
         if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
@@ -281,6 +286,7 @@ pub fn walk(
         out.elements += 1;
         let kind = roles::kind(&node.role, node.subrole.as_deref());
         let shown = node.rect.zip(p.clip).and_then(|(r, c)| r.intersect(&c));
+        let mut parent = p.parent;
         if let Some(bounds) = shown {
             let asks = match kind.role() {
                 Some(_) => p.held,
@@ -291,11 +297,19 @@ pub fn walk(
             } else {
                 kind.role().is_some()
             };
+            parent = Some(out.raw.len());
             out.raw.push(RawElement {
                 bounds,
                 kind,
                 enabled: node.enabled,
                 has_action,
+            });
+            places.push(Place {
+                parent: p.parent,
+                tiny: node.rect.is_some_and(|r| {
+                    r.width() < i64::from(clickable::TINY)
+                        && r.height() < i64::from(clickable::TINY)
+                }),
             });
             if p.depth > 0 {
                 out.area = Some(union(out.area, bounds));
@@ -329,8 +343,10 @@ pub fn walk(
             depth: p.depth + 1,
             clip: below,
             held,
+            parent,
         }));
     }
+    clickable::grow_tiny(&mut out.raw, &places);
     out.messages = ax::messages() - messages;
     Ok(out)
 }
