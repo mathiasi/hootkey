@@ -375,8 +375,8 @@ impl Worker {
         let mut v = win_json(w);
         let o = v.as_object_mut().expect("an object");
         o.insert("walk_ms".into(), json!((walk_ms * 10.0).round() / 10.0));
-        let raw: Vec<RawElement> = match walked {
-            Ok(r) => r.into_iter().map(|(e, _)| e).collect(),
+        let typed: Vec<(RawElement, i32)> = match walked {
+            Ok(r) => r,
             Err(WalkError::Timeout) => {
                 o.insert("error".into(), json!("timeout"));
                 return (v, Vec::new());
@@ -386,8 +386,37 @@ impl Worker {
                 return (v, Vec::new());
             }
         };
+        let raw: Vec<RawElement> = typed.iter().map(|(e, _)| *e).collect();
         let window = ScreenRect::new(w.rect.left, w.rect.top, w.rect.right, w.rect.bottom);
         let items = clickable(&raw, window);
+        // Every element by UIA control type ID, and how many have an action
+        // of their own: what a popup offers beyond what gets hints.
+        let mut types: BTreeMap<String, u32> = BTreeMap::new();
+        for (_, t) in &typed {
+            *types.entry(t.to_string()).or_default() += 1;
+        }
+        let with_action = raw.iter().filter(|e| e.has_action).count();
+        // The elements smaller than half the window (so not its root or a
+        // backdrop), their sizes, and how many markers inside them show:
+        // whether the overlay is above the popup where its content is.
+        let half = window.area() / 2;
+        let parts: Vec<RECT> = raw
+            .iter()
+            .filter(|e| e.bounds.area() > 0 && e.bounds.area() < half)
+            .map(|e| RECT {
+                left: e.bounds.left,
+                top: e.bounds.top,
+                right: e.bounds.right,
+                bottom: e.bounds.bottom,
+            })
+            .collect();
+        let mut part_points: Vec<(i32, i32)> = parts
+            .iter()
+            .flat_map(|r| markers::centres_in(&self.monitors, r))
+            .collect();
+        part_points.sort_unstable();
+        part_points.dedup();
+        let part_seen = markers::seen(&part_points);
         let mut roles: BTreeMap<String, u32> = BTreeMap::new();
         for i in &items {
             *roles.entry(format!("{:?}", i.role)).or_default() += 1;
@@ -417,6 +446,14 @@ impl Worker {
         o.insert("item_sizes".into(), json!(sizes));
         o.insert("markers_in_items".into(), json!(seen.as_ref().ok().map(|s| s.0)));
         o.insert("magenta_in_items".into(), json!(seen.as_ref().ok().map(|s| s.1)));
+        o.insert("types".into(), json!(types));
+        o.insert("with_action".into(), json!(with_action));
+        o.insert(
+            "part_sizes".into(),
+            json!(parts.iter().take(40).map(rect_json).collect::<Vec<_>>()),
+        );
+        o.insert("markers_in_parts".into(), json!(part_seen.as_ref().ok().map(|s| s.0)));
+        o.insert("magenta_in_parts".into(), json!(part_seen.as_ref().ok().map(|s| s.1)));
         (v, rects)
     }
 
