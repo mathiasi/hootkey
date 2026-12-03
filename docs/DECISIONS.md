@@ -26,8 +26,13 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **The log:** each refresh's reads that came back (`reads`), and the tiles in a read that hadn't come back when the engine took the results (`tiles_reading`), in `invokes.jsonl` and the report.
 
   Not yet accepted.
-- **Measurements:** to come, from `measure-run.ps1 -PerCase 10`.
-- **Not measured:** daily use; how far the learned line is from each monitor's at the hotkey.
+- **Measurements,** `measure-run.ps1 -PerCase 10` on 2026-12-03 with this change's build, 90 invokes, all complete (PLAN.md, step 9, has the table). Against step 9's run (n = 90) and step 8's second (n = 90), which wanted about as many tiles as this one:
+  - **Invokes that wanted 40 tiles or more** (n = 38): none hashed nothing, against 8 of 12 and 17 of 42. 35 hashed 8 tiles or more, nearest the cursor first, against 4 and 19. They hashed 58% of the tiles they wanted, against 33% and 39%.
+  - **A read not back by 10 ms:** in 3 invokes, against 8 and 16. Each was a second read. The first read came back in all 90.
+  - **Display 1, at 150%,** hashed 1–12 of its 40 tiles (n = 8), at 0.45 ms a tile.
+  - **Hotkey to screen (t2):** 22.3 ms at p50 and 33.1 at p95, against 21.5 and 36.0.
+  - **The screen wasn't the same:** this run wanted 2,607 tiles in all, against 1,075 in step 9's and 2,914 in step 8's second. So 33 invokes had tiles late, against 9 and 32. Why it wanted more isn't known.
+- **Not measured:** the canvas page with this change; daily use; how far the learned costs were from each read's.
 - **Still open:** D-042's other option, not counting our own hints' frames as changes, would cut the tiles wanted.
 
 ## D-045 · 2026-12-02 · The idle bar counts only minutes that are truly still
