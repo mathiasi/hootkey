@@ -34,6 +34,9 @@ pub struct Options {
     pub config: Config,
     /// Pictures of the detections go here, one folder per dataset.
     pub draw: Option<PathBuf>,
+    /// The known rule the gaps are made with, by key: Hootkey's unless
+    /// another is asked for, to compare.
+    pub rule: &'static str,
 }
 
 #[derive(Debug)]
@@ -158,7 +161,7 @@ pub fn run(opts: &Options) -> Result<Report, String> {
                 monitor[li][k].extend(&t.monitor);
                 let boxes = pipeline::boxes(&dets, scale);
                 if round == 0 {
-                    let gaps = Gaps::new(&l.ds, img, CHOSEN.key());
+                    let gaps = Gaps::new(&l.ds, img, opts.rule);
                     let kept =
                         pipeline::merge(&boxes, &gaps, &gaps.known_rects, &cfg.rules, &mut t);
                     let whole_dets = pipeline::detect_whole(&mut det, px, scale)?;

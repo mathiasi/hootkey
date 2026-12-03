@@ -2,6 +2,54 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-047 · 2026-12-03 · A pane with no action is a gap, and a page's elements are cut to the page
+
+- **Context:** trying Bambu Studio on 2026-12-03 (D-027's done check), you found no hints on the top bar of the Prepare tab, and none on the update dialog's buttons.
+  - **Hootkey's own walk** (Spike F's corpus, 2026-11-27, at 100% and 150%) reports Bambu Studio's title bar as one pane (2560 × 31 px at 100%), each of its 6 tabs as a pane (136 × 36), and Slice and Print as panes (24 × 24 and 109 × 24). None has an action.
+  - **Rule C counts a small element with nothing inside as known** (D-027). These have no action, so accessibility gives them no hint, and they are known, so vision doesn't look there. D-027's table counted the tab bar in Bambu Studio's gap. Under C, and A, it was known.
+  - **The update dialog's three buttons are panes too.** A paragraph of the dialog's release-notes page lies over them as well. Accessibility reports it 116 px tall, where the page shows only its top 81 px, so it runs 35 px past the page's edge. Text of any size is known, so the buttons would stay known without the panes. Today's version of the dialog has the same layout (a walk with .NET's UI Automation client on 2026-12-03; no names were read).
+- **Options:**
+  - C, as it is.
+  - **D:** C, less a small leaf of no kind accessibility names (a pane, group, custom element, separator and the like) that has no action. And an element that starts inside a page (a Document) is cut to the page.
+  - Give such panes an accessibility hint instead. Not tried: a pane with no action can be anything, and vision puts its box on what is drawn.
+- **The page to cut to is the largest Document the element starts in.** With the smallest, Slack's window opened 7 points more gap on its monitor, for 1 hint. Slack marks each message as a document, and the messages touch: a message that starts on the last row of the one above was cut to 1 px. A frame inside a page is cut to the page, not to the frame.
+- **Measurements:** `hootkey-bench run` on Spike F's corpus (3 runs, 9 monitor images, the windows of D-027's table), one round each, with `--rule c-text` and `--rule d-named`. The new `--rule` option makes the gaps with another rule, to compare.
+
+  | App | Windows | Gap under C | Gap under D | Vision hints under C | Under D |
+  | --- | --- | --- | --- | --- | --- |
+  | Bambu Studio | 3 | 83.1% | 91.6% | 182 | 272 |
+  | Chrome | 2 | 40.7% | 44.1% | 10 | 10 |
+  | File Explorer | 10 | 61.2% | 61.6% | 11 | 11 |
+  | Fusion 360 | 3 | 70.9% | 70.9% | 35 | 35 |
+  | Outlook | 1 | 13.6% | 14.2% | 5 | 5 |
+  | Slack | 1 | 12.8% | 12.8% | 1 | 1 |
+  | VS Code | 1 | 6.2% | 6.2% | 1 | 1 |
+
+  - Gap is a share of each window's visible area, from the corpus's boxes. Under C it matches D-027's table.
+  - **Only Bambu Studio gets new hints.** Chrome's new gap is mostly 36 separators, and vision finds nothing in it. The update dialog's gap goes from 39.3% to 49.8%.
+  - **The corpus's targets are found as before** (1,108 of 1,553), since vision runs the same. The committed fixtures and their golden files don't change.
+- **Bambu Studio's 90 new hints, looked at by eye** in the bench's pictures, which stay in the git-ignored corpus (2 images of the main window, at 100% and 150%, and the update dialog):
+  - **73 are on a control that had no hint before:**
+    - the 6 tabs and the home button;
+    - the title bar's menu, save, undo, redo, calibration, restore and close buttons;
+    - Slice and Print;
+    - the settings panel's lists (printer, bed, nozzle, the 4 filaments, the process) and its 5 tabs;
+    - Sync info, Purging volumes and 2 spin arrows;
+    - the dialog's Download, Skip this Version and Cancel.
+  - **9 are a second hint on one of those,** such as a tab's icon and its word.
+  - **8 are on something that doesn't click:** 5 settings section headers, the window's title twice, and the dialog's title.
+  - **Against step 3's look at C's 182 hints** (73 on a control, 100 on nothing, 9 unclear; PLAN.md, step 3), Bambu Studio now has 155 of 272 hints on a control, 108 on nothing and 9 unclear. That's 0.7 wrong hints per right one, from 1.4. This assumes step 3's look still holds for the same 182.
+  - **Still no hint on the window's minimise button,** in either image.
+- **Decision:** D. Hootkey's `known` (`crates/hootkey-a11y/src/known.rs`) uses it, and the bench's chosen rule is D, with C kept to compare. The corpus's old annotations get D's key when loaded, exactly, from C's key, the kind and whether the element is clickable. The bench cuts them to their page in its gap masks, as `known` does.
+
+  Proposed 2026-12-03, for you to accept.
+- **Not measured:**
+  - this build live in Bambu Studio (your trial);
+  - Bambu Studio's Preview and Device tabs, and its other dialogs;
+  - other apps that draw their own controls;
+  - what the cut costs per walk. It's one pass over the pages per element; the leaf test is already a pass over the elements.
+- **Not changed:** accessibility's own hints on a page element scrolled partly out of the page still go to the element's centre, which can be outside the page.
+
 ## D-046 · 2026-12-02 · At the hotkey, vision reads only the nearest tiles that fit, in chunks
 
 - **Context:** D-042 reads every wanted tile in one read, and a read can't be stopped. In step 9's runs (PLAN.md, step 9; n = 429 invokes), 69 of the 80 invokes that wanted 40 tiles or more had late tiles, and in 61 of them the read hadn't come back by 10 ms, so nothing was hashed. D-042's first option, reading only the tiles nearest the cursor that fit, was approved by you on 2026-12-02. What a read costs, from the local invoke log (2,991 invokes, 458 of them refreshes on the three monitors: step 8's and step 9's runs and daily use; only reads that came back are in it):

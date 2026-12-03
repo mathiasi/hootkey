@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The rules for which elements count as `known` (docs/PLAN.md, "Gaps"),
-//! from Spike F: C was chosen (D-027); the others stay in the corpus's
-//! annotations so a run can be compared under each. Each decides from what
+//! from Spike F: C was chosen (D-027), then narrowed to D (D-047); the
+//! others stay in the corpus's annotations so a run can be compared under
+//! each. Each decides from what
 //! one walk already caches: bounds, kind, enabled and the actions.
 //! None needs another UI Automation call. What they decide from is
 //! `hootkey_a11y::known`'s, which Hootkey composes its gaps with.
@@ -27,17 +28,31 @@ pub enum Rule {
     /// find box inside), and Document leaves. A Document with elements
     /// inside is a page, which may hold a canvas, so it doesn't count.
     Text,
+    /// D: C, less a small leaf of no kind accessibility names (a pane,
+    /// group or custom element) with no action. Apps that draw their own
+    /// controls report them that way (D-047).
+    Named,
 }
 
-pub const N: usize = 4;
-pub const RULES: [Rule; N] = [Rule::Clickable, Rule::Leaf, Rule::Any, Rule::Text];
+pub const N: usize = 5;
+pub const RULES: [Rule; N] = [
+    Rule::Clickable,
+    Rule::Leaf,
+    Rule::Any,
+    Rule::Text,
+    Rule::Named,
+];
 
-/// The rule Hootkey uses (D-027).
-pub const CHOSEN: Rule = Rule::Text;
+/// The rule Hootkey uses (D-047).
+pub const CHOSEN: Rule = Rule::Named;
 
 impl Rule {
     pub fn index(self) -> usize {
         self as usize
+    }
+
+    pub fn from_key(key: &str) -> Option<Rule> {
+        RULES.into_iter().find(|r| r.key() == key)
     }
 
     pub fn key(self) -> &'static str {
@@ -46,6 +61,7 @@ impl Rule {
             Rule::Leaf => "a-leaf",
             Rule::Any => "b-any",
             Rule::Text => "c-text",
+            Rule::Named => "d-named",
         }
     }
 }
@@ -55,7 +71,8 @@ pub fn counts(rule: Rule, e: &Prepared) -> bool {
         Rule::Clickable => e.clickable,
         Rule::Leaf => e.small_leaf_or_clickable(),
         Rule::Any => e.small,
-        Rule::Text => e.is_known(),
+        Rule::Text => e.is_known_under_c(),
+        Rule::Named => e.is_known(),
     }
 }
 
@@ -146,7 +163,7 @@ mod tests {
     #[test]
     fn a_small_text_counts_under_every_rule_but_clickable() {
         let got = rules_of(&[el(ct::TEXT, 10, 10, 100, 30)]);
-        assert_eq!(got, vec![[false, true, true, true]]);
+        assert_eq!(got, vec![[false, true, true, true, true]]);
     }
 
     #[test]
@@ -154,8 +171,8 @@ mod tests {
         // A toolbar with a button inside.
         let raw = [el(PANE, 0, 0, 500, 40), el(ct::BUTTON, 10, 5, 40, 35)];
         let got = rules_of(&raw);
-        assert_eq!(got[0], [false, false, true, false]);
-        assert_eq!(got[1], [true, true, true, true]);
+        assert_eq!(got[0], [false, false, true, false, false]);
+        assert_eq!(got[1], [true, true, true, true, true]);
     }
 
     #[test]
@@ -165,13 +182,20 @@ mod tests {
             el(ct::LIST_ITEM, 0, 0, 300, 30),
             el(ct::TEXT, 30, 5, 200, 25),
         ];
-        assert_eq!(rules_of(&raw)[0], [true, true, true, true]);
+        assert_eq!(rules_of(&raw)[0], [true, true, true, true, true]);
     }
 
     #[test]
     fn a_large_leaf_canvas_is_a_gap_under_every_candidate() {
         let got = rules_of(&[el(PANE, 0, 0, 1000, 700)]);
-        assert_eq!(got, vec![[false, false, false, false]]);
+        assert_eq!(got, vec![[false, false, false, false, false]]);
+    }
+
+    #[test]
+    fn a_small_pane_with_nothing_inside_counts_under_a_b_and_c_but_not_d() {
+        // A tab Bambu Studio draws itself (D-047).
+        let got = rules_of(&[el(PANE, 46, 31, 182, 67)]);
+        assert_eq!(got, vec![[false, true, true, true, false]]);
     }
 
     #[test]
@@ -181,8 +205,8 @@ mod tests {
             el(ct::EDIT, 0, 50, 1000, 800),
         ];
         let got = rules_of(&editor);
-        assert_eq!(got[0], [false, false, false, true]);
-        assert_eq!(got[1], [true, false, false, true]);
+        assert_eq!(got[0], [false, false, false, true, true]);
+        assert_eq!(got[1], [true, false, false, true, true]);
     }
 
     #[test]
@@ -192,7 +216,7 @@ mod tests {
             el(ct::TEXT, 0, 50, 1000, 800),
             el(ct::EDIT, 100, 100, 101, 120),
         ];
-        assert_eq!(rules_of(&editor)[0], [false, false, false, true]);
+        assert_eq!(rules_of(&editor)[0], [false, false, false, true, true]);
     }
 
     #[test]
@@ -201,7 +225,7 @@ mod tests {
             el(DOCUMENT, 0, 50, 1000, 800),
             el(IMAGE, 100, 100, 900, 700),
         ];
-        assert_eq!(rules_of(&page)[0], [false, false, false, false]);
+        assert_eq!(rules_of(&page)[0], [false, false, false, false, false]);
     }
 
     #[test]
@@ -232,7 +256,7 @@ mod tests {
             enabled: false,
             ..el(ct::BUTTON, 0, 0, 10, 10)
         }];
-        assert_eq!(rules_of(&raw), vec![[false, true, true, true]]);
+        assert_eq!(rules_of(&raw), vec![[false, true, true, true, true]]);
     }
 
     #[test]

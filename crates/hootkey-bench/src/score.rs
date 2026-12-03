@@ -5,7 +5,7 @@
 //!   target is an element M1 hints, smaller than a quarter of its window,
 //!   at least half of it showing, and at least 6 logical px each way.
 //! - **extras:** detections whose click point is in no element: neither a
-//!   target nor anything known under rule C. These are the hints nobody
+//!   target nor anything known under Hootkey's rule. These are the hints nobody
 //!   wants.
 //!
 //! A detection counts for the window that shows at its click point, and only
@@ -69,7 +69,8 @@ pub fn is_target(a: &Annotation, ds: &Dataset, img: &Image) -> bool {
         && a.bbox[3] >= min
 }
 
-/// Something accessibility accounts for: a target, or known under C.
+/// Something accessibility accounts for: a target, or known under
+/// Hootkey's rule.
 pub fn is_element(a: &Annotation, ds: &Dataset, img: &Image) -> bool {
     a.is_known(CHOSEN.key()) || is_target(a, ds, img)
 }
@@ -236,8 +237,8 @@ mod tests {
     #[test]
     fn a_detection_on_a_button_finds_it_and_one_on_nothing_is_an_extra() {
         let (ds, img, owner) = setup(vec![
-            ann(0, [10, 10, 40, 20], true, &["c-text"]),
-            ann(0, [100, 10, 40, 20], false, &["c-text"]),
+            ann(0, [10, 10, 40, 20], true, &[CHOSEN.key()]),
+            ann(0, [100, 10, 40, 20], false, &[CHOSEN.key()]),
         ]);
         let boxes = [vb(20, 20), vb(110, 20), vb(170, 80)];
         let (s, _) = image(&ds, &img, &owner, &boxes, &[], 0, 0.5);
@@ -263,7 +264,7 @@ mod tests {
 
     #[test]
     fn a_hint_on_a_blind_windows_button_finds_it() {
-        let (ds, img, owner) = setup(vec![ann(0, [10, 10, 40, 20], true, &["c-text"])]);
+        let (ds, img, owner) = setup(vec![ann(0, [10, 10, 40, 20], true, &[CHOSEN.key()])]);
         let (s, _) = image(&ds, &img, &owner, &[vb(20, 20)], &[0], 0, 0.5);
         assert_eq!((s.hint_found, s.hint_extras), (1, 0));
     }

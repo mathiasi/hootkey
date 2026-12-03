@@ -460,6 +460,11 @@ Each step ends in commits that compile and pass CI, and every run that needs you
          - **Measure run:** 1,960 tiles wanted, against 2,607 with the first build. Of the 30 invokes that wanted 40 or more, 1 hashed nothing and 28 hashed 8 or more. Display 1 wanted all 40 in Edge's 10 invokes, and display 5 wanted 53–83 in 20 of its 30.
          - **t2 was slower in the measure run:** 27.4 ms at p50 and 51.6 at p95, against 22.3 and 33.1. Not vision's: it ended by 10.3 ms in all 90 invokes. The screen had more on it, 938 hints at p50 against 648. The slow invokes were in the Claude app, where the accessibility snapshot took up to 84 ms and t2 was 100.2 ms at p95 (n = 30). In Explorer and Edge, t2 was 39.1 and 38.5 ms at p95 (n = 30 each), against 31.4 and 33.5.
        - **Not measured:** daily use; how far the learned costs were from each read's; how often the two effects start; how much of the slower t2 was the screen's.
+     - **Bambu Studio, first try, 2026-12-03,** with main's build (4915ef9):
+       - You found no hints on the Prepare tab's top bar, and none on the update dialog's buttons.
+       - Hootkey's walk reports those as panes with no action. Rule C counted them as known, so neither accessibility nor vision hinted them. On the dialog's buttons, a paragraph of its release notes also runs past the page's edge.
+       - **D-047, proposed the same day:** such panes are a gap, and a page's elements are cut to the page. On Spike F's corpus that gives Bambu Studio 90 more vision hints, and no other app any. By eye, 73 of the 90 are on a control that had no hint before (the tabs, the title bar's buttons, Slice and Print, the settings panel's lists and tabs, and the dialog's 3 buttons), 9 more are a second hint on one of those, and 8 are on something that doesn't click.
+       - Your verdict waits for your try with D-047's build.
      - **Not measured:** Bambu Studio; your daily use; the share of actions on vision hints in daily use (only in the checks: 100% on the canvas page, 8% of the 39 actions); vision on against off as a run; the first hotkey after a park.
      - **Still open from step 8:** accessibility's 5 ms snapshot wait still uses `Condvar::wait_timeout` (`hootkey-a11y/src/win/mod.rs`), so it may be met late, as vision's was. An owned dialog's elements still come in its owner's walk.
 

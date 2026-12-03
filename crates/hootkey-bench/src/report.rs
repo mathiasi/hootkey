@@ -64,7 +64,7 @@ pub struct ImageRow {
     pub height: usize,
     pub scale: f64,
     pub tiles: usize,
-    /// Share of the image that is a gap under rule C.
+    /// Share of the image that is a gap under the run's rule.
     pub gap_share: f64,
     pub score: Score,
     /// Elements the whole image searched at once has, and how many of them
