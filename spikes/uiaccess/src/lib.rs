@@ -8,13 +8,15 @@
 //!
 //!   info [--out FILE]    this process's token: integrity level, uiAccess,
 //!                        elevation, and whether it is in a job
-//!   run [--seconds N] [--allow-quit]
+//!   run [--seconds N] [--allow-messages] [--walk-popups]
 //!                        a marker grid on every monitor, a keyboard hook
 //!                        and a tray icon, and a log of every window above
 //!                        the desktop band with how many of its markers can
 //!                        be seen. Caps Lock walks those windows (and an
 //!                        elevated foreground window) with Hootkey's own
-//!                        query and outlines what would get hints.
+//!                        query and outlines what would get hints;
+//!                        `--walk-popups` does that for each popup as it
+//!                        appears.
 //!   launch EXE           starts `EXE info` with CreateProcess, then with
 //!                        ShellExecuteEx, and reports both
 //!   quit                 asks a running `run` to quit, as `hootkey quit`
@@ -38,7 +40,8 @@ pub mod token;
 
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: info [--out FILE] | run [--seconds N] [--allow-quit] | launch EXE | quit";
+const USAGE: &str =
+    "usage: info [--out FILE] | run [--seconds N] [--allow-messages] [--walk-popups] | launch EXE | quit";
 
 /// Both programs' `main`. `name` is the program's, for the log.
 pub fn main(name: &'static str) -> ExitCode {

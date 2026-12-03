@@ -10,6 +10,9 @@
 //!   and "clickable" rule. It logs what would get hints, counts the markers
 //!   inside those hints that can be seen, and outlines the hints in green
 //!   for 4 s, so they can be checked by eye.
+//! - `--walk-popups` also walks each popup once, 700 ms after it appears,
+//!   and outlines its hints, as Caps Lock would. For popups that take the
+//!   focus (Start, Search, quick settings), when no one is at the keyboard.
 //! - Keys are counted per foreground executable and whether it is elevated,
 //!   to show whether the hook sees keys over elevated windows at all.
 //! - The tray icon logs clicks, to show whether Explorer's messages reach a
@@ -59,6 +62,8 @@ const OUTLINE: Duration = Duration::from_secs(4);
 const TICK: Duration = Duration::from_millis(250);
 const FIRST_SAMPLE: Duration = Duration::from_millis(300);
 const RESAMPLE: Duration = Duration::from_secs(1);
+/// With `--walk-popups`: when a popup is walked by itself.
+const AUTO_WALK: Duration = Duration::from_millis(700);
 
 unsafe extern "system" fn monitor_cb(_: HMONITOR, _: HDC, r: *mut RECT, data: LPARAM) -> BOOL {
     // SAFETY: `data` is the Vec passed below, alive for the call; `r` is
@@ -219,6 +224,7 @@ struct Popup {
     samples: u32,
     markers: usize,
     magenta: usize,
+    walked: bool,
 }
 
 struct Worker {
@@ -233,6 +239,7 @@ struct Worker {
     keys_seen: u64,
     tokens: HashMap<u32, Value>,
     presses: u32,
+    walk_popups: bool,
 }
 
 impl Worker {
@@ -277,6 +284,7 @@ impl Worker {
 
         let wins = self.desk.all_seen();
         let mut present = HashSet::new();
+        let mut to_walk: Vec<Win> = Vec::new();
         for w in wins.into_iter().filter(|w| is_popup(w, self.own)) {
             let key = w.hwnd.0 as isize;
             present.insert(key);
@@ -290,9 +298,14 @@ impl Worker {
                     samples: 0,
                     markers: 0,
                     magenta: 0,
+                    walked: false,
                 }
             });
             p.win = w;
+            if self.walk_popups && !p.walked && now.duration_since(p.first) >= AUTO_WALK {
+                p.walked = true;
+                to_walk.push(p.win.clone());
+            }
             let due = now.duration_since(p.first) >= FIRST_SAMPLE
                 && p.last_sample.is_none_or(|t| now.duration_since(t) >= RESAMPLE);
             if !due {
@@ -318,6 +331,19 @@ impl Worker {
                 }
                 Err(e) => log::line("sample_error", json!({ "error": e })),
             }
+        }
+        if !to_walk.is_empty() {
+            let mut outlines = Vec::new();
+            for w in &to_walk {
+                let (mut v, rects) = self.walk(w);
+                if let Some(o) = v.as_object_mut() {
+                    o.insert("auto".into(), json!(true));
+                }
+                log::line("walk", v);
+                outlines.extend(rects);
+            }
+            self.overlay.send(Cmd::Raise);
+            self.overlay.send(Cmd::Outline(outlines, OUTLINE));
         }
         let gone: Vec<isize> = self
             .popups
@@ -458,6 +484,7 @@ fn work(
     rx: Receiver<Press>,
     overlay: Overlay,
     monitors: Vec<RECT>,
+    walk_popups: bool,
     stop: Arc<AtomicBool>,
     done: std::sync::mpsc::Sender<()>,
 ) {
@@ -472,6 +499,7 @@ fn work(
         keys_seen: KEYS.load(Ordering::Relaxed),
         tokens: HashMap::new(),
         presses: 0,
+        walk_popups,
     };
     let com = Com::start();
     if let Err(e) = &com {
@@ -515,6 +543,7 @@ pub fn run(name: &'static str, args: &[String]) -> ExitCode {
         .and_then(|s| s.parse().ok())
         .unwrap_or(600);
     let allow = args.iter().any(|a| a == "--allow-messages");
+    let walk_popups = args.iter().any(|a| a == "--walk-popups");
     let path = log::open(name, "run");
     log::line(
         "start",
@@ -523,6 +552,7 @@ pub fn run(name: &'static str, args: &[String]) -> ExitCode {
             "token": token::this_process(),
             "seconds": seconds,
             "allow_messages": allow,
+            "walk_popups": walk_popups,
             "log": path.map(|p| p.file_name().map(|f| f.to_string_lossy().to_string())),
         }),
     );
@@ -569,7 +599,7 @@ pub fn run(name: &'static str, args: &[String]) -> ExitCode {
     let stop2 = Arc::clone(&stop);
     let _ = thread::Builder::new()
         .name("worker".into())
-        .spawn(move || work(rx, overlay, monitors, stop2, done_tx));
+        .spawn(move || work(rx, overlay, monitors, walk_popups, stop2, done_tx));
 
     // SAFETY: a timer on our own window, and its message loop.
     unsafe {
