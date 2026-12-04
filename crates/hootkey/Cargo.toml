@@ -116,6 +116,20 @@ windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# The `drive` example, M3 step 7's run driver: accessibility, the window
+# list and injected keys.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-application-services = { workspace = true, features = ["AXError", "AXUIElement", "AXValue", "libc"] }
+objc2-core-graphics = { workspace = true, features = [
+    "CGError",
+    "CGEvent",
+    "CGEventSource",
+    "CGEventTypes",
+    "CGSession",
+    "CGWindow",
+    "libc",
+] }
+
 [build-dependencies]
 embed-resource.workspace = true
 
