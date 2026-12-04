@@ -1,6 +1,6 @@
 # Spike L: ScreenCaptureKit for vision
 
-Status, 2026-12-04: done. The proposed decision is D-050:
+Status, 2026-12-04: done. The decision is D-050, accepted by you the same day:
 - Vision's streams capture at the display's points, not its pixels.
 - A read uses the stream's newest complete frame, held, not a copy of our own or a screenshot. Tiles are read as their bounding box, row by row.
 - Hootkey's own windows are left out of vision's filter.
@@ -306,7 +306,7 @@ A stream open on each display, with you at the Mac:
 | --- | --- | --- |
 | The reader: 16 tiles in memory within 5 ms at p95 on both displays while scrolling, no lost frames; if more than one, less memory | At points, held (4.8 and 2.3 ms) and copied (2.6 and 1.5 ms) pass, and no frames were lost. At pixels, only the box read passes. Screenshots don't | **Held**: it adds no memory, and the copy costs 15–30% of a core while scrolling |
 | Points, if the detector finds as many targets at points as at pixels with our downscale | 338 of 342 either way | **Points** |
-| Our panels are left out of the filter if their shows and hides then make no dirty rects | They still make one frame each, dirty around all the hints, but no pixel in it changes | **Not met as written.** D-050 proposes leaving them out anyway: vision's pixels then never hold our hints, and D-049 already handles their frames |
+| Our panels are left out of the filter if their shows and hides then make no dirty rects | They still make one frame each, dirty around all the hints, but no pixel in it changes | **Not met as written.** D-050 leaves them out anyway: vision's pixels then never hold our hints, and D-049 already handles their frames |
 | Capture parks after 60 s without input, unless an open stream on a still screen costs at most 0.05 points over all processes and macOS shows nothing | 0.85 points, and the indicator is on | **It parks.** Stopped: slowed costs 0.17 points, keeps the indicator, and comes back no sooner |
 | Capture closes 2 s into a full-screen app only if the video costs more with the stream open | 14.5 points more, 11 of them in WindowServer | **It closes,** as D-038 |
 
