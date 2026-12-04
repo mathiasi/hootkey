@@ -17,7 +17,7 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - a tile changed only in them is read a second after its last background read, not after a repeating tile's wait of up to 16 s.
   - **The log:** `invokes.jsonl` and the report say why the tiles wanted at the hotkey weren't clean, each by the first reason that held: capture had stopped (`wanted_blind`), changed only under our hints (`wanted_ours`), hot (`wanted_hot`), changed in the last 150 ms (`wanted_unsettled`), waiting to be read again (`wanted_waiting`), or due (`wanted_due`). Counts only.
 
-  Proposed 2026-12-04, for you to accept.
+  Accepted by the user on 2026-12-04.
 - **Measurements:** `measure-run.ps1 -PerCase 10` and `check-run.ps1 -Check canvas`, in two hands-off runs on 2026-12-04 that you approved, against D-046's runs with its fix (251fc58, 2026-12-03). The first run's build (d0e9e67) didn't cool hot tiles from their own changes yet; the second's (e9d96da) did.
 
   | | D-046 | First build | Second build |
