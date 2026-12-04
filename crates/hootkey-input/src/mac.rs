@@ -4,21 +4,36 @@
 //! ([`MacInjector`]).
 //!
 //! - The tap is active, at the session level, at the head, on a thread of
-//!   its own with its own run loop, and needs Accessibility only. Its
-//!   callback does what M1's hook does and no more: about 0.2 ms in Spike I,
-//!   where macOS switched a tap off when one key held it for 1.7 s.
+//!   its own with its own run loop, at the user-interactive QoS, and needs
+//!   Accessibility only. Its callback does what M1's hook does and no more:
+//!   about 0.2 ms in Spike I, where macOS switched a tap off when one key
+//!   held it for 1.7 s. Nothing else runs on that thread, and before the
+//!   hotkey is reported the callback makes no call that waits on another
+//!   process.
 //! - Key codes become `grab.rs`'s scan codes through [`mackeys`], by each
 //!   event's own keyboard type.
+//! - Whether a modifier is down, when the hotkey's key comes, is read from
+//!   that event's own flags ([`mackeys::down_in`]), not from the system's
+//!   live key state. That state runs ahead of a tap that gets its events
+//!   late: in M3 step 7's driven run a hotkey was missed, most likely
+//!   because the tap got it late and found ⌘ and ⇧ already up there, and the
+//!   label keys after it went to the app in front. Reading it also waits on
+//!   another process, which took up to 32 ms.
 //! - The hotkey's ⌘ and ⌥ releases go through. `grab.rs` asks for its
 //!   Windows disguise there, and nothing on the Mac needs one; swallowing the
 //!   release would leave ⌘ stuck.
 //! - When macOS switches the tap off, for a slow callback or for user input,
-//!   it is switched on again at once.
-//! - Once a second, the tap's thread checks that Hootkey is still allowed
+//!   it is switched on again at once, and counted for the log.
+//! - The tap counts its events, its own time, how old events are when it
+//!   gets them, and its hotkeys, for the app's minute line
+//!   ([`MacKeyboard::take_stats`]).
+//! - Once a second, a thread of its own checks that Hootkey is still allowed
 //!   under Accessibility, and removes the tap as soon as it isn't. Input is
 //!   reported to freeze system-wide when Accessibility is revoked while an
 //!   active tap runs. Whether a second is soon enough isn't known: that
-//!   freeze isn't tested, as agreed in the spike plan.
+//!   freeze isn't tested, as agreed in the spike plan. The check asks
+//!   another process and took up to 55 ms, which is why it isn't on the
+//!   tap's thread.
 //! - Carbon's keyboard calls abort the process off the main thread (Spike
 //!   I), so [`MacKeyboard::new`] and [`MacLayout`] check that they're on it.
 //!
@@ -34,12 +49,12 @@
     reason = "the event tap, Carbon's keyboard layout calls and the run loop"
 )]
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -90,6 +105,27 @@ unsafe extern "C" {
     fn CFDataGetBytePtr(data: *const c_void) -> *const u8;
     fn CFRelease(object: *const c_void);
 }
+
+/// `mach_timebase_info_data_t`: mach ticks times `numer / denom` are
+/// nanoseconds.
+#[repr(C)]
+struct Timebase {
+    numer: u32,
+    denom: u32,
+}
+
+// libSystem's.
+unsafe extern "C" {
+    fn mach_absolute_time() -> u64;
+    fn mach_timebase_info(info: *mut Timebase) -> i32;
+    fn clock_gettime_nsec_np(clock: u32) -> u64;
+    fn pthread_set_qos_class_self_np(class: u32, relative_priority: i32) -> i32;
+}
+
+/// `CLOCK_UPTIME_RAW`: the time since startup, less sleep, in nanoseconds.
+const CLOCK_UPTIME_RAW: u32 = 8;
+/// `QOS_CLASS_USER_INTERACTIVE`.
+const QOS_USER_INTERACTIVE: u32 = 0x21;
 
 /// `kUCKeyActionDisplay`: what a key shows, not what it types.
 const DISPLAY: u16 = 3;
@@ -181,18 +217,169 @@ struct Status {
     state: AtomicU8,
     /// Times macOS switched the tap off and it was switched on again.
     reenabled: AtomicU64,
+    /// When it last did, in ms since 1970, or 0.
+    reenabled_unix_ms: AtomicU64,
     /// The keyboard type of the newest key event, or -1 before the first.
     keyboard_type: AtomicI64,
     stop: AtomicBool,
+    counts: Counts,
 }
 
 impl Status {
+    fn new() -> Self {
+        Self {
+            state: AtomicU8::new(TapState::Off.to_u8()),
+            reenabled: AtomicU64::new(0),
+            reenabled_unix_ms: AtomicU64::new(0),
+            keyboard_type: AtomicI64::new(-1),
+            stop: AtomicBool::new(false),
+            counts: Counts::default(),
+        }
+    }
+
     fn set(&self, state: TapState) {
         self.state.store(state.to_u8(), Ordering::Release);
     }
 }
 
+/// A callback that took this long or longer counts as slow.
+pub const SLOW_CALLBACK: Duration = Duration::from_millis(5);
+/// An event this old or older when the callback gets it counts as late.
+/// The driver's hotkey lets ⇧ go 37 ms after Space goes down.
+pub const LATE: Duration = Duration::from_millis(20);
+
+/// How the tap did since it was last asked ([`MacKeyboard::take_stats`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TapStats {
+    /// Key and modifier events the callback got.
+    pub events: u64,
+    /// The callback's own time: the longest, and how many took
+    /// [`SLOW_CALLBACK`] or more.
+    pub callback_max: Duration,
+    pub callbacks_slow: u64,
+    /// How long ago events happened, by their own timestamps, when the
+    /// callback got them: the longest, and how many were [`LATE`] or more.
+    /// It is the time in the system and in the taps ahead of this one, and
+    /// any wait for this tap's thread.
+    pub age_max: Duration,
+    pub late: u64,
+    /// Hotkeys matched, and the oldest of them when the callback got it.
+    pub hotkeys: u64,
+    pub hotkey_age_max: Duration,
+    /// Hotkeys the system's live key state, read just after, would have
+    /// missed: it had one of their modifiers up while the hotkey's own
+    /// flags had it down. The tap read that state before 2026-12-04.
+    pub hotkeys_state_up: u64,
+    /// Times macOS switched the tap off, for a callback too slow and for
+    /// user input. It is switched on again each time.
+    pub timeouts: u64,
+    pub user_input: u64,
+    /// The Accessibility check's longest time, on its own thread.
+    pub trust_max: Duration,
+}
+
+/// [`TapStats`] as the threads count them, times in microseconds.
+#[derive(Debug, Default)]
+struct Counts {
+    events: AtomicU64,
+    callback_max_us: AtomicU64,
+    callbacks_slow: AtomicU64,
+    age_max_us: AtomicU64,
+    late: AtomicU64,
+    hotkeys: AtomicU64,
+    hotkey_age_max_us: AtomicU64,
+    hotkeys_state_up: AtomicU64,
+    timeouts: AtomicU64,
+    user_input: AtomicU64,
+    trust_max_us: AtomicU64,
+}
+
+fn us(d: Duration) -> u64 {
+    u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
+}
+
+impl Counts {
+    fn callback(&self, took: Duration) {
+        self.events.fetch_add(1, Ordering::Relaxed);
+        self.callback_max_us.fetch_max(us(took), Ordering::Relaxed);
+        if took >= SLOW_CALLBACK {
+            self.callbacks_slow.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn age(&self, age: Duration) {
+        self.age_max_us.fetch_max(us(age), Ordering::Relaxed);
+        if age >= LATE {
+            self.late.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn hotkey(&self, age: Option<Duration>, state_up: bool) {
+        self.hotkeys.fetch_add(1, Ordering::Relaxed);
+        if let Some(age) = age {
+            self.hotkey_age_max_us.fetch_max(us(age), Ordering::Relaxed);
+        }
+        if state_up {
+            self.hotkeys_state_up.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn take(&self) -> TapStats {
+        let n = |a: &AtomicU64| a.swap(0, Ordering::Relaxed);
+        let t = |a: &AtomicU64| Duration::from_micros(a.swap(0, Ordering::Relaxed));
+        TapStats {
+            events: n(&self.events),
+            callback_max: t(&self.callback_max_us),
+            callbacks_slow: n(&self.callbacks_slow),
+            age_max: t(&self.age_max_us),
+            late: n(&self.late),
+            hotkeys: n(&self.hotkeys),
+            hotkey_age_max: t(&self.hotkey_age_max_us),
+            hotkeys_state_up: n(&self.hotkeys_state_up),
+            timeouts: n(&self.timeouts),
+            user_input: n(&self.user_input),
+            trust_max: t(&self.trust_max_us),
+        }
+    }
+}
+
+/// How long ago `ts`, an event's timestamp, was, given the clocks now:
+/// the time since startup in nanoseconds, mach ticks and their timebase.
+/// Core Graphics documents the timestamp in nanoseconds since startup, and
+/// on Apple silicon it has been seen in mach ticks. Read the other way it
+/// is hours off, or in the future, so the smaller age that isn't negative
+/// is the one. `None` for an event without a timestamp.
+fn age_from(ts: u64, uptime_ns: u64, ticks: u64, timebase: (u32, u32)) -> Option<Duration> {
+    if ts == 0 {
+        return None;
+    }
+    let as_ns = uptime_ns.checked_sub(ts);
+    let as_ticks = ticks.checked_sub(ts).map(|t| {
+        let ns = u128::from(t) * u128::from(timebase.0) / u128::from(timebase.1.max(1));
+        u64::try_from(ns).unwrap_or(u64::MAX)
+    });
+    let ns = match (as_ns, as_ticks) {
+        (Some(a), Some(b)) => a.min(b),
+        (a, b) => a.or(b)?,
+    };
+    Some(Duration::from_nanos(ns))
+}
+
+fn timebase() -> (u32, u32) {
+    let mut t = Timebase { numer: 1, denom: 1 };
+    // SAFETY: fills in the struct it is given.
+    unsafe { mach_timebase_info(&raw mut t) };
+    (t.numer, t.denom.max(1))
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0))
+}
+
 /// The tap thread's run loop, so another thread can stop it.
+#[derive(Clone)]
 struct RunLoopRef(CFRetained<CFRunLoop>);
 
 // SAFETY: other threads only call `CFRunLoopStop` through it, which Core
@@ -204,13 +391,14 @@ type Waker = Arc<dyn Fn() + Send + Sync>;
 /// What the tap's callback works with. It lives on the tap's thread only.
 struct TapContext {
     grab: RefCell<GrabState>,
-    grabbed: Arc<AtomicBool>,
     events: Sender<HookEvent>,
     waker: Option<Waker>,
     kinds: Arc<KindTable>,
     status: Arc<Status>,
     /// The tap itself, to switch it on again from its callback.
     port: OnceCell<CFRetained<CFMachPort>>,
+    /// For the age of events.
+    timebase: (u32, u32),
 }
 
 /// The global keyboard hook on macOS: an event tap on a thread of its own.
@@ -220,6 +408,8 @@ pub struct MacKeyboard {
     kinds: Arc<KindTable>,
     status: Arc<Status>,
     thread: Option<(RunLoopRef, JoinHandle<()>)>,
+    /// The Accessibility check's thread, which ends when its sender goes.
+    trust: Option<(Sender<()>, JoinHandle<()>)>,
 }
 
 impl std::fmt::Debug for MacKeyboard {
@@ -244,13 +434,9 @@ impl MacKeyboard {
             grabbed: Arc::new(AtomicBool::new(false)),
             waker: None,
             kinds: Arc::new(KindTable::new(kind_of)),
-            status: Arc::new(Status {
-                state: AtomicU8::new(TapState::Off.to_u8()),
-                reenabled: AtomicU64::new(0),
-                keyboard_type: AtomicI64::new(-1),
-                stop: AtomicBool::new(false),
-            }),
+            status: Arc::new(Status::new()),
             thread: None,
+            trust: None,
         })
     }
 
@@ -269,6 +455,16 @@ impl MacKeyboard {
     /// Times macOS switched the tap off and it was switched on again.
     pub fn reenabled(&self) -> u64 {
         self.status.reenabled.load(Ordering::Relaxed)
+    }
+
+    /// When macOS last switched the tap off, in ms since 1970; 0 if never.
+    pub fn reenabled_unix_ms(&self) -> u64 {
+        self.status.reenabled_unix_ms.load(Ordering::Relaxed)
+    }
+
+    /// How the tap did since this was last called, or since it started.
+    pub fn take_stats(&self) -> TapStats {
+        self.status.counts.take()
     }
 
     /// Which keyboard the tap saw last, for a [`MacLayout`].
@@ -320,7 +516,6 @@ impl KeyboardGrab for MacKeyboard {
         }
         self.status.stop.store(false, Ordering::Release);
         let grab = GrabState::new(hotkey, self.grabbed.clone());
-        let grabbed = self.grabbed.clone();
         let waker = self.waker.clone();
         let kinds = self.kinds.clone();
         let status = self.status.clone();
@@ -328,22 +523,41 @@ impl KeyboardGrab for MacKeyboard {
         let spawned = thread::Builder::new()
             .name("hootkey-keys".into())
             .spawn(move || {
+                // SAFETY: sets this thread's own QoS class; no pointers.
+                unsafe { pthread_set_qos_class_self_np(QOS_USER_INTERACTIVE, 0) };
                 let ctx = TapContext {
                     grab: RefCell::new(grab),
-                    grabbed,
                     events,
                     waker,
                     kinds,
                     status,
                     port: OnceCell::new(),
+                    timebase: timebase(),
                 };
                 run_tap(&ctx, &ready_tx);
             })
             .map_err(|e| InputError::Os(format!("spawning the tap thread: {e}")))?;
         match ready_rx.recv() {
             Ok(Ok(run_loop)) => {
-                self.thread = Some((run_loop, spawned));
-                Ok(())
+                self.thread = Some((run_loop.clone(), spawned));
+                let (quit, quitting) = channel();
+                let status = self.status.clone();
+                let grabbed = self.grabbed.clone();
+                let trust = thread::Builder::new()
+                    .name("hootkey-keys-trust".into())
+                    .spawn(move || watch_trust(&status, &grabbed, &run_loop, &quitting));
+                match trust {
+                    Ok(handle) => {
+                        self.trust = Some((quit, handle));
+                        Ok(())
+                    }
+                    Err(e) => {
+                        self.stop();
+                        Err(InputError::Os(format!(
+                            "spawning the Accessibility check: {e}"
+                        )))
+                    }
+                }
             }
             Ok(Err(e)) => {
                 let _ = spawned.join();
@@ -361,6 +575,10 @@ impl KeyboardGrab for MacKeyboard {
     }
 
     fn stop(&mut self) {
+        if let Some((quit, handle)) = self.trust.take() {
+            drop(quit);
+            let _ = handle.join();
+        }
         if let Some((run_loop, handle)) = self.thread.take() {
             self.status.stop.store(true, Ordering::Release);
             run_loop.0.stop();
@@ -376,8 +594,32 @@ impl Drop for MacKeyboard {
     }
 }
 
-/// The tap's thread: makes the tap, runs it until it is stopped or
-/// Accessibility goes, then removes it.
+/// How often Accessibility is checked while the tap runs.
+const TRUST_EVERY: Duration = Duration::from_secs(1);
+
+/// The Accessibility check's thread: once a second until `quit` goes. When
+/// Hootkey is no longer allowed, the grab ends and the tap's thread is
+/// stopped, which removes the tap.
+fn watch_trust(status: &Status, grabbed: &AtomicBool, tap: &RunLoopRef, quit: &Receiver<()>) {
+    while let Err(RecvTimeoutError::Timeout) = quit.recv_timeout(TRUST_EVERY) {
+        let start = Instant::now();
+        let trusted = accessibility_trusted();
+        status
+            .counts
+            .trust_max_us
+            .fetch_max(us(start.elapsed()), Ordering::Relaxed);
+        if !trusted {
+            grabbed.store(false, Ordering::Release);
+            status.set(TapState::LostAccess);
+            status.stop.store(true, Ordering::Release);
+            tap.0.stop();
+            return;
+        }
+    }
+}
+
+/// The tap's thread: makes the tap, runs it until it is stopped, then
+/// removes it.
 fn run_tap(ctx: &TapContext, ready: &Sender<Result<RunLoopRef, InputError>>) {
     let mask: CGEventMask = (1 << CGEventType::KeyDown.0)
         | (1 << CGEventType::KeyUp.0)
@@ -416,12 +658,6 @@ fn run_tap(ctx: &TapContext, ready: &Sender<Result<RunLoopRef, InputError>>) {
     if ready.send(Ok(RunLoopRef(run_loop.clone()))).is_ok() {
         while !ctx.status.stop.load(Ordering::Acquire) {
             CFRunLoop::run_in_mode(mode, 1.0, false);
-            if !accessibility_trusted() {
-                CGEvent::tap_enable(&port, false);
-                ctx.grabbed.store(false, Ordering::Release);
-                ctx.status.set(TapState::LostAccess);
-                break;
-            }
         }
     }
     CGEvent::tap_enable(&port, false);
@@ -442,26 +678,54 @@ unsafe extern "C-unwind" fn callback(
     // until the tap is gone, and only this thread uses it.
     let ctx = unsafe { &*info.cast::<TapContext>() };
     let pass = event.as_ptr();
-    if kind == CGEventType::TapDisabledByTimeout || kind == CGEventType::TapDisabledByUserInput {
-        ctx.status.reenabled.fetch_add(1, Ordering::Relaxed);
+    let timeout = kind == CGEventType::TapDisabledByTimeout;
+    if timeout || kind == CGEventType::TapDisabledByUserInput {
         if let Some(port) = ctx.port.get() {
             CGEvent::tap_enable(port, true);
         }
+        let counts = &ctx.status.counts;
+        let count = if timeout {
+            &counts.timeouts
+        } else {
+            &counts.user_input
+        };
+        count.fetch_add(1, Ordering::Relaxed);
+        ctx.status
+            .reenabled_unix_ms
+            .store(unix_ms(), Ordering::Relaxed);
+        ctx.status.reenabled.fetch_add(1, Ordering::Relaxed);
         return pass;
     }
+    let start = Instant::now();
     // SAFETY: the event is valid for the length of the call.
     let e = unsafe { event.as_ref() };
-    if ctx.swallow(kind, e) {
-        ptr::null_mut()
-    } else {
-        pass
-    }
+    let swallow = ctx.swallow(kind, e);
+    ctx.status.counts.callback(start.elapsed());
+    if swallow { ptr::null_mut() } else { pass }
 }
 
 impl TapContext {
+    /// How long ago the event happened, by its own timestamp.
+    fn age(&self, e: &CGEvent) -> Option<Duration> {
+        let ts = CGEvent::timestamp(Some(e));
+        // SAFETY: both take nothing and read a clock.
+        let (uptime, ticks) = unsafe {
+            (
+                clock_gettime_nsec_np(CLOCK_UPTIME_RAW),
+                mach_absolute_time(),
+            )
+        };
+        age_from(ts, uptime, ticks, self.timebase)
+    }
+
     /// Runs one key event through `grab.rs`; true if it is swallowed.
     fn swallow(&self, kind: CGEventType, e: &CGEvent) -> bool {
         let at = Timestamp::now();
+        let age = self.age(e);
+        if let Some(age) = age {
+            self.status.counts.age(age);
+        }
+        let flags = CGEvent::flags(Some(e)).0;
         let code = CGEvent::integer_value_field(Some(e), CGEventField::KeyboardEventKeycode);
         let code = u16::try_from(code).unwrap_or(u16::MAX);
         let keyboard_type =
@@ -475,7 +739,7 @@ impl TapContext {
             let Some(m) = mackeys::modifier(code) else {
                 return false;
             };
-            let down = CGEvent::flags(Some(e)).0 & m.device_flag != 0;
+            let down = flags & m.device_flag != 0;
             RawKey {
                 scan: m.scan,
                 down,
@@ -493,7 +757,15 @@ impl TapContext {
         let Ok(mut grab) = self.grab.try_borrow_mut() else {
             return false;
         };
-        let decision = grab.on_key(key, is_down);
+        // The modifiers asked about that the event has down, a bit each.
+        let asked = Cell::new(0u8);
+        let decision = grab.on_key(key, |m| {
+            let down = mackeys::down_in(flags, m);
+            if down {
+                asked.set(asked.get() | 1 << m as u8);
+            }
+            down
+        });
         drop(grab);
         if let Some(event) = decision.report {
             // A closed channel means nobody listens any more; the key is
@@ -502,6 +774,13 @@ impl TapContext {
             if let Some(wake) = &self.waker {
                 wake();
             }
+            if matches!(event, HookEvent::Hotkey { .. }) {
+                // After the report, so that it doesn't hold the hotkey up.
+                let state_up = ALL_MODIFIERS
+                    .iter()
+                    .any(|&m| asked.get() & 1 << m as u8 != 0 && !system_has_down(m));
+                self.status.counts.hotkey(age, state_up);
+            }
         }
         // `grab.rs` wants the hotkey's own ⌘ or ⌥ release disguised, as
         // Windows needs; the Mac lets it through.
@@ -509,9 +788,19 @@ impl TapContext {
     }
 }
 
-/// Whether the system itself sees a modifier as down. It also knows about
-/// the ones released where the tap didn't see them.
-fn is_down(m: ModifierKey) -> bool {
+/// Every modifier, in the order of their values.
+const ALL_MODIFIERS: [ModifierKey; 8] = {
+    use ModifierKey::*;
+    [
+        LeftCtrl, RightCtrl, LeftShift, RightShift, LeftAlt, RightAlt, LeftMeta, RightMeta,
+    ]
+};
+
+/// Whether the system's live key state has a modifier down: what the tap
+/// asked before 2026-12-04, now only to count the hotkeys that would have
+/// been missed ([`TapStats::hotkeys_state_up`]). It waits on another
+/// process.
+fn system_has_down(m: ModifierKey) -> bool {
     CGEventSource::key_state(
         CGEventSourceStateID::HIDSystemState,
         mackeys::modifier_code(m),
@@ -948,6 +1237,35 @@ unsafe extern "C-unwind" fn watch_callback(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_events_age_is_read_in_nanoseconds_or_in_ticks() {
+        // Apple silicon: 125/3 ns a tick.
+        let tb = (125, 3);
+        let ticks = 6_269_524_568_212;
+        let uptime = ticks * 125 / 3;
+        let ms = |a: Option<Duration>| a.map(|d| d.as_millis());
+        // 30 ms ago, in nanoseconds.
+        assert_eq!(
+            ms(age_from(uptime - 30_000_000, uptime, ticks, tb)),
+            Some(30)
+        );
+        // 30 ms ago, in ticks.
+        assert_eq!(ms(age_from(ticks - 720_000, uptime, ticks, tb)), Some(30));
+        // Intel: a tick is a nanosecond.
+        assert_eq!(
+            ms(age_from(uptime - 5_000_000, uptime, uptime, (1, 1))),
+            Some(5)
+        );
+        assert_eq!(age_from(0, uptime, ticks, tb), None, "no timestamp");
+    }
+
+    #[test]
+    fn every_modifier_has_its_own_bit() {
+        for (i, &m) in ALL_MODIFIERS.iter().enumerate() {
+            assert_eq!(m as usize, i);
+        }
+    }
 
     #[test]
     fn a_move_waits_until_the_cursor_is_there() {

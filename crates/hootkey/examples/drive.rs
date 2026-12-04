@@ -491,8 +491,11 @@ mod mac {
     }
 
     /// Hootkey's keyboard tap (its active one; the click watch only
-    /// listens), from the system's list: whether it is on, and its
-    /// largest latency so far, in ms.
+    /// listens), from the system's list: whether it is on, and the list's
+    /// largest latency for it, in ms. That isn't the tap's own time: in
+    /// daily use it read 7 to 22 s, as min, average and max at once, and
+    /// the same to 0.2 ms for another app's tap, so it looks like the age
+    /// of a recent event since its timestamp. Hootkey's log has its own.
     fn hootkey_tap(pid: i32) -> Option<(bool, f64)> {
         let mut n = 0u32;
         // SAFETY: a null list with a maximum of 0 asks for the count only.
@@ -2298,7 +2301,7 @@ mod mac {
         println!("  targets covered by a window above the apps, left out: {covered}");
         if let Some((on, max)) = hootkey_pid().and_then(hootkey_tap) {
             println!(
-                "  Hootkey's keyboard tap: on {on}, largest latency {max:.1} ms; found off before a label key {} times",
+                "  Hootkey's keyboard tap: on {on}, the system's latency figure {max:.1} ms (not its own time); found off before a label key {} times",
                 TAP_OFF.load(std::sync::atomic::Ordering::Relaxed)
             );
         }

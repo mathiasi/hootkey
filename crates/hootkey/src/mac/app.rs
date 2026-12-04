@@ -127,6 +127,8 @@ struct Running {
     measure: Option<Measure>,
     /// Reports whether Hootkey's clicks reached an app.
     _clicks: Option<ClickWatch>,
+    /// Times macOS had switched the tap off, as last logged.
+    tap_off_logged: u64,
 }
 
 /// An invoke whose hints are up, until a click or cancel ends it.
@@ -362,12 +364,14 @@ impl App {
             grab,
             measure,
             _clicks: clicks,
+            tap_off_logged: 0,
         })
     }
 
     /// Stops the hints, ending an invoke that is up, and gives back the
     /// provider to keep or end.
     fn stop(&mut self) -> Option<Arc<MacA11y>> {
+        self.log_tap();
         if self.running.as_ref().is_some_and(|r| r.engine.is_showing()) {
             if let Some(r) = &mut self.running {
                 r.engine.cancel();
@@ -488,6 +492,57 @@ impl App {
             tracing::warn!("the keyboard was released with hints up; they're taken down");
             self.finish_invoke("released", Timestamp::now(), Target::default(), None);
         }
+    }
+
+    /// macOS switched the tap off since the last look, for a callback too
+    /// slow or for user input. The tap is on again, but keys typed while it
+    /// was off went to the app in front.
+    fn tap_switched_off(&mut self) {
+        let Some(r) = &mut self.running else {
+            return;
+        };
+        let keyboard = &r.engine.parts().keyboard;
+        let total = keyboard.reenabled();
+        if total > r.tap_off_logged {
+            let unix_ms = keyboard.reenabled_unix_ms();
+            tracing::warn!(
+                times = total - r.tap_off_logged,
+                total,
+                last = %exits::utc(unix_ms),
+                last_unix_ms = unix_ms,
+                "macOS switched the keyboard tap off; it is on again"
+            );
+            r.tap_off_logged = total;
+        }
+    }
+
+    /// What the tap did since the last line: its events, its own time, how
+    /// old events were when it got them, its hotkeys, the times macOS
+    /// switched it off, and the Accessibility check's time. Nothing when it
+    /// saw no events and wasn't switched off.
+    fn log_tap(&mut self) {
+        let Some(r) = &self.running else {
+            return;
+        };
+        let s = r.engine.parts().keyboard.take_stats();
+        if s.events == 0 && s.timeouts == 0 && s.user_input == 0 {
+            return;
+        }
+        let ms = |d: Duration| format!("{:.1}", d.as_secs_f64() * 1000.0);
+        tracing::info!(
+            events = s.events,
+            callback_max_ms = ms(s.callback_max),
+            callbacks_slow = s.callbacks_slow,
+            age_max_ms = ms(s.age_max),
+            late = s.late,
+            hotkeys = s.hotkeys,
+            hotkey_age_max_ms = ms(s.hotkey_age_max),
+            hotkeys_state_up = s.hotkeys_state_up,
+            timeouts = s.timeouts,
+            user_input = s.user_input,
+            trust_max_ms = ms(s.trust_max),
+            "keyboard tap in the last minute"
+        );
     }
 
     /// Logs the invoke and appends its line to `invokes.jsonl`. The same as
@@ -643,8 +698,8 @@ impl App {
     }
 
     /// Once a second: Accessibility and secure input, as M3.md says, a grab
-    /// that something else ended, and once a minute the walks and the run
-    /// record.
+    /// that something else ended, the tap switched off by macOS, and once a
+    /// minute the walks, the tap's numbers and the run record.
     fn tick(&mut self) {
         let mut now = State {
             trusted: accessibility_trusted(),
@@ -667,6 +722,7 @@ impl App {
             .as_ref()
             .is_some_and(|r| r.engine.parts().keyboard.state() == TapState::LostAccess);
         self.released();
+        self.tap_switched_off();
         self.set_state(now);
         if lost || !now.trusted {
             if self.running.is_some() {
@@ -683,9 +739,11 @@ impl App {
         }
     }
 
-    /// Once a minute: the walk summary, and that this run is still alive.
+    /// Once a minute: the walk summary, the tap's numbers, and that this
+    /// run is still alive.
     fn minute(&mut self) {
         self.log_walks();
+        self.log_tap();
         if let Some(run) = &mut self.run_file
             && let Err(e) = run.alive(exits::unix_ms())
         {
