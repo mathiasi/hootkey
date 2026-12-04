@@ -45,8 +45,9 @@
 # SSD would freeze with its labels up if the SSD went.
 #
 # It records executable names, roles, counts, positions and times: never
-# titles, names or text. The results, Hootkey's invoke lines for the run and
-# `hootkey report` over them go to a folder under $TMPDIR, printed at the end.
+# titles, names or text. The results, Hootkey's invoke lines for the run,
+# `hootkey report` over them, and Hootkey's log lines for its keyboard tap
+# with their sums go to a folder under $TMPDIR, printed at the end.
 #
 # Keep off the keyboard and mouse while it runs: about 2 minutes a round
 # with the three apps on two displays, 1 on one.
@@ -160,5 +161,34 @@ started=false
 
 tail -c +"$((from + 1))" "$invokes" >"$results/invokes.jsonl"
 "$hootkey" report "$results/invokes.jsonl" | tee "$results/report.txt"
+
+# Hootkey's own lines for its keyboard tap: each minute's numbers, and each
+# time macOS switched the tap off.
+if [[ -f "$log_file" ]]; then
+    tail -n +"$((log_lines + 1))" "$log_file" | grep "keyboard tap" >"$results/tap.txt" || true
+    awk '
+        /keyboard tap in the last minute/ {
+            lines++
+            for (i = 1; i <= NF; i++) {
+                if (split($i, kv, "=") != 2) continue
+                gsub(/"/, "", kv[2])
+                if (kv[1] ~ /_ms$/) { if (kv[2] + 0 > max[kv[1]]) max[kv[1]] = kv[2] + 0 }
+                else sum[kv[1]] += kv[2]
+            }
+        }
+        /switched the keyboard tap off/ { off++ }
+        END {
+            printf "Hootkey'"'"'s keyboard tap, from its log (%d minute lines):\n", lines
+            printf "  events %d; callback longest %.1f ms, %d of 5 ms or more\n", \
+                sum["events"], max["callback_max_ms"], sum["callbacks_slow"]
+            printf "  events late when the callback got them: %d of 20 ms or more, the oldest %.1f ms\n", \
+                sum["late"], max["age_max_ms"]
+            printf "  hotkeys %d, the oldest %.1f ms; the system'"'"'s live key state had a modifier up at %d\n", \
+                sum["hotkeys"], max["hotkey_age_max_ms"], sum["hotkeys_state_up"]
+            printf "  switched off by macOS: %d for a timeout, %d for user input (%d warnings)\n", \
+                sum["timeouts"], sum["user_input"], off
+            printf "  Accessibility check, on its own thread: longest %.1f ms\n", max["trust_max_ms"]
+        }' "$results/tap.txt" | tee "$results/tap-summary.txt"
+fi
 echo "Results: $results"
 exit "$status"

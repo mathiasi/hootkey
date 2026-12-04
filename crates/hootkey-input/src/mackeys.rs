@@ -162,27 +162,42 @@ pub struct MacModifier {
     /// Its bit in the event's device flags (`NX_DEVICE*KEYMASK`), set while
     /// it is down, so left and right are told apart.
     pub device_flag: u64,
+    /// Its generic bit (`kCGEventFlagMask*`), the same for left and right.
+    pub generic_flag: u64,
 }
+
+/// `kCGEventFlagMaskShift`, `Control`, `Alternate` and `Command`.
+const SHIFT: u64 = 0x0002_0000;
+const CONTROL: u64 = 0x0004_0000;
+const OPTION: u64 = 0x0008_0000;
+const COMMAND: u64 = 0x0010_0000;
 
 const MODIFIERS: &[MacModifier] = {
     use ModifierKey::*;
-    const fn m(code: u16, key: ModifierKey, scan: u32, device_flag: u64) -> MacModifier {
+    const fn m(
+        code: u16,
+        key: ModifierKey,
+        scan: u32,
+        device_flag: u64,
+        generic_flag: u64,
+    ) -> MacModifier {
         MacModifier {
             code,
             key,
             scan,
             device_flag,
+            generic_flag,
         }
     }
     &[
-        m(0x3B, LeftCtrl, 0x1D, 0x0000_0001),
-        m(0x3E, RightCtrl, 0xE01D, 0x0000_2000),
-        m(0x38, LeftShift, 0x2A, 0x0000_0002),
-        m(0x3C, RightShift, 0x36, 0x0000_0004),
-        m(0x3A, LeftAlt, 0x38, 0x0000_0020),
-        m(0x3D, RightAlt, 0xE038, 0x0000_0040),
-        m(0x37, LeftMeta, 0xE05B, 0x0000_0008),
-        m(0x36, RightMeta, 0xE05C, 0x0000_0010),
+        m(0x3B, LeftCtrl, 0x1D, 0x0000_0001, CONTROL),
+        m(0x3E, RightCtrl, 0xE01D, 0x0000_2000, CONTROL),
+        m(0x38, LeftShift, 0x2A, 0x0000_0002, SHIFT),
+        m(0x3C, RightShift, 0x36, 0x0000_0004, SHIFT),
+        m(0x3A, LeftAlt, 0x38, 0x0000_0020, OPTION),
+        m(0x3D, RightAlt, 0xE038, 0x0000_0040, OPTION),
+        m(0x37, LeftMeta, 0xE05B, 0x0000_0008, COMMAND),
+        m(0x36, RightMeta, 0xE05C, 0x0000_0010, COMMAND),
     ]
 };
 
@@ -198,6 +213,27 @@ pub fn modifier_code(key: ModifierKey) -> u16 {
         .iter()
         .find(|m| m.key == key)
         .map_or(0, |m| m.code)
+}
+
+/// Whether an event's own flags say modifier `key` was down when the event
+/// happened: its device bit is set, or, from a source that sets only the
+/// generic bits, its generic bit, which then counts for left and right.
+///
+/// Every key event carries the flags of its own moment, so the answer can't
+/// run ahead of the events the tap has seen, as the system's live key state
+/// can when the tap gets an event late.
+pub fn down_in(flags: u64, key: ModifierKey) -> bool {
+    let Some(m) = MODIFIERS.iter().find(|m| m.key == key) else {
+        return false;
+    };
+    if flags & m.device_flag != 0 {
+        return true;
+    }
+    let sides = MODIFIERS
+        .iter()
+        .filter(|n| n.generic_flag == m.generic_flag)
+        .fold(0, |bits, n| bits | n.device_flag);
+    flags & m.generic_flag != 0 && flags & sides == 0
 }
 
 /// The scan code [`crate::grab`] gets for Mac code `code` from a keyboard
@@ -326,12 +362,69 @@ mod tests {
             assert_eq!(code_of(PhysicalKey::Other(m.scan), Ansi), Some(m.code));
             assert_eq!(modifier_code(m.key), m.code);
             assert_eq!(m.device_flag.count_ones(), 1, "{m:?}");
+            assert_eq!(m.generic_flag.count_ones(), 1, "{m:?}");
+            assert_eq!(m.device_flag & m.generic_flag, 0, "{m:?}");
             for n in &MODIFIERS[i + 1..] {
                 assert!(n.code != m.code && n.key != m.key, "{m:?} {n:?}");
                 assert_eq!(n.device_flag & m.device_flag, 0, "{m:?} {n:?}");
             }
         }
         assert_eq!(MODIFIERS.len(), 8);
+    }
+
+    #[test]
+    fn an_events_flags_say_which_modifiers_were_down() {
+        use ModifierKey::*;
+        // Left ⌘ and left ⇧, as the keyboard sends them with Space.
+        let flags = COMMAND | 0x08 | SHIFT | 0x02 | 0x100;
+        let down: Vec<_> = MODIFIERS
+            .iter()
+            .map(|m| m.key)
+            .filter(|&k| down_in(flags, k))
+            .collect();
+        assert_eq!(down, vec![LeftShift, LeftMeta]);
+        assert!(!down_in(0x100, LeftMeta), "nothing down");
+        assert!(!down_in(0x08, LeftShift), "another modifier's bit");
+    }
+
+    #[test]
+    fn generic_bits_alone_count_for_either_side() {
+        use ModifierKey::*;
+        // Some injected events set only the generic bits.
+        assert!(down_in(COMMAND, LeftMeta));
+        assert!(down_in(COMMAND, RightMeta));
+        assert!(!down_in(COMMAND, LeftShift));
+        // With a side's own bit, only that side.
+        assert!(down_in(COMMAND | 0x10, RightMeta));
+        assert!(!down_in(COMMAND | 0x10, LeftMeta));
+    }
+
+    #[test]
+    fn the_hotkey_matches_by_its_own_flags_whatever_comes_after() {
+        // The tap got Space late: by then ⇧ and ⌘ were up in the system's
+        // live state, but Space's own flags still have them down.
+        let mut s = GrabState::new(Hotkey::CMD_SHIFT_SPACE, Arc::new(AtomicBool::new(false)));
+        let at = Timestamp::now();
+        for code in [0x37, 0x38] {
+            let m = modifier(code).unwrap();
+            s.on_key(
+                RawKey {
+                    scan: m.scan,
+                    down: true,
+                    at,
+                },
+                |_| false,
+            );
+        }
+        let flags = COMMAND | 0x08 | SHIFT | 0x02;
+        let space = RawKey {
+            scan: to_scan(SPACE, Iso),
+            down: true,
+            at,
+        };
+        let d = s.on_key(space, |m| down_in(flags, m));
+        assert!(d.swallow);
+        assert!(matches!(d.report, Some(HookEvent::Hotkey { .. })));
     }
 
     #[test]
