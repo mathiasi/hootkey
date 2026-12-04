@@ -675,6 +675,8 @@ fn the_hotkey_waits_for_a_frame_after_the_hints_went() {
     let r = rig.hotkey().refresh.unwrap();
     assert_eq!((r.wanted, r.read, r.late), (1, 0, 1), "{r:?}");
     assert_eq!(rig.reads(), reads);
+    // It changed while the hints were up: ours, as far as anyone can tell.
+    assert_eq!(r.why.ours, 1, "{r:?}");
     // A frame after the hide: it is.
     thread::sleep(params.hide_margin * 2);
     rig.change(1, CARET, 50);
@@ -685,6 +687,9 @@ fn the_hotkey_waits_for_a_frame_after_the_hints_went() {
         (1, 1, 1, 0),
         "{r:?}"
     );
+    // That frame was the app's own.
+    assert_eq!(r.why.ours, 0, "{r:?}");
+    assert_eq!(r.why.unsettled + r.why.due, 1, "{r:?}");
 }
 
 #[test]

@@ -2,6 +2,42 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-049 · 2026-12-04 · Our hints' frames dirty tiles, but don't make them hot or wait
+
+- **Context:** D-042 and D-046 left one option open: not counting our own hints' frames as changes. Each hotkey's hints dirty every tile on their monitor. In the checks, that made tiles hot or kept them behind a repeating tile's wait, so the next hotkey wanted them again (D-046's two effects). In daily use on 2026-12-03, a hotkey 10–60 s after the last still wanted 38–41 of a display's 84 tiles on average, against 56–58 at 1.5–3 s (n = 116 hotkeys). So our hints weren't the only cause.
+  - **Our overlay presents its whole monitor** (`Present` without dirty rects, and `SW_HIDE` to hide). A frame with our hints in it says the whole monitor changed, so what else changed in it can't be told apart. Not counting those frames would miss real changes, and vision would put hints on what had moved.
+- **Options:**
+  - Ignore frames while our hints may be on screen. The fewest reads, but changes in those frames go unseen.
+  - Have the overlay present only its hints' rects, and keep its window up while hidden. It changes the overlay and leaves a window up over full-screen apps. Not tried.
+  - Count them as changes, but not toward a tile's being hot or its repeats' wait. Every change is still seen.
+- **Decision:** the third. Frames from the show until the frame `hide_margin` after the hide (`Hold`, `crates/hootkey-engine/src/vision.rs`) go to `TileCache::frame_under_hints` (`crates/hootkey-tilecache/src/cache.rs`):
+  - their tiles are dirty, as with any frame, and settle 150 ms after them;
+  - they aren't counted among the monitor's frames or a tile's changes for the hot test, and a hot tile cools from its newest change outside them;
+  - a read that then finds a tile's pixels unchanged isn't a repeat;
+  - a tile changed only in them is read a second after its last background read, not after a repeating tile's wait of up to 16 s.
+  - **The log:** `invokes.jsonl` and the report say why the tiles wanted at the hotkey weren't clean, each by the first reason that held: capture had stopped (`wanted_blind`), changed only under our hints (`wanted_ours`), hot (`wanted_hot`), changed in the last 150 ms (`wanted_unsettled`), waiting to be read again (`wanted_waiting`), or due (`wanted_due`). Counts only.
+
+  Accepted by the user on 2026-12-04.
+- **Measurements:** `measure-run.ps1 -PerCase 10` and `check-run.ps1 -Check canvas`, in two hands-off runs on 2026-12-04 that you approved, against D-046's runs with its fix (251fc58, 2026-12-03). The first run's build (d0e9e67) didn't cool hot tiles from their own changes yet; the second's (e9d96da) did.
+
+  | | D-046 | First build | Second build |
+  | --- | --- | --- | --- |
+  | Canvas: buttons clicked on displays 1, 5 and 6 | 95, 100, 100 | 95, 100, 100 | 95, 100, 100 |
+  | Canvas: tiles wanted (n = 300) | 6,894 | 2,790 | 1,072 |
+  | Canvas: invokes with tiles late | 136 | 31 | 21 |
+  | Canvas: hashed nothing, a read not back | 3, 4 | 0, 0 | 2, 1 |
+  | Measure run: tiles wanted (n = 90) | 1,960 | 2,838 | 1,467 |
+  | Measure run: invokes with tiles late | 30 | 39 | 24 |
+  | Measure run: hashed nothing, a read not back | 1, 4 | 0, 0 | 6, 0 |
+  | Measure run: t2 at p50 and p95, ms | 27.4, 51.6 | 22.5, 33.7 | 22.9, 39.7 |
+
+  - **D-046's two effects are gone** in the canvas check. Display 6 had wanted 84 tiles at about every fourth hotkey: with the second build it wanted 4 in all, at 2 of its 100. Display 5 had wanted 39–58 at every other hotkey: it wanted any at 18 of 100.
+  - **The first build kept hot tiles hot.** Tiles made hot as the measure run's Explorer window opened stayed hot while our hints came about a second apart, since our frames moved the change they cool from. Display 5 wanted 73–77 tiles at each of 9 hotkeys. The second build cools them from their own changes.
+  - **Why tiles were wanted, with the second build:** in the measure run, none of the 1,467 had changed only under our hints. 885 were waiting to be read again, 282 had just changed, 228 were hot and 72 were due. In the canvas check, 421 of the 1,072 had changed only under our hints, 318 of them at the 8 hotkeys on display 1 (150%) that wanted all its 40 tiles.
+  - **The background reads more** while hotkeys come, since it reads what our hints dirtied after each one. In the canvas check it read 5,500–11,100 tiles a minute, against 4,000–6,700, in 2.0–2.7 s of the worker's time a minute, against 1.4–1.8 s. Without a hotkey there is no such frame.
+  - **6 hotkeys hashed nothing in the measure run,** all on display 1 in Edge, within 8 s. In 3 the worker started after the deadline, busy in a read, as in D-046's runs. In 3 it started within 1.6 ms and planned no read: not even one tile fitted in the time left. So the cost it had learned for a read on display 1 was likely over 7 ms then. That minute, the background spent 2.2 s on tiles, against 0.8–1.0 s in the others.
+- **Not measured:** daily use with this build; idle, where nothing changes without a hotkey; whether the learned cost was what stopped those 3 reads; the measure run against D-046's on the same screen, as the window in front wasn't the same.
+
 ## D-048 · 2026-12-03 · A second, signed build with `uiAccess`, beside the default one
 
 - **Context:** in daily use, Windows' own popups and the taskbar's previews get no usable hints, and elevated apps get no hotkey.
@@ -156,7 +192,7 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **Measure run** (n = 90, all complete): 1,960 tiles wanted, against 2,607 with the first build and 1,075 in step 9's run. Of the 30 invokes that wanted 40 or more, 1 hashed nothing and 28 hashed 8 or more, nearest first: 775 of their 1,867 tiles. A read wasn't back by 10 ms in 4.
   - **t2 was slower:** 27.4 ms at p50 and 51.6 at p95, against 22.3 and 33.1. Vision ended by 10.3 ms in all 90 invokes. The screen had more on it, 938 hints at p50 against 648, and the slow invokes were in the Claude app, where the accessibility snapshot took up to 84 ms. In Explorer and Edge, t2 was 39.1 and 38.5 ms at p95 (n = 30 each), against 31.4 and 33.5.
 - **Not measured:** daily use; how far the learned costs were from each read's; how often the two effects above start; how much of the slower t2 was the screen's.
-- **Still open:** D-042's other option, not counting our own hints' frames as changes, would cut the tiles wanted, and would end both effects above.
+- **Still open:** D-042's other option, not counting our own hints' frames as changes, would cut the tiles wanted, and would end both effects above. Taken up in D-049.
 
 ## D-045 · 2026-12-02 · The idle bar counts only minutes that are truly still
 

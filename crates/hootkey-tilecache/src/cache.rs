@@ -20,6 +20,14 @@
 //! read, nearest the cursor first. Those reads leave the background's
 //! schedule alone.
 //!
+//! **Our own hints** are in the frames from their show until just after
+//! they are hidden, and our overlay presents its whole monitor, so what
+//! else changed in those frames can't be told apart. Their tiles are dirty
+//! as with any frame. But those frames don't make a tile hot or keep it
+//! so, a read that then finds a tile's pixels unchanged isn't a repeat,
+//! and a tile changed only in them is read a second after its last
+//! background read, not after a repeating tile's longer wait (D-049).
+//!
 //! While capture is closed, changes go unseen: [`TileCache::lost`] makes
 //! every tile dirty, and **blind** until a read of an image from after it,
 //! so a result from before is never taken for what is on screen.
@@ -28,7 +36,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hootkey_core::{Monitor, Point, Rect, Timestamp};
-use hootkey_vision::{Detection, TileImage};
+use hootkey_vision::{Detection, TileImage, Wanted};
 
 use crate::seams::{self, TileDetections};
 use crate::{TileError, TileGrid, pixels};
@@ -178,7 +186,11 @@ struct Tile {
     area_px: Rect,
     /// Read in the background, and at the hotkey.
     watched: bool,
+    /// Its newest change, in our hints' frames too: what it settles from.
     last_change: Option<Timestamp>,
+    /// Its newest change outside our hints' frames: what it cools from
+    /// when hot.
+    last_own: Option<Timestamp>,
     /// The first change no read has seen; `None` when clean.
     since: Option<Timestamp>,
     /// The image its newest result was read from.
@@ -194,6 +206,9 @@ struct Tile {
     /// first image after capture opened again. A read that then finds the
     /// pixels it last had isn't a repeat: nothing changed here.
     whole: bool,
+    /// Its changes since its newest result all came in frames our own
+    /// hints may have been in.
+    ours: bool,
     /// Capture stopped since its newest result's image: that result may be
     /// of something no longer there.
     blind: bool,
@@ -205,7 +220,7 @@ impl Tile {
     fn changed(&mut self, frame: u64, at: Timestamp, recent: u32, p: &Params) {
         // Still for a whole window: it has cooled.
         if self
-            .last_change
+            .last_own
             .is_some_and(|l| at.duration_since(l) >= p.hot_window)
         {
             self.hot = false;
@@ -218,7 +233,9 @@ impl Tile {
         };
         self.changes = kept | 1;
         self.frame = frame;
+        self.ours = false;
         self.last_change = Some(self.last_change.map_or(at, |l| l.max(at)));
+        self.last_own = Some(self.last_own.map_or(at, |l| l.max(at)));
         // A read may already have seen it, if the frame came late.
         if self.since.is_none() && self.image.is_none_or(|i| at > i) {
             self.since = Some(at);
@@ -231,10 +248,26 @@ impl Tile {
         }
     }
 
+    /// Changed in a frame our own hints may have been in: dirty, since
+    /// anything else in the frame may have changed it too, but not toward
+    /// being hot, nor keeping it so.
+    fn changed_under_hints(&mut self, at: Timestamp) {
+        let clean = self.since.is_none();
+        self.last_change = Some(self.last_change.map_or(at, |l| l.max(at)));
+        if self.since.is_none() && self.image.is_none_or(|i| at > i) {
+            self.since = Some(at);
+        }
+        if self.since.is_some() {
+            self.ours = self.ours || clean;
+        }
+        // Whatever a read then finds is no sign of the tile's own changes.
+        self.whole = true;
+    }
+
     fn is_hot(&self, now: Timestamp, p: &Params) -> bool {
         self.hot
             && self
-                .last_change
+                .last_own
                 .is_some_and(|l| now.duration_since(l) < p.hot_window)
     }
 
@@ -249,10 +282,23 @@ impl Tile {
             return None;
         }
         let since = self.since?;
-        let quiet = if self.hot { p.hot_window } else { p.settle };
-        let mut at = self.last_change.map_or(since, |l| l.saturating_add(quiet));
+        let mut at = self
+            .last_change
+            .map_or(since, |l| l.saturating_add(p.settle));
+        // A hot tile is due once it has been still for a whole window.
+        if self.hot
+            && let Some(l) = self.last_own
+        {
+            at = at.max(l.saturating_add(p.hot_window));
+        }
         if let Some(r) = self.read_at {
-            at = at.max(r.saturating_add(self.interval(p)));
+            // Our hints' frames don't put it behind its repeats' wait.
+            let interval = if self.ours {
+                p.read_interval
+            } else {
+                self.interval(p)
+            };
+            at = at.max(r.saturating_add(interval));
         }
         Some(at)
     }
@@ -276,6 +322,9 @@ impl Tile {
             Some(l) if l > image => Some(self.first_change_after(image, frames).unwrap_or(l)),
             _ => None,
         };
+        if self.since.is_none() {
+            self.ours = false;
+        }
     }
 
     fn first_change_after(&self, image: Timestamp, frames: &Frames) -> Option<Timestamp> {
@@ -328,6 +377,7 @@ impl TileCache {
                 area_px: physical(&bounds, s, monitor.size_px),
                 watched: true,
                 last_change: None,
+                last_own: None,
                 since: Some(at),
                 image: None,
                 read_at: None,
@@ -336,6 +386,7 @@ impl TileCache {
                 hot: false,
                 repeats: 0,
                 whole: false,
+                ours: false,
                 blind: false,
                 results: Vec::new(),
             })
@@ -403,10 +454,7 @@ impl TileCache {
     /// A frame put on screen at `at` changed `dirty`, in the monitor's
     /// physical pixels, move rects included.
     pub fn frame(&mut self, at: Timestamp, dirty: &[Rect]) {
-        let s = f64::from(self.scale);
-        self.dirty.clear();
-        self.dirty
-            .extend(dirty.iter().filter_map(|r| logical(r, s, self.logical)));
+        self.set_dirty(dirty);
         let n = self.frames.push(at);
         let recent = self.frames.within(at, self.params.hot_window);
         let (w, h) = self.size_px;
@@ -428,6 +476,31 @@ impl TileCache {
         }
     }
 
+    /// A frame as with [`TileCache::frame`], put on screen while our own
+    /// hints may have been on it (D-049). Its tiles are dirty, but it
+    /// doesn't make them hot or keep them so, and isn't counted among the
+    /// monitor's frames.
+    pub fn frame_under_hints(&mut self, at: Timestamp, dirty: &[Rect]) {
+        self.set_dirty(dirty);
+        for t in &mut self.tiles {
+            if self
+                .dirty
+                .iter()
+                .any(|r| r.intersection(&t.bounds).is_some())
+            {
+                t.changed_under_hints(at);
+            }
+        }
+    }
+
+    /// `dirty`, in physical pixels, as logical rects within the monitor.
+    fn set_dirty(&mut self, dirty: &[Rect]) {
+        let s = f64::from(self.scale);
+        self.dirty.clear();
+        self.dirty
+            .extend(dirty.iter().filter_map(|r| logical(r, s, self.logical)));
+    }
+
     /// Capture stopped at `at`: what changes from then on goes unseen. Every
     /// tile is dirty from `at`, and blind until a read of an image put on
     /// screen after it. The first such read that finds a tile's old pixels
@@ -438,6 +511,7 @@ impl TileCache {
             t.last_change = Some(t.last_change.map_or(at, |l| l.max(at)));
             t.since = t.since.or(Some(at));
             t.whole = true;
+            t.ours = false;
             t.blind = true;
         }
         self.rejoin = true;
@@ -531,6 +605,34 @@ impl TileCache {
             .collect();
         ids.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         ids.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// Why each of `ids` isn't clean at `now`, such as those of
+    /// [`TileCache::on_demand`]: each counted in the first of [`Wanted`]'s
+    /// reasons that holds for it. Clean tiles aren't counted.
+    pub fn why(&self, ids: &[TileId], now: Timestamp) -> Wanted {
+        let p = &self.params;
+        let mut w = Wanted::default();
+        for t in ids.iter().map(|id| &self.tiles[id.0]) {
+            if t.since.is_none() {
+                continue;
+            }
+            let n = if t.blind {
+                &mut w.blind
+            } else if t.ours {
+                &mut w.ours
+            } else if t.is_hot(now, p) {
+                &mut w.hot
+            } else if !t.settled(now, p) {
+                &mut w.unsettled
+            } else if t.due_at(p).is_some_and(|d| d > now) {
+                &mut w.waiting
+            } else {
+                &mut w.due
+            };
+            *n += 1;
+        }
+        w
     }
 
     /// The tile's logical pixels, from `src`: physical pixels whose top-left

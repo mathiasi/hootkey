@@ -700,3 +700,127 @@ fn read_of(at: u64, image: u64) -> Read {
         at_hotkey: false,
     }
 }
+
+#[test]
+fn frames_under_our_hints_dirty_tiles_but_dont_make_them_hot() {
+    let mut c = cache();
+    clean(&mut c, 0);
+    let first = id_at(&c, 0, 0);
+    // A second of frames while our hints are up, each over the caret.
+    for k in 0..60 {
+        c.frame_under_hints(ms(2000 + k * 1000 / 60), &[CARET]);
+    }
+    assert!(matches!(c.state(first, ms(3000)), TileState::Dirty { .. }));
+    assert_eq!(c.frames.count, 0);
+    // They don't count toward the 7 changes that make it hot: 6 of its
+    // own can still settle.
+    let t = frames_60(&mut c, 3000, 6, CARET, None);
+    assert!(matches!(c.state(first, ms(t)), TileState::Dirty { .. }));
+    c.frame(ms(t + 16), &[CARET]);
+    assert!(matches!(c.state(first, ms(t + 16)), TileState::Hot { .. }));
+}
+
+#[test]
+fn a_hot_tile_cools_while_our_hints_come_and_go() {
+    let mut c = cache();
+    clean(&mut c, 0);
+    let first = id_at(&c, 0, 0);
+    let last = frames_60(&mut c, 2000, 30, CARET, None);
+    assert!(matches!(c.state(first, ms(last)), TileState::Hot { .. }));
+    // Our hints' frames every 400 ms, as with hotkeys a second apart: no
+    // second without a frame.
+    for k in 1..=6 {
+        c.frame_under_hints(ms(last + k * 400), &[CARET]);
+    }
+    // Still for a second of its own: cooled, and due once our last frame
+    // has settled.
+    assert!(matches!(
+        c.state(first, ms(last + 2500)),
+        TileState::Dirty { .. }
+    ));
+    assert_eq!(c.next_due(), Some(ms(last + 2550)));
+}
+
+/// The caret's tile, after 3 background reads that each found its old
+/// pixels: its next background read waits 8 s from the last, at 7600.
+fn repeating_three_times(c: &mut TileCache) -> TileId {
+    clean(c, 0);
+    let caret = id_at(c, 0, 0);
+    for (change, at) in [(1000, 1200), (3300, 3400), (7500, 7600)] {
+        c.frame(ms(change), &[CARET]);
+        assert_eq!(c.lookup(caret, read(at), 0), Lookup::Cached);
+    }
+    assert_eq!(c.repeating(), 1);
+    c.frame(ms(8000), &[CARET]);
+    assert_eq!(c.next_due(), Some(ms(15_600)));
+    assert_eq!(c.lookup(caret, read(15_600), 0), Lookup::Cached);
+    caret
+}
+
+#[test]
+fn a_tile_changed_only_under_our_hints_is_read_a_second_after_its_last_read() {
+    let mut c = cache();
+    let caret = repeating_three_times(&mut c);
+    // 4 repeats now: 16 s for a change of its own.
+    c.frame_under_hints(ms(16_000), &[CARET]);
+    assert_eq!(c.next_due(), Some(ms(16_600)));
+    assert_eq!(c.why(&[caret], ms(16_100)).ours, 1);
+    // Finding its old pixels then isn't a repeat, though the frame wasn't
+    // of the whole screen.
+    let repeats = c.tiles[caret.index()].repeats;
+    assert_eq!(c.lookup(caret, read(16_600), 0), Lookup::Cached);
+    assert_eq!(c.tiles[caret.index()].repeats, repeats);
+    assert_eq!(c.state(caret, ms(16_600)), TileState::Clean);
+    // Its own next change waits its full time again.
+    c.frame(ms(17_000), &[CARET]);
+    assert_eq!(c.next_due(), Some(ms(32_600)));
+}
+
+#[test]
+fn a_change_of_its_own_after_our_hints_puts_the_tile_back_on_its_wait() {
+    let mut c = cache();
+    let caret = repeating_three_times(&mut c);
+    c.frame_under_hints(ms(16_000), &[CARET]);
+    c.frame(ms(16_300), &[CARET]);
+    assert_eq!(c.next_due(), Some(ms(31_600)));
+    assert_eq!(c.why(&[caret], ms(16_500)).waiting, 1);
+    // And a tile dirty of its own stays so under our hints.
+    c.frame_under_hints(ms(16_600), &[CARET]);
+    assert_eq!(c.next_due(), Some(ms(31_600)));
+}
+
+#[test]
+fn why_counts_each_wanted_tile_once_by_its_first_reason() {
+    let mut c = cache();
+    clean(&mut c, 0);
+    let a = id_at(&c, 0, 0);
+    let b = id_at(&c, 448, 224);
+    let far = id_at(&c, 1024, 544);
+    let video = Rect::new(600, 300, 40, 40);
+    let last = frames_60(&mut c, 2000, 60, video, None);
+    c.frame(ms(last + 10), &[CARET]);
+    let now = ms(last + 20);
+    assert_eq!(
+        c.why(&c.on_demand(Point::new(0, 0)), now),
+        Wanted {
+            hot: 1,
+            unsettled: 1,
+            ..Wanted::default()
+        }
+    );
+    // Clean tiles aren't counted.
+    assert_eq!(c.why(&[far], now), Wanted::default());
+    // Settled, and last read over a second ago: due.
+    assert_eq!(c.why(&[a], ms(last + 200)).due, 1);
+    c.frame_under_hints(ms(last + 300), &[Rect::new(1100, 600, 10, 10)]);
+    assert_eq!(c.why(&[far], ms(last + 310)).ours, 1);
+    c.lost(ms(last + 400));
+    let w = c.why(&[a, b, far], ms(last + 500));
+    assert_eq!(
+        w,
+        Wanted {
+            blind: 3,
+            ..Wanted::default()
+        }
+    );
+}
