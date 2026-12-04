@@ -24,16 +24,16 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **Opening:** a kept stream has its first frame 62–75 ms after asking at p50, under 87; a new one 91–98, under 105. Speeding a slowed stream up takes as long, 58–105 ms.
   - **A full-screen video cost about 14.5 points of a core more with a stream open:** WindowServer 32.8% against 21.6%, `replayd` 2.4 against 0.1, our process 1.1. Chrome's share didn't change. 6 slices each, ABBA.
   - **A lock didn't pause the stream:** the lock screen came at 30–54 whole frames a second. **Display sleep ended it** with `SCStreamErrorDomain` −3815, and it didn't start again after wake.
-- **Decision (proposed):**
+- **Decision:**
   - **Vision's streams capture at the display's points** (`captureResolution` nominal, the display's size in points), queue depth 3, up to 60 frames a second, BGRA.
   - **A read uses the newest complete frame,** which the stream's handler holds until the next one comes. A read locks it for reading and copies the wanted tiles' bounding box, row by row; tiles are cut from that. No copy of our own and no screenshots.
   - **Dirty rects are in the output's pixels.** Each is grown by a point before it marks tiles dirty.
-  - **Hootkey's own windows are left out of vision's filter.** This doesn't meet step 9's rule, which asked that our shows and hides make no dirty rects: they still dirty nearly the whole display. It is proposed anyway, since vision's pixels then never hold our hints. Their frames still dirty tiles, and D-049 already keeps them from making tiles hot or waiting. `--measure` keeps its own streams, with our windows in.
+  - **Hootkey's own windows are left out of vision's filter.** This doesn't meet step 9's rule, which asked that our shows and hides make no dirty rects: they still dirty nearly the whole display. It was chosen anyway, since vision's pixels then never hold our hints. Their frames still dirty tiles, and D-049 already keeps them from making tiles hot or waiting. `--measure` keeps its own streams, with our windows in.
   - **Capture parks after 60 s without input by stopping its streams,** keeping them, as D-037. Slowing costs 0.17 points, keeps the indicator on and comes back no sooner. At the hotkey, D-043's first hotkey after a park has no vision; frames come about 70–100 ms later.
   - **Capture closes 2 s into a full-screen app,** as D-038.
   - **It stops on a lock and on display sleep.** After a lock it starts the same streams again once unlocked. Display sleep ends them, so after it, once awake and unlocked, it opens new ones from `SCShareableContent` fetched again.
 
-  Not yet accepted.
+  Accepted by the user on 2026-12-04.
 - **Not measured:** reading straight from the held frame's surface without copying; whether a read held across the next frame makes the stream allocate a third surface; opening at points, or with Hootkey's overlay up; WindowServer's memory; battery, Low Power Mode and heat; whether macOS asks again after a month; whether the full-screen video dropped frames.
 
 ## D-049 · 2026-12-04 · Our hints' frames dirty tiles, but don't make them hot or wait
