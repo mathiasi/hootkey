@@ -23,3 +23,7 @@ Thumbs.db
 
 # Screenshots of real apps from `collect` (docs/PLAN.md): never committed
 /corpus/local/
+
+# The `npx skills` CLI's own copy of each skill. Claude Code reads only
+# .claude/skills, which is committed with skills-lock.json.
+/.agents/
