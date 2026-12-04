@@ -720,6 +720,27 @@ fn frames_under_our_hints_dirty_tiles_but_dont_make_them_hot() {
     assert!(matches!(c.state(first, ms(t + 16)), TileState::Hot { .. }));
 }
 
+#[test]
+fn a_hot_tile_cools_while_our_hints_come_and_go() {
+    let mut c = cache();
+    clean(&mut c, 0);
+    let first = id_at(&c, 0, 0);
+    let last = frames_60(&mut c, 2000, 30, CARET, None);
+    assert!(matches!(c.state(first, ms(last)), TileState::Hot { .. }));
+    // Our hints' frames every 400 ms, as with hotkeys a second apart: no
+    // second without a frame.
+    for k in 1..=6 {
+        c.frame_under_hints(ms(last + k * 400), &[CARET]);
+    }
+    // Still for a second of its own: cooled, and due once our last frame
+    // has settled.
+    assert!(matches!(
+        c.state(first, ms(last + 2500)),
+        TileState::Dirty { .. }
+    ));
+    assert_eq!(c.next_due(), Some(ms(last + 2550)));
+}
+
 /// The caret's tile, after 3 background reads that each found its old
 /// pixels: its next background read waits 8 s from the last, at 7600.
 fn repeating_three_times(c: &mut TileCache) -> TileId {

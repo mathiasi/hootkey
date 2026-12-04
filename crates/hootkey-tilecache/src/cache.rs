@@ -23,8 +23,8 @@
 //! **Our own hints** are in the frames from their show until just after
 //! they are hidden, and our overlay presents its whole monitor, so what
 //! else changed in those frames can't be told apart. Their tiles are dirty
-//! as with any frame. But those frames don't count toward a tile being
-//! hot, a read that then finds a tile's pixels unchanged isn't a repeat,
+//! as with any frame. But those frames don't make a tile hot or keep it
+//! so, a read that then finds a tile's pixels unchanged isn't a repeat,
 //! and a tile changed only in them is read a second after its last
 //! background read, not after a repeating tile's longer wait (D-049).
 //!
@@ -186,7 +186,11 @@ struct Tile {
     area_px: Rect,
     /// Read in the background, and at the hotkey.
     watched: bool,
+    /// Its newest change, in our hints' frames too: what it settles from.
     last_change: Option<Timestamp>,
+    /// Its newest change outside our hints' frames: what it cools from
+    /// when hot.
+    last_own: Option<Timestamp>,
     /// The first change no read has seen; `None` when clean.
     since: Option<Timestamp>,
     /// The image its newest result was read from.
@@ -216,7 +220,7 @@ impl Tile {
     fn changed(&mut self, frame: u64, at: Timestamp, recent: u32, p: &Params) {
         // Still for a whole window: it has cooled.
         if self
-            .last_change
+            .last_own
             .is_some_and(|l| at.duration_since(l) >= p.hot_window)
         {
             self.hot = false;
@@ -231,6 +235,7 @@ impl Tile {
         self.frame = frame;
         self.ours = false;
         self.last_change = Some(self.last_change.map_or(at, |l| l.max(at)));
+        self.last_own = Some(self.last_own.map_or(at, |l| l.max(at)));
         // A read may already have seen it, if the frame came late.
         if self.since.is_none() && self.image.is_none_or(|i| at > i) {
             self.since = Some(at);
@@ -245,7 +250,7 @@ impl Tile {
 
     /// Changed in a frame our own hints may have been in: dirty, since
     /// anything else in the frame may have changed it too, but not toward
-    /// being hot.
+    /// being hot, nor keeping it so.
     fn changed_under_hints(&mut self, at: Timestamp) {
         let clean = self.since.is_none();
         self.last_change = Some(self.last_change.map_or(at, |l| l.max(at)));
@@ -262,7 +267,7 @@ impl Tile {
     fn is_hot(&self, now: Timestamp, p: &Params) -> bool {
         self.hot
             && self
-                .last_change
+                .last_own
                 .is_some_and(|l| now.duration_since(l) < p.hot_window)
     }
 
@@ -277,8 +282,15 @@ impl Tile {
             return None;
         }
         let since = self.since?;
-        let quiet = if self.hot { p.hot_window } else { p.settle };
-        let mut at = self.last_change.map_or(since, |l| l.saturating_add(quiet));
+        let mut at = self
+            .last_change
+            .map_or(since, |l| l.saturating_add(p.settle));
+        // A hot tile is due once it has been still for a whole window.
+        if self.hot
+            && let Some(l) = self.last_own
+        {
+            at = at.max(l.saturating_add(p.hot_window));
+        }
         if let Some(r) = self.read_at {
             // Our hints' frames don't put it behind its repeats' wait.
             let interval = if self.ours {
@@ -365,6 +377,7 @@ impl TileCache {
                 area_px: physical(&bounds, s, monitor.size_px),
                 watched: true,
                 last_change: None,
+                last_own: None,
                 since: Some(at),
                 image: None,
                 read_at: None,
@@ -464,8 +477,9 @@ impl TileCache {
     }
 
     /// A frame as with [`TileCache::frame`], put on screen while our own
-    /// hints may have been on it (D-049). Its tiles are dirty, but it isn't
-    /// counted toward any tile being hot, nor among the monitor's frames.
+    /// hints may have been on it (D-049). Its tiles are dirty, but it
+    /// doesn't make them hot or keep them so, and isn't counted among the
+    /// monitor's frames.
     pub fn frame_under_hints(&mut self, at: Timestamp, dirty: &[Rect]) {
         self.set_dirty(dirty);
         for t in &mut self.tiles {
