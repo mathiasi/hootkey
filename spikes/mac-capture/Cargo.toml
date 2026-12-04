@@ -1,0 +1,33 @@
+[package]
+name = "mac-capture"
+description = "Spike L: ScreenCaptureKit for vision on the Mac."
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+# A throwaway spike: its own workspace, not built in CI (DECISIONS.md D-003).
+[workspace]
+
+[dependencies]
+hootkey-bench = { path = "../../crates/hootkey-bench" }
+hootkey-core = { path = "../../crates/hootkey-core" }
+hootkey-overlay = { path = "../../crates/hootkey-overlay" }
+hootkey-tilecache = { path = "../../crates/hootkey-tilecache" }
+hootkey-vision = { path = "../../crates/hootkey-vision" }
+png = "=0.18.1"
+serde_json = "=1.0.154"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "=0.6.2"
+dispatch2 = "=0.3.1"
+libc = "=0.2.191"
+objc2 = "=0.6.5"
+objc2-app-kit = "=0.3.2"
+objc2-core-foundation = "=0.3.2"
+objc2-core-graphics = "=0.3.2"
+objc2-core-media = "=0.3.2"
+objc2-core-video = "=0.3.2"
+objc2-foundation = "=0.3.2"
+objc2-quartz-core = "=0.3.2"
+objc2-screen-capture-kit = "=0.3.2"
