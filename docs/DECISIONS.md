@@ -2,6 +2,40 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-050 · 2026-12-04 · On the Mac, vision reads the held newest frame at points; its streams stop when parked, locked, asleep or under a full-screen app
+
+- **Context:** M3's Part B, vision on the Mac, needs ScreenCaptureKit streams, one per display (M3.md, step 9). It had to choose how a read gets pixels, at points or pixels, whether our own windows are in the frames, and when the streams run. Step 8's idle baseline left vision 0.057 points of a core under the 0.2% bar, counting what its streams cost other processes. Spike L ([L-capture.md](spikes/L-capture.md)) measured the options on the M1 Air, on the Dell (3008×1692 points at 2×) and the built-in display (1680×1050 at 2×).
+- **Options:**
+  - The reader: the stream's newest complete frame, held; a copy of our own from dirty rects, as D-034; or a screenshot per read.
+  - The resolution: the display's points, scaled by the window server, or its pixels, downscaled by us.
+  - Our windows: in vision's frames, or left out by its filter.
+  - Parking after 60 s without input (D-037): stop the streams, slow them to a frame a second, or keep them open.
+  - A full-screen app: close after 2 s (D-038), or keep the streams open.
+  - Lock and display sleep: stop, or let the stream pause by itself.
+- **Measurements:** Spike L, 2026-12-04, hands-off runs and 5 minutes at the Mac, all approved by the user:
+  - **Reads of 16 tiles while scrolling,** ms at p95. At pixels, held 8.0–10.6 on the Dell and 5.1–7.8 on the built-in display; a copy 11.8 and 5.5. At points, held 4.8 and 7.3 on the Dell in two runs, 2.3–3.0 on the built-in; a copy 2.6 and 1.5. **The tiles' bounding box, held, read row by row:** 3.5 at pixels and 4.1 at points on the Dell, 2.7 and 1.9 on the built-in. A screenshot took 48–88 ms at p50.
+  - **No reader cost the stream frames:** 55.6–57.3 complete frames a second while scrolling, held or not, at queue depths 3 to 8.
+  - **A copy of our own cost 15–30% of a core while scrolling at points,** 24–52% at pixels. The held frame costs nothing a frame.
+  - **The detector found the same at points as at pixels with our downscale:** 338 of 342 targets on our canvas and elements pages, on both displays. A page's tiles took 3.2 ms at points against 12–13 ms at pixels. A tile took 130 µs at points and 475 µs at pixels on the Mac; the difference is the downscale.
+  - **Memory:** a stream's frames came from 2 surfaces at every queue depth. At points both displays' take 53 MiB, at pixels 209 MiB.
+  - **At points, dirty rects miss a pixel at their edges,** about a row a frame. At pixels they cover every change.
+  - **Our hints with our app left out of the filter:** each show and hide still made one frame per display, dirty around all the hints, 97% of the display. No pixel in it changed. With our app in, 3–9% did.
+  - **An open stream on a still screen cost about 0.85 points of a core:** 0.11 in our process and 0.74 in `replayd`. Slowed to a frame a second, 0.17. Stopped, nothing measurable. macOS's recording indicator is in the menu bar while a stream runs, slowed or not, and goes about 2 s after it stops.
+  - **Opening:** a kept stream has its first frame 62–75 ms after asking at p50, under 87; a new one 91–98, under 105. Speeding a slowed stream up takes as long, 58–105 ms.
+  - **A full-screen video cost about 14.5 points of a core more with a stream open:** WindowServer 32.8% against 21.6%, `replayd` 2.4 against 0.1, our process 1.1. Chrome's share didn't change. 6 slices each, ABBA.
+  - **A lock didn't pause the stream:** the lock screen came at 30–54 whole frames a second. **Display sleep ended it** with `SCStreamErrorDomain` −3815, and it didn't start again after wake.
+- **Decision (proposed):**
+  - **Vision's streams capture at the display's points** (`captureResolution` nominal, the display's size in points), queue depth 3, up to 60 frames a second, BGRA.
+  - **A read uses the newest complete frame,** which the stream's handler holds until the next one comes. A read locks it for reading and copies the wanted tiles' bounding box, row by row; tiles are cut from that. No copy of our own and no screenshots.
+  - **Dirty rects are in the output's pixels.** Each is grown by a point before it marks tiles dirty.
+  - **Hootkey's own windows are left out of vision's filter.** This doesn't meet step 9's rule, which asked that our shows and hides make no dirty rects: they still dirty nearly the whole display. It is proposed anyway, since vision's pixels then never hold our hints. Their frames still dirty tiles, and D-049 already keeps them from making tiles hot or waiting. `--measure` keeps its own streams, with our windows in.
+  - **Capture parks after 60 s without input by stopping its streams,** keeping them, as D-037. Slowing costs 0.17 points, keeps the indicator on and comes back no sooner. At the hotkey, D-043's first hotkey after a park has no vision; frames come about 70–100 ms later.
+  - **Capture closes 2 s into a full-screen app,** as D-038.
+  - **It stops on a lock and on display sleep.** After a lock it starts the same streams again once unlocked. Display sleep ends them, so after it, once awake and unlocked, it opens new ones from `SCShareableContent` fetched again.
+
+  Not yet accepted.
+- **Not measured:** reading straight from the held frame's surface without copying; whether a read held across the next frame makes the stream allocate a third surface; opening at points, or with Hootkey's overlay up; WindowServer's memory; battery, Low Power Mode and heat; whether macOS asks again after a month; whether the full-screen video dropped frames.
+
 ## D-049 · 2026-12-04 · Our hints' frames dirty tiles, but don't make them hot or wait
 
 - **Context:** D-042 and D-046 left one option open: not counting our own hints' frames as changes. Each hotkey's hints dirty every tile on their monitor. In the checks, that made tiles hot or kept them behind a repeating tile's wait, so the next hotkey wanted them again (D-046's two effects). In daily use on 2026-12-03, a hotkey 10–60 s after the last still wanted 38–41 of a display's 84 tiles on average, against 56–58 at 1.5–3 s (n = 116 hotkeys). So our hints weren't the only cause.
