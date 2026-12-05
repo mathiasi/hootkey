@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Text: small components merged sideways, first into words, then words
-//! into lines.
+//! into lines. A stroke's height doesn't set the gap beside it (D-051).
 
 /// A box with inclusive bounds, in tile pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,8 +198,26 @@ pub(crate) fn icon_gap(core: u32) -> u32 {
     (core / 10).max(2)
 }
 
+/// A piece at least three times as tall as wide is one stroke: a letter
+/// such as "l", a rule, or the one edge that shows of a box too faint for
+/// the rest, as a light fill's can at 150%.
+fn stroke(p: &Piece) -> bool {
+    3 * p.b.w() <= p.b.h()
+}
+
+/// The height that sets the gap allowed between two pieces. A stroke's
+/// doesn't beside a piece that isn't one: a box's edge is as tall as the
+/// box, and by its height the gap would reach the next box's text.
+fn gap_core(a: &Piece, b: &Piece) -> u32 {
+    match (stroke(a), stroke(b)) {
+        (true, false) => b.core,
+        (false, true) => a.core,
+        _ => a.core.max(b.core),
+    }
+}
+
 pub(crate) fn words(a: &Piece, b: &Piece) -> u32 {
-    let core = a.core.max(b.core);
+    let core = gap_core(a, b);
     if icon_like(a) && icon_like(b) {
         icon_gap(core)
     } else {
@@ -207,8 +225,13 @@ pub(crate) fn words(a: &Piece, b: &Piece) -> u32 {
     }
 }
 
+/// Two words that are each one stroke are rarely words of one line, and
+/// often the facing edges of two boxes: they get the least gap.
 pub(crate) fn lines(a: &Piece, b: &Piece) -> u32 {
-    line_gap(a.core.max(b.core))
+    if stroke(a) && stroke(b) {
+        return line_gap(0);
+    }
+    line_gap(gap_core(a, b))
 }
 
 #[cfg(test)]
@@ -305,6 +328,34 @@ mod tests {
         assert_eq!(groups(&hole, words).len(), 1);
         let framed = [p(0, 0, 199, 29), p(20, 8, 60, 20)];
         assert_eq!(groups(&framed, words).len(), 2);
+    }
+
+    #[test]
+    fn a_stroke_does_not_widen_the_gap_to_the_next_word() {
+        // A label, its box's right edge 4 px after it and as tall as the
+        // box, then the next box's label 16 px on: by the edge's height the
+        // gap would be 18 px, by the text's it is 8.
+        let pieces = [p(0, 6, 40, 16), p(45, 0, 45, 23), p(62, 6, 100, 16)];
+        assert_eq!(
+            groups(&pieces, lines),
+            vec![
+                Bx {
+                    x0: 0,
+                    y0: 0,
+                    x1: 45,
+                    y1: 23
+                },
+                Bx {
+                    x0: 62,
+                    y0: 6,
+                    x1: 100,
+                    y1: 16
+                }
+            ]
+        );
+        // Two edges facing each other across the gap between boxes.
+        let edges = [p(45, 0, 45, 23), p(54, 0, 54, 23)];
+        assert_eq!(groups(&edges, lines).len(), 2);
     }
 
     #[test]
