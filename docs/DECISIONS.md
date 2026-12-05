@@ -2,6 +2,51 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-054 · 2026-12-05 · A tile's downscale sums in 16 bits, 3.6 times faster at 150%
+
+- **Context:** at the hotkey, display 1, at 150%, hashed only part of the tiles it wanted. In D-052's canvas check, 21 of 100 invokes wanted 34 tiles each and hashed 11–13 of them; the rest were late. In D-046's run it hashed 1–12 of 40 (n = 8). A tile cost 0.45 ms there at p50, against 0.04 ms at 100%, nearly all of it in the downscale from physical to logical pixels.
+- **What it was:** `pixels::downscale_from` averages each output pixel's area with 16.16 fixed-point weights, rows first, then columns. On one 256 × 256 tile at 1.5, main took about 25 µs for the weights, 267 µs for the rows and 207 µs for the columns.
+  - The weights called the maths library's floor, ceil and round for every pixel.
+  - The rows were summed in 32 bits. SSE2, the x86-64 baseline Hootkey builds for, has no 32-bit multiply of 4 lanes, so the compiler built one from slower steps.
+  - The columns ran one value at a time, with a list of weights per output pixel.
+- **Options:**
+  - Sum in 16 bits, 8 at a time, in a way that rounds exactly as the 32-bit sums did.
+  - A path for 1.5 alone, where each output pixel comes from 2 × 2 with fixed weights. Not tried: 1.25 and 1.75 would stay slow, and the general path gets most of it.
+  - SIMD by hand, or a newer target than SSE2. Not tried: the crate forbids `unsafe`, and Hootkey builds for the baseline.
+- **Decision:** the first, in `crates/hootkey-tilecache/src/pixels.rs`. The output is the same, byte for byte.
+  - The weights are worked out once into flat lists, padded to the same count of taps, with floor, ceil and round done on integers.
+  - Rows: each weight is split as 256 × a + b. The sum of r × a fits in 16 bits, and r × b is split again in bytes, so the sum rounds once, where the 32-bit one did.
+  - Columns: the high and low halves of each product, and the carries of the low halves' sum, give the same rounded byte. Two output pixels share one step of 8. A pixel that takes all of one column's weight, which doesn't fit in 16 bits, is written after.
+  - A reused output buffer is no longer zeroed first.
+
+  Accepted by the user on 2026-12-05.
+- **Measurements:** on 2026-12-05, main (a727235) against main with this (9b4f2af). D-053, merged since, changes only accessibility.
+
+  | | Main | With D-054 |
+  | --- | --- | --- |
+  | One tile's downscale at 150%, fixtures, p50 / p95 (n = 288) | 458 / 603 µs | 125 / 163 µs |
+  | One tile's downscale at 150%, corpus, p50 / p95 (n = 360) | 468 / 580 µs | 128 / 167 µs |
+  | Tiles whose bytes differ, fixtures / corpus (3 rounds) | | 0 of 576 / 0 of 1,872 |
+  | Bench, fixtures: a 150% page's 24 tiles (n = 4 pages) | 14.2–15.0 ms | 6.7–7.3 ms |
+  | Bench, corpus: a 150% monitor's 40 tiles (n = 3) | 24.1–25.2 ms | 11.5–12.7 ms |
+  | Bench, downscale per tile p95: fixtures / corpus | 522 / 460 µs | 212 / 149 µs |
+  | Fixtures: targets found, extras, hints in gaps | 676 of 684, 3, 489 | the same |
+  | Corpus: targets found, extras, hints in gaps | 1,122 of 1,553, 334, 337 | the same |
+  | Canvas check, display 1: buttons clicked (n = 100) | 100 (D-052's run) | 100 |
+  | Canvas check: hashing at the hotkey, a tile, p50 | 0.42 ms (n = 21) | 0.15 ms (n = 17) |
+  | Canvas check: invokes that wanted 20 tiles or more, tiles hashed | 253 of 714 (n = 21) | 324 of 468 (n = 15) |
+  | Canvas check: tiles hashed, all invokes | 255 of 716 | 427 of 571 |
+  | Canvas check: invokes with tiles late (n = 100) | 21 | 14 |
+
+  - **One tile** is a throwaway A/B in one process, main's code against this, on the same tiles. At 1.25, 1.75 and 2.0 on one tile it went from about 405, 575 and 520 µs to 114, 255–290 and 137 µs, with the same bytes. At 100% the downscale is a copy, unchanged.
+  - **Bench gate** (5 turns): passed. Downscale 0.62 times main's at p50 (74.8 → 46.5 µs; most tiles are at 100%), hash 1.02, search 1.01, seams 1.03, merge 1.05, all tiles of a monitor 1.00. Its p50 falls on the 100% images.
+  - **Golden files:** unchanged.
+  - **Tests:** 5 new. Two compare with main's code kept in the tests, on 528 cases of scale, area and origin, and on a reused buffer. Three compare with plain 32-bit sums: every pair of bytes for 2 rows, and random weights for 3–7 rows and 2–7 columns. Six bugs put in on purpose were all caught.
+  - **Canvas check,** `check-run.ps1 -Check canvas`, hands-off, about 2 minutes, approved by you. Only display 1 was connected. 100 of 100 clicked, all on vision hints, as in D-052's run. Hashing is per tile over the invokes that hashed 8 tiles or more. Invokes that wanted 20 tiles or more hashed 15–24 of them, 22 at p50, against 11–13. t1 was 10.8 ms at p95 in both runs.
+  - **14 invokes still had tiles late.** In them the read is now the larger part, 4.8 ms at p50 against 3.2 ms for hashing. Vision ended at 8.3 ms at p50, as it keeps 1 ms in hand (D-046).
+  - **The two runs wanted different tiles:** 571 against 716, and 15 invokes wanted 20 or more against 21. The screen isn't the same from run to run, so the shares compare better than the counts.
+- **Not measured:** the Mac build (ARM), displays 5 and 6, which weren't connected, and daily use.
+
 ## D-053 · 2026-12-05 · An icon whose click a much larger element handles gets a hint
 
 - **Context:** issue #42. In Chrome on Windows, Reddit's collapse button on a comment's thread line (⊖) got no hint. `hootkey-bench collect` on a thread showed the same thing at all four ⊖ in view:
