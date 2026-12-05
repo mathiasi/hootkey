@@ -5,8 +5,15 @@
 //! Two detections of the same kind from different tiles are one element if
 //! - they overlap by an IoU of at least a half (found twice), or
 //! - one of them reaches a tile edge that isn't the monitor's, they
-//!   overlap or touch across that edge, and along it they share at least
-//!   half of the shorter one's extent (cut in two).
+//!   overlap across that edge, and along it they share at least half of
+//!   the shorter one's extent (cut in two).
+//!
+//! A piece cut by its tile's edge that lies whole in another tile, which
+//! cuts it on fewer sides, is a sliver of something that tile saw better.
+//! If that tile found something of the same kind over it, the sliver gives
+//! way: it is dropped rather than joined. A tile that sees only a few
+//! pixels of a row of buttons can take them for one wide element, and
+//! joined, that would make the whole row one box (D-052).
 
 use hootkey_core::{Point, Rect};
 use hootkey_vision::Detection;
@@ -31,12 +38,41 @@ struct Item {
     shared: bool,
 }
 
+// Sides of a box, as bits.
+const LEFT: u8 = 1;
+const TOP: u8 = 2;
+const RIGHT: u8 = 4;
+const BOTTOM: u8 = 8;
+
 fn right(r: &Rect) -> i64 {
     i64::from(r.x) + i64::from(r.w)
 }
 
 fn bottom(r: &Rect) -> i64 {
     i64::from(r.y) + i64::from(r.h)
+}
+
+/// The sides on which `b` reaches an edge of `tile` that isn't the
+/// monitor's.
+fn cuts(b: &Rect, tile: &Rect, screen: &Rect) -> u8 {
+    let mut c = 0;
+    if tile.x > screen.x && b.x <= tile.x {
+        c |= LEFT;
+    }
+    if tile.y > screen.y && b.y <= tile.y {
+        c |= TOP;
+    }
+    if right(tile) < right(screen) && right(b) >= right(tile) {
+        c |= RIGHT;
+    }
+    if bottom(tile) < bottom(screen) && bottom(b) >= bottom(tile) {
+        c |= BOTTOM;
+    }
+    c
+}
+
+fn inside(b: &Rect, outer: &Rect) -> bool {
+    b.x >= outer.x && b.y >= outer.y && right(b) <= right(outer) && bottom(b) <= bottom(outer)
 }
 
 fn union(a: &Rect, b: &Rect) -> Rect {
@@ -54,14 +90,16 @@ fn overlap_1d(a0: i64, a1: i64, b0: i64, b1: i64) -> i64 {
     a1.min(b1) - a0.max(b0)
 }
 
-/// Two pieces of one element cut by a seam: overlapping or touching
-/// across it, and sharing half the shorter one's extent along it.
+/// Two pieces of one element cut by a seam: overlapping across it, and
+/// sharing half the shorter one's extent along it. Tiles overlap, so the
+/// other tile saw past the cut: a piece that only touches it is something
+/// else.
 fn cut_pair(a: &Item, b: &Item) -> bool {
     let (ra, rb) = (&a.b, &b.b);
     let ox = overlap_1d(i64::from(ra.x), right(ra), i64::from(rb.x), right(rb));
     let oy = overlap_1d(i64::from(ra.y), bottom(ra), i64::from(rb.y), bottom(rb));
-    let across_x = (a.cut_x || b.cut_x) && ox >= 0 && oy > 0 && 2 * oy >= i64::from(ra.h.min(rb.h));
-    let across_y = (a.cut_y || b.cut_y) && oy >= 0 && ox > 0 && 2 * ox >= i64::from(ra.w.min(rb.w));
+    let across_x = (a.cut_x || b.cut_x) && ox > 0 && oy > 0 && 2 * oy >= i64::from(ra.h.min(rb.h));
+    let across_y = (a.cut_y || b.cut_y) && oy > 0 && ox > 0 && 2 * ox >= i64::from(ra.w.min(rb.w));
     across_x || across_y
 }
 
@@ -79,13 +117,12 @@ fn find(parent: &mut [usize], mut i: usize) -> usize {
 pub fn join(monitor: (u32, u32), tiles: &[TileDetections<'_>]) -> Vec<Detection> {
     let mut items: Vec<Item> = Vec::new();
     let mut dets: Vec<Detection> = Vec::new();
+    // For each piece cut by its tile, the other tiles that saw it whole and
+    // cut it on fewer sides.
+    let mut better: Vec<Vec<usize>> = Vec::new();
     let screen = Rect::new(0, 0, monitor.0, monitor.1);
     for (t, td) in tiles.iter().enumerate() {
         let tile = td.tile;
-        let cut_l = tile.x > 0;
-        let cut_t = tile.y > 0;
-        let cut_r = right(&tile) < right(&screen);
-        let cut_b = bottom(&tile) < bottom(&screen);
         for d in td.detections {
             let b = Rect::new(
                 tile.x + d.bounds.x,
@@ -93,19 +130,34 @@ pub fn join(monitor: (u32, u32), tiles: &[TileDetections<'_>]) -> Vec<Detection>
                 d.bounds.w,
                 d.bounds.h,
             );
-            let cut_x = (cut_l && b.x <= tile.x) || (cut_r && right(&b) >= right(&tile));
-            let cut_y = (cut_t && b.y <= tile.y) || (cut_b && bottom(&b) >= bottom(&tile));
-            let shared = tiles
-                .iter()
-                .enumerate()
-                .any(|(o, other)| o != t && other.tile.intersection(&b).is_some());
+            let own = cuts(&b, &tile, &screen);
+            let mut shared = false;
+            let mut seen_better = Vec::new();
+            for (o, other) in tiles.iter().enumerate() {
+                if o == t {
+                    continue;
+                }
+                if own != 0 && inside(&b, &other.tile) {
+                    shared = true;
+                    let c = cuts(&b, &other.tile, &screen);
+                    if c & !own == 0 && c != own {
+                        seen_better.push(o);
+                    }
+                } else if !shared && other.tile.intersection(&b).is_some() {
+                    shared = true;
+                    if own == 0 {
+                        break;
+                    }
+                }
+            }
             items.push(Item {
                 b,
                 tile: t,
-                cut_x,
-                cut_y,
+                cut_x: own & (LEFT | RIGHT) != 0,
+                cut_y: own & (TOP | BOTTOM) != 0,
                 shared,
             });
+            better.push(seen_better);
             dets.push(Detection {
                 bounds: b,
                 click_point: Point::new(tile.x + d.click_point.x, tile.y + d.click_point.y),
@@ -114,29 +166,49 @@ pub fn join(monitor: (u32, u32), tiles: &[TileDetections<'_>]) -> Vec<Detection>
         }
     }
 
-    // Pairs only among items in more than one tile, by a coarse grid.
-    const CELL: i32 = 64;
-    let mut cells: std::collections::HashMap<(i32, i32), Vec<usize>> =
-        std::collections::HashMap::new();
+    // Pairs only among items in more than one tile, by a coarse grid over
+    // the monitor. A box past its edge goes in the edge's cells.
+    const CELL: i64 = 64;
+    let cols = ((i64::from(monitor.0) + CELL - 1) / CELL).max(1);
+    let rows = ((i64::from(monitor.1) + CELL - 1) / CELL).max(1);
+    let cells_of = |b: &Rect| {
+        let col = |v: i64| v.div_euclid(CELL).clamp(0, cols - 1);
+        let row = |v: i64| v.div_euclid(CELL).clamp(0, rows - 1);
+        let (x0, x1) = (col(i64::from(b.x)), col(right(b) - 1));
+        let (y0, y1) = (row(i64::from(b.y)), row(bottom(b) - 1));
+        (y0..=y1).flat_map(move |y| (x0..=x1).map(move |x| (y * cols + x) as usize))
+    };
+    let mut cells: Vec<Vec<usize>> = vec![Vec::new(); (cols * rows) as usize];
     for (i, it) in items.iter().enumerate().filter(|(_, it)| it.shared) {
-        let (cx0, cy0) = (it.b.x.div_euclid(CELL), it.b.y.div_euclid(CELL));
-        let cx1 = ((right(&it.b) - 1) as i32).div_euclid(CELL);
-        let cy1 = ((bottom(&it.b) - 1) as i32).div_euclid(CELL);
-        for cy in cy0..=cy1 {
-            for cx in cx0..=cx1 {
-                cells.entry((cx, cy)).or_default().push(i);
-            }
+        for c in cells_of(&it.b) {
+            cells[c].push(i);
         }
     }
+
+    // A sliver gives way to what a tile that saw it whole found over it.
+    // What it gives way to must not be a sliver itself, so two pieces
+    // that each lie in the other's tile are both kept.
+    let mut dropped = vec![false; items.len()];
+    for (i, it) in items.iter().enumerate() {
+        if better[i].is_empty() {
+            continue;
+        }
+        dropped[i] = cells_of(&it.b).any(|c| {
+            cells[c].iter().any(|&j| {
+                better[j].is_empty()
+                    && better[i].contains(&items[j].tile)
+                    && dets[j].kind == dets[i].kind
+                    && items[j].b.intersection(&it.b).is_some()
+            })
+        });
+    }
+
     let mut parent: Vec<usize> = (0..items.len()).collect();
-    let mut keys: Vec<_> = cells.keys().copied().collect();
-    keys.sort_unstable();
-    for key in keys {
-        let members = &cells[&key];
+    for members in &cells {
         for (k, &i) in members.iter().enumerate() {
             for &j in &members[k + 1..] {
                 let (a, b) = (&items[i], &items[j]);
-                if a.tile == b.tile || dets[i].kind != dets[j].kind {
+                if a.tile == b.tile || dets[i].kind != dets[j].kind || dropped[i] || dropped[j] {
                     continue;
                 }
                 let same = a.b.iou(&b.b) >= 0.5 || cut_pair(a, b);
@@ -155,6 +227,9 @@ pub fn join(monitor: (u32, u32), tiles: &[TileDetections<'_>]) -> Vec<Detection>
     let mut largest: Vec<u64> = Vec::new();
     let mut slot: Vec<Option<usize>> = vec![None; items.len()];
     for (i, d) in dets.iter().enumerate() {
+        if dropped[i] {
+            continue;
+        }
         let root = find(&mut parent, i);
         match slot[root] {
             None => {
@@ -284,6 +359,116 @@ mod tests {
             ],
         );
         assert_eq!(got.len(), 2);
+    }
+
+    // A tile under A, for seams across y.
+    const C: Rect = Rect::new(0, 224, 256, 256);
+    const TALL: (u32, u32) = (256, 480);
+
+    fn with_confidence(mut d: Detection, c: f32) -> Detection {
+        d.confidence = c;
+        d
+    }
+
+    #[test]
+    fn a_sliver_does_not_join_a_row_that_another_tile_saw_whole() {
+        // Two buttons from y 210 to 240: A sees them whole, C only their
+        // bottom 16 px, as one wide piece across both (the canvas page's
+        // filled row at 150%, D-052).
+        let a = [det(20, 210, 80, 30), det(110, 210, 80, 30)];
+        let c = [det(20, 0, 170, 16)];
+        let got = join(
+            TALL,
+            &[
+                TileDetections {
+                    tile: A,
+                    detections: &a,
+                },
+                TileDetections {
+                    tile: C,
+                    detections: &c,
+                },
+            ],
+        );
+        let bounds: Vec<Rect> = got.iter().map(|d| d.bounds).collect();
+        assert_eq!(
+            bounds,
+            vec![Rect::new(20, 210, 80, 30), Rect::new(110, 210, 80, 30)]
+        );
+    }
+
+    #[test]
+    fn a_sliver_stays_when_the_tile_that_saw_it_whole_found_nothing() {
+        let c = [det(20, 0, 170, 16)];
+        let got = join(
+            TALL,
+            &[
+                TileDetections {
+                    tile: A,
+                    detections: &[],
+                },
+                TileDetections {
+                    tile: C,
+                    detections: &c,
+                },
+            ],
+        );
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].bounds, Rect::new(20, 224, 170, 16));
+    }
+
+    #[test]
+    fn pieces_that_each_lie_in_the_other_tile_are_still_joined() {
+        // A sees 230..256, cut at its bottom; C sees 224..244, cut at its
+        // top. Each lies whole in the other's tile.
+        let a = [det(20, 230, 80, 26)];
+        let c = [det(20, 0, 80, 20)];
+        let got = join(
+            TALL,
+            &[
+                TileDetections {
+                    tile: A,
+                    detections: &a,
+                },
+                TileDetections {
+                    tile: C,
+                    detections: &c,
+                },
+            ],
+        );
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].bounds, Rect::new(20, 224, 80, 32));
+    }
+
+    #[test]
+    fn a_piece_that_only_touches_a_cut_edge_is_not_joined() {
+        // A word in A ends at x 224, where B begins; B's piece is cut there
+        // but A saw past it and found nothing more (the canvas page's last
+        // segment at 150%, D-052). Joined, the word would take the larger
+        // piece's confidence. The word is in C too, so it may pair.
+        let a = [with_confidence(det(200, 230, 24, 12), 0.6)];
+        let b = [with_confidence(det(0, 220, 37, 30), 0.4)];
+        let got = join(
+            (480, 480),
+            &[
+                TileDetections {
+                    tile: A,
+                    detections: &a,
+                },
+                TileDetections {
+                    tile: B,
+                    detections: &b,
+                },
+                TileDetections {
+                    tile: C,
+                    detections: &[],
+                },
+            ],
+        );
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].bounds, Rect::new(224, 220, 37, 30));
+        assert_eq!(got[1].bounds, Rect::new(200, 230, 24, 12));
+        assert!((got[1].confidence - 0.6).abs() < f32::EPSILON);
     }
 
     #[test]
