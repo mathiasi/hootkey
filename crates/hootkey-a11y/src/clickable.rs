@@ -129,9 +129,64 @@ fn inside(inner: &ScreenRect, outer: &ScreenRect) -> bool {
         && inner.bottom <= outer.bottom
 }
 
+/// An image this many times smaller than the element whose click it sits
+/// in stands for a control of its own ([`icons`]). Reddit's collapse
+/// buttons are 210–830 times smaller than their comments; icons in rows
+/// that are the target themselves, such as a sidebar's, at most 35 (D-053).
+pub const ICON_HOLDER_RATIO: i64 = 100;
+/// An image smaller than this on either side is no icon: a spacer or a
+/// tracking pixel.
+pub const ICON_MIN_SIDE: i32 = 8;
+
+/// Which elements are icons drawn for a click that the page handles on a
+/// much larger element around them, by index into `raw` (D-053).
+///
+/// Reddit draws each comment's collapse button as an image with no action,
+/// and handles the click on the whole comment, which Chrome reports as a
+/// group with an action. That group's hint is at the comment's centre, and
+/// the image is known (D-047), so vision may not hint it either.
+///
+/// An image counts when it is enabled, has no action, is at least
+/// [`ICON_MIN_SIDE`] on both sides, and the smallest element holding it,
+/// as large as it or larger, that is a control or clickable, is clickable
+/// by an action alone, not by its kind, and at least [`ICON_HOLDER_RATIO`]
+/// times its area. An image inside a button or link is that control's and
+/// gets nothing, even when the control is disabled: File Explorer's
+/// command bar, with nothing selected, holds disabled buttons with their
+/// icons in a group with an action.
+pub fn icons(raw: &[RawElement]) -> Vec<bool> {
+    let mut out = vec![false; raw.len()];
+    let holders: Vec<usize> = (0..raw.len())
+        .filter(|&i| raw[i].kind.role().is_some() || counts(&raw[i]))
+        .collect();
+    for (i, e) in raw.iter().enumerate() {
+        let b = e.bounds;
+        if e.kind != Kind::Image
+            || !e.enabled
+            || e.has_action
+            || b.width() < i64::from(ICON_MIN_SIDE)
+            || b.height() < i64::from(ICON_MIN_SIDE)
+        {
+            continue;
+        }
+        let holder = holders
+            .iter()
+            .filter(|&&j| j != i && inside(&b, &raw[j].bounds))
+            .min_by_key(|&&j| raw[j].bounds.area());
+        out[i] = holder.is_some_and(|&j| {
+            raw[j].kind.role().is_none()
+                && raw[j].bounds.area() >= b.area().saturating_mul(ICON_HOLDER_RATIO)
+        });
+    }
+    out
+}
+
 /// The clickable elements of one window walk, in walk order: an
 /// interactive kind or an action of its own, enabled, with an area inside
 /// `window`.
+/// - An icon for a click handled on a much larger element around it gets a
+///   hint too, as [`Role::Other`] without an action of its own ([`icons`],
+///   D-053).
 /// - Elements in the same place (each edge within [`SAME_EDGE_PX`]) get one
 ///   hint: a container exactly covering its only clickable child is one
 ///   target. A specific role wins over [`Role::Other`]; otherwise the
@@ -140,13 +195,15 @@ fn inside(inner: &ScreenRect, outer: &ScreenRect) -> bool {
 ///   its own, gets none: the item's hint is for it. One with an action of
 ///   its own, such as a tab's close button, keeps its hint (D-040).
 pub fn clickable(raw: &[RawElement], window: ScreenRect) -> Vec<Item> {
+    let icons = icons(raw);
     let mut items: Vec<Item> = raw
         .iter()
-        .filter(|e| e.enabled)
-        .filter_map(|e| {
+        .zip(&icons)
+        .filter(|(e, _)| e.enabled)
+        .filter_map(|(e, &icon)| {
             let role = match e.kind.role() {
                 Some(role) => role,
-                None if e.has_action => Role::Other,
+                None if e.has_action || icon => Role::Other,
                 None => return None,
             };
             let bounds = e.bounds.intersect(&window)?;
@@ -451,6 +508,114 @@ mod tests {
             el(ct::EDIT, 90, 0, 200, 20),
         ];
         assert_eq!(clickable(&raw, WINDOW).len(), 2);
+    }
+
+    const PAGE: ScreenRect = ScreenRect::new(0, 0, 2560, 1528);
+
+    #[test]
+    fn reddits_collapse_button_gets_a_hint() {
+        // Chrome on Windows, 150%, from a `collect` on 2026-12-05: the
+        // comment tree and a comment, each a group with an action and a
+        // plain group in the same place, and the comment's collapse button,
+        // an image with no action at the comment's left edge.
+        let raw = [
+            with_action(el(ct::GROUP, 669, 629, 1767, 22188)),
+            el(ct::GROUP, 669, 629, 1767, 22188),
+            with_action(el(ct::GROUP, 669, 653, 1767, 942)),
+            el(ct::GROUP, 669, 653, 1767, 942),
+            el(ct::IMAGE, 681, 758, 705, 789),
+            with_action(el(ct::BUTTON, 727, 754, 817, 793)),
+        ];
+        assert_eq!(icons(&raw), [false, false, false, false, true, false]);
+        let items = clickable(&raw, PAGE);
+        let icon = items
+            .iter()
+            .find(|i| i.bounds == ScreenRect::new(681, 758, 705, 789));
+        assert_eq!(
+            icon,
+            Some(&Item {
+                bounds: ScreenRect::new(681, 758, 705, 789),
+                role: Role::Other,
+                own_action: false,
+            })
+        );
+        assert_eq!(items.len(), 4);
+    }
+
+    #[test]
+    fn an_icon_in_a_row_that_is_the_target_gets_no_hint() {
+        // Reddit's sidebar: a 30×30 icon in its 332×60 row, 22 times its
+        // area.
+        let raw = [
+            with_action(el(ct::GROUP, 40, 280, 372, 340)),
+            el(ct::IMAGE, 52, 295, 82, 325),
+        ];
+        assert_eq!(icons(&raw), [false, false]);
+        assert_eq!(clickable(&raw, PAGE).len(), 1);
+    }
+
+    #[test]
+    fn an_image_inside_a_control_is_that_controls() {
+        // A vote button with its arrow, inside a comment with an action;
+        // and an image inside a link of its own size.
+        let raw = [
+            with_action(el(ct::GROUP, 669, 653, 1767, 942)),
+            with_action(el(ct::BUTTON, 727, 754, 830, 803)),
+            el(ct::IMAGE, 740, 766, 765, 791),
+            el(ct::HYPERLINK, 1000, 760, 1030, 790),
+            el(ct::IMAGE, 1000, 760, 1030, 790),
+        ];
+        assert_eq!(icons(&raw), [false; 5]);
+        // File Explorer's command bar with nothing selected: Cut's icon in
+        // its disabled button, in a tool bar with an action (as a group
+        // here: both are of no interactive kind).
+        let raw = [
+            with_action(el(ct::GROUP, 0, 81, 615, 127)),
+            RawElement {
+                enabled: false,
+                ..el(ct::BUTTON, 94, 81, 134, 127)
+            },
+            el(ct::IMAGE, 106, 97, 122, 113),
+        ];
+        assert_eq!(icons(&raw), [false; 3]);
+        // A list item holding it: an item, not a group with an action.
+        let raw = [
+            with_action(el(ct::LIST_ITEM, 0, 0, 1000, 300)),
+            el(ct::IMAGE, 10, 10, 34, 34),
+        ];
+        assert_eq!(icons(&raw), [false, false]);
+    }
+
+    #[test]
+    fn spacers_and_images_with_actions_are_no_icons() {
+        let raw = [
+            with_action(el(ct::GROUP, 0, 0, 1000, 300)),
+            // A tracking pixel and a thin rule.
+            el(ct::IMAGE, 10, 10, 11, 11),
+            el(ct::IMAGE, 10, 20, 400, 27),
+            // Already clickable by its own action: one hint, as before.
+            with_action(el(ct::IMAGE, 10, 40, 34, 64)),
+            // Disabled.
+            RawElement {
+                enabled: false,
+                ..el(ct::IMAGE, 10, 80, 34, 104)
+            },
+        ];
+        assert_eq!(icons(&raw), [false; 5]);
+        assert_eq!(clickable(&raw, PAGE).len(), 2);
+    }
+
+    #[test]
+    fn an_icon_inside_an_item_gives_way_to_the_item() {
+        // It has no action of its own, so D-040 drops it as the item's part.
+        let raw = [
+            with_action(el(ct::LIST_ITEM, 0, 0, 1000, 400)),
+            with_action(el(ct::GROUP, 0, 0, 1000, 300)),
+            el(ct::IMAGE, 10, 10, 34, 34),
+        ];
+        assert_eq!(icons(&raw), [false, false, true]);
+        let roles: Vec<Role> = clickable(&raw, PAGE).iter().map(|i| i.role).collect();
+        assert_eq!(roles, [Role::ListItem, Role::Other]);
     }
 
     fn place(parent: Option<usize>, tiny: bool) -> Place {
