@@ -2,6 +2,53 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-052 · 2026-12-05 · A sliver at a seam gives way to the tile that saw it whole
+
+- **Context:** after D-051, its sweep still lost whole rows of the 150% canvas page at some placements. On the light page, 61 of 693 placements missed a button, 534 misses in rows 0, 7 and 9. On the dark page, 55 placements, 506 misses in rows 7 and 9. Row 0 at y 160 physical lost all 10 buttons whenever x mod 3 wasn't 0. Display 1 never hit this in the canvas check, but a window placed 20 px differently could fail the bar of 95.
+- **What it was:** the seams. The whole image searched without tiles missed nothing at any of the 693 placements, light or dark.
+  - **A sliver joined a row.** Where a row of buttons lies across the edge of a tile row, one tile sees the buttons whole and the other only their top or bottom 9–18 px. That tile took the slivers of 2–10 buttons for one wide element, up to a tile's width. Cut by its tile's edge, the sliver paired with each whole button in the other tile, and the join chained them all into one box. In row 0, that was one 914 px box for 10 buttons. Rows 0 and 7, and row 9 at y 320, were all this. So are check boxes the bench lost at seams on the 150% fixture itself.
+  - **A touch across a seam.** Row 9 at x 160: the last segment's right end, cut by a tile's left edge, began where a whole label in the tile before it ended. They only touched, but a cut pair allowed that. Joined, the label took the larger piece's confidence, 0.40, under the merge's 0.5.
+- **Options:**
+  - A cut piece that lies whole in another tile, which cuts it on fewer sides, gives way to what that tile found over it.
+  - A cut piece pairs with at most one detection in the other tile. Not tried: the sliver would still join one button and widen it.
+  - Other tile sizes or overlap. Not tried: a seam still lies somewhere, and D-035 picked 256 / 32 on the corpus.
+- **Decision:** the first, and a cut pair must overlap, in `crates/hootkey-tilecache/src/seams.rs`.
+  - A piece cut by its tile's edge that lies whole in another tile, which cuts it on fewer sides, is dropped when that tile found something of the same kind over it that isn't such a piece itself. Two pieces that each lie in the other's tile are joined as before.
+  - Across a cut edge, two pieces must overlap, not only touch. Tiles overlap by 32 px, so the other tile saw past the cut.
+  - The grid that finds pairs is a flat list of 64 px cells instead of a hash map. That takes back most of the time the new check costs.
+
+  Proposed 2026-12-05, for you to accept.
+- **Measurements:** on 2026-12-05, main (ce77e64) against main with this.
+
+  | | Main | With D-052 |
+  | --- | --- | --- |
+  | Sweep at 150%, light: placements with a miss (n = 693) | 61 | 0 |
+  | Sweep at 150%, light: buttons missed | 534 | 0 |
+  | Sweep at 150%, dark: placements with a miss (n = 693) | 55 | 0 |
+  | Sweep at 150%, dark: buttons missed | 506 | 0 |
+  | Sweep at 100%, light: placements with a miss (n = 693) | 315 | 0 |
+  | Sweep at 100%, light: buttons missed | 618 | 0 |
+  | Sweep at 100%, dark: placements with a miss (n = 693) | 329 | 21 |
+  | Sweep at 100%, dark: buttons missed | 639 | 21 |
+  | Fixtures: targets found, extras | 676 of 684, 3 | the same |
+  | Fixtures: hints in gaps | 479 | 489 |
+  | Fixtures: whole-image elements lost at seams | 20 of 841 | 9 |
+  | Corpus, 9 monitors: targets found | 1,117 of 1,553 | 1,122 |
+  | Corpus: extras, hints in gaps | 333, 336 | 334, 337 |
+  | Corpus: whole-image elements lost at seams | 83 of 1,708 | 61 |
+  | Seams per monitor on the corpus, p50 (3 runs, n = 45 each) | 276–292 µs | 303–329 µs |
+  | Canvas check, display 1 (n = 100) | 100 (D-051's run) | 100 |
+
+  - **The sweep at 100% is new here,** on a 2560 × 1440 monitor, with the same offsets. Main lost rows 4 and 7 there, to the same slivers.
+  - **The 21 left on the dark page at 100% are one button,** row 9's second segment, at x 440 physical and every y. Main misses the same 21, and the whole image finds it. There a tile's edge closes the strip of touching segments into a box, and its cut end overlaps the next tile's label by 1 px, so they still join. Not fixed here.
+  - **Fixtures:** the 10 more hints in gaps are all on the canvas pages, and all on targets: by rule, 6 more on check boxes, 2 on filled boxes and 2 on icons. A check box is now an element of its own beside its box and label, and one flat button's word gets one too.
+  - **Golden files:** the canvas pages change as above. On three elements pages, a 28 × 43 element at a seam is now the whole image's 12 × 15.
+  - **Corpus:** 6 targets gained and 1 lost. The lost one is a button the whole image doesn't find either. On main, a cut piece's box that also swallowed a link happened to be centred on it; the link is one of the 6 gained. The new extra and the other changed hints are in Bambu Studio, on 2 of the 9 images. At the one spot looked at, the joined tiles now match the whole image.
+  - **Bench gate:** passed in 3 of 4 runs of 5 turns each, with search per tile at 1.00–1.02 times main's. The run that failed had all tiles of a monitor at 1.21 times main's, a stage this change doesn't touch. The other three had 0.78, 1.01 and 1.07.
+  - **Canvas check,** `check-run.ps1 -Check canvas`, hands-off, about 2 minutes, approved by you. Only display 1 was connected. 100 of 100 clicked, all on vision hints, 55 within 1 px of the button's centre, as in D-051's run. 263 hints an invoke, against 272. The tiles wanted (716 in all, against 68) and the invokes with tiles late (21, against 1) are vision's timing at the hotkey; the seams don't choose tiles.
+  - **Tests:** 4 new in the seams; 2 of them fail on main.
+- **Not measured:** displays 5 and 6, which weren't connected; the sweep on any page but the canvas page, or at scales other than 100% and 150%.
+
 ## D-051 · 2026-12-05 · A stroke's height doesn't set the gap between words
 
 - **Context:** in every canvas check since step 9, display 1 (150%) clicked 95 of 100 buttons. The 5 misses were in the "Icon and text" row, every other column, and each click landed on the button below. Step 9 guessed the tile seams.
