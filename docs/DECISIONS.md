@@ -2,6 +2,41 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-053 · 2026-12-05 · An icon whose click a much larger element handles gets a hint
+
+- **Context:** issue #42. In Chrome on Windows, Reddit's collapse button on a comment's thread line (⊖) got no hint. `hootkey-bench collect` on a thread showed the same thing at all four ⊖ in view:
+  - The ⊖ is an Image, 24×31 px, with no action.
+  - Reddit handles the click on the comment element. Chrome reports that as a Group with Invoke, 1098 px wide and as tall as the comment with its replies. That Group got a hint at its centre, far from the ⊖.
+  - Vision found every ⊖, but the merge dropped each one, because its click point was on known areas. The image is known under rule D, as a small leaf of a named kind. The comment's Group is known too, because it is small and clickable.
+- **Options:**
+  - Accessibility gives such an image a hint of its own.
+  - Vision's box is let through when its click point is on such an image. That needs two signals for each hint, but gives nothing with `vision = "off"`, or when the detector misses an icon.
+  - Leave it as it is: the ⊖ stays out of reach.
+- **Decision:** the first, in `clickable::icons` (`crates/hootkey-a11y/src/clickable.rs`). It runs on Windows and the Mac, which share `clickable`.
+  - An image counts when it is enabled, has no action, and is at least 8 units on each side. Smaller ones are spacers and tracking pixels.
+  - The smallest element that holds it and is a control or clickable must be clickable by an action alone, not by its kind, and at least 100 times the image's area. An image inside a button or link is that control's.
+  - A control holds its images even when it is disabled. With nothing selected, File Explorer's command bar has Cut's icon in a disabled button, in a tool bar that has an action. Without this, its 6 disabled buttons' icons got hints that click nothing.
+  - The hint has `Role::Other`, without an action of its own, so inside a list item, tree item or tab it gives way to the item (D-040).
+  - The threshold: on the Reddit snapshot, the four ⊖ are 210–830 times smaller than the element that holds them. The other 29 images whose holder is a group with an action are at most 35 times smaller: icons in sidebar rows, and avatars.
+
+  Accepted by the user on 2026-12-05.
+- **Measurements:** on 2026-12-05, main (a727235) with this.
+  - **The corpus's four snapshots,** with the rule replayed on their collected boxes. Those are clipped to their windows, so the counts are close, not exact.
+
+    | Snapshot | Images with no action, 8 px or more | Hinted | What they are |
+    | --- | --- | --- | --- |
+    | Fusion 360, Bambu Studio, Chrome | 57 | 19 | Fusion 360's Data Panel: 15 design thumbnails, and 2 icons in its header. Bambu Studio: the ↗ beside a link. Chrome: a gallery badge on a thumbnail. |
+    | VS Code, Slack, Outlook | 67 | 2 | Slack: two avatars |
+    | File Explorer, Chrome, Bambu Studio | 61 | 2 | Chrome: on Reddit, the subreddit's icon in the search field, and a gallery badge. None of Explorer's 6 icons in disabled buttons. |
+    | A Reddit thread in Chrome | 56 | 4 | The four ⊖ |
+
+  - **Time:** in release, in the devcontainer, `icons` takes 14.6 µs at p50 and 26.3 at p95 on the Reddit walk, which has 537 elements and 54 images. On the same walk repeated 10 times, it takes 1.43 ms at p50: it grows with images times holders. It runs on the accessibility worker after each walk, not at the hotkey, and a Chrome walk takes 51–77 ms (D-015).
+  - **The user's try with the fix build:** on a Reddit thread, every ⊖ in view had a hint, and typing one collapsed its thread. The log has 5 clicks in Chrome, all on accessibility's hints.
+  - **`check-run.ps1` on display 1 alone,** hands-off, approved:
+    - The canvas page: 100 of 100.
+    - M1's actions: 13 of 13 within 1 px, with t1 at 18.0 ms at p95 (n = 13). These came from a second run. The first one stopped when the script couldn't find the content window of Chrome's canvas page when it showed the page a second time.
+- **Not measured:** the Mac; whether the 4 hints of mixed value (2 gallery badges, the search field's icon, the ↗) click anything useful; other pages and apps.
+
 ## D-052 · 2026-12-05 · A sliver at a seam gives way to the tile that saw it whole
 
 - **Context:** after D-051, its sweep still lost whole rows of the 150% canvas page at some placements. On the light page, 61 of 693 placements missed a button, 534 misses in rows 0, 7 and 9. On the dark page, 55 placements, 506 misses in rows 7 and 9. Row 0 at y 160 physical lost all 10 buttons whenever x mod 3 wasn't 0. Display 1 never hit this in the canvas check, but a window placed 20 px differently could fail the bar of 95.
