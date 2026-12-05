@@ -2,6 +2,45 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-051 · 2026-12-05 · A stroke's height doesn't set the gap between words
+
+- **Context:** in every canvas check since step 9, display 1 (150%) clicked 95 of 100 buttons. The 5 misses were in the "Icon and text" row, every other column, and each click landed on the button below. Step 9 guessed the tile seams.
+- **What it was:** not the seams.
+  - **A sweep:** the 150% canvas fixture placed on a 2560 × 1600 monitor at 693 offsets, 0–640 × 0–400 physical px in steps of 20, each through tiles, seams and the merge, as `hootkey-bench run` does. A button counts as found if a kept hint's click point is on it. On the light page, 473 of the 693 placements missed a button: 2,192 misses, 1,624 of them in that row. Those followed the page's x in physical pixels, mod 3: none at 0, exactly columns 1, 3, 5, 7 and 9 at 1, as on display 1, and columns 2 and 9 at 2. The whole image searched without tiles missed the same.
+  - **Why:** the light fill (`#f3f3f3` on white) shows no outline at 150%. At those offsets, one edge of each box lands on a column of its own, 1–3 px wide and 24–27 px tall. The detector took it for a letter. As its line's tallest piece, it set the gap allowed between words to 20 px, three quarters of its height. That reached the next button's icon, 16–18 px away. So 2–3 buttons became one label 150–250 px wide, centred on the wrong button.
+- **Options:**
+  - A stroke at most 3 px wide and taller than a control's text (24 px) is a rule, not text. Tried: the row's misses went from 1,624 to 1,478 only, since the edge was often exactly 24 px tall.
+  - A stroke's height doesn't set the gap to the pieces beside it.
+  - A lower edge threshold, so the light fill's outline is found. Not tried: it would add edges everywhere.
+- **Decision:** the second, in `crates/hootkey-vision/src/classic/text.rs`.
+  - A piece at least three times as tall as wide is a stroke: a letter such as "l", a rule, or a faint box's one edge.
+  - Beside a piece that isn't one, a stroke's height doesn't set the gap allowed between letters of a word or words of a line. The other piece's height does.
+  - Two words that are each one stroke get the least gap, 3 px. They are more often the facing edges of two boxes than two words.
+
+  Proposed 2026-12-05, for you to accept.
+- **Measurements:** on 2026-12-05, main (e24898d) against main with this.
+
+  | | Main | With D-051 |
+  | --- | --- | --- |
+  | Sweep, light: placements with a miss (n = 693) | 473 | 61 |
+  | Sweep, light: buttons missed | 2,192 | 534 |
+  | Of them in "Icon and text" | 1,624 | 0 |
+  | Sweep, dark: placements with a miss (n = 693) | 82 | 55 |
+  | Sweep, dark: buttons missed | 568 | 506 |
+  | Fixtures: targets found, extras | 676 of 684, 3 | the same |
+  | Corpus, 9 monitors: targets found | 1,108 of 1,553 | 1,117 |
+  | Corpus: extras, hints in gaps | 332, 335 | 333, 336 |
+  | Canvas check, display 1 (n = 100) | 95 (2026-12-04, D-049's second run) | 100 |
+
+  - **Dark has no outline either,** and no edge column: the row lost nothing there before. Its fewer misses are another row's: "Outlined", 62 to 0.
+  - **Lines first, then words:** the rule on lines alone gave the same sweep and 1,114 targets on the corpus. On words too, 3 more, with no more extras.
+  - **The one new extra** is a hint in Bambu Studio. It wasn't looked at.
+  - **Golden files:** one label on each light elements page no longer starts at a 1 × 21 stroke 10 px left of its word. Their scores are the same.
+  - **Bench gate:** search per tile 0.99 times main's, 5 turns each.
+  - **Canvas check,** `check-run.ps1 -Check canvas`, hands-off, about 2 minutes, approved by you. Only display 1 was connected. 100 of 100 clicked, all on vision hints; 55 within 1 px of the button's centre, against 53 of 95. The screen wasn't run 2's: 272 hints an invoke against 664. So the tiles wanted (68 against 326) and the invokes with tiles late (1 against 8) aren't this change's.
+  - **The sweep's other misses are the seams.** Rows 0, 7 and 9 at some heights: all of a row where it lies on a seam. For example, row 0 at y 160 physical lost all 10 whenever x mod 3 wasn't 0. Not fixed here, and not seen on display 1.
+- **Not measured:** displays 5 and 6, which weren't connected; the sweep at other scales than 150%; faint buttons in real apps beyond the corpus.
+
 ## D-050 · 2026-12-04 · On the Mac, vision reads the held newest frame at points; its streams stop when parked, locked, asleep or under a full-screen app
 
 - **Context:** M3's Part B, vision on the Mac, needs ScreenCaptureKit streams, one per display (M3.md, step 9). It had to choose how a read gets pixels, at points or pixels, whether our own windows are in the frames, and when the streams run. Step 8's idle baseline left vision 0.057 points of a core under the 0.2% bar, counting what its streams cost other processes. Spike L ([L-capture.md](spikes/L-capture.md)) measured the options on the M1 Air, on the Dell (3008×1692 points at 2×) and the built-in display (1680×1050 at 2×).

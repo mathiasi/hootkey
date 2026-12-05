@@ -212,6 +212,27 @@ fn a_line_with_short_words_stays_one_label() {
 }
 
 #[test]
+fn the_one_edge_that_shows_of_a_faint_box_does_not_join_two_buttons() {
+    // Buttons of a fill too light to see, a label each, and between them
+    // only the first box's right edge, 1 px wide and as tall as the box:
+    // at 150% a light fill's edge can land on a pixel of its own like this.
+    // The edge 5 px after the text tries the words' gap, 6 px the lines'.
+    for after in [6, 7] {
+        let mut c = Canvas::new(256, 64, WHITE);
+        let end = c.line(10, 24, &[7], INK);
+        let edge = end + after;
+        c.fill(edge, 16, 1, 24, INK);
+        let next = edge + 17;
+        c.line(next, 24, &[5], INK);
+        let got = elements(&c.detect());
+        assert_eq!(got.len(), 2, "{after}: {got:?}");
+        let inside = |r: &Rect, x: usize| r.x <= x as i32 && x as i32 <= r.x + r.w as i32;
+        assert!(got.iter().all(|(r, _)| !(inside(r, 10) && inside(r, next))));
+        assert!(got.iter().all(|(_, conf)| *conf == confidence::LABEL));
+    }
+}
+
+#[test]
 fn lettering_taller_than_text_is_no_label() {
     // Two words of 30 px letters, as on a 3D model or in a heading: each
     // letter an L, so it isn't an outline.
