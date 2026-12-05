@@ -17,7 +17,7 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - Across a cut edge, two pieces must overlap, not only touch. Tiles overlap by 32 px, so the other tile saw past the cut.
   - The grid that finds pairs is a flat list of 64 px cells instead of a hash map. That takes back most of the time the new check costs.
 
-  Proposed 2026-12-05, for you to accept.
+  Accepted by the user on 2026-12-05.
 - **Measurements:** on 2026-12-05, main (ce77e64) against main with this.
 
   | | Main | With D-052 |
