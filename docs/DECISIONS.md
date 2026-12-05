@@ -17,7 +17,7 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - Beside a piece that isn't one, a stroke's height doesn't set the gap allowed between letters of a word or words of a line. The other piece's height does.
   - Two words that are each one stroke get the least gap, 3 px. They are more often the facing edges of two boxes than two words.
 
-  Proposed 2026-12-05, for you to accept.
+  Accepted by the user on 2026-12-05.
 - **Measurements:** on 2026-12-05, main (e24898d) against main with this.
 
   | | Main | With D-051 |
