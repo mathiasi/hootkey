@@ -19,6 +19,10 @@
 mod config;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod exits;
+// The tray's and the menu bar's owl, platform-free so that it is tested
+// everywhere.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+mod icons;
 // Only the Mac uses it, though it is tested on Linux too.
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]

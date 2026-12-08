@@ -2,6 +2,29 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-055 · 2026-12-08 · The owl in the tray and the menu bar
+
+- **Context:** the tray and the menu bar showed a placeholder drawn in code: a rounded square with an H, yellow on Windows and a template on the Mac. Every problem looked the same: grey on Windows, an outline on the Mac. The brand, chosen on the design canvas (round 2, the little owl, `assets/brand/README.md`), has an owl with four states, drawn to read at 16 px.
+- **What the owl shows:**
+  - **On:** an outline, eyes open.
+  - **Hints showing:** the owl filled in, its eyes and beak cut out.
+  - **Off:** eyes closed, at half strength. Paused, or on the Mac while secure input is on, so the owl doesn't look while you type a password.
+  - **Attention:** a dot in the corner. On the Mac, Accessibility is off or the hints couldn't start; on Windows, any problem the tooltip names.
+- **Options:**
+  - Draw the owl in code, as the H was. Not tried: the curves need a rasteriser, and 16 px needs a drawing by hand anyway.
+  - Images drawn by a script from the brand's shapes, embedded in the app and decoded with `png`, which the bench already uses.
+  - On Windows, an icon resource loaded with `LoadIconMetric`. Not tried: tray-icon takes RGBA or a resource, and picking the size ourselves keeps both platforms on the same images.
+- **Decision:** the second.
+  - `scripts/brand-icons.py` draws every file from one set of shapes: the masters and app icons in `assets/brand/`, and the app's images in `crates/hootkey/icons/`. Chrome draws the curves; the rest is the standard library. `crates/hootkey/src/icons.rs` decodes them.
+  - **Mac:** a template of 44 × 44 px (22 points at 2×), with the owl's box 18 points across. Hints showing is shown: the main thread sets the image after the hints are on screen, and again when the invoke ends.
+  - **Windows:** 16 px is drawn pixel by pixel, since Windows shows tray icons with no smoothing at 100%; 20, 24, 28, 32, 40 and 48 px are the curves. The tray takes the size the taskbar asks for at its own scale (`GetDpiForWindow` on `Shell_TrayWnd`), in near-black on a light taskbar and white on a dark one (`SystemUsesLightTheme`). It draws itself again after a display change or a switch between light and dark mode.
+  - **Windows doesn't show hints showing yet.** Setting the tray's icon is `Shell_NotifyIcon`, a call into Explorer on the main thread, which runs the hints. Twice per invoke needs measuring first.
+  - The app's icon: `hootkey.exe` carries `crates/hootkey/icons/hootkey.ico`, and `scripts/mac-build.sh --bundle` puts `Hootkey.icns` in Hootkey.app, which System Settings shows beside the permissions it asks for.
+
+  Proposed 2026-12-08, for you to accept.
+- **Measurements:** none of time. The embedded images are 2,748 bytes on the Mac (4 files) and 12,036 bytes on Windows (21 files), plus an .ico of 11,935 bytes in the exe. Tests check each state's pixels: open, cut-out and closed eyes, the dot, and that 16 px has no blurred pixel.
+- **Not measured:** the cost per invoke of the Mac's image, which tray-icon encodes as a PNG of 44 × 44 for AppKit to decode, twice per invoke; the owl in a real menu bar and tray at each scale; Windows' switch between light and dark mode.
+
 ## D-054 · 2026-12-05 · A tile's downscale sums in 16 bits, 3.6 times faster at 150%
 
 - **Context:** at the hotkey, display 1, at 150%, hashed only part of the tiles it wanted. In D-052's canvas check, 21 of 100 invokes wanted 34 tiles each and hashed 11–13 of them; the rest were late. In D-046's run it hashed 1–12 of 40 (n = 8). A tile cost 0.45 ms there at p50, against 0.04 ms at 100%, nearly all of it in the downscale from physical to logical pixels.

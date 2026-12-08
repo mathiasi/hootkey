@@ -3,14 +3,19 @@
 //! Accessibility is off. tray-icon draws it as an `NSStatusItem`; it needs
 //! only AppKit's run loop to be running (M3 step 6).
 //!
-//! Secure input has no line, only the outline and the tooltip: opening the
-//! menu takes the keyboard from the password field, which ends secure
+//! Secure input has no line, only the closed eyes and the tooltip: opening
+//! the menu takes the keyboard from the password field, which ends secure
 //! input, so the line went within a second (seen 2026-11-28).
+//!
+//! The icon is the owl (D-055), as a template that macOS draws in the menu
+//! bar's own colours.
 
 #![forbid(unsafe_code)]
 
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+use crate::icons::{self, Look};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -35,12 +40,23 @@ pub struct State {
     pub secure_input: bool,
     /// The hints couldn't start; the log says why.
     pub failed: bool,
+    /// Hints are up.
+    pub showing: bool,
 }
 
 impl State {
-    /// Paused, or something stops the hotkey: the icon shows an outline.
-    pub fn dimmed(self) -> bool {
-        self.paused || !self.trusted || self.secure_input || self.failed
+    /// What the owl shows: a dot when the user has something to do, closed
+    /// eyes when the hotkey can't work, filled in while hints are up.
+    pub fn look(self) -> Look {
+        if !self.trusted || self.failed {
+            Look::Attention
+        } else if self.paused || self.secure_input {
+            Look::Off
+        } else if self.showing {
+            Look::Hints
+        } else {
+            Look::On
+        }
     }
 
     pub fn tooltip(self) -> &'static str {
@@ -66,14 +82,14 @@ pub struct MenuBar {
     separator: PredefinedMenuItem,
     /// Whether the Accessibility line is in the menu now.
     access_shown: bool,
-    dimmed: bool,
+    look: Look,
 }
 
 impl std::fmt::Debug for MenuBar {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MenuBar")
             .field("access_shown", &self.access_shown)
-            .field("dimmed", &self.dimmed)
+            .field("look", &self.look)
             .finish_non_exhaustive()
     }
 }
@@ -127,7 +143,7 @@ impl MenuBar {
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu.clone()))
             .with_tooltip(state.tooltip())
-            .with_icon_templated(icon(state.dimmed())?)
+            .with_icon_templated(icon(state.look())?)
             .build()
             .map_err(err)?;
         let mut bar = Self {
@@ -137,7 +153,7 @@ impl MenuBar {
             access,
             separator: PredefinedMenuItem::separator(),
             access_shown: false,
-            dimmed: state.dimmed(),
+            look: state.look(),
         };
         bar.show(state);
         Ok(bar)
@@ -146,9 +162,9 @@ impl MenuBar {
     pub fn show(&mut self, state: State) {
         self.pause.set_checked(state.paused);
         let _ = self.icon.set_tooltip(Some(state.tooltip()));
-        if state.dimmed() != self.dimmed {
-            self.dimmed = state.dimmed();
-            match icon(self.dimmed) {
+        if state.look() != self.look {
+            self.look = state.look();
+            match icon(self.look) {
                 Ok(icon) => {
                     let _ = self.icon.set_icon_templated(Some(icon));
                 }
@@ -177,95 +193,62 @@ impl MenuBar {
     }
 }
 
-/// The icon's side in pixels: the menu bar's 22 points at 2×. tray-icon
-/// scales it to the menu bar's height.
-const SIDE: u32 = 44;
-
-/// A rounded square with an H cut out, black on clear, for macOS to draw
-/// as a template in the menu bar's own colours. Dimmed, only its outline
-/// and the H. 32 pixels across (16 points), as Apple's guidelines suggest.
-fn icon_rgba(dimmed: bool) -> Vec<u8> {
-    // Inside a rounded square of half-size `half` and corner radius `r`.
-    let inside = |x: f32, y: f32, half: f32, r: f32| {
-        let qx = (x.abs() - (half - r)).max(0.0);
-        let qy = (y.abs() - (half - r)).max(0.0);
-        qx * qx + qy * qy <= r * r && x.abs() <= half && y.abs() <= half
-    };
-    let mut rgba = Vec::with_capacity((SIDE * SIDE * 4) as usize);
-    for py in 0..SIDE {
-        for px in 0..SIDE {
-            let (x, y) = (px as f32 + 0.5 - 22.0, py as f32 + 0.5 - 22.0);
-            let letter = ((15..19).contains(&px) || (25..29).contains(&px))
-                && (14..30).contains(&py)
-                || (15..29).contains(&px) && (20..24).contains(&py);
-            let ink = if dimmed {
-                letter || inside(x, y, 16.0, 7.0) && !inside(x, y, 13.0, 4.0)
-            } else {
-                inside(x, y, 16.0, 7.0) && !letter
-            };
-            rgba.extend_from_slice(&[0, 0, 0, if ink { 255 } else { 0 }]);
-        }
-    }
-    rgba
-}
-
-fn icon(dimmed: bool) -> Result<Icon, String> {
-    Icon::from_rgba(icon_rgba(dimmed), SIDE, SIDE).map_err(err)
+fn icon(look: Look) -> Result<Icon, String> {
+    let side = icons::MENU_BAR_SIDE;
+    Icon::from_rgba(icons::menu_bar(look)?, side, side).map_err(err)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn alpha(rgba: &[u8], x: u32, y: u32) -> u8 {
-        rgba[((y * SIDE + x) * 4 + 3) as usize]
+    #[test]
+    fn every_look_has_an_icon() {
+        for look in [Look::On, Look::Hints, Look::Off, Look::Attention] {
+            assert!(icon(look).is_ok(), "{look:?}");
+        }
     }
 
     #[test]
-    fn the_icon_is_a_square_with_the_h_cut_out() {
-        let on = icon_rgba(false);
-        assert_eq!(on.len(), (SIDE * SIDE * 4) as usize);
-        assert_eq!(alpha(&on, 0, 0), 0, "clear margin");
-        assert_eq!(alpha(&on, 6, 6), 0, "rounded corner");
-        assert_eq!(alpha(&on, 10, 22), 255, "the square");
-        assert_eq!(alpha(&on, 16, 22), 0, "the H");
-        assert_eq!(alpha(&on, 22, 21), 0, "the H's bar");
-        assert_eq!(alpha(&on, 22, 10), 255, "above the bar");
-        assert!(on.chunks(4).all(|p| p[..3] == [0, 0, 0]), "black only");
-    }
-
-    #[test]
-    fn the_dimmed_icon_is_an_outline_with_the_h() {
-        let off = icon_rgba(true);
-        assert_eq!(alpha(&off, 7, 22), 255, "the outline");
-        assert_eq!(alpha(&off, 11, 22), 0, "inside the outline");
-        assert_eq!(alpha(&off, 16, 22), 255, "the H");
-        assert_eq!(alpha(&off, 22, 10), 0, "above the bar");
-    }
-
-    #[test]
-    fn the_tooltip_and_the_outline_follow_the_state() {
+    fn the_tooltip_and_the_owl_follow_the_state() {
         let fine = State {
             paused: false,
             trusted: true,
             secure_input: false,
             failed: false,
+            showing: false,
         };
-        assert!(!fine.dimmed());
+        assert_eq!(fine.look(), Look::On);
         assert_eq!(fine.tooltip(), "Hootkey");
+
+        let showing = State {
+            showing: true,
+            ..fine
+        };
+        assert_eq!(showing.look(), Look::Hints);
+        assert_eq!(showing.tooltip(), "Hootkey");
 
         let paused = State {
             paused: true,
             ..fine
         };
-        assert!(paused.dimmed());
+        assert_eq!(paused.look(), Look::Off);
         assert_eq!(paused.tooltip(), "Hootkey (paused)");
 
         let secure = State {
             secure_input: true,
             ..paused
         };
-        assert!(secure.dimmed());
+        assert_eq!(secure.look(), Look::Off);
+        assert_eq!(
+            State {
+                showing: true,
+                ..secure
+            }
+            .look(),
+            Look::Off,
+            "closed eyes win over hints"
+        );
         assert_eq!(
             secure.tooltip(),
             "Hootkey: secure input is on, so the hotkey can't work"
@@ -275,24 +258,25 @@ mod tests {
             failed: true,
             ..secure
         };
-        assert!(failed.dimmed());
+        assert_eq!(failed.look(), Look::Attention);
         assert_eq!(
             failed.tooltip(),
             "Hootkey: the hints couldn't start; the log says why"
         );
-        assert!(
+        assert_eq!(
             State {
                 failed: true,
                 ..fine
             }
-            .dimmed()
+            .look(),
+            Look::Attention
         );
 
         let off = State {
             trusted: false,
             ..failed
         };
-        assert!(off.dimmed());
+        assert_eq!(off.look(), Look::Attention);
         assert_eq!(off.tooltip(), "Hootkey: Accessibility is off");
     }
 }

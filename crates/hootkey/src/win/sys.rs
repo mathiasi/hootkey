@@ -22,6 +22,7 @@ use windows::Win32::System::Power::{
     HPOWERNOTIFY, POWERBROADCAST_SETTING, RegisterPowerSettingNotification,
     UnregisterPowerSettingNotification,
 };
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::SystemServices::GUID_POWER_SAVING_STATUS;
 use windows::Win32::System::Threading::{
@@ -29,15 +30,17 @@ use windows::Win32::System::Threading::{
     THREAD_PRIORITY_BELOW_NORMAL,
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CWPSTRUCT, CallNextHookEx, CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW,
     DispatchMessageW, EVENT_SYSTEM_FOREGROUND, FindWindowW, GetMessageW, HHOOK, KillTimer, MSG,
-    PBT_POWERSETTINGCHANGE, PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNORMAL, SetTimer,
-    SetWindowsHookExW, TranslateMessage, WH_CALLWNDPROC, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
-    WM_POWERBROADCAST, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    PBT_POWERSETTINGCHANGE, PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSMICON,
+    SW_SHOWNORMAL, SetTimer, SetWindowsHookExW, TranslateMessage, WH_CALLWNDPROC,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_ENDSESSION, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW,
+    WS_POPUP,
 };
 use windows::core::{HSTRING, Owned, PCWSTR, h, w};
 
@@ -62,6 +65,8 @@ pub enum Message {
     /// Battery saver turned on or off, after [`AppWindow::watch_battery_saver`].
     /// The first comes right after it, with the state then.
     BatterySaver(bool),
+    /// Light or dark mode changed.
+    Colours,
 }
 
 /// Battery saver's state, if `lparam` of a `PBT_POWERSETTINGCHANGE` is
@@ -84,6 +89,22 @@ unsafe fn battery_saver(lparam: LPARAM) -> Option<bool> {
     Some(on != 0)
 }
 
+/// Whether a `WM_SETTINGCHANGE` is about light and dark mode.
+///
+/// # Safety
+///
+/// `lparam` must be a `WM_SETTINGCHANGE`'s: null, or a string valid for this
+/// call.
+unsafe fn colours_changed(lparam: LPARAM) -> bool {
+    let area = PCWSTR(lparam.0 as *const u16);
+    // SAFETY: as the caller promises; null is checked first.
+    !area.is_null()
+        && unsafe { area.as_wide() }
+            .iter()
+            .copied()
+            .eq("ImmersiveColorSet".encode_utf16())
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let message = match msg {
         WM_APP_WAKE => Message::Wake,
@@ -91,6 +112,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_TIMER => Message::Timer(wparam.0),
         WM_DISPLAYCHANGE | WM_DPICHANGED => Message::Displays,
         WM_ENDSESSION => Message::EndSession(wparam.0 != 0),
+        // SAFETY: for this message, lparam is null or a string valid for the
+        // call.
+        WM_SETTINGCHANGE if unsafe { colours_changed(lparam) } => Message::Colours,
         WM_POWERBROADCAST if wparam.0 == PBT_POWERSETTINGCHANGE as usize => {
             // SAFETY: for this message and event, lparam is a
             // POWERBROADCAST_SETTING valid for the call.
@@ -217,6 +241,48 @@ impl Drop for PowerWatch {
         // SAFETY: the handle registered, which nothing else unregisters.
         let _ = unsafe { UnregisterPowerSettingNotification(self.0) };
     }
+}
+
+/// The side of the taskbar's small icons in pixels, at the taskbar's
+/// scale: 16 at 100%, 24 at 150%. The taskbar can be on a monitor with
+/// another scale than the one Windows started with, so it asks the taskbar.
+pub fn tray_icon_side() -> u32 {
+    // SAFETY: a plain query.
+    let dpi = match unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) } {
+        // SAFETY: a plain query; a window that is gone gives 0.
+        Ok(taskbar) => unsafe { GetDpiForWindow(taskbar) },
+        Err(_) => 0,
+    };
+    let dpi = if dpi == 0 {
+        // SAFETY: a plain query.
+        unsafe { GetDpiForSystem() }
+    } else {
+        dpi
+    };
+    // SAFETY: a plain query.
+    let side = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) };
+    u32::try_from(side).ok().filter(|&s| s > 0).unwrap_or(16)
+}
+
+/// Whether the taskbar is light, from Windows' colour setting. Dark if the
+/// setting isn't there, as the taskbar is by default.
+pub fn light_taskbar() -> bool {
+    let mut value = 0_u32;
+    let mut size = 4_u32;
+    // SAFETY: `value` and `size` outlive the call, and `size` is
+    // `value`'s size in bytes.
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("SystemUsesLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut value).cast()),
+            Some(&raw mut size),
+        )
+    };
+    read.is_ok() && value != 0
 }
 
 /// Since the last key or mouse input in this session.

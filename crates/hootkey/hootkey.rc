@@ -1,2 +1,5 @@
 // The application manifest (RT_MANIFEST, CREATEPROCESS_MANIFEST_RESOURCE_ID).
 1 24 "hootkey.exe.manifest"
+// The app's icon, which Explorer and Task Manager show (D-055).
+// scripts/brand-icons.py draws it.
+1 ICON "icons/hootkey.ico"
