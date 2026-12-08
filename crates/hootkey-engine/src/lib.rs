@@ -513,6 +513,12 @@ where
                 self.finish();
                 return Ok(Outcome::Cancelled);
             }
+            // With nothing typed, Backspace has no key to take back, so it
+            // cancels like Esc.
+            PhysicalKey::Backspace if typed.is_empty() => {
+                self.finish();
+                return Ok(Outcome::Cancelled);
+            }
             PhysicalKey::Backspace => {
                 typed.pop();
             }
