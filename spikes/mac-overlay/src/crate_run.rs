@@ -21,6 +21,29 @@ thread_local! {
     static OVERLAY: RefCell<Option<MacOverlay>> = const { RefCell::new(None) };
 }
 
+/// A look by name: `default`, the crate's own; `today`, the labels before
+/// D-056, with no keyline; `keyline`, D-056's; `keyline-shadow`, D-056's
+/// with the canvas's shadow, `0 1px 3px` at 40%; `shadow`, that shadow
+/// without the keyline.
+pub fn style(name: &str) -> Option<Style> {
+    let keyline = Style::default();
+    let shadow = [0.0, 0.0, 0.0, 0.4];
+    match name {
+        "default" | "keyline" => Some(keyline),
+        "today" => Some(Style {
+            keyline_width: 0.0,
+            ..keyline
+        }),
+        "keyline-shadow" => Some(Style { shadow, ..keyline }),
+        "shadow" => Some(Style {
+            keyline_width: 0.0,
+            shadow,
+            ..keyline
+        }),
+        _ => None,
+    }
+}
+
 /// The colour code the observer sees for show number `show` on a display.
 fn expected_code(show: u64) -> u8 {
     let [r, g, b] = hootkey_overlay::mac::marker_rgb(show).map(|c| (c * 255.0) as u8);
@@ -82,12 +105,14 @@ pub fn run(
     hints: usize,
     triggers: usize,
     only: Option<usize>,
+    style_name: &str,
     log: &mut Log,
 ) -> Result<(), String> {
+    let look = style(style_name).ok_or(format!("no style {style_name}"))?;
     let displays = stage::displays()?;
     let prepared_ms = stage::on_main(move |mtm| {
         let started = clock::now();
-        let mut overlay = MacOverlay::new(mtm, Style::default(), None);
+        let mut overlay = MacOverlay::new(mtm, look, None);
         overlay.set_marker(true);
         overlay.set_capacity(hints);
         overlay.set_warm_up(label_texts(&ALPHABET, 3));
@@ -164,7 +189,7 @@ pub fn run(
 
     let focus = done.iter().filter(|t| t.front != t.front_after).count();
     println!(
-        "\ncrate always, {hints} hints, {triggers} triggers, on {}; prepared in {prepared_ms:.0} ms; \
+        "\ncrate {style_name}, {hints} hints, {triggers} triggers, on {}; prepared in {prepared_ms:.0} ms; \
          front app changed in {focus}",
         only.map_or("every display".to_string(), |d| format!("display {d} only"))
     );
@@ -187,7 +212,7 @@ pub fn run(
             let t1 = ms(t.t0, at);
             let t2 = t2.map(|at| ms(t.t0, at));
             log.line(&format!(
-                "\"kind\":\"crate\",\"mode\":\"always\",\"hot\":false,\"unsynced\":false,\"hints\":{hints},\
+                "\"kind\":\"crate-{style_name}\",\"mode\":\"always\",\"prepared_ms\":{prepared_ms:.1},\"hot\":false,\"unsynced\":false,\"hints\":{hints},\
                  \"display\":{d},\"trigger\":{i},\"main_ms\":null,\"t1_ms\":{t1:.3},\"t2_ms\":{},\
                  \"presented_ms\":null,\"stale\":{was_stale},\"focus\":{},\"only\":{}",
                 t2.map_or("null".into(), |v| format!("{v:.3}")),
