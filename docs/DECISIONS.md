@@ -14,10 +14,10 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - `font = "Nunito"`, or `"system"` for the system's bold. `font_size = 12.5`, `padding_x = 6.0`, `radius = 8.0`, `border = "#1A1A1A"`, and `border_width = 1.5`, new, where 0 draws no edge.
   - `crates/hootkey-overlay/fonts/Nunito-ExtraBold.ttf` is Google Fonts' static instance of Nunito 3.602, 125,416 bytes, built into the overlay with `include_bytes!`. `fonts/OFL.txt` is beside it, and `THIRD_PARTY_NOTICES.md` gives both. Neither build ships `LICENSE` or the notices yet; when a release does, the font's licence goes with them.
   - Windows names the family and weight the file gives, in its own collection, so no installed font of the same name can stand in.
-  - **With D-056:** the ink edge already does the keyline's work. If both are accepted, `keyline_width` defaults to 0, or the keyline goes.
+  - **With D-056,** accepted with this: the ink edge does the keyline's work, so `keyline_width` defaults to 0. Set to 1.0 it puts the keyline back, for an edge that isn't ink.
   - **Your config.toml** was written with today's `[style]`, and keeps it: 13 px, 4 px padding, 3 px corners and the amber edge, now with Nunito and a 1.5 px edge. Deleting its `[style]` lines gives the soft label.
 
-  Proposed 2026-12-08, for you to accept.
+  Accepted by the user on 2026-12-08, with D-056.
 - **Measurements:** on 2026-12-08, on the Mac.
   - **Contrast,** with `spikes/label-contrast/run.sh`, as D-056 measured it. The soft label stands apart as the keyline does, since its outermost edge is ink too:
 
@@ -51,6 +51,60 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **Pictures:** run.sh draws `soft-sheet.png` with the app's Nunito: today's label, D-056's keyline and the soft label over the spots where today's does worst. The soft label stands apart where the keyline does.
   - **Tests:** 2 new. The Mac loads the built-in font and draws the default keys with it, Æ for the semicolon key as a Danish layout prints it, and Ø and Å; its letters differ from the system's. The config reads `font` as `Nunito` or `system`. `cargo clippy` passes for the Mac and Windows.
 - **Not measured:** the time to first hint. A hands-off run of Spike J's `crate-run --style today|soft` would time it on the Mac; it wasn't run, at your choice, on 2026-12-08. Windows at all: there is no Windows host here, so its in-memory font, the family and weight it reads, its warm-up of 1,110 label texts and its time per frame are unseen. How often the larger labels cover each other in dense windows. Daily use.
+
+## D-056 · 2026-12-08 · Labels get an ink keyline outside their amber edge
+
+- **Context:** a label is owl yellow `#FFD91A` with a 1 px amber `#8C6B00` edge and ink letters: Segoe UI Bold 13 px on Windows, the system's bold on the Mac. The brand's canvas (D-055) found the yellow lost on yellow, amber and mid-grey content. Yellow on a yellow field such as `#F5CF3A` is 1.10:1, and there only the thin amber edge sets the label off. On mid-grey `#808080` the yellow is 2.86:1 and the amber 1.26:1. The canvas proposed a 1 px ink `#1A1A1A` keyline outside the amber, and a soft shadow (`0 1px 3px`, 40% black) as an option.
+- **How a label is judged:** `spikes/label-contrast/run.sh`, on the Mac. Labels are placed on a grid over each background, at its scale. Each pixel within 3 logical px outside a label's outline is compared with the label's fill and with its outermost edge, and the higher contrast of the two counts (WCAG 2). The label's figure is the 10th percentile of these. Under 3:1, WCAG's floor for the edge of a control, the label is **lost** along a tenth of its outline or more; under 4.5:1 it is **weak**. A shadow darkens the pixels first, as the compositor would.
+  - **White and dark pages:** hootkey-bench's `elements` and `canvas` fixtures, light and dark, at 100% and 150%.
+  - **Dark IDEs:** VS Code's and JetBrains' dark themes, drawn by `ide.py` over this repo's source, at 100% and 150%.
+  - **Photos:** 10 of macOS's own wallpapers, at 1× and 2×.
+  - **Video:** 6 frames of macOS's Golden Gate aerial, at 1× and 2×.
+  - **Flat fields:** 8 colours, among them the brand's yellow and amber.
+
+  Nothing was captured from your screen.
+- **Options:**
+  - The keyline alone.
+  - The keyline and the shadow.
+  - The shadow alone, with today's edge.
+  - A light halo outside the keyline as well, for mid-dark content. Not tried: it isn't the brand's look, and no label is lost without it.
+  - Ink for the border itself, in place of the amber. That is D-057's soft labels, measured there.
+- **Decision:** the keyline, without the shadow. It is in `crates/hootkey-overlay`, and in `[style]` in config.toml:
+  - `keyline = "#1A1A1A"` and `keyline_width`, in logical px: 1.0 draws it, 0 turns it off. Since D-057 the default is 0 (below).
+  - `shadow = "#00000000"` is off. An alpha turns it on: `"#00000066"` is the canvas's.
+  - **Windows** fills the keyline under the label, as a rounded rectangle grown by the border's outer half and the keyline's width, so no gap shows at the corners. That is one more filled rounded rectangle per label, in the frame Direct2D already draws. The shadow is three rounded rectangles, each wider and fainter, moved 1 px down, instead of a blur effect.
+  - **The Mac** gives each hint one more layer: a ring a keyline's width larger all round, drawn by its border. It is made with the hint's other layers, before any hotkey, and each show sets its frame with the box's. The shadow is the hint layer's own, with its path set at each show.
+  - A config.toml written before this has no keyline lines, so it takes the default.
+  - **With D-057,** accepted with this: its soft labels have an ink edge of their own, which does the keyline's work, so `keyline_width` defaults to 0. The keyline stays for an edge that isn't ink, such as today's amber.
+
+  Accepted by the user on 2026-12-08, with D-057.
+- **Measurements:** on 2026-12-08, `spikes/label-contrast/run.sh` (about 30 s). The share of labels lost / weak:
+
+  | Background (labels per look) | Today | Keyline | Keyline and shadow | Shadow alone |
+  | --- | --- | --- | --- | --- |
+  | White pages (3,348) | 6.4 / 24.9% | 0 / 4.1% | 0 / 4.2% | 30.3 / 100% |
+  | Dark pages (3,348) | 6.9 / 11.6% | 0 / 1.2% | 0 / 5.1% | 6.5 / 11.1% |
+  | Dark IDEs (8,848) | 2.4 / 5.5% | 0 / 0.2% | 0 / 0.2% | 2.7 / 5.1% |
+  | Photos (34,152–34,226) | 35.8 / 50.0% | 0 / 24.8% | 0 / 30.8% | 37.4 / 48.1% |
+  | Video (22,692) | 58.8 / 75.8% | 0 / 42.3% | 0 / 51.3% | 54.8 / 73.2% |
+
+  | Flat field: a label's figure | Today | Keyline | Keyline and shadow |
+  | --- | --- | --- | --- |
+  | Owl yellow `#FFD91A` | 3.60 | 12.59 | 8.93 |
+  | Yellow `#F5CF3A` | 3.29 | 11.49 | 8.18 |
+  | Mid-grey `#808080` | 2.86 | 4.41 | 3.67 |
+  | Amber `#8C6B00` | 3.60 | 3.60 | 3.64 |
+  | White | 4.98 | 17.40 | 12.21 |
+  | Dark IDE `#1E1F22` | 11.92 | 11.92 | 11.95 |
+
+  - **With the keyline, no label is lost** on any background. The ink and the yellow are never both close to what lies round them: over a flat field the keyline's figure is at least 3.55:1, at a luminance of 0.164 (about `#717171`). Today's label is lost over any field between 0.203 and 0.583 (about `#7D7D7D` to `#C8C8C8`).
+  - **The weak labels left** are on mid-tone content, mostly the video's sea and the coastline photos, where both ink and yellow are 3.5–4.5:1 away. Their median label there is still 4.6–4.9:1. Today's labels there are weak or lost too.
+  - **The shadow does nothing for a label here.** It darkens what lies round the label, which takes as much from the ink's contrast as it gives to the yellow's. With the keyline it makes more labels weak: photos 30.8% against 24.8%, video 51.3% against 42.3%, dark pages 5.1% against 1.2%. Without the keyline it loses 30% of labels on white pages, where the amber edge alone was 4.98:1.
+  - **The labels counted** use Windows' sizes: the box 25 × 19.3 logical px for two keys, a 3 px radius, the border centred on the box's edge. On the Mac the border lies inside the box, so its outline is half a pixel smaller.
+  - **Pictures:** run.sh also draws `keyline-sheet.png`, each look over the spot where today's labels do worst on 8 of the backgrounds, with the Mac's system font for Segoe UI. It shows the same: the keyline separates every label, and the shadow mostly reads as a darker keyline.
+  - **Size,** release builds of `hootkey` from main before D-055 (32c506e) and from this branch on it: the Mac's grows by 1,888 bytes, Windows' by 10,240.
+  - **Tests:** 1 new, on the config's keyline and shadow. `cargo clippy` passes for the Mac and Windows.
+- **Not measured:** the time to first hint. A hands-off run of Spike J's `crate-run --style today|keyline|keyline-shadow` would time it on the Mac; it wasn't run, at your choice, on 2026-12-08. There each hint gets one more layer, besides its box and one per key, which each show moves with the box. Windows at all, beyond building and lint: there is no Windows host here, so its drawing, its time per frame and the three-ring shadow are unseen. The labels at 125% and 175%; on a 120 Hz display; daily use.
 
 ## D-055 · 2026-12-08 · The owl in the tray and the menu bar
 

@@ -871,6 +871,9 @@ fn style(s: &HintStyle) -> Style {
         border: s.border,
         ink: s.ink,
         typed_ink: s.typed_ink,
+        keyline: s.keyline,
+        keyline_width: s.keyline_width,
+        shadow: s.shadow,
     }
 }
 

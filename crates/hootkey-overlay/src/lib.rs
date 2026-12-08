@@ -63,6 +63,37 @@ pub struct Style {
     pub ink: [f32; 4],
     /// The part of a label that has already been typed.
     pub typed_ink: [f32; 4],
+    /// A line just outside the border, `keyline_width` wide, so that a
+    /// label holds on yellow, amber and mid-grey content (D-056).
+    pub keyline: [f32; 4],
+    /// 0 draws no keyline. The soft label's ink edge does its work, so it
+    /// is off by default (D-057).
+    pub keyline_width: f32,
+    /// A soft shadow under the label, [`SHADOW_OFFSET`] down and
+    /// [`SHADOW_BLUR`] wide; its alpha is its strength, and 0 draws none.
+    pub shadow: [f32; 4],
+}
+
+/// How far a label's shadow falls below it, in logical pixels.
+pub const SHADOW_OFFSET: f32 = 1.0;
+/// The shadow's blur, as CSS gives it (`0 1px 3px`): a Gaussian of half this
+/// for its standard deviation, in logical pixels.
+pub const SHADOW_BLUR: f32 = 3.0;
+
+impl Style {
+    /// The keyline's width, or 0 when there is none to draw.
+    pub fn keyline_width(&self) -> f32 {
+        if self.keyline[3] > 0.0 {
+            self.keyline_width.max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Whether a shadow is drawn.
+    pub fn has_shadow(&self) -> bool {
+        self.shadow[3] > 0.0
+    }
 }
 
 impl Default for Style {
@@ -80,6 +111,9 @@ impl Default for Style {
             border: [0.1, 0.1, 0.1, 1.0],
             ink: [0.1, 0.1, 0.1, 1.0],
             typed_ink: [0.55, 0.42, 0.0, 1.0],
+            keyline: [0.1, 0.1, 0.1, 1.0],
+            keyline_width: 0.0,
+            shadow: [0.0; 4],
         }
     }
 }

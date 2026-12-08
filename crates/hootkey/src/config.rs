@@ -114,6 +114,14 @@ fill = "#FFD91A"
 border = "#1A1A1A"
 ink = "#1A1A1A"
 typed_ink = "#8C6B00"
+# A line just outside the border, so labels hold on yellow, amber and grey
+# (D-056). The ink border above does its work, so a width of 0 leaves it off;
+# 1.0 turns it on, for a border that isn't ink.
+keyline = "#1A1A1A"
+keyline_width = 0.0
+# A soft shadow under each label; its alpha is its strength, so "#00000066"
+# is a light one. "#00000000" turns it off.
+shadow = "#00000000"
 "##,
 );
 
@@ -192,6 +200,9 @@ pub struct StyleFile {
     pub border: String,
     pub ink: String,
     pub typed_ink: String,
+    pub keyline: String,
+    pub keyline_width: f32,
+    pub shadow: String,
 }
 
 impl Default for StyleFile {
@@ -207,6 +218,9 @@ impl Default for StyleFile {
             border: "#1A1A1A".into(),
             ink: "#1A1A1A".into(),
             typed_ink: "#8C6B00".into(),
+            keyline: "#1A1A1A".into(),
+            keyline_width: 0.0,
+            shadow: "#00000000".into(),
         }
     }
 }
@@ -233,6 +247,9 @@ pub struct HintStyle {
     pub border: [f32; 4],
     pub ink: [f32; 4],
     pub typed_ink: [f32; 4],
+    pub keyline: [f32; 4],
+    pub keyline_width: f32,
+    pub shadow: [f32; 4],
 }
 
 /// The settings the app runs with.
@@ -436,6 +453,14 @@ pub fn resolve(file: &File) -> (Settings, Vec<String>) {
         border: colour(n, "style.border", &f.border, &ds.border),
         ink: colour(n, "style.ink", &f.ink, &ds.ink),
         typed_ink: colour(n, "style.typed_ink", &f.typed_ink, &ds.typed_ink),
+        keyline: colour(n, "style.keyline", &f.keyline, &ds.keyline),
+        keyline_width: or_default(
+            n,
+            "style.keyline_width",
+            in_range(f.keyline_width, 0.0, 8.0),
+            ds.keyline_width,
+        ),
+        shadow: colour(n, "style.shadow", &f.shadow, &ds.shadow),
     };
     let budget = if file.snapshot_budget_ms <= 100 {
         Ok(file.snapshot_budget_ms)
@@ -649,6 +674,21 @@ mod tests {
         assert_eq!(settings.style.border_width, 1.0);
         let (settings, problems) = parse("[style]\nfont = \"Comic Sans\"\n");
         assert_eq!(settings.style.font, HintFont::Nunito);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+    }
+
+    #[test]
+    fn the_keyline_and_shadow_are_off_and_can_be_turned_on() {
+        let defaults = Settings::default().style;
+        assert_eq!(defaults.keyline, parse_colour("#1A1A1A").unwrap());
+        assert_eq!(defaults.keyline_width, 0.0);
+        assert_eq!(defaults.shadow[3], 0.0);
+        let (settings, problems) = parse("[style]\nkeyline_width = 1\nshadow = \"#00000066\"\n");
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(settings.style.keyline_width, 1.0);
+        assert!((settings.style.shadow[3] - 0.4).abs() < 1e-6);
+        let (settings, problems) = parse("[style]\nkeyline_width = 20\n");
+        assert_eq!(settings.style.keyline_width, 0.0);
         assert_eq!(problems.len(), 1, "{problems:?}");
     }
 

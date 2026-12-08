@@ -27,7 +27,9 @@ use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT;
 use windows_numerics::Vector2;
 
-use crate::{Hint, OverlayError, OverlayRenderer, Presented, label_origin};
+use crate::{
+    Hint, OverlayError, OverlayRenderer, Presented, SHADOW_BLUR, SHADOW_OFFSET, label_origin,
+};
 pub use gpu::OverlayDevice;
 use gpu::{Brush, Canvas, Text, outputs};
 use window::Window;
@@ -396,6 +398,10 @@ struct Renderer {
     border: Brush,
     ink: Brush,
     typed_ink: Brush,
+    /// Filled under the label, a keyline's width larger all round (D-056).
+    keyline: Option<Brush>,
+    /// Rings of the shadow, the widest first.
+    shadow: Option<[Brush; SHADOW_RINGS]>,
     text: Text,
     hints: Vec<Hint>,
     typed: Vec<PhysicalKey>,
@@ -426,11 +432,25 @@ impl Renderer {
         } else {
             None
         };
+        let keyline = if style.keyline_width() > 0.0 {
+            Some(canvas.brush(style.keyline)?)
+        } else {
+            None
+        };
+        let shadow = if style.has_shadow() {
+            let [r, g, b, a] = style.shadow;
+            let ring = |i: usize| canvas.brush([r, g, b, a * SHADOW_ALPHAS[i]]);
+            Some([ring(0)?, ring(1)?, ring(2)?])
+        } else {
+            None
+        };
         Ok(Self {
             fill: canvas.brush(style.fill)?,
             border: canvas.brush(style.border)?,
             ink: canvas.brush(style.ink)?,
             typed_ink: canvas.brush(style.typed_ink)?,
+            keyline,
+            shadow,
             text: Text::new(style.font_size * scale, style.font)?,
             window,
             canvas,
@@ -562,6 +582,9 @@ impl Renderer {
         let (pad_x, pad_y, radius) = (st.pad_x * s, st.pad_y * s, st.radius * s);
         // At least a pixel, so it doesn't fade to a smear.
         let border_w = (st.border_width > 0.0).then(|| (st.border_width * s).max(1.0));
+        // The border is stroked on the box's edge, half of it outside; the
+        // keyline goes round that.
+        let edge = border_w.unwrap_or(0.0) / 2.0 + st.keyline_width() * s;
         let labels = &mut self.text;
         self.canvas.frame(|frame| {
             for (text, anchor) in items {
@@ -602,6 +625,19 @@ impl Renderer {
                     radiusX: radius,
                     radiusY: radius,
                 };
+                if let Some(rings) = &self.shadow {
+                    // Three rings, each wider and fainter, give the blur's
+                    // fall-off without an effect.
+                    for (ring, at) in rings.iter().zip(SHADOW_RINGS_AT) {
+                        let r = grown(&rounded, edge + at * SHADOW_BLUR * s, SHADOW_OFFSET * s);
+                        frame.fill_rounded(&r, ring);
+                    }
+                }
+                if let Some(keyline) = &self.keyline {
+                    // Filled under the box, so that no gap shows between it
+                    // and the border at the corners.
+                    frame.fill_rounded(&grown(&rounded, edge, 0.0), keyline);
+                }
                 frame.fill_rounded(&rounded, &self.fill);
                 if let Some(w) = border_w {
                     frame.stroke_rounded(&rounded, &self.border, w);
@@ -627,6 +663,30 @@ impl Renderer {
 
     fn present_empty(&mut self) -> Result<(), OverlayError> {
         self.canvas.frame(|_| {})
+    }
+}
+
+/// How many rings draw a shadow.
+const SHADOW_RINGS: usize = 3;
+/// How far past the label's edge each ring reaches, as a share of
+/// [`SHADOW_BLUR`], the widest first.
+const SHADOW_RINGS_AT: [f32; SHADOW_RINGS] = [1.0, 2.0 / 3.0, 1.0 / 3.0];
+/// Each ring's share of the shadow's alpha. Where they overlap they add up
+/// to about what CSS's Gaussian gives halfway across each ring: 37%, 16% and
+/// 5% of the alpha, from the label out.
+const SHADOW_ALPHAS: [f32; SHADOW_RINGS] = [0.05, 0.12, 0.25];
+
+/// `r` grown by `by` on every side, its corners with it, and moved `dy` down.
+fn grown(r: &D2D1_ROUNDED_RECT, by: f32, dy: f32) -> D2D1_ROUNDED_RECT {
+    D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: r.rect.left - by,
+            top: r.rect.top - by + dy,
+            right: r.rect.right + by,
+            bottom: r.rect.bottom + by + dy,
+        },
+        radiusX: r.radiusX + by,
+        radiusY: r.radiusY + by,
     }
 }
 

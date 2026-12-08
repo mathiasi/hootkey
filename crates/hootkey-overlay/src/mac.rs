@@ -48,7 +48,7 @@ use objc2_core_foundation::{
 };
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGColor, CGColorSpace, CGContext, CGImage,
-    CGImageAlphaInfo,
+    CGImageAlphaInfo, CGPath,
 };
 use objc2_core_text::{
     CTFont, CTFontManagerCreateFontDescriptorFromData, CTFontUIFontType, CTLine,
@@ -58,8 +58,8 @@ use objc2_foundation::{NSNumber, NSString};
 use objc2_quartz_core::{CALayer, CATransaction};
 
 use crate::{
-    Hint, LabelFont, NUNITO_EXTRA_BOLD, OverlayError, OverlayRenderer, Presented, Style,
-    label_origin,
+    Hint, LabelFont, NUNITO_EXTRA_BOLD, OverlayError, OverlayRenderer, Presented, SHADOW_BLUR,
+    SHADOW_OFFSET, Style, label_origin,
 };
 
 /// The measuring marker (`hootkey --measure`): a square at (x, y) from a
@@ -257,9 +257,12 @@ impl Glyphs {
     }
 }
 
-/// A hint's layers: its box, and one per key of the longest label.
+/// A hint's layers: its box, its keyline if it has one, and one per key of
+/// the longest label.
 struct Slot {
     hint: Retained<CALayer>,
+    /// A ring just outside the box, drawn by its border (D-056).
+    keyline: Option<Retained<CALayer>>,
     glyphs: [Retained<CALayer>; Label::MAX_LEN],
 }
 
@@ -431,6 +434,8 @@ impl Panel {
     /// Makes slots until there are `n`, under the marker.
     fn grow(&mut self, n: usize, style: &Style) {
         let (fill, border) = (color(style.fill), color(style.border));
+        let keyline = color(style.keyline);
+        let k = f64::from(style.keyline_width());
         let scale = self.glyphs.scale;
         while self.slots.len() < n {
             let hint = CALayer::layer();
@@ -439,6 +444,32 @@ impl Panel {
             hint.setBorderWidth(f64::from(style.border_width));
             hint.setCornerRadius(f64::from(style.radius));
             hint.setHidden(true);
+            // A layer's border is drawn inside its bounds, so the ring's, in
+            // a frame a keyline's width larger all round, lies just outside
+            // the box's own.
+            let keyline = (k > 0.0).then(|| {
+                let ring = CALayer::layer();
+                ring.setBorderColor(Some(&keyline));
+                ring.setBorderWidth(k);
+                ring.setCornerRadius(f64::from(style.radius) + k);
+                ring.setContentsScale(scale);
+                hint.addSublayer(&ring);
+                ring
+            });
+            if style.has_shadow() {
+                // The colour opaque and its alpha as the opacity; the path
+                // is set with the box's size in `place`, so Core Animation
+                // needn't find the shape in the layer's pixels.
+                let [r, g, b, a] = style.shadow;
+                hint.setShadowColor(Some(&color([r, g, b, 1.0])));
+                hint.setShadowOpacity(a);
+                hint.setShadowOffset(CGSize {
+                    width: 0.0,
+                    height: -f64::from(SHADOW_OFFSET),
+                });
+                // Core Animation's radius is about half of CSS's blur.
+                hint.setShadowRadius(f64::from(SHADOW_BLUR) / 2.0);
+            }
             let glyphs = std::array::from_fn(|_| {
                 let glyph = CALayer::layer();
                 glyph.setContentsScale(scale);
@@ -449,7 +480,11 @@ impl Panel {
                 Some(marker) => self.all.insertSublayer_below(&hint, Some(marker)),
                 None => self.all.addSublayer(&hint),
             }
-            self.slots.push(Slot { hint, glyphs });
+            self.slots.push(Slot {
+                hint,
+                keyline,
+                glyphs,
+            });
         }
     }
 
@@ -487,6 +522,19 @@ impl Panel {
         let (x, y) = (f64::from(at.x) / scale, f64::from(at.y) / scale);
         // Core Animation's y axis points up.
         slot.hint.setFrame(rect(x, self.height - y - h, w, h));
+        // The keyline and the shadow go round the box, outside it.
+        let k = f64::from(style.keyline_width());
+        let outline = rect(-k, -k, w + 2.0 * k, h + 2.0 * k);
+        if let Some(ring) = &slot.keyline {
+            ring.setFrame(outline);
+        }
+        if style.has_shadow() {
+            let corner = f64::from(style.radius) + k;
+            // SAFETY: no transform is given.
+            let path =
+                unsafe { CGPath::with_rounded_rect(outline, corner, corner, std::ptr::null()) };
+            slot.hint.setShadowPath(Some(&path));
+        }
         let mut gx = pad_x;
         for (layer, image) in slot.glyphs.iter().zip(&images) {
             match image {
