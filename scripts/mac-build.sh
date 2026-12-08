@@ -116,6 +116,14 @@ make_bundle() {
     rm -rf "$tmp"
     mkdir -p "$tmp/Contents/MacOS"
     cp "$exe" "$tmp/Contents/MacOS/$name"
+    # Hootkey's icon, which System Settings shows beside its permissions
+    # (D-055). scripts/brand-icons.py draws it.
+    local icon=""
+    if [[ "$name" == hootkey ]]; then
+        mkdir -p "$tmp/Contents/Resources"
+        cp "$repo_root/assets/brand/app-icon/Hootkey.icns" "$tmp/Contents/Resources/"
+        icon="<key>CFBundleIconFile</key><string>Hootkey</string>"
+    fi
     cat >"$tmp/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -137,6 +145,7 @@ make_bundle() {
     <string>$MACOSX_DEPLOYMENT_TARGET</string>
     <key>LSUIElement</key>
     <true/>
+    $icon
 </dict>
 </plist>
 EOF

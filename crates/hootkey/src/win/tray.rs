@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The tray icon and its menu.
+//! The tray icon and its menu. The icon is the owl (D-055), at the size the
+//! taskbar shows it and in its colours.
 
 #![forbid(unsafe_code)]
 
+use std::cell::Cell;
 use std::sync::mpsc::Sender;
 
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+use super::sys;
+use crate::icons::{self, Look};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -24,6 +29,7 @@ pub struct Tray {
     icon: TrayIcon,
     pause: CheckMenuItem,
     vision: CheckMenuItem,
+    look: Cell<Look>,
 }
 
 fn err<E: std::fmt::Display>(e: E) -> String {
@@ -77,13 +83,14 @@ impl Tray {
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_tooltip("Hootkey")
-            .with_icon(icon(false)?)
+            .with_icon(icon(Look::On)?)
             .build()
             .map_err(err)?;
         Ok(Self {
             icon,
             pause,
             vision,
+            look: Cell::new(Look::On),
         })
     }
 
@@ -94,11 +101,20 @@ impl Tray {
         self.vision.set_enabled(!off_in_config);
     }
 
-    /// Shows whether hints are paused, and why if something is wrong.
+    /// Shows whether hints are paused, and why if something is wrong: a
+    /// problem puts a dot on the owl, and pausing closes its eyes.
     pub fn show_state(&self, paused: bool, problem: Option<&str>) {
         self.pause.set_checked(paused);
-        if let Ok(icon) = icon(paused || problem.is_some()) {
-            let _ = self.icon.set_icon(Some(icon));
+        let look = if problem.is_some() {
+            Look::Attention
+        } else if paused {
+            Look::Off
+        } else {
+            Look::On
+        };
+        if look != self.look.get() {
+            self.look.set(look);
+            self.redraw();
         }
         let tooltip = match (problem, paused) {
             (Some(p), _) => format!("Hootkey: {p}"),
@@ -109,39 +125,26 @@ impl Tray {
         let tooltip: String = tooltip.chars().take(120).collect();
         let _ = self.icon.set_tooltip(Some(tooltip));
     }
-}
 
-/// A 32 × 32 yellow rounded square with a dark H, or grey when off.
-fn icon(off: bool) -> Result<Icon, String> {
-    const N: u32 = 32;
-    let (fill, edge, ink): ([u8; 3], [u8; 3], [u8; 3]) = if off {
-        ([170, 170, 170], [110, 110, 110], [60, 60, 60])
-    } else {
-        ([255, 217, 26], [140, 107, 0], [26, 26, 26])
-    };
-    // Inside a rounded square of half-size `half` and corner radius `r`.
-    let inside = |x: f32, y: f32, half: f32, r: f32| {
-        let qx = (x.abs() - (half - r)).max(0.0);
-        let qy = (y.abs() - (half - r)).max(0.0);
-        qx * qx + qy * qy <= r * r && x.abs() <= half && y.abs() <= half
-    };
-    let mut rgba = Vec::with_capacity((N * N * 4) as usize);
-    for py in 0..N {
-        for px in 0..N {
-            let (x, y) = (px as f32 + 0.5 - 16.0, py as f32 + 0.5 - 16.0);
-            let letter = ((9..13).contains(&px) || (19..23).contains(&px)) && (8..24).contains(&py)
-                || (9..23).contains(&px) && (14..18).contains(&py);
-            let pixel = if !inside(x, y, 15.0, 6.0) {
-                [0, 0, 0, 0]
-            } else if letter {
-                [ink[0], ink[1], ink[2], 255]
-            } else if !inside(x, y, 13.0, 4.0) {
-                [edge[0], edge[1], edge[2], 255]
-            } else {
-                [fill[0], fill[1], fill[2], 255]
-            };
-            rgba.extend_from_slice(&pixel);
+    /// Draws the icon again, for a taskbar whose scale or colours changed.
+    pub fn redraw(&self) {
+        match icon(self.look.get()) {
+            Ok(icon) => {
+                let _ = self.icon.set_icon(Some(icon));
+            }
+            Err(e) => tracing::warn!("the tray icon: {e}"),
         }
     }
-    Icon::from_rgba(rgba, N, N).map_err(err)
+}
+
+/// The owl at the taskbar's icon size: near-black on a light taskbar, white
+/// on a dark one.
+fn icon(look: Look) -> Result<Icon, String> {
+    let ink = if sys::light_taskbar() {
+        [26, 26, 26]
+    } else {
+        [255, 255, 255]
+    };
+    let (rgba, side) = icons::tray(look, sys::tray_icon_side(), ink)?;
+    Icon::from_rgba(rgba, side, side).map_err(err)
 }

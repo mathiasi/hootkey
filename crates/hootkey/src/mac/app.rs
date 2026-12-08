@@ -435,6 +435,7 @@ impl App {
         let before = Timestamp::now();
         let result = r.engine.handle(e);
         let now = Timestamp::now();
+        let shown = matches!(result, Ok(Outcome::Shown { .. }));
         match result {
             Ok(Outcome::Shown { .. }) => {
                 if let Some(stats) = r.engine.last_invoke() {
@@ -477,6 +478,13 @@ impl App {
                 tracing::warn!("invoke failed: {e}");
                 self.finish_invoke("error", now, Target::default(), None);
             }
+        }
+        // After the hints are on screen, so it costs them nothing.
+        if shown {
+            self.set_state(State {
+                showing: true,
+                ..self.state
+            });
         }
     }
 
@@ -556,6 +564,10 @@ impl App {
         target: Target,
         check: Option<(Timestamp, GlobalPoint)>,
     ) {
+        self.set_state(State {
+            showing: false,
+            ..self.state
+        });
         let presented: Vec<Presented> = self.presented_rx.try_iter().collect();
         let seen: Vec<MarkerSeen> = self.seen_rx.try_iter().collect();
         let Some(p) = self.pending.take() else {
@@ -994,6 +1006,7 @@ pub fn run(measure: bool) -> ExitCode {
         trusted: accessibility_trusted(),
         secure_input: secure_input(),
         failed: false,
+        showing: false,
     };
     tracing::info!(on = state.trusted, "Accessibility");
     let watched = Slot::default();

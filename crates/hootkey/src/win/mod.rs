@@ -706,8 +706,10 @@ impl App {
         }
     }
 
-    /// Docking, undocking, resolution and scale changes.
+    /// Docking, undocking, resolution and scale changes, and light or dark
+    /// mode: the tray icon follows the taskbar.
     fn display_changed(&mut self) {
+        self.tray.redraw();
         let Ok(now) = monitors() else {
             return;
         };
@@ -876,7 +878,7 @@ fn on_message(window: AppWindow, message: Message) {
         }
         Message::Timer(_) => {}
         // Docking sends several in a row: act once they stop.
-        Message::Displays => window.set_timer(TIMER_DISPLAY, 500),
+        Message::Displays | Message::Colours => window.set_timer(TIMER_DISPLAY, 500),
         // Signing out, shutting down or restarting: Windows may end the
         // process as soon as this returns.
         Message::EndSession(true) => {
