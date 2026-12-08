@@ -181,6 +181,42 @@ pub fn icons(raw: &[RawElement]) -> Vec<bool> {
     out
 }
 
+/// A text smaller than this on either side is no title: a separator, such
+/// as the "›" between a page's site and its path.
+pub const TITLE_MIN_SIDE: i32 = 8;
+
+/// The box of the link at `raw[i]`'s title, if the link spans more than
+/// one row and its title starts the next: its first text in the walk, at
+/// least [`TITLE_MIN_SIDE`] on both sides, when that text starts at the
+/// link's left edge (within [`SAME_EDGE_PX`]) and its top lies at least
+/// half its height below the link's (D-058).
+///
+/// A Google result is one link over two rows: the site's icon, name and
+/// address, and below them the title, which Chrome reports as a text of
+/// its own. By the link's box, the hint sat on the icon, a row above the
+/// title. A link on one row, its text in it, keeps its box. So does a
+/// card whose first text is further in, such as a Reddit post's time
+/// beside its community's link: that is no title.
+///
+/// What is inside the link is what follows it in the walk while it lies
+/// inside the link's box: a walk is in document order, each element before
+/// those inside it.
+fn title(raw: &[RawElement], i: usize) -> Option<ScreenRect> {
+    let link = raw[i].bounds;
+    let text = raw[i + 1..]
+        .iter()
+        .take_while(|e| inside(&e.bounds, &link))
+        .find(|e| {
+            e.kind == Kind::Text
+                && e.bounds.width() >= i64::from(TITLE_MIN_SIDE)
+                && e.bounds.height() >= i64::from(TITLE_MIN_SIDE)
+        })?
+        .bounds;
+    let below = i64::from(text.top) - i64::from(link.top);
+    let at_left = text.left - link.left <= SAME_EDGE_PX;
+    (at_left && 2 * below >= text.height()).then_some(text)
+}
+
 /// The clickable elements of one window walk, in walk order: an
 /// interactive kind or an action of its own, enabled, with an area inside
 /// `window`.
@@ -194,19 +230,28 @@ pub fn icons(raw: &[RawElement]) -> Vec<bool> {
 /// - An element inside a list item, tree item or tab, without an action of
 ///   its own, gets none: the item's hint is for it. One with an action of
 ///   its own, such as a tab's close button, keeps its hint (D-040).
+/// - Then a link over two rows whose second starts with its title is that
+///   title: its hint and its click go there ([`title`], D-058). It moves
+///   after the two rules above, so it never adds or drops a hint.
 pub fn clickable(raw: &[RawElement], window: ScreenRect) -> Vec<Item> {
     let icons = icons(raw);
-    let mut items: Vec<Item> = raw
+    let mut titles = Vec::new();
+    let items: Vec<Item> = raw
         .iter()
         .zip(&icons)
-        .filter(|(e, _)| e.enabled)
-        .filter_map(|(e, &icon)| {
+        .enumerate()
+        .filter(|(_, (e, _))| e.enabled)
+        .filter_map(|(i, (e, &icon))| {
             let role = match e.kind.role() {
                 Some(role) => role,
                 None if e.has_action || icon => Role::Other,
                 None => return None,
             };
             let bounds = e.bounds.intersect(&window)?;
+            titles.push(match role {
+                Role::Link => title(raw, i).and_then(|t| t.intersect(&window)),
+                _ => None,
+            });
             Some(Item {
                 bounds,
                 role,
@@ -256,9 +301,16 @@ pub fn clickable(raw: &[RawElement], window: ScreenRect) -> Vec<Item> {
             .iter()
             .any(|&i| i != j && items[i].bounds.area() > b.area() && inside(&b, &items[i].bounds));
     }
-    let mut keep = dropped.iter().map(|d| !d);
-    items.retain(|_| keep.next().unwrap_or(false));
     items
+        .into_iter()
+        .zip(titles)
+        .zip(dropped)
+        .filter(|&(_, gone)| !gone)
+        .map(|((item, title), _)| Item {
+            bounds: title.unwrap_or(item.bounds),
+            ..item
+        })
+        .collect()
 }
 
 /// An element whose own frame is smaller than this on both sides stands
@@ -454,6 +506,111 @@ mod tests {
     fn exact_duplicates_collapse_to_one() {
         let raw = [el(ct::BUTTON, 10, 10, 30, 30); 3];
         assert_eq!(clickable(&raw, WINDOW).len(), 1);
+    }
+
+    /// A Google result as UI Automation walked it in Chrome on 2026-12-08,
+    /// in logical px: the link over its site's row and its title, the
+    /// title's text, a separator, a link in the site's row, and the "About
+    /// this result" button beside it (D-058).
+    fn google_result(title_bottom: i32) -> [RawElement; 6] {
+        [
+            with_action(el(ct::HYPERLINK, 280, 343, 835, title_bottom)),
+            el(ct::TEXT, 280, 381, 835, title_bottom),
+            el(ct::TEXT, 515, 365, 520, 380),
+            with_action(el(ct::HYPERLINK, 523, 363, 632, 381)),
+            with_action(el(ct::GROUP, 639, 361, 674, 381)),
+            with_action(el(ct::BUTTON, 639, 361, 674, 381)),
+        ]
+    }
+
+    #[test]
+    fn a_link_over_two_rows_gets_its_hint_on_its_title() {
+        let items = clickable(&google_result(414), WINDOW);
+        let boxes: Vec<ScreenRect> = items.iter().map(|i| i.bounds).collect();
+        assert_eq!(
+            boxes,
+            vec![
+                ScreenRect::new(280, 381, 835, 414),
+                ScreenRect::new(523, 363, 632, 381),
+                ScreenRect::new(639, 361, 674, 381),
+            ]
+        );
+        assert_eq!(items[2].role, Role::Button);
+        // A title over two lines is still below the site's row.
+        let items = clickable(&google_result(447), WINDOW);
+        assert_eq!(items[0].bounds, ScreenRect::new(280, 381, 835, 447));
+    }
+
+    #[test]
+    fn a_link_moves_to_its_title_without_adding_a_hint() {
+        // A group with an action exactly around the link is the same
+        // target, as before: one hint, at the title.
+        let mut raw = vec![with_action(el(ct::GROUP, 280, 343, 835, 414))];
+        raw.extend(google_result(414));
+        let items = clickable(&raw, WINDOW);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].role, Role::Link);
+        assert_eq!(items[0].bounds, ScreenRect::new(280, 381, 835, 414));
+        // A title cut by the window's edge is cut with it.
+        let window = ScreenRect::new(0, 0, 600, 800);
+        let items = clickable(&google_result(414), window);
+        assert_eq!(items[0].bounds, ScreenRect::new(280, 381, 600, 414));
+    }
+
+    #[test]
+    fn a_link_on_one_row_keeps_its_box() {
+        // Its text inside it, a few px in.
+        let raw = [
+            el(ct::HYPERLINK, 10, 10, 110, 34),
+            el(ct::TEXT, 14, 14, 106, 30),
+        ];
+        assert_eq!(
+            clickable(&raw, WINDOW)[0].bounds,
+            ScreenRect::new(10, 10, 110, 34)
+        );
+    }
+
+    #[test]
+    fn a_links_title_is_its_first_text_of_some_size_inside_it() {
+        // A separator first, then the title.
+        let raw = [
+            el(ct::HYPERLINK, 0, 0, 200, 60),
+            el(ct::TEXT, 100, 5, 105, 20),
+            el(ct::TEXT, 0, 30, 200, 60),
+        ];
+        assert_eq!(
+            clickable(&raw, WINDOW)[0].bounds,
+            ScreenRect::new(0, 30, 200, 60)
+        );
+        // A text after something outside the link isn't the link's.
+        let raw = [
+            el(ct::HYPERLINK, 0, 0, 200, 60),
+            el(ct::BUTTON, 300, 0, 320, 20),
+            el(ct::TEXT, 0, 30, 200, 60),
+        ];
+        assert_eq!(
+            clickable(&raw, WINDOW)[0].bounds,
+            ScreenRect::new(0, 0, 200, 60)
+        );
+        // A Reddit post in the corpus: the card's link, its community's
+        // link, then the post's time beside it, further in. No title.
+        let raw = [
+            with_action(el(ct::HYPERLINK, 20, 100, 920, 454)),
+            with_action(el(ct::GROUP, 44, 100, 223, 110)),
+            with_action(el(ct::HYPERLINK, 44, 100, 223, 148)),
+            el(ct::TEXT, 241, 112, 346, 136),
+            el(ct::TEXT, 44, 154, 894, 202),
+        ];
+        assert_eq!(
+            clickable(&raw, WINDOW)[0].bounds,
+            ScreenRect::new(20, 100, 920, 454)
+        );
+        // Only a link is its title: a button keeps its box.
+        let raw = [el(ct::BUTTON, 0, 0, 200, 60), el(ct::TEXT, 0, 30, 200, 60)];
+        assert_eq!(
+            clickable(&raw, WINDOW)[0].bounds,
+            ScreenRect::new(0, 0, 200, 60)
+        );
     }
 
     fn with_action(e: RawElement) -> RawElement {

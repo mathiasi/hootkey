@@ -2,6 +2,34 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-058 · 2026-12-08 · A link over two rows gets its hint and click on its title
+
+- **Context:** you found Google's results hard to click, and the label not where you'd expect it.
+  - A Google result is one link over two rows: the site's icon, name and address, and below them the title. In your Google window, Chrome's UI Automation gave each result's link a box 71 logical px tall around both rows. The title is a text of its own, 33 px tall, starting 38 px below the link's top, at its left edge.
+  - A hint sits at its element's top-left corner, so a result's hint sat on the site's icon, a row above the title, beside the hint of the "About this result" button. The click, at the box's centre, landed between the rows, still on the link.
+  - Seen with a throwaway probe that walked Chrome's windows with Hootkey's own query and printed kinds and boxes, never names or titles.
+  - Your log since 2026-12-06 has 7 invokes in Chrome: 5 clicks, all on accessibility's hints, and 2 cancels.
+- **Options:**
+  - The link's hint and click go to its title: its first text, when that starts the link's second row at its left edge.
+  - Its first text, wherever it is. In the corpus that moves 9 links, all Reddit posts' cards, whose first text is the post's time, 140–250 px in on the header row. That is no title, and nothing is gained.
+  - Its largest text. Not tried: a card's description can be larger than its title.
+  - Headings, read from UI Automation's heading level. Not tried: one more cached property on every element of every walk.
+  - Labels outside the element, left of the title. Not tried: it would change where every hint goes.
+- **Decision:** the first, in `clickable::title` (`crates/hootkey-a11y/src/clickable.rs`). It runs on Windows and the Mac, which share `clickable`.
+  - A link's title is its first text inside it that is at least 8 px on both sides. A separator such as "›" is 5 px wide. What is inside the link is what follows it in the walk while it lies inside its box: a walk is in document order.
+  - It counts when it starts at the link's left edge, within 2 px, and its top lies at least half its height below the link's. A link on one row, with its text in it, keeps its box.
+  - The link then has the title's box, cut to its window: the label goes at the title's start, and the click at its centre.
+  - Only links. It applies after the same-place rule and D-040, so it moves hints and never adds or drops one. Known areas and gaps come from the walk's own boxes, so vision's hints don't change.
+
+  Accepted by the user on 2026-12-08, after a try with this build.
+- **Measurements:** on 2026-12-08, this branch on main (8f5e015).
+  - **Chrome's open windows,** walked with this rule by a probe on the Windows host. In your Google window, 5 of 5 results moved: the label 38 px down, onto the title's start, and the click from 35 to 54 px below the link's top, into the title. In the other three windows, 0 of 53 links moved. Each window got as many hints as on main.
+  - **The corpus's four snapshots,** with the rule replayed on their collected boxes, clipped to their monitors: 0 of 180 links moved (Chrome 156, Slack 19, Bambu Studio 5). None of them is a Google page.
+  - **Time:** `clickable` on the four Chrome walks (189–259 elements), in release on the Windows host, 2,000 runs each. At p50, main against this: 9.1 and 9.3 µs, 7.2 and 9.8, 5.4 and 8.4, 3.6 and 5.2. It runs on the accessibility worker after each walk, not at the hotkey, and a Chrome walk takes 51–77 ms (D-015).
+  - **Your try with this build,** from 22:04: 8 invokes, all clicks on accessibility's hints, 4 of them in Chrome, and no cancels.
+  - **Tests:** 4 new, among them the Google result as the probe saw it, and a Reddit card from the corpus that keeps its box. `cargo clippy` passes for Linux and Windows.
+- **Not measured:** the Mac: Chrome there reports a heading's words as static text, so the rule should find the title, but no Mac walk was looked at. Other sites with links over two rows. Whether the number of hints adds to the trouble: your 7 invokes in Chrome showed 113–567 hints across your monitors, so some labels had three keys.
+
 ## D-057 · 2026-12-08 · Soft labels: Nunito ExtraBold, 8 px corners and an ink edge
 
 - **Context:** the brand's owl (D-055) is round and soft; a label has 3 px corners, the system's bold and a 1 px amber edge. The brand's canvas proposed labels to match: Nunito ExtraBold letters at 12.5 px, 8 px corners, 6 px of padding either side and a 1.5 px ink `#1A1A1A` edge, on the same owl yellow, with typed letters still in amber. Also 0.03 em of letter spacing and a soft shadow. Nunito is under the SIL Open Font License 1.1, with no reserved font name, so it may be built into the app, subset or not, with its licence beside it.
