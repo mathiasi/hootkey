@@ -49,8 +49,9 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
     At the median a soft label is 4 pt wider and 2 pt taller, so it covers about 29% more of what is under it.
   - **Size,** release builds of `hootkey` from main before D-055 (32c506e) and from this branch on it: the Mac's grows from 3,387,584 to 3,506,480 bytes (+118,896), Windows' from 2,554,368 to 2,688,512 (+134,144). The font is 125,416 bytes of it; on the Mac the code came out about 7 KB smaller in this build.
   - **Pictures:** run.sh draws `soft-sheet.png` with the app's Nunito: today's label, D-056's keyline and the soft label over the spots where today's does worst. The soft label stands apart where the keyline does.
+  - **Time to first hint on the Mac,** in D-056's hands-off run on 2026-12-08, with 300 hints on both displays and 198 shows per look and display. The soft label's hand-off is today's: 1.44 / 1.54 ms (p50 / p95) on the Dell against 1.43 / 1.51, and 2.69 / 2.83 on the built-in display against 2.66 / 2.91. On screen (t2), 29.0 / 48.8 ms on the Dell against today's 31.4 / 50.8, and 27.5 / 45.5 on the built-in display against 29.4 / 50.6. Two runs of one look differ more than that, so it is no faster or slower. No show was missed or stale.
   - **Tests:** 2 new. The Mac loads the built-in font and draws the default keys with it, Æ for the semicolon key as a Danish layout prints it, and Ø and Å; its letters differ from the system's. The config reads `font` as `Nunito` or `system`. `cargo clippy` passes for the Mac and Windows.
-- **Not measured:** the time to first hint. A hands-off run of Spike J's `crate-run --style today|soft` would time it on the Mac; it wasn't run, at your choice, on 2026-12-08. Windows at all: there is no Windows host here, so its in-memory font, the family and weight it reads, its warm-up of 1,110 label texts and its time per frame are unseen. How often the larger labels cover each other in dense windows. Daily use.
+- **Not measured:** Windows at all, beyond building, lint and CI's tests on Windows: there is no Windows host here, so its in-memory font, the family and weight it reads, its warm-up of 1,110 label texts and its time per frame are unseen. How often the larger labels cover each other in dense windows. Daily use.
 
 ## D-056 · 2026-12-08 · Labels get an ink keyline outside their amber edge
 
@@ -103,8 +104,25 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **The labels counted** use Windows' sizes: the box 25 × 19.3 logical px for two keys, a 3 px radius, the border centred on the box's edge. On the Mac the border lies inside the box, so its outline is half a pixel smaller.
   - **Pictures:** run.sh also draws `keyline-sheet.png`, each look over the spot where today's labels do worst on 8 of the backgrounds, with the Mac's system font for Segoe UI. It shows the same: the keyline separates every label, and the shadow mostly reads as a darker keyline.
   - **Size,** release builds of `hootkey` from main before D-055 (32c506e) and from this branch on it: the Mac's grows by 1,888 bytes, Windows' by 10,240.
+  - **Time to first hint on the Mac,** on 2026-12-08, a hands-off run approved by you. Spike J's `crate-run` on main (9a8b952), with both this and D-057, showed 300 hints on both displays. Each run had 100 triggers, the first left out. The runs went today, keyline, soft (D-057), soft, keyline, today, so each look has 198 shows on each display. WindowServer used 3–6% of a core before each run. No show was missed or stale, and the app in front never changed.
+
+    | Hand-off (t1), ms, p50 / p95 | Dell U2720Q | Built-in |
+    | --- | --- | --- |
+    | Today | 1.43 / 1.51 | 2.66 / 2.91 |
+    | Keyline | 1.60 / 1.67 | 2.92 / 3.15 |
+    | Soft (D-057) | 1.44 / 1.54 | 2.69 / 2.83 |
+
+    | On screen (t2), ms: p50 / p95 / max, and shows over two frames | Dell U2720Q | Built-in |
+    | --- | --- | --- |
+    | Today | 31.4 / 50.8 / 53.2, 86 | 29.4 / 50.6 / 52.6, 65 |
+    | Keyline | 33.1 / 51.7 / 53.2, 95 | 33.3 / 51.7 / 53.3, 97 |
+    | Soft (D-057) | 29.0 / 48.8 / 69.5, 58 | 27.5 / 45.5 / 51.6, 40 |
+
+    - **The keyline costs about 0.2 ms of hand-off** with 300 hints: 300 more layers to place. The built-in's t1 includes the Dell's show before it.
+    - **t2 can't tell the looks apart.** It counts whole frames, and two runs of one look differ more than the looks do. Today's two runs had 20 and 66 of 99 shows over two frames on the Dell, and 57 and 8 on the built-in display. The keyline's had 60 and 35, and 35 and 62.
+    - **Every look was about a frame slower at p95 than M3's run on 2026-11-27,** today's included: 50.8 ms against 35.5 on the Dell. The desktop differs from day to day, so only the looks within this run compare. All are under the brief's 100 ms at p95 (D-031).
   - **Tests:** 1 new, on the config's keyline and shadow. `cargo clippy` passes for the Mac and Windows.
-- **Not measured:** the time to first hint. A hands-off run of Spike J's `crate-run --style today|keyline|keyline-shadow` would time it on the Mac; it wasn't run, at your choice, on 2026-12-08. There each hint gets one more layer, besides its box and one per key, which each show moves with the box. Windows at all, beyond building and lint: there is no Windows host here, so its drawing, its time per frame and the three-ring shadow are unseen. The labels at 125% and 175%; on a 120 Hz display; daily use.
+- **Not measured:** the keyline with the shadow, which is off, in time. Windows at all, beyond building, lint and CI's tests on Windows: there is no Windows host here, so its drawing, its time per frame and the three-ring shadow are unseen. The labels at 125% and 175%; on a 120 Hz display; daily use.
 
 ## D-055 · 2026-12-08 · The owl in the tray and the menu bar
 
