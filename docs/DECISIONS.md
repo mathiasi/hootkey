@@ -2,6 +2,48 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-057 · 2026-12-08 · Soft labels: Nunito ExtraBold, 8 px corners and an ink edge
+
+- **Context:** the brand's owl (D-055) is round and soft; a label is square-cut, in the system's bold, with a 1 px amber edge. The brand's canvas proposed labels to match: Nunito ExtraBold letters at 12.5 px, 8 px corners, 6 px of padding either side and a 1.5 px ink `#1A1A1A` edge, on the same owl yellow, with typed letters still in amber. Also 0.03 em of letter spacing and a soft shadow. Nunito is under the SIL Open Font License 1.1, with no reserved font name, so it may be built into the app, subset or not, with its licence beside it.
+- **Options for the font:**
+  - **Built in,** read from memory. Windows makes a font set of its own from the bytes (`IDWriteFactory5`'s in-memory loader, Windows 10 1703 and later); the Mac makes a `CTFont` from them (`CTFontManagerCreateFontDescriptorFromData`). Nothing is installed, and the font is the app's alone.
+  - **Installed** with the app, as a user font. Not tried: it needs an installer step on each platform, puts a font in your apps' font menus, and a missing or older copy changes the labels.
+  - **The system's bold,** with the soft shape: 8 px corners and the ink edge, no font of our own. This is `font = "system"` below.
+- **Left out:** the letter spacing, 0.4 px at 12.5 px. The Mac places glyphs one by one and could space them, but Windows would need `IDWriteTextLayout1` on every label's layout. The shadow, which D-056 found does nothing for a label.
+- **Decision:** soft labels with Nunito built in. In `crates/hootkey-overlay`, and in `[style]` in config.toml:
+  - `font = "Nunito"`, or `"system"` for the system's bold. `font_size = 12.5`, `padding_x = 6.0`, `radius = 8.0`, `border = "#1A1A1A"`, and `border_width = 1.5`, new, where 0 draws no edge.
+  - `crates/hootkey-overlay/fonts/Nunito-ExtraBold.ttf` is Google Fonts' static instance, built into the overlay with `include_bytes!`, with `fonts/OFL.txt` and an entry in `THIRD_PARTY_NOTICES.md`.
+  - Windows names the family and weight the file gives, in its own collection, so no installed font of the same name can stand in.
+  - **Not in the branch yet:** the font file, its licence and the notice wait on your OK to download them. Until then the branch builds only with a stand-in in their place.
+  - **With D-056:** the ink edge already does the keyline's work. If both are accepted, `keyline_width` defaults to 0, or the keyline goes.
+  - **Your config.toml** was written with today's `[style]`, and keeps it: 13 px, 4 px padding, 3 px corners and the amber edge, now with Nunito and a 1.5 px edge. Deleting its `[style]` lines gives the soft label.
+
+  Proposed 2026-12-08, for you to accept.
+- **Measurements:** on 2026-12-08, on the Mac.
+  - **Contrast,** with `spikes/label-contrast/run.sh`, as D-056 measured it. The soft label stands apart as the keyline does, since its outermost edge is ink too:
+
+    | Background (labels per look) | Today | Soft | D-056's keyline |
+    | --- | --- | --- | --- |
+    | White pages (3,348) | 6.4 / 24.9% | 0 / 4.3% | 0 / 4.1% |
+    | Dark pages (3,348) | 6.9 / 11.6% | 0 / 1.1% | 0 / 1.2% |
+    | Dark IDEs (8,848) | 2.4 / 5.5% | 0 / 0.3% | 0 / 0.2% |
+    | Photos (34,152–34,226) | 35.8 / 50.0% | 0 / 24.5% | 0 / 24.8% |
+    | Video (22,692) | 58.8 / 75.8% | 0 / 42.0% | 0 / 42.3% |
+
+    Lost / weak, as in D-056. The soft label is counted 29 × 19.05 logical px for two keys, with 8 px corners and the edge centred on the box's edge.
+  - **Loading the font on the Mac,** in a test build, the glyphs for 28 keys at 2× in ink and in amber, as each display's panel does at startup. Nunito Sans ExtraBold (96,600 bytes) stood in for Nunito here, until the file is downloaded:
+
+    | | System bold | Nunito, from memory |
+    | --- | --- | --- |
+    | The first font in the process (3 runs) | 5.2–9.8 ms | 3.5–4.3 ms |
+    | The font, once Core Text is up | 1.6–1.9 ms | 0.04–0.12 ms |
+    | 28 keys' glyphs, warm (5 runs) | 0.52–0.53 ms | 1.26–1.28 ms |
+
+    Both happen at startup and when a display is added, not at the hotkey: every key's glyphs are made before the first invoke.
+  - **Size:** the font file is 125,416 bytes, built once into each app. Not yet measured in a build.
+  - **Tests:** 2 new. The Mac loads the built-in font and draws the default keys with it, Æ for the semicolon key as a Danish layout prints it, and Ø and Å; its letters differ from the system's. The config reads `font` as `Nunito` or `system`. `cargo clippy` passes for the Mac and Windows.
+- **Not measured:** the time to first hint, which needs a hands-off run of Spike J's `crate-run`, today's look against this one. Windows at all: there is no Windows host here, so its in-memory font, the family and weight it reads, its warm-up of 1,110 label texts and its time per frame are unseen. How often the wider labels, about 4 px wider for two keys, cover each other in dense windows. Daily use.
+
 ## D-055 · 2026-12-08 · The owl in the tray and the menu bar
 
 - **Context:** the tray and the menu bar showed a placeholder drawn in code: a rounded square with an H, yellow on Windows and a template on the Mac. Every problem looked the same: grey on Windows, an outline on the Mac. The brand, chosen on the design canvas (round 2, the little owl, `assets/brand/README.md`), has an owl with four states, drawn to read at 16 px.
