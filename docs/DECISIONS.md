@@ -25,6 +25,7 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **Windows** fills the keyline under the label, as a rounded rectangle grown by the border's outer half and the keyline's width, so no gap shows at the corners. That is one more filled rounded rectangle per label, in the frame Direct2D already draws. The shadow is three rounded rectangles, each wider and fainter, moved 1 px down, instead of a blur effect.
   - **The Mac** gives each hint one more layer: a ring a keyline's width larger all round, drawn by its border. It is made with the hint's other layers, before any hotkey, and each show sets its frame with the box's. The shadow is the hint layer's own, with its path set at each show.
   - A config.toml written before this has no keyline lines, so it gets the keyline too.
+  - **With D-057:** its soft labels have an ink edge of their own, which does the keyline's work. If both are accepted, `keyline_width` defaults to 0, or the keyline goes.
 
   Proposed 2026-12-08, for you to accept.
 - **Measurements:** on 2026-12-08, `spikes/label-contrast/run.sh` (about 30 s). The share of labels lost / weak:
@@ -51,8 +52,9 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **The shadow does nothing for a label here.** It darkens what lies round the label, which takes as much from the ink's contrast as it gives to the yellow's. With the keyline it makes more labels weak: photos 30.8% against 24.8%, video 51.3% against 42.3%, dark pages 5.1% against 1.2%. Without the keyline it loses 30% of labels on white pages, where the amber edge alone was 4.98:1.
   - **The labels counted** use Windows' sizes: the box 25 × 19.3 logical px for two keys, a 3 px radius, the border centred on the box's edge. On the Mac the border lies inside the box, so its outline is half a pixel smaller.
   - **Pictures:** run.sh also draws `keyline-sheet.png`, each look over the spot where today's labels do worst on 8 of the backgrounds, with the Mac's system font for Segoe UI. It shows the same: the keyline separates every label, and the shadow mostly reads as a darker keyline.
+  - **Size,** release builds of `hootkey` from main before D-055 (32c506e) and from this branch on it: the Mac's grows by 1,888 bytes, Windows' by 10,240.
   - **Tests:** 1 new, on the config's keyline and shadow. `cargo clippy` passes for the Mac and Windows.
-- **Not measured:** the time to first hint. On the Mac that needs a hands-off run of Spike J's `crate-run`, today's look against this one, which this proposal waits on. Windows at all, beyond building and lint: there is no Windows host here, so its drawing, its time per frame and the three-ring shadow are unseen. The labels at 125% and 175%; on a 120 Hz display; daily use.
+- **Not measured:** the time to first hint. A hands-off run of Spike J's `crate-run --style today|keyline|keyline-shadow` would time it on the Mac; it wasn't run, at your choice, on 2026-12-08. There each hint gets one more layer, besides its box and one per key, which each show moves with the box. Windows at all, beyond building and lint: there is no Windows host here, so its drawing, its time per frame and the three-ring shadow are unseen. The labels at 125% and 175%; on a 120 Hz display; daily use.
 
 ## D-055 · 2026-12-08 · The owl in the tray and the menu bar
 
