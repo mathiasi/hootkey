@@ -15,7 +15,8 @@ use super::desk::{self, What};
 use super::observe::{self, Notice, Scope, Watcher, kind};
 use super::walk::{self, MenuFound, Names, WalkError, Woke};
 use super::{
-    Config, Msg, Shared, State, Target, WalkOutcome, WalkReport, front, lock, windows_now,
+    Config, Msg, Shared, State, Target, WalkOutcome, WalkReport, dock_shows, front, lock,
+    windows_now,
 };
 use crate::A11yEvent;
 use crate::clickable::{Item, RawElement, clickable};
@@ -569,6 +570,7 @@ impl Worker {
             .zip(visible_windows(&rects, &monitors))
             .map(|(w, v)| (w.key, v))
             .collect();
+        let dock_visible = dock_shows(&listed, &monitors);
 
         for w in self.windows.values_mut() {
             w.listed = false;
@@ -590,8 +592,10 @@ impl Worker {
                 0
             };
             let target = Target::Window(l.id);
-            // The Dock is walked before its area is known.
-            let shows = visible.get(&l.id).copied().unwrap_or(l.what == What::Dock);
+            let shows = match l.what {
+                What::Dock => dock_visible,
+                _ => visible.get(&l.id).copied().unwrap_or(false),
+            };
             if let Some(w) = self.windows.get_mut(&l.id) {
                 if l.what == What::Menu && w.rect != l.rect {
                     // Another menu in the same window, as when sliding along
@@ -1126,7 +1130,15 @@ impl Worker {
         };
         match (result, stored) {
             (Ok(found), Some((n, changed, rect))) => {
-                let how = if changed > 0 {
+                let how = if what == What::Dock && n == 0 {
+                    // The Dock always holds Finder and the Trash, so none
+                    // found means it wasn't ready, as a minute after the
+                    // screen was unlocked on 2026-12-06. Walked again
+                    // after the backoff, as for a failed walk: its
+                    // notifications can be an hour apart. A Dock that
+                    // hides itself is walked once a minute at most.
+                    Walked::Failed
+                } else if changed > 0 {
                     Walked::Changed
                 } else {
                     Walked::Same

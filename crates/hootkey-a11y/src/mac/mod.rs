@@ -40,6 +40,7 @@ use hootkey_core::{Monitor, MonitorId, Rect, Timestamp};
 use crate::compose::{Composition, MonitorArea, WindowNow, WindowSnapshot, compose};
 use crate::geom::ScreenRect;
 use crate::schedule::{Policy, Reason};
+use crate::visibility::visible_pieces;
 use crate::{A11yError, A11yEvent, A11ySnapshot, AccessibilityProvider};
 use desk::{Listed, NORMAL_LAYER};
 pub use desk::{What, process_cycles};
@@ -364,6 +365,24 @@ fn windows_now(listed: &[Listed], dock_area: Option<ScreenRect>) -> Vec<WindowNo
             Some(WindowNow { key: l.id, rect })
         })
         .collect()
+}
+
+/// Whether the Dock's window shows: some of it on a monitor and not under
+/// the windows above it. The Dock is walked by this, never by where its
+/// last walk found its items. That walk can find them hidden, and then no
+/// walk could ever move them: on 2026-12-06 one found no items, and for two
+/// days after, the Dock's notifications never got it walked again, so where
+/// it found them can't have counted as showing.
+fn dock_shows(listed: &[Listed], monitors: &[ScreenRect]) -> bool {
+    let Some(i) = listed.iter().position(|l| l.what == What::Dock) else {
+        return false;
+    };
+    // Above it are menus, the menu bar's strips and the like: none is the
+    // Dock, so each covers its whole rectangle.
+    let rects: Vec<ScreenRect> = listed[..=i].iter().map(|l| l.rect).collect();
+    monitors
+        .iter()
+        .any(|m| !visible_pieces(&rects, i, m).is_empty())
 }
 
 /// The topmost window at a point. The Dock counts only where its items are,
@@ -812,6 +831,40 @@ mod tests {
         assert_eq!(at(800, 600, dock), None, "on the desktop");
         assert_eq!(at(500, 10, dock), Some(1), "on the menu bar");
         assert_eq!(at(500, 760, None), None, "the Dock not walked yet");
+    }
+
+    #[test]
+    fn the_dock_shows_by_its_window_not_where_its_items_were() {
+        let display = ScreenRect::new(0, 0, 1000, 800);
+        let monitors = [display];
+        let list = [
+            listed(1, 24, What::MenuBar, ScreenRect::new(0, 0, 1000, 24)),
+            listed(2, 20, What::Dock, display),
+            listed(3, 0, What::Window, ScreenRect::new(0, 24, 1000, 740)),
+        ];
+        // A walk found the Dock's items in two rows of pixels at the
+        // bottom: too thin to count as showing, so judged by them the
+        // Dock would never be walked again.
+        let sliver = ScreenRect::new(300, 798, 700, 800);
+        let windows = windows_now(&list, Some(sliver));
+        let rects: Vec<ScreenRect> = windows.iter().map(|w| w.rect).collect();
+        assert_eq!(
+            crate::visibility::visible_windows(&rects, &monitors),
+            [true, false, true]
+        );
+        assert!(dock_shows(&list, &monitors));
+    }
+
+    #[test]
+    fn the_dock_doesnt_show_under_a_window_over_its_whole_display() {
+        let display = ScreenRect::new(0, 0, 1000, 800);
+        let list = [
+            listed(1, 2000, What::Window, display),
+            listed(2, 20, What::Dock, display),
+        ];
+        assert!(!dock_shows(&list, &[display]));
+        assert!(!dock_shows(&list[..1], &[display]), "no Dock listed");
+        assert!(dock_shows(&list[1..], &[display]));
     }
 
     #[test]
