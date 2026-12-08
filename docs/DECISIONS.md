@@ -16,7 +16,7 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **Try a failed start again on a timer.** It would have turned 5 hours into seconds and covers any failed start, but it doesn't remove this cause, and the logs have no other failed start. Left for later.
 - **Decision:** the first, in `crates/hootkey-a11y/src/win/events.rs`: a thread-local sink, and a `Filter` that each provider shares with its listener. The app is unchanged except for a comment.
 
-  Proposed; not yet accepted by the user.
+  Accepted by the user on 2026-12-08, without a try of this build.
 - **Measurements:** on 2026-12-08, on main (ac46f33).
   - **The new test** starts a provider while the one before is still held, as vision holds it. Built with cargo-xwin and run on the Windows host: on main it fails with "the WinEvent listener is already running", the error in the 12-04 log. With this change it passes.
   - **Checks:** `cargo fmt`, the workspace tests, and `cargo clippy` for Linux and Windows pass.
