@@ -641,7 +641,10 @@ mod tests {
         }
         // Its letters are its own, not the system font's.
         let mut system = glyphs(LabelFont::System);
-        let (n, s) = (nunito.get('W').unwrap().width, system.get('W').unwrap().width);
+        let (n, s) = (
+            nunito.get('W').unwrap().width,
+            system.get('W').unwrap().width,
+        );
         assert!((n - s).abs() > 0.1, "{n} {s}");
     }
 }
