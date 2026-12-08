@@ -26,6 +26,8 @@ pub struct Options {
     pub extra: Extra,
     /// `crate-run`: show on this display only.
     pub only: Option<usize>,
+    /// `crate-run`: the labels' look, by name (`crate_run::style`).
+    pub style: String,
 }
 
 pub fn dispatch(o: &Options) -> Result<(), String> {
@@ -53,7 +55,7 @@ pub fn dispatch(o: &Options) -> Result<(), String> {
             };
             run(v, &mut log)
         }
-        "crate-run" => crate::crate_run::run(o.hints, o.triggers, o.only, &mut log),
+        "crate-run" => crate::crate_run::run(o.hints, o.triggers, o.only, &o.style, &mut log),
         "crate-idle" => crate::crate_run::idle(o.seconds),
         "suite" => suite(&mut log),
         "tune" => tune(&mut log),
