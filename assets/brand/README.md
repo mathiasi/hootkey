@@ -50,8 +50,8 @@ The filled owl in ink on owl yellow, its eyes showing the yellow through.
 | Name | Hex | Use | Contrast |
 | --- | --- | --- | --- |
 | Owl yellow | `#FFD91A` | Hint labels, the app icon's ground, the mark on dark | Ink on it 12.6:1 |
-| Ink | `#1A1A1A` | Letters, the mark | On paper 16.5:1 |
-| Amber | `#8C6B00` | A label's edge, typed letters | On yellow 3.6:1, on paper 4.7:1 |
+| Ink | `#1A1A1A` | Letters, a label's edge, the mark | On paper 16.5:1 |
+| Amber | `#8C6B00` | Typed letters | On yellow 3.6:1, on paper 4.7:1 |
 | Paper | `#FBF9F3` | Light surfaces | Ink on it 16.5:1 |
 | Night | `#141312` | Dark surfaces; `#1B1A18` behind the dark app icon | Yellow on it 13.4:1 |
 
@@ -59,15 +59,16 @@ The same five work in light and dark mode: yellow and ink swap roles, and amber 
 
 ## Type
 
-- **Wordmark:** Nunito ExtraBold, SIL Open Font License 1.1. The font isn't in the repository; the lockup's PNGs and SVGs are.
+- **Wordmark and hint labels:** Nunito ExtraBold, SIL Open Font License 1.1. The app builds it in from [`crates/hootkey-overlay/fonts/`](../../crates/hootkey-overlay/fonts/), with its licence beside it (D-057).
 - The app's own windows keep the system font.
 
 ## Hint labels
 
-The labels are the part of Hootkey people see most: ink letters on owl yellow with an amber edge, and typed letters in amber. The canvas proposed two changes that aren't in the app yet:
+The labels are the part of Hootkey people see most, and they're soft to match the owl (D-057): ink letters in Nunito ExtraBold on owl yellow, with 8 px corners and a 1.5 px ink edge. Typed letters turn amber.
 
-- A 1 px ink keyline outside the amber edge, so a label holds on yellow, amber and mid-grey content: yellow on a yellow field is 1.09:1.
-- Softer labels to match the owl: Nunito ExtraBold, 8 px corners and a 1.5 px ink edge.
+- The ink edge holds a label apart on yellow, amber and mid-grey content, where the yellow alone is lost: yellow on a yellow field is 1.10:1.
+- For an edge that isn't ink, a 1 px ink keyline outside it does the same work (D-056). It's off by default; `keyline_width = 1.0` turns it on.
+- `[style]` in `config.toml` sets all of this. `font = "system"` uses the system's bold instead of Nunito.
 
 ## Don't
 
