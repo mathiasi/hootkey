@@ -141,6 +141,7 @@ In `hootkey-core`, with unit tests.
 - Vision elements rank after accessibility ones at the same distance from the cursor, and there are at most 200 per monitor, the most confident first.
 - **M1's double hints** in VS Code's file list and on File Explorer's icons are accessibility elements inside accessibility elements. A rule drops the inner one when it has no action of its own, and keeps it when it has, such as a tab's close button.
 - **An icon for a larger element's click (D-053):** an image with no action gets a hint of its own when the smallest control or clickable element holding it is clickable by an action alone, and at least 100 times the image's area. Reddit draws each comment's collapse button that way and handles the click on the whole comment. The image is known, so vision couldn't hint it either.
+- **A link over two rows (D-058, proposed):** a link whose first text starts its second row at its left edge, as a Google result's title does below the site's row, gets its hint and its click on that text. Before, the hint sat on the site's icon, a row above the title.
 
 ### Log and report
 
