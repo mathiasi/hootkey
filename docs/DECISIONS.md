@@ -2,6 +2,29 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-059 · 2026-12-08 · Each accessibility provider gets its own WinEvent listener
+
+- **Context:** on 2026-12-04 at 16:02, a display change restarted the hints on Windows, and the start failed: "accessibility provider failed: the WinEvent listener is already running". Nothing tried again, so there were no hints until the next display change, 12-05 at 19:18: about 5 waking hours.
+  - **What the logs show:** they go back to 11-26 and have 7 display-change restarts. The 6 that worked were on 11-27, 12-01 and 12-02 at 01:10, before the app ran vision (from 12-02 at 12:00). The one on 12-05 came while the hints were down, so nothing was running. The one restart with vision running is the one that failed. There were no config reloads or pauses in the logs.
+  - **The cause:** the WinEvent listener could run only once per process. Its sink was a static, freed when the provider was dropped. Since M2 step 7 (12-02), vision's loop holds the provider too, and the app drops vision on a thread of its own after `stop()`, because vision's capture threads take up to a second to end. So `start()` made the new provider while the old one was still alive. The old provider's worker gave up a walk 0.4 s after the failed start, so it was still running then.
+  - **Where it comes from:** both M1's one-listener rule and M2's late drop of vision, not M1 alone. The tray's "Reload config" stops and starts the same way, so it could fail the same way with vision on.
+- **Options:**
+  - **Each provider has its own listener (chosen).** The sink lives on the listener's own thread: out-of-context events arrive on the thread that set the hook, so the callback finds it there. What the worker tells the listener about the windows, and the count of events held back, move into the provider. A start no longer depends on when the old provider ends. For up to about a second after a restart, two providers run: two hooks and two workers walking.
+  - **End the provider in `App::stop`,** with a new `WinA11y::stop`, before vision lets go of it. The main thread would wait again for the old worker's current UI Automation call, up to the 2 s transaction timeout, as it did before vision. Vision would hold a stopped provider until it ends.
+  - **Wait in `start()` for the vision being dropped.** One line, but the main thread would wait up to a second for capture threads, which step 7 avoided.
+  - **Keep the provider across a display change,** as the Mac app does; `WinA11y::set_monitors` exists but is unused. "Reload config" would still race.
+  - **Try a failed start again on a timer.** It would have turned 5 hours into seconds and covers any failed start, but it doesn't remove this cause, and the logs have no other failed start. Left for later.
+- **Decision:** the first, in `crates/hootkey-a11y/src/win/events.rs`: a thread-local sink, and a `Filter` that each provider shares with its listener. The app is unchanged except for a comment.
+
+  Proposed; not yet accepted by the user.
+- **Measurements:** on 2026-12-08, on main (ac46f33).
+  - **The new test** starts a provider while the one before is still held, as vision holds it. Built with cargo-xwin and run on the Windows host: on main it fails with "the WinEvent listener is already running", the error in the 12-04 log. With this change it passes.
+  - **Checks:** `cargo fmt`, the workspace tests, and `cargo clippy` for Linux and Windows pass.
+- **Not measured:**
+  - A real display change, or a config reload with vision on, with this build. Either needs you.
+  - Whether events still reach the worker in the running app. The test can't see this, because the hooks skip Hootkey's own events. A minute's log line shows it: `events=` in "worker in the last minute".
+  - What the second or so of two providers costs after a restart.
+
 ## D-058 · 2026-12-08 · A link over two rows gets its hint and click on its title
 
 - **Context:** you found Google's results hard to click, and the label not where you'd expect it.

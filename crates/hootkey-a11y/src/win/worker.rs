@@ -97,7 +97,7 @@ struct Activity {
 }
 
 impl Activity {
-    fn log(&self) {
+    fn log(&self, held: u32) {
         let ms = |d: Duration| format!("{:.1}", d.as_secs_f64() * 1000.0);
         let mut sources: Vec<_> = self.sources.iter().collect();
         sources.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
@@ -115,7 +115,7 @@ impl Activity {
             timeouts = self.timeouts,
             events = self.events,
             unseen_events = self.unseen_events,
-            held = ev::take_held(),
+            held,
             moves_ignored = self.moves_ignored,
             relists = self.relists,
             relist_ms = ms(self.relist_time),
@@ -207,7 +207,7 @@ impl Worker {
             }
             self.activity.other_time += woke.elapsed().saturating_sub(timed);
             if self.activity_since.elapsed() >= ACTIVITY_EVERY {
-                std::mem::take(&mut self.activity).log();
+                std::mem::take(&mut self.activity).log(self.shared.filter.take_held());
                 self.activity_since = Instant::now();
             }
         }
@@ -339,7 +339,7 @@ impl Worker {
             .filter(|&(_, &v)| v)
             .map(|(w, _)| w.key)
             .collect();
-        ev::set_seen(seen);
+        self.shared.filter.set_seen(seen);
         for (w, visible) in listed.iter().zip(visible) {
             if let Some(known) = self.windows.get_mut(&w.key) {
                 if !known.rect.same_size(&w.rect) {

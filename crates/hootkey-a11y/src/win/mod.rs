@@ -33,7 +33,7 @@ use crate::compose::{Composition, MonitorArea, WindowNow, WindowSnapshot, compos
 use crate::schedule::{Policy, Reason};
 use crate::{A11yError, A11yEvent, A11ySnapshot, AccessibilityProvider};
 use desk::Key;
-use events::{Listener, RawEvent};
+use events::{Filter, Listener, RawEvent};
 
 /// The executable name of the foreground window's app, such as
 /// `chrome.exe`, for logs. Never the window title.
@@ -180,6 +180,8 @@ struct Shared {
     /// Signalled whenever a walk ends.
     walked: Condvar,
     subscribers: Mutex<Vec<SyncSender<A11yEvent>>>,
+    /// Shared with this provider's listener.
+    filter: Arc<Filter>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -219,13 +221,13 @@ impl std::fmt::Debug for WinA11y {
 }
 
 impl WinA11y {
-    /// Starts the worker and the WinEvent listener. Only one can run per
-    /// process.
+    /// Starts the worker and the WinEvent listener. Each provider has its
+    /// own, so one can start while the one before is still ending (D-059).
     pub fn start(monitors: &[Monitor], config: Config) -> Result<Self, A11yError> {
         let shared = Arc::new(Shared::default());
         lock(&shared.state).monitors = monitors.iter().map(MonitorArea::from_monitor).collect();
         let (tx, rx) = channel();
-        let listener = Listener::start(tx.clone())?;
+        let listener = Listener::start(tx.clone(), shared.filter.clone())?;
 
         let (ready_tx, ready_rx) = channel();
         let worker_shared = shared.clone();
@@ -443,5 +445,25 @@ impl Drop for WinA11y {
             // At most one UIA call long: the transaction timeout.
             let _ = worker.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The app's restart after a display change: vision's loop still holds
+    /// the old provider while the new one starts, and ends it later, on a
+    /// thread of its own (D-059). On 2026-12-04 the new one failed with "the
+    /// WinEvent listener is already running", and the hints were gone for
+    /// five hours.
+    #[test]
+    fn a_provider_starts_while_the_one_before_is_still_held() {
+        let old = Arc::new(WinA11y::start(&[], Config::default()).unwrap());
+        let held_by_vision = Arc::clone(&old);
+        drop(old);
+        let new = WinA11y::start(&[], Config::default());
+        assert!(new.is_ok(), "{:?}", new.err());
+        drop(held_by_vision);
     }
 }
