@@ -318,6 +318,35 @@ fn escape_cancels_without_clicking() {
 }
 
 #[test]
+fn backspace_with_nothing_typed_cancels() {
+    let mut rig = rig(3, 2, None);
+    rig.hotkey();
+
+    assert_eq!(rig.press(PhysicalKey::Backspace), Some(Outcome::Cancelled));
+    assert!(rig.input.calls().is_empty());
+    assert!(!rig.keyboard.is_grabbed());
+}
+
+#[test]
+fn backspace_after_taking_back_every_key_cancels() {
+    let mut rig = rig(10, 2, None);
+    rig.hotkey();
+
+    assert_eq!(
+        rig.press(PhysicalKey::KeyH),
+        Some(Outcome::Narrowed { remaining: 3 })
+    );
+    assert_eq!(
+        rig.press(PhysicalKey::Backspace),
+        Some(Outcome::Narrowed { remaining: 12 })
+    );
+    assert!(rig.keyboard.is_grabbed());
+    assert_eq!(rig.press(PhysicalKey::Backspace), Some(Outcome::Cancelled));
+    assert!(rig.input.calls().is_empty());
+    assert!(!rig.keyboard.is_grabbed());
+}
+
+#[test]
 fn the_hotkey_again_toggles_hints_off() {
     let mut rig = rig(3, 2, None);
     rig.hotkey();
