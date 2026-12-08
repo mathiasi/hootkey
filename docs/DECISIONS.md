@@ -2,6 +2,56 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-057 · 2026-12-08 · Soft labels: Nunito ExtraBold, 8 px corners and an ink edge
+
+- **Context:** the brand's owl (D-055) is round and soft; a label has 3 px corners, the system's bold and a 1 px amber edge. The brand's canvas proposed labels to match: Nunito ExtraBold letters at 12.5 px, 8 px corners, 6 px of padding either side and a 1.5 px ink `#1A1A1A` edge, on the same owl yellow, with typed letters still in amber. Also 0.03 em of letter spacing and a soft shadow. Nunito is under the SIL Open Font License 1.1, with no reserved font name, so it may be built into the app, subset or not, with its licence beside it.
+- **Options for the font:**
+  - **Built in,** read from memory. Windows makes a font set of its own from the bytes (`IDWriteFactory5`'s in-memory loader, Windows 10 1703 and later); the Mac makes a `CTFont` from them (`CTFontManagerCreateFontDescriptorFromData`). Nothing is installed, and the font is the app's alone.
+  - **Installed** with the app, as a user font. Not tried: it needs an installer step on each platform, puts a font in your apps' font menus, and a missing or older copy changes the labels.
+  - **The system's bold,** with the soft shape: 8 px corners and the ink edge, no font of our own. This is `font = "system"` below.
+- **Left out:** the letter spacing, 0.4 px at 12.5 px. The Mac places glyphs one by one and could space them, but Windows would need `IDWriteTextLayout1` on every label's layout. The shadow, which D-056 found does nothing for a label.
+- **Decision:** soft labels with Nunito built in. In `crates/hootkey-overlay`, and in `[style]` in config.toml:
+  - `font = "Nunito"`, or `"system"` for the system's bold. `font_size = 12.5`, `padding_x = 6.0`, `radius = 8.0`, `border = "#1A1A1A"`, and `border_width = 1.5`, new, where 0 draws no edge.
+  - `crates/hootkey-overlay/fonts/Nunito-ExtraBold.ttf` is Google Fonts' static instance of Nunito 3.602, 125,416 bytes, built into the overlay with `include_bytes!`. `fonts/OFL.txt` is beside it, and `THIRD_PARTY_NOTICES.md` gives both. Neither build ships `LICENSE` or the notices yet; when a release does, the font's licence goes with them.
+  - Windows names the family and weight the file gives, in its own collection, so no installed font of the same name can stand in.
+  - **With D-056,** accepted with this: the ink edge does the keyline's work, so `keyline_width` defaults to 0. Set to 1.0 it puts the keyline back, for an edge that isn't ink.
+  - **Your config.toml** was written with today's `[style]`, and keeps it: 13 px, 4 px padding, 3 px corners and the amber edge, now with Nunito and a 1.5 px edge. Deleting its `[style]` lines gives the soft label.
+
+  Accepted by the user on 2026-12-08, with D-056.
+- **Measurements:** on 2026-12-08, on the Mac.
+  - **Contrast,** with `spikes/label-contrast/run.sh`, as D-056 measured it. The soft label stands apart as the keyline does, since its outermost edge is ink too:
+
+    | Background (labels per look) | Today | Soft | D-056's keyline |
+    | --- | --- | --- | --- |
+    | White pages (3,348) | 6.4 / 24.9% | 0 / 4.3% | 0 / 4.1% |
+    | Dark pages (3,348) | 6.9 / 11.6% | 0 / 1.1% | 0 / 1.2% |
+    | Dark IDEs (8,848) | 2.4 / 5.5% | 0 / 0.3% | 0 / 0.2% |
+    | Photos (34,152–34,226) | 35.8 / 50.0% | 0 / 24.5% | 0 / 24.8% |
+    | Video (22,692) | 58.8 / 75.8% | 0 / 42.0% | 0 / 42.3% |
+
+    Lost / weak, as in D-056. The soft label is counted 29 × 19.05 logical px for two keys, with 8 px corners and the edge centred on the box's edge.
+  - **Loading the font on the Mac,** in a test build, then the glyphs for 28 keys at 2×, in ink and in amber, as each display's panel makes them at startup. Nearly all of the time is in Core Text:
+
+    | | System bold | Nunito, from memory |
+    | --- | --- | --- |
+    | The first font in the process (3 runs) | 5.2–12.9 ms | 3.5–4.0 ms |
+    | The font, once Core Text is up (3 runs) | 1.7–1.9 ms | 0.04–0.05 ms |
+    | 28 keys' glyphs, warm (5 runs) | 0.51–0.66 ms | 1.53–1.59 ms |
+
+    Both happen at startup and when a display is added, not at the hotkey: every key's glyphs are made before the first invoke. At the hotkey the soft label does the same work as today's, with other sizes and the edge's width.
+  - **The labels' size on the Mac,** from Core Text's advances over the default keys' 100 pairs, as the overlay lays them out at 2×:
+
+    | Two keys | Width: least, median, most | Height |
+    | --- | --- | --- |
+    | Today: system bold 13 pt, 4 pt padding | 23, 26, 34 pt | 17.5 pt |
+    | Soft: Nunito 12.5 pt, 6 pt padding | 22, 30, 37 pt | 19.5 pt |
+
+    At the median a soft label is 4 pt wider and 2 pt taller, so it covers about 29% more of what is under it.
+  - **Size,** release builds of `hootkey` from main before D-055 (32c506e) and from this branch on it: the Mac's grows from 3,387,584 to 3,506,480 bytes (+118,896), Windows' from 2,554,368 to 2,688,512 (+134,144). The font is 125,416 bytes of it; on the Mac the code came out about 7 KB smaller in this build.
+  - **Pictures:** run.sh draws `soft-sheet.png` with the app's Nunito: today's label, D-056's keyline and the soft label over the spots where today's does worst. The soft label stands apart where the keyline does.
+  - **Tests:** 2 new. The Mac loads the built-in font and draws the default keys with it, Æ for the semicolon key as a Danish layout prints it, and Ø and Å; its letters differ from the system's. The config reads `font` as `Nunito` or `system`. `cargo clippy` passes for the Mac and Windows.
+- **Not measured:** the time to first hint. A hands-off run of Spike J's `crate-run --style today|soft` would time it on the Mac; it wasn't run, at your choice, on 2026-12-08. Windows at all: there is no Windows host here, so its in-memory font, the family and weight it reads, its warm-up of 1,110 label texts and its time per frame are unseen. How often the larger labels cover each other in dense windows. Daily use.
+
 ## D-056 · 2026-12-08 · Labels get an ink keyline outside their amber edge
 
 - **Context:** a label is owl yellow `#FFD91A` with a 1 px amber `#8C6B00` edge and ink letters: Segoe UI Bold 13 px on Windows, the system's bold on the Mac. The brand's canvas (D-055) found the yellow lost on yellow, amber and mid-grey content. Yellow on a yellow field such as `#F5CF3A` is 1.10:1, and there only the thin amber edge sets the label off. On mid-grey `#808080` the yellow is 2.86:1 and the amber 1.26:1. The canvas proposed a 1 px ink `#1A1A1A` keyline outside the amber, and a soft shadow (`0 1px 3px`, 40% black) as an option.
@@ -20,14 +70,14 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - A light halo outside the keyline as well, for mid-dark content. Not tried: it isn't the brand's look, and no label is lost without it.
   - Ink for the border itself, in place of the amber. That is D-057's soft labels, measured there.
 - **Decision:** the keyline, without the shadow. It is in `crates/hootkey-overlay`, and in `[style]` in config.toml:
-  - `keyline = "#1A1A1A"` and `keyline_width = 1.0`, in logical px. A width of 0 turns it off.
+  - `keyline = "#1A1A1A"` and `keyline_width`, in logical px: 1.0 draws it, 0 turns it off. Since D-057 the default is 0 (below).
   - `shadow = "#00000000"` is off. An alpha turns it on: `"#00000066"` is the canvas's.
   - **Windows** fills the keyline under the label, as a rounded rectangle grown by the border's outer half and the keyline's width, so no gap shows at the corners. That is one more filled rounded rectangle per label, in the frame Direct2D already draws. The shadow is three rounded rectangles, each wider and fainter, moved 1 px down, instead of a blur effect.
   - **The Mac** gives each hint one more layer: a ring a keyline's width larger all round, drawn by its border. It is made with the hint's other layers, before any hotkey, and each show sets its frame with the box's. The shadow is the hint layer's own, with its path set at each show.
-  - A config.toml written before this has no keyline lines, so it gets the keyline too.
-  - **With D-057:** its soft labels have an ink edge of their own, which does the keyline's work. If both are accepted, `keyline_width` defaults to 0, or the keyline goes.
+  - A config.toml written before this has no keyline lines, so it takes the default.
+  - **With D-057,** accepted with this: its soft labels have an ink edge of their own, which does the keyline's work, so `keyline_width` defaults to 0. The keyline stays for an edge that isn't ink, such as today's amber.
 
-  Proposed 2026-12-08, for you to accept.
+  Accepted by the user on 2026-12-08, with D-057.
 - **Measurements:** on 2026-12-08, `spikes/label-contrast/run.sh` (about 30 s). The share of labels lost / weak:
 
   | Background (labels per look) | Today | Keyline | Keyline and shadow | Shadow alone |

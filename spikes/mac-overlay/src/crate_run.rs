@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use hootkey_core::{DEFAULT_ALPHABET, Label, Point, Rect};
 use hootkey_overlay::mac::{MacOverlay, monitors};
-use hootkey_overlay::{Hint, OverlayRenderer, Style, label_texts};
+use hootkey_overlay::{Hint, LabelFont, OverlayRenderer, Style, label_texts};
 
 use crate::clock;
 use crate::hints::{self, ALPHABET, Random, layout};
@@ -21,24 +21,39 @@ thread_local! {
     static OVERLAY: RefCell<Option<MacOverlay>> = const { RefCell::new(None) };
 }
 
-/// A look by name: `default`, the crate's own; `today`, the labels before
-/// D-056, with no keyline; `keyline`, D-056's; `keyline-shadow`, D-056's
-/// with the canvas's shadow, `0 1px 3px` at 40%; `shadow`, that shadow
-/// without the keyline.
+/// A look by name: `default`, the crate's own, which is D-057's soft label;
+/// `today`, the labels before D-056 and D-057 (the system's bold font, 3 px
+/// corners, a 1 px amber edge); `keyline`, today's with D-056's keyline;
+/// `keyline-shadow`, that with the canvas's shadow, `0 1px 3px` at 40%;
+/// `shadow`, today's with that shadow; `soft`, D-057's; `soft-system`,
+/// D-057's in the system's font.
 pub fn style(name: &str) -> Option<Style> {
-    let keyline = Style::default();
+    let soft = Style::default();
+    let today = Style {
+        font: LabelFont::System,
+        font_size: 13.0,
+        pad_x: 4.0,
+        pad_y: 1.0,
+        radius: 3.0,
+        border_width: 1.0,
+        border: [0.55, 0.42, 0.0, 1.0],
+        keyline_width: 0.0,
+        ..soft
+    };
+    let keyline = Style {
+        keyline_width: 1.0,
+        ..today
+    };
     let shadow = [0.0, 0.0, 0.0, 0.4];
     match name {
-        "default" | "keyline" => Some(keyline),
-        "today" => Some(Style {
-            keyline_width: 0.0,
-            ..keyline
-        }),
+        "default" | "soft" => Some(soft),
+        "today" => Some(today),
+        "keyline" => Some(keyline),
         "keyline-shadow" => Some(Style { shadow, ..keyline }),
-        "shadow" => Some(Style {
-            keyline_width: 0.0,
-            shadow,
-            ..keyline
+        "shadow" => Some(Style { shadow, ..today }),
+        "soft-system" => Some(Style {
+            font: LabelFont::System,
+            ..soft
         }),
         _ => None,
     }

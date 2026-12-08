@@ -101,19 +101,24 @@ log = "info"
 restore_cursor = false
 
 [style]
+# The labels' letters: "Nunito" (ExtraBold, built in) or "system" (the
+# system's own font, in bold).
+font = "Nunito"
 # Sizes in logical pixels. Colours as "#RRGGBB" or "#RRGGBBAA".
-font_size = 13.0
-padding_x = 4.0
+font_size = 12.5
+padding_x = 6.0
 padding_y = 1.0
-radius = 3.0
+radius = 8.0
+border_width = 1.5
 fill = "#FFD91A"
-border = "#8C6B00"
+border = "#1A1A1A"
 ink = "#1A1A1A"
 typed_ink = "#8C6B00"
-# A line just outside the border, so labels hold on yellow, amber and grey.
-# A width of 0 turns it off.
+# A line just outside the border, so labels hold on yellow, amber and grey
+# (D-056). The ink border above does its work, so a width of 0 leaves it off;
+# 1.0 turns it on, for a border that isn't ink.
 keyline = "#1A1A1A"
-keyline_width = 1.0
+keyline_width = 0.0
 # A soft shadow under each label; its alpha is its strength, so "#00000066"
 # is a light one. "#00000000" turns it off.
 shadow = "#00000000"
@@ -185,10 +190,12 @@ impl Default for ActionsFile {
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct StyleFile {
+    pub font: String,
     pub font_size: f32,
     pub padding_x: f32,
     pub padding_y: f32,
     pub radius: f32,
+    pub border_width: f32,
     pub fill: String,
     pub border: String,
     pub ink: String,
@@ -201,28 +208,41 @@ pub struct StyleFile {
 impl Default for StyleFile {
     fn default() -> Self {
         Self {
-            font_size: 13.0,
-            padding_x: 4.0,
+            font: "Nunito".into(),
+            font_size: 12.5,
+            padding_x: 6.0,
             padding_y: 1.0,
-            radius: 3.0,
+            radius: 8.0,
+            border_width: 1.5,
             fill: "#FFD91A".into(),
-            border: "#8C6B00".into(),
+            border: "#1A1A1A".into(),
             ink: "#1A1A1A".into(),
             typed_ink: "#8C6B00".into(),
             keyline: "#1A1A1A".into(),
-            keyline_width: 1.0,
+            keyline_width: 0.0,
             shadow: "#00000000".into(),
         }
     }
 }
 
+/// The labels' typeface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HintFont {
+    /// Nunito ExtraBold, built into the app (D-057).
+    Nunito,
+    /// The system's own, in bold.
+    System,
+}
+
 /// How hints look, platform-free. Colours are straight RGBA, 0 to 1.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HintStyle {
+    pub font: HintFont,
     pub font_size: f32,
     pub pad_x: f32,
     pub pad_y: f32,
     pub radius: f32,
+    pub border_width: f32,
     pub fill: [f32; 4],
     pub border: [f32; 4],
     pub ink: [f32; 4],
@@ -302,6 +322,14 @@ pub fn parse_colour(s: &str) -> Result<[f32; 4], String> {
         byte(4),
         if hex.len() == 8 { byte(6) } else { 1.0 },
     ])
+}
+
+fn parse_font(s: &str) -> Result<HintFont, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "nunito" => Ok(HintFont::Nunito),
+        "system" => Ok(HintFont::System),
+        _ => Err(format!("{s:?} is not \"Nunito\" or \"system\"")),
+    }
 }
 
 fn parse_vision(s: &str) -> Result<VisionMode, String> {
@@ -395,6 +423,7 @@ pub fn resolve(file: &File) -> (Settings, Vec<String>) {
         or_default(n, what, parse_colour(s), fallback)
     };
     let style = HintStyle {
+        font: or_default(n, "style.font", parse_font(&f.font), HintFont::Nunito),
         font_size: or_default(
             n,
             "style.font_size",
@@ -414,6 +443,12 @@ pub fn resolve(file: &File) -> (Settings, Vec<String>) {
             ds.padding_y,
         ),
         radius: or_default(n, "style.radius", in_range(f.radius, 0.0, 32.0), ds.radius),
+        border_width: or_default(
+            n,
+            "style.border_width",
+            in_range(f.border_width, 0.0, 8.0),
+            ds.border_width,
+        ),
         fill: colour(n, "style.fill", &f.fill, &ds.fill),
         border: colour(n, "style.border", &f.border, &ds.border),
         ink: colour(n, "style.ink", &f.ink, &ds.ink),
@@ -631,17 +666,29 @@ mod tests {
     }
 
     #[test]
-    fn the_keyline_and_shadow_can_be_turned_off() {
+    fn the_labels_font_is_nunito_or_the_systems() {
+        assert_eq!(Settings::default().style.font, HintFont::Nunito);
+        let (settings, problems) = parse("[style]\nfont = \"System\"\nborder_width = 1\n");
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(settings.style.font, HintFont::System);
+        assert_eq!(settings.style.border_width, 1.0);
+        let (settings, problems) = parse("[style]\nfont = \"Comic Sans\"\n");
+        assert_eq!(settings.style.font, HintFont::Nunito);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+    }
+
+    #[test]
+    fn the_keyline_and_shadow_are_off_and_can_be_turned_on() {
         let defaults = Settings::default().style;
         assert_eq!(defaults.keyline, parse_colour("#1A1A1A").unwrap());
-        assert_eq!(defaults.keyline_width, 1.0);
+        assert_eq!(defaults.keyline_width, 0.0);
         assert_eq!(defaults.shadow[3], 0.0);
-        let (settings, problems) = parse("[style]\nkeyline_width = 0\nshadow = \"#00000066\"\n");
+        let (settings, problems) = parse("[style]\nkeyline_width = 1\nshadow = \"#00000066\"\n");
         assert!(problems.is_empty(), "{problems:?}");
-        assert_eq!(settings.style.keyline_width, 0.0);
+        assert_eq!(settings.style.keyline_width, 1.0);
         assert!((settings.style.shadow[3] - 0.4).abs() < 1e-6);
         let (settings, problems) = parse("[style]\nkeyline_width = 20\n");
-        assert_eq!(settings.style.keyline_width, 1.0);
+        assert_eq!(settings.style.keyline_width, 0.0);
         assert_eq!(problems.len(), 1, "{problems:?}");
     }
 

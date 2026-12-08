@@ -40,14 +40,14 @@ use hootkey_gaze::NoGaze;
 use hootkey_input::win::{WinInjector, WinKeyboard, WinLayout};
 use hootkey_input::{HookEvent, KeyboardGrab, KeyboardLayout};
 use hootkey_overlay::win::{Style, WinOverlay, fullscreen_monitor, monitors};
-use hootkey_overlay::{Presented, label_texts};
+use hootkey_overlay::{LabelFont, Presented, label_texts};
 use hootkey_vision::ClassicDetector;
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::prelude::*;
 
-use crate::config::{self, HintStyle, Settings};
+use crate::config::{self, HintFont, HintStyle, Settings};
 use crate::exits::{self, ExitLine, RunFile, Stall, StallChange};
 use crate::invokes::{InvokeRecord, RefreshRecord, Target};
 use crate::paths::Paths;
@@ -164,10 +164,15 @@ struct App {
 
 fn style(s: &HintStyle) -> Style {
     Style {
+        font: match s.font {
+            HintFont::Nunito => LabelFont::Nunito,
+            HintFont::System => LabelFont::System,
+        },
         font_size: s.font_size,
         pad_x: s.pad_x,
         pad_y: s.pad_y,
         radius: s.radius,
+        border_width: s.border_width,
         fill: s.fill,
         border: s.border,
         ink: s.ink,

@@ -43,21 +43,23 @@ use objc2_app_kit::{
     NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_core_foundation::{
-    CFAttributedString, CFDictionary, CFRetained, CFString, CFType, CGFloat, CGPoint, CGRect,
-    CGSize,
+    CFAttributedString, CFData, CFDictionary, CFRetained, CFString, CFType, CGFloat, CGPoint,
+    CGRect, CGSize,
 };
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGColor, CGColorSpace, CGContext, CGImage,
     CGImageAlphaInfo, CGPath,
 };
 use objc2_core_text::{
-    CTFont, CTFontUIFontType, CTLine, kCTFontAttributeName, kCTForegroundColorAttributeName,
+    CTFont, CTFontManagerCreateFontDescriptorFromData, CTFontUIFontType, CTLine,
+    kCTFontAttributeName, kCTForegroundColorAttributeName,
 };
 use objc2_foundation::{NSNumber, NSString};
 use objc2_quartz_core::{CALayer, CATransaction};
 
 use crate::{
-    Hint, OverlayError, OverlayRenderer, Presented, SHADOW_BLUR, SHADOW_OFFSET, Style, label_origin,
+    Hint, LabelFont, NUNITO_EXTRA_BOLD, OverlayError, OverlayRenderer, Presented, SHADOW_BLUR,
+    SHADOW_OFFSET, Style, label_origin,
 };
 
 /// The measuring marker (`hootkey --measure`): a square at (x, y) from a
@@ -154,15 +156,23 @@ struct Glyphs {
 
 impl Glyphs {
     fn new(style: &Style, scale: f64) -> Result<Self, OverlayError> {
-        // SAFETY: a UI font of a fixed kind and size, with no language.
-        let font = unsafe {
-            CTFont::new_ui_font_for_language(
-                CTFontUIFontType::EmphasizedSystem,
-                f64::from(style.font_size) * scale as CGFloat,
-                None,
-            )
-        }
-        .ok_or_else(|| OverlayError::Os("no system font".into()))?;
+        let size = f64::from(style.font_size) * scale as CGFloat;
+        let font = match style.font {
+            // SAFETY: a UI font of a fixed kind and size, with no language.
+            LabelFont::System => unsafe {
+                CTFont::new_ui_font_for_language(CTFontUIFontType::EmphasizedSystem, size, None)
+            }
+            .ok_or_else(|| OverlayError::Os("no system font".into()))?,
+            LabelFont::Nunito => {
+                let data = CFData::from_static_bytes(NUNITO_EXTRA_BOLD);
+                // SAFETY: the data is a font file, and lives as long as the
+                // program.
+                let descriptor = unsafe { CTFontManagerCreateFontDescriptorFromData(&data) }
+                    .ok_or_else(|| OverlayError::Os("Nunito didn't load".into()))?;
+                // SAFETY: no matrix is given.
+                unsafe { CTFont::with_font_descriptor(&descriptor, size, std::ptr::null()) }
+            }
+        };
         // SAFETY: plain getters on a live font.
         let (ascent, descent) = unsafe { (font.ascent(), font.descent()) };
         Ok(Self {
@@ -431,7 +441,7 @@ impl Panel {
             let hint = CALayer::layer();
             hint.setBackgroundColor(Some(&fill));
             hint.setBorderColor(Some(&border));
-            hint.setBorderWidth(1.0);
+            hint.setBorderWidth(f64::from(style.border_width));
             hint.setCornerRadius(f64::from(style.radius));
             hint.setHidden(true);
             // A layer's border is drawn inside its bounds, so the ring's, in
@@ -652,5 +662,37 @@ impl Drop for MacOverlay {
         for p in self.panels.drain(..) {
             p.window.orderOut(None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn glyphs(font: LabelFont) -> Glyphs {
+        let style = Style {
+            font,
+            ..Style::default()
+        };
+        Glyphs::new(&style, 2.0).unwrap()
+    }
+
+    #[test]
+    fn nunito_loads_from_the_app_and_draws_its_letters() {
+        let mut nunito = glyphs(LabelFont::Nunito);
+        // SAFETY: a plain getter on a live font.
+        let name = unsafe { nunito.font.family_name() }.to_string();
+        assert!(name.starts_with("Nunito"), "{name}");
+        for c in "ASDFJKLÆØÅGH".chars() {
+            let g = nunito.get(c).unwrap();
+            assert!(g.width > 0.0, "{c}");
+        }
+        // Its letters are its own, not the system font's.
+        let mut system = glyphs(LabelFont::System);
+        let (n, s) = (
+            nunito.get('W').unwrap().width,
+            system.get('W').unwrap().width,
+        );
+        assert!((n - s).abs() > 0.1, "{n} {s}");
     }
 }

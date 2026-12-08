@@ -32,8 +32,9 @@ use windows::Win32::Graphics::DirectComposition::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWriteCreateFactory,
-    IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
+    DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE,
+    DWriteCreateFactory, IDWriteFactory, IDWriteFactory5, IDWriteFontCollection1,
+    IDWriteFontSetBuilder1, IDWriteInMemoryFontFileLoader, IDWriteTextFormat, IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -44,12 +45,12 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGIFactory1, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
 };
 use windows::Win32::Graphics::Gdi::HMONITOR;
-use windows::core::{Interface, w};
+use windows::core::{Interface, PCWSTR, w};
 use windows_numerics::Vector2;
 
 use super::window::Window;
 use super::{os, wide};
-use crate::OverlayError;
+use crate::{LabelFont, OverlayError};
 
 /// Keeps a type on the thread it was made on. The Direct2D factory is
 /// single-threaded, but the `windows` crate's interfaces are `Send` and `Sync`.
@@ -379,26 +380,118 @@ impl Frame<'_> {
     }
 }
 
+/// A font of our own, read from memory: a collection of one family that
+/// text formats can name.
+struct OwnFont {
+    factory: IDWriteFactory5,
+    loader: IDWriteInMemoryFontFileLoader,
+    collection: IDWriteFontCollection1,
+    /// Its family's name, ending in a nul.
+    family: Vec<u16>,
+    weight: DWRITE_FONT_WEIGHT,
+}
+
+impl OwnFont {
+    /// `data`, a font file, in a collection of its own (Windows 10 1703 and
+    /// later). The data is copied.
+    fn new(factory: &IDWriteFactory, data: &[u8]) -> windows::core::Result<Self> {
+        let factory: IDWriteFactory5 = factory.cast()?;
+        // SAFETY: plain creation call.
+        let loader = unsafe { factory.CreateInMemoryFontFileLoader() }?;
+        // SAFETY: a live loader; it is unregistered when this is dropped.
+        unsafe { factory.RegisterFontFileLoader(&loader) }?;
+        let own = |f: &IDWriteFactory5| -> windows::core::Result<_> {
+            let len =
+                u32::try_from(data.len()).map_err(|_| windows::core::Error::from(E_POINTER))?;
+            // SAFETY: `data` is valid for `len` bytes during the call, and
+            // with no owner given the loader copies them.
+            let file = unsafe {
+                loader.CreateInMemoryFontFileReference(f, data.as_ptr().cast(), len, None)
+            }?;
+            // SAFETY: plain creation calls on live objects.
+            let builder: IDWriteFontSetBuilder1 = unsafe { f.CreateFontSetBuilder() }?.cast()?;
+            // SAFETY: as above.
+            unsafe { builder.AddFontFile(&file) }?;
+            // SAFETY: as above.
+            let set = unsafe { builder.CreateFontSet() }?;
+            // SAFETY: as above.
+            let collection = unsafe { f.CreateFontCollectionFromFontSet(&set) }?;
+            // SAFETY: the collection has the file's one family.
+            let family = unsafe { collection.GetFontFamily(0) }?;
+            // SAFETY: plain getters on live objects.
+            let names = unsafe { family.GetFamilyNames() }?;
+            // SAFETY: as above; index 0 exists in any family's names.
+            let n = unsafe { names.GetStringLength(0) }?;
+            let mut name = vec![0u16; n as usize + 1];
+            // SAFETY: the buffer has room for the name and its nul.
+            unsafe { names.GetString(0, &mut name) }?;
+            // SAFETY: as above.
+            let weight = unsafe { family.GetFont(0)?.GetWeight() };
+            Ok((collection, name, weight))
+        };
+        match own(&factory) {
+            Ok((collection, family, weight)) => Ok(Self {
+                factory,
+                loader,
+                collection,
+                family,
+                weight,
+            }),
+            Err(e) => {
+                // SAFETY: registered above.
+                let _ = unsafe { factory.UnregisterFontFileLoader(&loader) };
+                Err(e)
+            }
+        }
+    }
+}
+
+impl Drop for OwnFont {
+    fn drop(&mut self) {
+        // Text formats and layouts made with it keep its files, and so the
+        // loader, alive; the factory just stops listing it.
+        // SAFETY: registered in `new`.
+        let _ = unsafe { self.factory.UnregisterFontFileLoader(&self.loader) };
+    }
+}
+
 /// Label texts in the overlay's font.
 pub struct Text {
     factory: IDWriteFactory,
     format: IDWriteTextFormat,
     /// One layout per text, made on first use.
     layouts: HashMap<String, Layout>,
+    /// Dropped after the format and layouts above.
+    _font: Option<OwnFont>,
 }
 
 impl Text {
     /// `size` is in pixels.
-    pub fn new(size: f32) -> Result<Self, OverlayError> {
+    pub fn new(size: f32, font: LabelFont) -> Result<Self, OverlayError> {
         // SAFETY: plain creation call.
         let factory: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
             .map_err(os("DWriteCreateFactory"))?;
-        // SAFETY: plain creation call; the strings live as long as the program.
+        let own = match font {
+            LabelFont::System => None,
+            LabelFont::Nunito => Some(
+                OwnFont::new(&factory, crate::NUNITO_EXTRA_BOLD).map_err(os("loading Nunito"))?,
+            ),
+        };
+        let (family, collection, weight) = match &own {
+            Some(f) => (
+                PCWSTR(f.family.as_ptr()),
+                Some(f.collection.cast().map_err(os("IDWriteFontCollection"))?),
+                f.weight,
+            ),
+            None => (w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_BOLD),
+        };
+        // SAFETY: plain creation call; the family's name lives in `own` or
+        // the program, and outlives it.
         let format = unsafe {
             factory.CreateTextFormat(
-                w!("Segoe UI"),
-                None,
-                DWRITE_FONT_WEIGHT_BOLD,
+                family,
+                collection.as_ref(),
+                weight,
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
                 size,
@@ -410,6 +503,7 @@ impl Text {
             factory,
             format,
             layouts: HashMap::new(),
+            _font: own,
         })
     }
 

@@ -40,7 +40,7 @@ use hootkey_input::mac::{
 };
 use hootkey_input::{HookEvent, KeyboardGrab, KeyboardLayout};
 use hootkey_overlay::mac::{MacOverlay, monitors};
-use hootkey_overlay::{Presented, Style, label_texts};
+use hootkey_overlay::{LabelFont, Presented, Style, label_texts};
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventModifierFlags, NSEventType,
@@ -59,7 +59,7 @@ use super::menu::{Command, MenuBar, State};
 use super::walks::{WalkStats, what_name};
 use super::watched::{self, Slot, Watching};
 use super::{signals, timer};
-use crate::config::{self, HintStyle, Settings};
+use crate::config::{self, HintFont, HintStyle, Settings};
 use crate::exits::{self, RunFile};
 use crate::instance;
 use crate::invokes::{InvokeRecord, RefreshRecord, Target};
@@ -858,10 +858,15 @@ fn on_screens_changed() {
 /// M2 ends.
 fn style(s: &HintStyle) -> Style {
     Style {
+        font: match s.font {
+            HintFont::Nunito => LabelFont::Nunito,
+            HintFont::System => LabelFont::System,
+        },
         font_size: s.font_size,
         pad_x: s.pad_x,
         pad_y: s.pad_y,
         radius: s.radius,
+        border_width: s.border_width,
         fill: s.fill,
         border: s.border,
         ink: s.ink,

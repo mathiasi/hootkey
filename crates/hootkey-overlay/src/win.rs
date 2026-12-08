@@ -451,7 +451,7 @@ impl Renderer {
             typed_ink: canvas.brush(style.typed_ink)?,
             keyline,
             shadow,
-            text: Text::new(style.font_size * scale)?,
+            text: Text::new(style.font_size * scale, style.font)?,
             window,
             canvas,
             size,
@@ -580,10 +580,11 @@ impl Renderer {
         let s = self.scale;
         let st = self.style;
         let (pad_x, pad_y, radius) = (st.pad_x * s, st.pad_y * s, st.radius * s);
-        let border_w = s.max(1.0);
+        // At least a pixel, so it doesn't fade to a smear.
+        let border_w = (st.border_width > 0.0).then(|| (st.border_width * s).max(1.0));
         // The border is stroked on the box's edge, half of it outside; the
         // keyline goes round that.
-        let edge = border_w / 2.0 + st.keyline_width() * s;
+        let edge = border_w.unwrap_or(0.0) / 2.0 + st.keyline_width() * s;
         let labels = &mut self.text;
         self.canvas.frame(|frame| {
             for (text, anchor) in items {
@@ -638,7 +639,9 @@ impl Renderer {
                     frame.fill_rounded(&grown(&rounded, edge, 0.0), keyline);
                 }
                 frame.fill_rounded(&rounded, &self.fill);
-                frame.stroke_rounded(&rounded, &self.border, border_w);
+                if let Some(w) = border_w {
+                    frame.stroke_rounded(&rounded, &self.border, w);
+                }
                 let text_at = Vector2 {
                     X: rect.left + pad_x,
                     Y: rect.top + pad_y,
