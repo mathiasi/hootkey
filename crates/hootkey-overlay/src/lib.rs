@@ -32,14 +32,31 @@ impl Hint {
     }
 }
 
+/// The typeface of the labels' letters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LabelFont {
+    /// The system's own, bold: Segoe UI on Windows, the system font on the
+    /// Mac.
+    System,
+    /// Nunito ExtraBold, built in: the brand's (D-057).
+    Nunito,
+}
+
+/// Nunito ExtraBold, under the SIL Open Font License 1.1 (`fonts/OFL.txt`).
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) const NUNITO_EXTRA_BOLD: &[u8] = include_bytes!("../fonts/Nunito-ExtraBold.ttf");
+
 /// How hints look. Sizes are in logical pixels (points on the Mac), scaled
 /// per monitor.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Style {
+    pub font: LabelFont,
     pub font_size: f32,
     pub pad_x: f32,
     pub pad_y: f32,
     pub radius: f32,
+    /// The edge's width; 0 draws none.
+    pub border_width: f32,
     /// Straight (not premultiplied) RGBA.
     pub fill: [f32; 4],
     pub border: [f32; 4],
@@ -49,14 +66,18 @@ pub struct Style {
 }
 
 impl Default for Style {
+    /// The brand's soft label (D-057): Nunito ExtraBold on owl yellow, with
+    /// 8 px corners and a 1.5 px ink edge.
     fn default() -> Self {
         Self {
-            font_size: 13.0,
-            pad_x: 4.0,
+            font: LabelFont::Nunito,
+            font_size: 12.5,
+            pad_x: 6.0,
             pad_y: 1.0,
-            radius: 3.0,
+            radius: 8.0,
+            border_width: 1.5,
             fill: [1.0, 0.85, 0.1, 1.0],
-            border: [0.55, 0.42, 0.0, 1.0],
+            border: [0.1, 0.1, 0.1, 1.0],
             ink: [0.1, 0.1, 0.1, 1.0],
             typed_ink: [0.55, 0.42, 0.0, 1.0],
         }

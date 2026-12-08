@@ -60,7 +60,7 @@ const USAGE: &str = "usage: mac-overlay check  [--prompt]
        mac-overlay idle   --kind layers|metal
        mac-overlay cold   --kind layers|metal [--minutes N]
        mac-overlay show   --kind layers|metal --mode always|order [--seconds N]
-       mac-overlay crate-run [--hints N] [--triggers N] [--only DISPLAY] [--log FILE]
+       mac-overlay crate-run [--hints N] [--triggers N] [--only DISPLAY] [--style NAME] [--log FILE]
        mac-overlay crate-idle [--seconds N]";
 
 #[cfg(target_os = "macos")]
@@ -114,6 +114,7 @@ fn parse(args: &[String]) -> Result<run::Options, String> {
         log: None,
         extra: stage::Extra::default(),
         only: None,
+        style: "default".into(),
     };
     let mut it = args[1..].iter();
     while let Some(a) = it.next() {
@@ -155,6 +156,7 @@ fn parse(args: &[String]) -> Result<run::Options, String> {
             "--seconds" => o.seconds = number()?,
             "--log" => o.log = Some(v.clone()),
             "--only" => o.only = Some(number()? as usize),
+            "--style" => o.style = v.clone(),
             _ => return Err(format!("bad option {a}\n{USAGE}")),
         }
     }

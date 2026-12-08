@@ -431,7 +431,7 @@ impl Renderer {
             border: canvas.brush(style.border)?,
             ink: canvas.brush(style.ink)?,
             typed_ink: canvas.brush(style.typed_ink)?,
-            text: Text::new(style.font_size * scale)?,
+            text: Text::new(style.font_size * scale, style.font)?,
             window,
             canvas,
             size,
@@ -560,6 +560,8 @@ impl Renderer {
         let s = self.scale;
         let st = self.style;
         let (pad_x, pad_y, radius) = (st.pad_x * s, st.pad_y * s, st.radius * s);
+        // At least a pixel, so it doesn't fade to a smear.
+        let border_w = (st.border_width > 0.0).then(|| (st.border_width * s).max(1.0));
         let labels = &mut self.text;
         self.canvas.frame(|frame| {
             for (text, anchor) in items {
@@ -601,7 +603,9 @@ impl Renderer {
                     radiusY: radius,
                 };
                 frame.fill_rounded(&rounded, &self.fill);
-                frame.stroke_rounded(&rounded, &self.border, s.max(1.0));
+                if let Some(w) = border_w {
+                    frame.stroke_rounded(&rounded, &self.border, w);
+                }
                 let text_at = Vector2 {
                     X: rect.left + pad_x,
                     Y: rect.top + pad_y,

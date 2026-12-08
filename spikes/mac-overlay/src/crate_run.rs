@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use hootkey_core::{DEFAULT_ALPHABET, Label, Point, Rect};
 use hootkey_overlay::mac::{MacOverlay, monitors};
-use hootkey_overlay::{Hint, OverlayRenderer, Style, label_texts};
+use hootkey_overlay::{Hint, LabelFont, OverlayRenderer, Style, label_texts};
 
 use crate::clock;
 use crate::hints::{self, ALPHABET, Random, layout};
@@ -19,6 +19,31 @@ use crate::stage::{self, Display};
 
 thread_local! {
     static OVERLAY: RefCell<Option<MacOverlay>> = const { RefCell::new(None) };
+}
+
+/// A look by name: `default`, the crate's own; `today`, the labels before
+/// D-057 (the system's bold font, 3 px corners, a 1 px amber edge); `soft`,
+/// D-057's; `soft-system`, D-057's in the system's font.
+pub fn style(name: &str) -> Option<Style> {
+    let soft = Style::default();
+    match name {
+        "default" | "soft" => Some(soft),
+        "today" => Some(Style {
+            font: LabelFont::System,
+            font_size: 13.0,
+            pad_x: 4.0,
+            pad_y: 1.0,
+            radius: 3.0,
+            border_width: 1.0,
+            border: [0.55, 0.42, 0.0, 1.0],
+            ..soft
+        }),
+        "soft-system" => Some(Style {
+            font: LabelFont::System,
+            ..soft
+        }),
+        _ => None,
+    }
 }
 
 /// The colour code the observer sees for show number `show` on a display.
@@ -82,12 +107,14 @@ pub fn run(
     hints: usize,
     triggers: usize,
     only: Option<usize>,
+    style_name: &str,
     log: &mut Log,
 ) -> Result<(), String> {
+    let look = style(style_name).ok_or(format!("no style {style_name}"))?;
     let displays = stage::displays()?;
     let prepared_ms = stage::on_main(move |mtm| {
         let started = clock::now();
-        let mut overlay = MacOverlay::new(mtm, Style::default(), None);
+        let mut overlay = MacOverlay::new(mtm, look, None);
         overlay.set_marker(true);
         overlay.set_capacity(hints);
         overlay.set_warm_up(label_texts(&ALPHABET, 3));
@@ -164,7 +191,7 @@ pub fn run(
 
     let focus = done.iter().filter(|t| t.front != t.front_after).count();
     println!(
-        "\ncrate always, {hints} hints, {triggers} triggers, on {}; prepared in {prepared_ms:.0} ms; \
+        "\ncrate {style_name}, {hints} hints, {triggers} triggers, on {}; prepared in {prepared_ms:.0} ms; \
          front app changed in {focus}",
         only.map_or("every display".to_string(), |d| format!("display {d} only"))
     );
@@ -187,7 +214,7 @@ pub fn run(
             let t1 = ms(t.t0, at);
             let t2 = t2.map(|at| ms(t.t0, at));
             log.line(&format!(
-                "\"kind\":\"crate\",\"mode\":\"always\",\"hot\":false,\"unsynced\":false,\"hints\":{hints},\
+                "\"kind\":\"crate-{style_name}\",\"mode\":\"always\",\"prepared_ms\":{prepared_ms:.1},\"hot\":false,\"unsynced\":false,\"hints\":{hints},\
                  \"display\":{d},\"trigger\":{i},\"main_ms\":null,\"t1_ms\":{t1:.3},\"t2_ms\":{},\
                  \"presented_ms\":null,\"stale\":{was_stale},\"focus\":{},\"only\":{}",
                 t2.map_or("null".into(), |v| format!("{v:.3}")),

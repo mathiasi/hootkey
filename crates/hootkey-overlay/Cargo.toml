@@ -51,6 +51,7 @@ objc2-app-kit = { workspace = true, features = [
 objc2-core-foundation = { workspace = true, features = [
     "CFAttributedString",
     "CFCGTypes",
+    "CFData",
     "CFDictionary",
     "CFString",
 ] }
@@ -64,6 +65,8 @@ objc2-core-graphics = { workspace = true, features = [
 ] }
 objc2-core-text = { workspace = true, features = [
     "CTFont",
+    "CTFontDescriptor",
+    "CTFontManager",
     "CTLine",
     "CTStringAttributes",
     "objc2-core-graphics",
