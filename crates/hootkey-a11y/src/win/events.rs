@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -67,32 +67,49 @@ pub struct RawEvent {
     pub at: Timestamp,
 }
 
-/// Where the callback sends events; it has no context pointer of its own.
-static SINK: Mutex<Option<Sender<Msg>>> = Mutex::new(None);
+/// What a provider's worker tells its listener about the windows, and what
+/// the listener counts for the worker's log. Each provider has its own.
+#[derive(Debug, Default)]
+pub struct Filter {
+    /// The windows that can be walked now, from the newest listing; `None`
+    /// before the first.
+    seen: Mutex<Option<HashSet<Key>>>,
+    /// Events held back since [`Filter::take_held`].
+    held: AtomicU32,
+}
 
-/// The windows that can be walked now, from the newest listing; `None`
-/// before the first.
-static SEEN: Mutex<Option<HashSet<Key>>> = Mutex::new(None);
-/// Events held back since [`take_held`].
-static HELD: AtomicU32 = AtomicU32::new(0);
+impl Filter {
+    /// The windows the newest listing found can be walked.
+    pub fn set_seen(&self, seen: HashSet<Key>) {
+        *self.seen.lock().unwrap_or_else(PoisonError::into_inner) = Some(seen);
+    }
+
+    /// How many events were held back since the last call.
+    pub fn take_held(&self) -> u32 {
+        self.held.swap(0, Ordering::Relaxed)
+    }
+}
+
+/// Where a listener's events go, and its provider's filter.
+struct Sink {
+    tx: Sender<Msg>,
+    filter: Arc<Filter>,
+}
+
 /// How often a window that can't be seen gets one of its content events
 /// through: enough for a walk when it shows again. A minimized Task Manager
 /// raised 150 a second, and passing each one on cost 0.4% of a core.
 const UNSEEN_EVERY: Duration = Duration::from_secs(1);
 
 thread_local! {
+    /// The sink of the listener whose thread this is. The callback has no
+    /// context pointer, but out-of-context events arrive on the thread that
+    /// set the hook, so each listener finds its own here. Nothing is shared
+    /// between listeners: a provider can start while the one before is
+    /// still ending (D-059).
+    static SINK: RefCell<Option<Sink>> = const { RefCell::new(None) };
     /// When each unseen window last got an event through.
     static PASSED: RefCell<HashMap<Key, Timestamp>> = RefCell::new(HashMap::new());
-}
-
-/// The windows the newest listing found can be walked.
-pub fn set_seen(seen: HashSet<Key>) {
-    *SEEN.lock().unwrap_or_else(PoisonError::into_inner) = Some(seen);
-}
-
-/// How many events were held back since the last call.
-pub fn take_held() -> u32 {
-    HELD.swap(0, Ordering::Relaxed)
 }
 
 /// Whether to hold `e` back: an event about something inside a window that
@@ -144,17 +161,20 @@ extern "system" fn on_event(
         top_level: root == hwnd && id_object == OBJID_WINDOW && id_child == CHILDID_SELF,
         at: Timestamp::now(),
     };
-    let held = {
-        let seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
-        PASSED.with(|p| hold_back(&e, seen.as_ref(), &mut p.borrow_mut()))
-    };
-    if held {
-        HELD.fetch_add(1, Ordering::Relaxed);
-        return;
-    }
-    if let Some(tx) = SINK.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+    SINK.with_borrow(|sink| {
+        let Some(Sink { tx, filter }) = sink else {
+            return;
+        };
+        let held = {
+            let seen = filter.seen.lock().unwrap_or_else(PoisonError::into_inner);
+            PASSED.with(|p| hold_back(&e, seen.as_ref(), &mut p.borrow_mut()))
+        };
+        if held {
+            filter.held.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let _ = tx.send(Msg::Event(e));
-    }
+    });
 }
 
 /// Hooks a range of events, out of context and without our own. The events
@@ -197,21 +217,15 @@ pub struct Listener {
 }
 
 impl Listener {
-    /// Starts the listener; only one can run per process.
-    pub fn start(tx: Sender<Msg>) -> Result<Self, A11yError> {
-        {
-            let mut sink = SINK.lock().unwrap_or_else(PoisonError::into_inner);
-            if sink.is_some() {
-                return Err(A11yError::Os(
-                    "the WinEvent listener is already running".into(),
-                ));
-            }
-            *sink = Some(tx);
-        }
+    /// Starts a listener on a thread of its own, which sends its events to
+    /// `tx` and holds some back as `filter` says. Any number can run.
+    pub fn start(tx: Sender<Msg>, filter: Arc<Filter>) -> Result<Self, A11yError> {
         let (ready_tx, ready_rx) = channel();
-        let spawned = thread::Builder::new()
+        let handle = thread::Builder::new()
             .name("hootkey-events".into())
             .spawn(move || {
+                // Before the hooks: their events come through this thread.
+                SINK.set(Some(Sink { tx, filter }));
                 // Removed when the loop ends, or at once if one of them fails.
                 let hooks: Option<Vec<_>> = RANGES.into_iter().map(hook).collect();
                 let Some(_hooks) = hooks else {
@@ -220,21 +234,14 @@ impl Listener {
                 };
                 let _ = ready_tx.send(Ok(thread_id()));
                 message_loop();
-            });
-        let handle = match spawned {
-            Ok(handle) => handle,
-            Err(e) => {
-                clear_sink();
-                return Err(A11yError::Os(format!("spawning the listener: {e}")));
-            }
-        };
+            })
+            .map_err(|e| A11yError::Os(format!("spawning the listener: {e}")))?;
         match ready_rx.recv() {
             Ok(Ok(tid)) => Ok(Self {
                 tid,
                 handle: Some(handle),
             }),
             _ => {
-                clear_sink();
                 let _ = handle.join();
                 Err(A11yError::Os("SetWinEventHook failed".into()))
             }
@@ -243,10 +250,9 @@ impl Listener {
 
     pub fn stop(&mut self) {
         if let Some(handle) = self.handle.take() {
-            // Its hooks go with it.
+            // Its hooks and its sink go with it.
             post_quit(self.tid);
             let _ = handle.join();
-            clear_sink();
         }
     }
 }
@@ -255,11 +261,6 @@ impl Drop for Listener {
     fn drop(&mut self) {
         self.stop();
     }
-}
-
-fn clear_sink() {
-    *SINK.lock().unwrap_or_else(PoisonError::into_inner) = None;
-    *SEEN.lock().unwrap_or_else(PoisonError::into_inner) = None;
 }
 
 #[cfg(test)]

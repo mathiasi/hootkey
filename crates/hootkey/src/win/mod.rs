@@ -426,7 +426,9 @@ impl App {
             let vision = r.vision.take();
             drop(r);
             // Its capture threads take up to a second to end, which the main
-            // thread shouldn't wait for.
+            // thread shouldn't wait for. Its loop holds the accessibility
+            // provider until then, so a start right after this runs beside
+            // the old provider for that long (D-059).
             if let Some(v) = vision {
                 self.stopping.retain(|h| !h.is_finished());
                 let spawned = thread::Builder::new()
