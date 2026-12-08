@@ -55,11 +55,13 @@ objc2-core-foundation = { workspace = true, features = [
     "CFString",
 ] }
 objc2-core-graphics = { workspace = true, features = [
+    "CGAffineTransform",
     "CGBitmapContext",
     "CGColor",
     "CGColorSpace",
     "CGContext",
     "CGImage",
+    "CGPath",
     "objc2",
 ] }
 objc2-core-text = { workspace = true, features = [
