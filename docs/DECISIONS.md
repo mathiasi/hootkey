@@ -20,12 +20,15 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - It counts when it starts at the link's left edge, within 2 px, and its top lies at least half its height below the link's. A link on one row, with its text in it, keeps its box.
   - The link then has the title's box, cut to its window: the label goes at the title's start, and the click at its centre.
   - Only links. It applies after the same-place rule and D-040, so it moves hints and never adds or drops one. Known areas and gaps come from the walk's own boxes, so vision's hints don't change.
+
+  Accepted by the user on 2026-12-08, after a try with this build.
 - **Measurements:** on 2026-12-08, this branch on main (8f5e015).
   - **Chrome's open windows,** walked with this rule by a probe on the Windows host. In your Google window, 5 of 5 results moved: the label 38 px down, onto the title's start, and the click from 35 to 54 px below the link's top, into the title. In the other three windows, 0 of 53 links moved. Each window got as many hints as on main.
   - **The corpus's four snapshots,** with the rule replayed on their collected boxes, clipped to their monitors: 0 of 180 links moved (Chrome 156, Slack 19, Bambu Studio 5). None of them is a Google page.
   - **Time:** `clickable` on the four Chrome walks (189–259 elements), in release on the Windows host, 2,000 runs each. At p50, main against this: 9.1 and 9.3 µs, 7.2 and 9.8, 5.4 and 8.4, 3.6 and 5.2. It runs on the accessibility worker after each walk, not at the hotkey, and a Chrome walk takes 51–77 ms (D-015).
+  - **Your try with this build,** from 22:04: 8 invokes, all clicks on accessibility's hints, 4 of them in Chrome, and no cancels.
   - **Tests:** 4 new, among them the Google result as the probe saw it, and a Reddit card from the corpus that keeps its box. `cargo clippy` passes for Linux and Windows.
-- **Not measured:** your try with this build. The Mac: Chrome there reports a heading's words as static text, so the rule should find the title, but no Mac walk was looked at. Other sites with links over two rows. Whether the number of hints adds to the trouble: your 7 invokes in Chrome showed 113–567 hints across your monitors, so some labels had three keys.
+- **Not measured:** the Mac: Chrome there reports a heading's words as static text, so the rule should find the title, but no Mac walk was looked at. Other sites with links over two rows. Whether the number of hints adds to the trouble: your 7 invokes in Chrome showed 113–567 hints across your monitors, so some labels had three keys.
 
 ## D-057 · 2026-12-08 · Soft labels: Nunito ExtraBold, 8 px corners and an ink edge
 
