@@ -1,9 +1,10 @@
-# Dependabot (D-061): security updates only. open-pull-requests-limit: 0
-# turns version updates off. The rest gives security updates' pull requests a
-# Conventional Commit title, which the PR title check requires, such as
+# Dependabot (D-061). Each pull request gets a Conventional Commit title, which
+# the PR title check requires, such as
 # "build(deps): bump cookie from 0.18.2 to 0.18.3 in /spikes/overlay-tauri".
 version: 2
 updates:
+  # Cargo: security updates only. open-pull-requests-limit: 0 turns version
+  # updates off; alerts come from each Cargo.lock.
   - package-ecosystem: cargo
     directories:
       - "/"
@@ -16,11 +17,17 @@ updates:
       prefix: build
       include: scope
 
+  # Actions: version updates too, in one pull request a week. GitHub raises no
+  # alert for an action pinned to a commit SHA, so these pull requests are the
+  # only way a pin moves. Dependabot keeps the pin a SHA, updates its "# vX.Y.Z"
+  # comment, and waits 3 days after a release before proposing it.
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
       interval: weekly
-    open-pull-requests-limit: 0
+    groups:
+      actions:
+        patterns: ["*"]
     commit-message:
       prefix: ci
       include: scope

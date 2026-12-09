@@ -48,7 +48,9 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
     - `CLA.md`, `CONTRIBUTING.md` and `README.md` say that only collaborators can open pull requests until the CLA is in force.
     - Issue #3 gets a step to switch that back.
     - **`.github/workflows/codeql.yml`:** CodeQL on pushes to main, on pull requests and weekly. It covers Actions, JavaScript and TypeScript, Python and Rust, none of them built. Swift is left out: its only file is a spike (`spikes/label-contrast/frames.swift`).
-    - **`.github/dependabot.yml`:** security updates only, since version updates are off. It covers Cargo in the workspace and in each spike, and GitHub Actions. Their pull requests are titled `build(deps): …` and `ci(deps): …`, which pass the PR title check.
+    - **`.github/dependabot.yml`:** its pull requests are titled `build(deps): …` and `ci(deps): …`, which pass the PR title check.
+      - **Cargo,** in the workspace and in each spike: security updates only, since version updates are off.
+      - **GitHub Actions:** version updates too, all in one pull request a week. GitHub raises no Dependabot alert for an action pinned to a commit SHA, only for one referenced by version, so without these no pin would ever move. Dependabot keeps each pin a SHA and waits 3 days after a release before proposing it. CodeRabbit pointed out the gap on PR #58.
 
   Accepted by the user on 2026-12-09.
 - **Measurements:** most of these are settings, each read back from GitHub's API after it was set.
@@ -58,9 +60,12 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
     - Swift failed: its autobuild found nothing to build.
     - The setup API rejects `rust` in a list of languages, even though it detects Rust. So Swift couldn't be left out there without losing Rust.
   - **Dependabot's #57** was titled "Bump cookie from 0.18.2 to 0.18.3 in /spikes/overlay-tauri". That fails the PR title check, which main's ruleset requires.
+  - **CodeQL's advanced setup**, on PR #58: all 4 languages passed, under the SHA pinning rule. Rust took 11 minutes, the others under a minute.
 - **Not measured:**
+  - **Whether CodeQL's first run on main uploads results** for all 4 languages. Main has no CodeQL scanning from when default setup was turned off until that run. If `codeql.yml` is ever removed, nothing turns default setup back on.
   - **Whether the policy stops release-please.** It opens its PR with Actions' own token. #55 already exists, so the first test is the release PR after 0.1.0. If release-please can't open it, switch the policy back to everyone until issue #3 is done.
   - **Whether Dependabot titles its next pull request** as configured. #57 was opened before `dependabot.yml` existed.
+  - **Whether Dependabot's first Actions pull request** keeps every pin a SHA and updates its version comment, as GitHub's docs say.
 
 ## D-060 · 2026-12-09 · Releases: release-please, and GitHub Releases with Windows and macOS zips
 
