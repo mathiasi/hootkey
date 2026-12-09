@@ -35,7 +35,7 @@ Hootkey writes its settings to `config.toml` on first start: `%APPDATA%\Hootkey\
 
 ## Status
 
-Hootkey is early. Windows comes first, macOS is close behind, and Linux comes later. Releases start at 0.1.0; until the first one is out, build Hootkey from source. Each release's notes, and `CHANGELOG.md`, list what it changed. [docs/PLAN.md](docs/PLAN.md) has the current milestone.
+Hootkey is early. Windows comes first, macOS is close behind, and Linux comes later. Releases start at 0.1.0; until the first one is out, build Hootkey from source. Each release's notes, and `CHANGELOG.md`, list what it changed. Two milestones are under way: vision on macOS ([docs/plans/M3.md](docs/plans/M3.md)), and on Windows, choosing the monitor by where your head turns, with a webcam ([docs/plans/M4.md](docs/plans/M4.md)). [docs/PLAN.md](docs/PLAN.md) has the last one done, vision on Windows.
 
 ## The owl
 
@@ -54,7 +54,7 @@ Everything builds inside a devcontainer, with Windows and macOS binaries cross-c
 To understand the project, start with these:
 
 - [docs/BRIEF.md](docs/BRIEF.md): what Hootkey is for, and how it's meant to work.
-- [docs/PLAN.md](docs/PLAN.md): the milestone under way.
+- [docs/PLAN.md](docs/PLAN.md) and [docs/plans/](docs/plans/): each milestone's plan, with what was measured.
 - [docs/DECISIONS.md](docs/DECISIONS.md): every design decision, with the measurements behind it.
 - [docs/MODELS.md](docs/MODELS.md): the models and datasets, with their licences.
 
