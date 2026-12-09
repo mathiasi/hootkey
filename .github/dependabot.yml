@@ -1,11 +1,11 @@
 # Dependabot's security updates are on (D-061), but their PR titles,
 # "Bump cookie from 0.18.2 to 0.18.3 in /spikes/overlay-tauri", fail the PR
 # title check: PRs are squash-merged and release-please reads the title as a
-# Conventional Commit (D-060). This file only sets the titles.
+# Conventional Commit (D-060). So each entry sets its titles.
 #
 # Security updates use the settings of the entry whose ecosystem and directory
-# match. open-pull-requests-limit: 0 keeps version updates off, so the schedule
-# never opens a PR; security updates have their own limit.
+# match. open-pull-requests-limit: 0 keeps Cargo's version updates off, so the
+# schedule never opens a PR there; security updates have their own limit.
 #
 # The titles come out as "<prefix>(deps): bump <crate> from <old> to <new>".
 
@@ -33,12 +33,18 @@ updates:
       prefix: chore
       include: scope
 
-  # The workflows pin each action to a commit SHA (D-061).
+  # The workflows pin each action to a commit SHA (D-061), and GitHub raises no
+  # alert for an action pinned that way, only for one referenced by version.
+  # So version updates are on here, in one pull request a week: the only way a
+  # pin moves. Dependabot keeps each pin a SHA, updates its "# vX.Y.Z" comment,
+  # and waits 3 days after a release before proposing it.
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
-    open-pull-requests-limit: 0
+    groups:
+      actions:
+        patterns: ["*"]
     commit-message:
       prefix: ci
       include: scope
