@@ -1,0 +1,44 @@
+# Dependabot's security updates are on (D-061), but their PR titles,
+# "Bump cookie from 0.18.2 to 0.18.3 in /spikes/overlay-tauri", fail the PR
+# title check: PRs are squash-merged and release-please reads the title as a
+# Conventional Commit (D-060). This file only sets the titles.
+#
+# Security updates use the settings of the entry whose ecosystem and directory
+# match. open-pull-requests-limit: 0 keeps version updates off, so the schedule
+# never opens a PR; security updates have their own limit.
+#
+# The titles come out as "<prefix>(deps): bump <crate> from <old> to <new>".
+
+version: 2
+updates:
+  # The workspace is what ships, so a security bump is a fix: it goes in the
+  # changelog and starts a release.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+    commit-message:
+      prefix: fix
+      include: scope
+
+  # Spikes are throwaway measurement tools outside the workspace (D-003).
+  - package-ecosystem: cargo
+    directories:
+      - /spikes/*
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+    commit-message:
+      prefix: chore
+      include: scope
+
+  # The workflows pin each action to a commit SHA (D-061).
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+    commit-message:
+      prefix: ci
+      include: scope
