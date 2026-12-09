@@ -51,6 +51,7 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   Accepted by the user on 2026-12-09.
 - **Measurements:** none, because these are settings. Each was read back from GitHub's API after it was set.
   - **Bot pull requests:** Dependabot opened #57 after pull requests were limited to collaborators, so the policy doesn't stop Dependabot.
+    - Its title, `Bump cookie from 0.18.2 to 0.18.3 in /spikes/overlay-tauri`, failed the PR title check. `.github/dependabot.yml` now gives Dependabot's titles a type: `fix(deps)` for the workspace, which ships, `chore(deps)` for the spikes, and `ci(deps)` for the actions. Version updates stay off.
 - **Not measured:**
   - **Whether the policy stops release-please.** It opens its PR with Actions' own token. #55 already exists, so the first test is the release PR after 0.1.0. If release-please can't open it, switch the policy back to everyone until issue #3 is done.
   - **CodeQL's first analysis** was still running when this was written.
