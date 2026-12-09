@@ -1,0 +1,28 @@
+name: PR title
+
+# Pull requests are squash-merged, and the title becomes the commit on main
+# that release-please reads for the changelog and the next version (D-060).
+# So the title has to be a Conventional Commit.
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions: {}
+
+jobs:
+  conventional:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: The title is a Conventional Commit
+        shell: bash
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          types='feat|fix|perf|refactor|docs|test|build|ci|chore|revert|style'
+          pattern="^($types)(\([a-z0-9_./-]+\))?!?: .+"
+          printf 'title: %s\n' "$TITLE"
+          if [[ ! $TITLE =~ $pattern ]]; then
+            echo "::error::The PR title isn't a Conventional Commit. Start it with a type and a colon, such as 'feat: ', 'fix: ' or 'docs: '; feat, fix and perf go in the changelog. CONTRIBUTING.md, Pull requests, has the list."
+            exit 1
+          fi

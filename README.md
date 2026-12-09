@@ -16,6 +16,15 @@ Hootkey is an open-source app that puts the mouse away. Press the hotkey, and a 
 
 The name is "hotkey" plus an owl's hoot. Owls hunt mice.
 
+## Installing
+
+Download the zip for your system from [Releases](https://github.com/mathiasi/hootkey/releases). Windows and macOS on Apple silicon have builds; Linux comes later.
+
+- **Windows:** unzip it anywhere and run `hootkey.exe`. Hootkey isn't code-signed yet, so the first time, SmartScreen may say "Windows protected your PC": choose **More info**, then **Run anyway**.
+- **macOS:** unzip it and move `Hootkey.app` to Applications. Hootkey isn't notarised yet, so the first time you open it, macOS refuses. Then go to System Settings → Privacy & Security, choose **Open Anyway**, and open it again. Hootkey then asks for Accessibility. An update keeps the permission you gave the version before.
+
+`SHA256SUMS.txt` on each release lists the zips' checksums.
+
 ## Using it
 
 1. Press the **hotkey**.
@@ -26,7 +35,7 @@ Hootkey writes its settings to `config.toml` on first start: `%APPDATA%\Hootkey\
 
 ## Status
 
-Hootkey is early, and there are no releases yet; to try it, build it from source. Windows comes first, macOS is close behind, and Linux comes later. [docs/PLAN.md](docs/PLAN.md) has the current milestone.
+Hootkey is early. Windows comes first, macOS is close behind, and Linux comes later. Releases start at 0.1.0; until the first one is out, build Hootkey from source. Each release's notes, and `CHANGELOG.md`, list what it changed. [docs/PLAN.md](docs/PLAN.md) has the current milestone.
 
 ## The owl
 
