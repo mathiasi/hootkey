@@ -1,6 +1,6 @@
 # M4 prior art: zmk-gaze-switch
 
-Status: **read on 2026-11-27, not run.** Notes for M4's plan, which isn't written yet. Nothing here is decided: the brief's "Webcam monitor selection" stays the spec, and D-024 still holds.
+Status: **read on 2026-11-27, not run.** Notes for M4's plan, now [M4.md](M4.md), approved 2026-12-09, which says what it takes from them. Nothing here is decided by itself: the brief's "Webcam monitor selection" stays the spec, and D-024 still holds.
 
 ## The source
 
