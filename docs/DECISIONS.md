@@ -36,6 +36,44 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   Accepted by the user on 2026-12-10.
 - **Not measured:** unplugging the camera; other call apps, such as Teams, Zoom and Slack; a way to see a call coming while Hootkey holds the camera (the microphone's audio sessions are one idea, not tried); whether the C920's light goes off within 1 s; the face model's cost and needs (Spike N).
 
+## D-062 · 2026-12-09 · The Mac leaves ⌘⇧5's screenshot UI out of the window list; Mission Control's thumbnails wait
+
+- **Context:** on 2026-12-09 you tried to screenshot hints in Chrome on the Dell with ⌘⇧5's 5 s timer, and the hints went wrong. The shot was taken with `screencapture -T` instead.
+  - **The invoke lines:** 8 invokes from 20:04:42 to 20:05:56 had 1 or 154 hints, against 467–470 on the same page minutes before and after. Each was incomplete, with 1 or 2 windows unwalked. 6 of the 8 had no t1.
+  - **No t1 means no hints on the Dell.** The overlay sends its frame only for a display that has hints, and the Dell is the cursor's display that t1 is for. The 154 were the Claude window's, on the built-in display.
+  - **Seen with a throwaway probe,** which listed the windows as `desk::list` does every 100 ms: executable names, layers and frames, never titles. You repeated it at 21:43 with the probe running:
+    - **With ⌘⇧5's toolbar up:** `screencapture` showed 3 windows at layer 1498, above our panels at 1000: one over both displays and one over each display. `screencaptureui` showed its toolbar, 800×90 pt at layer 1499, and a window over the whole Dell at layer 24. A hotkey 1.7 s after ⌘⇧5 found nothing to hint.
+    - **During the timer, after Capture:** the window over both displays went. The two over each display and the toolbar stayed until the shot, 5 s later. A hotkey then got 1 hint, the toolbar's, with 2 windows unwalked.
+    - **After Esc, or after the shot:** `screencaptureui`'s window over the Dell stayed for 5 s and 11 s.
+  - **The cause:** Hootkey listed the screenshot UI's windows as app windows. Those over whole displays are see-through, and covered every hint under them:
+    - `screencapture` isn't an app, and every accessibility call to it fails at once with `CannotComplete`. Its walks "gave up" in under 4 ms, 8 times in the minute of the repro, so its windows never had a walk.
+    - `compose` counts a window without a walk as covering its whole frame. That is right for a system alert (M3 plan, step 7).
+    - `screencaptureui`'s walks gave up 2–3 times a minute, never for a timeout; its toolbar was walked. Walked or not, its window over the Dell covers the whole display.
+
+    The earlier 154-hint invokes, with one window unwalked and nothing hinted on the Dell, most likely came while `screencaptureui`'s window stayed after a shot.
+  - **Mission Control, found alongside** (see Decision). From 21:38 to 21:39, and in the repro at 21:43, invokes with Mission Control up had 158–165 hints, incomplete, with 8 windows unwalked.
+    - **What the probe showed:** in Mission Control the window list gives each app window its thumbnail's frame. Chrome's 3008×1574 pt windows became 949×497 in five places, and Claude's 1680×932 became 1108×616. Mission Control's own windows are WindowManager's, which are already left out: one over each display at layer 19, and a 96 pt strip at the top of each at layer 14.
+    - **So each window kept its last walk's elements where they were,** since its size had changed, and clipped them to its thumbnail. The saved hints at 21:39 put Claude's 57 inside its thumbnail's frame. The 8 unwalked windows were among the 10 that normally sit under Chrome's and Claude's windows, where nothing walks them.
+    - **Walks in Mission Control fail:** in the minute to 20:39:10Z, Chrome's window walks gave up 12 times, with 12,425 notices, and Finder's, Notes', TextEdit's, FluidVoice's and System Settings' all gave up.
+- **Options for the screenshot UI:**
+  - **Leave both owners out of the window list (chosen),** as Stage Manager's windows and notification banners are: never walked, and never covering anything. Hints show as if the screenshot UI weren't there, so a timed shot has them, and the toolbar draws over the hints under it. The toolbar's own buttons, 1–9 of them, get no hints.
+  - **Leave out `screencapture` only.** The toolbar keeps its hints, but `screencaptureui`'s window would still empty the Dell for 5–11 s after each shot. Keeping the toolbar without that window would need a rule by layer or size on top of the owner's name.
+  - **Let windows without a walk cover nothing.** That would also show hints under a system alert, which steals the click.
+- **Decision:** the first, in `crates/hootkey-a11y/src/mac/desk.rs`: `SKIPPED` gets `screencapture` and `screencaptureui`. The rule that decides what a listed window is moves into `what_of`, so tests can check it without the window server. Windows doesn't change.
+
+  **Mission Control isn't fixed here.** Its hints look wrong, but each lies inside its window's thumbnail, so a click on one should only pick that window, as any click on a thumbnail does. Not tried. A fix needs a choice that is yours:
+  - One hint per thumbnail, for a window whose frame shrank by the same factor both ways.
+  - No hints but the Dock's while WindowManager covers a display at layer 19. That needs to know what Stage Manager shows at that layer.
+
+  Proposed 2026-12-09, for you to accept.
+- **Measurements:** on 2026-12-09, this branch on main (50da09f).
+  - **The repro's windows,** above. The probe ran from a shell, and Hootkey was the build from `claude/mac-hint-dump`, with main's window list and compose.
+  - **Tests:** 2 new in `desk.rs`: the screenshot UI's windows by the layers seen are left out, and a system alert, an app's window, a menu and the menu bar are not; only the first Dock window is the Dock. `hootkey-a11y`'s 137 tests pass on the Mac. `cargo fmt` and `cargo clippy` for the Mac pass.
+- **Not measured:**
+  - This build in the app, with ⌘⇧5 and its timer. That needs you.
+  - Whether a click goes through `screencapture`'s windows during the timer. With the toolbar up they take the mouse for choosing what to shoot, so a hint clicked then acts on the screenshot UI.
+  - ⌘⇧3 and ⌘⇧4, and other apps that run `screencapture`.
+
 ## D-061 · 2026-12-09 · The public repository: rules on main, GitHub's security features, and pull requests from collaborators only until the CLA
 
 - **Context:** the repository has been public since about 2026-12-04 (PR #34), and GitHub warned that main wasn't protected.
