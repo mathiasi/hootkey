@@ -45,7 +45,7 @@ use crate::{A11yError, A11yEvent, A11ySnapshot, AccessibilityProvider};
 use desk::{Listed, NORMAL_LAYER};
 pub use desk::{What, process_cycles};
 use observe::{Listener, Notice};
-pub use walk::{Limits, Woke};
+pub use walk::{Limits, Visit, Woke};
 
 /// Whether this process may use accessibility.
 pub fn is_trusted() -> bool {
@@ -270,6 +270,37 @@ pub struct Freshness {
     pub fresh: usize,
     /// Those in one but not the other: appeared, moved or gone.
     pub differ: usize,
+    pub walk_time: Duration,
+}
+
+/// The front window's stored walk, which its hints come from, as it was
+/// just before [`MacA11y::walk_front`] walked it again.
+#[derive(Clone, Copy, Debug)]
+pub struct StoredWalk {
+    /// When that walk started.
+    pub taken_at: Timestamp,
+    /// The window's frame then.
+    pub window: ScreenRect,
+    /// The clickable elements it found.
+    pub items: usize,
+    /// False when the newest walk failed, so this one is older.
+    pub complete: bool,
+}
+
+/// The front window, walked now with every element it read
+/// ([`MacA11y::walk_front`]).
+#[derive(Clone, Debug)]
+pub struct FrontWalk {
+    pub exe: String,
+    pub window: ScreenRect,
+    /// Its stored walk; `None` when it had none.
+    pub stored: Option<StoredWalk>,
+    /// In walk order; each names its parent's index.
+    pub visits: Vec<Visit>,
+    /// The walk reached a limit, so some elements are missing.
+    pub truncated: bool,
+    /// Elements that couldn't be read, usually because they had just gone.
+    pub errors: usize,
     pub walk_time: Duration,
 }
 
@@ -637,6 +668,44 @@ impl MacA11y {
             fresh: fresh.len(),
             differ: worker::changed_count(&stored, &fresh),
             walk_time,
+        })
+    }
+
+    /// Walks the front window now, on the calling thread, recording every
+    /// element it reads: for a dump of what the hints are on, which the
+    /// user asks for. Never on the hotkey path.
+    pub fn walk_front(&self) -> Result<FrontWalk, String> {
+        let listed = desk::list();
+        let f = front(&listed).ok_or("no front window")?;
+        let nth = listed
+            .iter()
+            .take_while(|l| l.id != f.id)
+            .filter(|l| l.what == What::Window && l.pid == f.pid && l.rect == f.rect)
+            .count();
+        let stored = lock(&self.shared.state)
+            .snapshots
+            .get(&f.id)
+            .map(|s| StoredWalk {
+                taken_at: s.taken_at,
+                window: s.rect,
+                items: s.items.len(),
+                complete: s.complete,
+            });
+        let names = walk::Names::default();
+        let t = Instant::now();
+        let root = walk::find_window(f.pid, f.rect, nth, &names).map_err(|e| format!("{e:?}"))?;
+        let limits = Config::default().limits;
+        let (walked, visits) =
+            walk::walk_recorded(&root, f.rect, Some(f.rect), 200, limits, &names)
+                .map_err(|e| format!("{e:?}"))?;
+        Ok(FrontWalk {
+            exe: desk::exe_of(f.pid).to_string(),
+            window: f.rect,
+            stored,
+            visits,
+            truncated: walked.truncated,
+            errors: walked.errors,
+            walk_time: t.elapsed(),
         })
     }
 

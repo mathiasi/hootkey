@@ -33,6 +33,8 @@ Download the zip for your system from [Releases](https://github.com/mathiasi/hoo
 
 Hootkey writes its settings to `config.toml` on first start: `%APPDATA%\Hootkey\config.toml` on Windows, `~/Library/Application Support/Hootkey/config.toml` on macOS. Change the hotkey, the label keys or the labels' look there, then choose "Reload config" in Hootkey's tray or menu-bar menu.
 
+**Hints in odd places?** On macOS, tick "Save hints at each hotkey" in Hootkey's menu and use Hootkey as usual. Each hotkey then saves `hints-<time>.json` in the log folder ("Open log folder" in the menu), and the newest 20 are kept: each hint's label and place, and the front window's elements with their roles and frames, never titles or text. When hints land oddly, attach the file from that moment to an issue, with a screenshot of the hints if you can. Untick it when you're done.
+
 ## Status
 
 Hootkey is early. Windows comes first, macOS is close behind, and Linux comes later. Releases start at 0.1.0; until the first one is out, build Hootkey from source. Each release's notes, and `CHANGELOG.md`, list what it changed. Two milestones are under way: vision on macOS ([docs/plans/M3.md](docs/plans/M3.md)), and on Windows, choosing the monitor by where your head turns, with a webcam ([docs/plans/M4.md](docs/plans/M4.md)). [docs/PLAN.md](docs/PLAN.md) has the last one done, vision on Windows.

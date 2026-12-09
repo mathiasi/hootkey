@@ -222,15 +222,49 @@ fn union(a: Option<ScreenRect>, b: ScreenRect) -> ScreenRect {
     }
 }
 
+/// One element that a recorded walk read ([`walk_recorded`]), in walk
+/// order: what a dump needs to say what a hint is on, and what holds and
+/// clips it. Roles and frames only, never titles or text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Visit {
+    pub depth: usize,
+    /// The visit of the element it is a child of, by index.
+    pub parent: Option<usize>,
+    pub role: String,
+    pub subrole: Option<String>,
+    /// Its own frame, as the app gives it.
+    pub frame: Option<ScreenRect>,
+    /// What clips it; `None` when nothing of its clip is left.
+    pub clip: Option<ScreenRect>,
+    /// What of its frame is inside that clip.
+    pub shown: Option<ScreenRect>,
+    pub enabled: bool,
+    /// Whether it counts as having a click action, for an element with
+    /// something in sight.
+    pub action: Option<bool>,
+    /// Its index in [`Walked::raw`], for an element with something in
+    /// sight.
+    pub raw: Option<usize>,
+}
+
 /// One stacked element: its depth, what clips it (`None`: nothing of its
-/// clip is left), whether a row, cell or tab holds it, and the nearest
-/// element above it with an area, by its index in [`Walked::raw`].
+/// clip is left), whether a row, cell or tab holds it, the nearest
+/// element above it with an area, by its index in [`Walked::raw`], and in
+/// a recorded walk, its parent's visit.
 struct Pending {
     element: Element,
     depth: usize,
     clip: Option<ScreenRect>,
     held: bool,
     parent: Option<usize>,
+    visit: Option<usize>,
+}
+
+/// What a walk does besides walking: when to stop early, and where to
+/// record each element it reads.
+struct Extra<'a> {
+    stop: Option<&'a AtomicBool>,
+    visits: Option<&'a mut Vec<Visit>>,
 }
 
 /// Walks what can be seen below `root`, inside `clip`. With `expect`, the
@@ -246,6 +280,39 @@ pub fn walk(
     stop: Option<&AtomicBool>,
     names: &Names,
 ) -> Result<Walked, WalkError> {
+    let extra = Extra { stop, visits: None };
+    walk_with(root, clip, expect, max_depth, limits, names, extra)
+}
+
+/// [`walk`], recording every element it reads, for a dump of what the
+/// hints are on. Never on the hotkey path.
+pub fn walk_recorded(
+    root: &Element,
+    clip: ScreenRect,
+    expect: Option<ScreenRect>,
+    max_depth: usize,
+    limits: Limits,
+    names: &Names,
+) -> Result<(Walked, Vec<Visit>), WalkError> {
+    let mut visits = Vec::new();
+    let extra = Extra {
+        stop: None,
+        visits: Some(&mut visits),
+    };
+    let walked = walk_with(root, clip, expect, max_depth, limits, names, extra)?;
+    Ok((walked, visits))
+}
+
+fn walk_with(
+    root: &Element,
+    clip: ScreenRect,
+    expect: Option<ScreenRect>,
+    max_depth: usize,
+    limits: Limits,
+    names: &Names,
+    mut extra: Extra<'_>,
+) -> Result<Walked, WalkError> {
+    let stop = extra.stop;
     let start = Instant::now();
     let messages = ax::messages();
     let mut out = Walked::default();
@@ -255,6 +322,7 @@ pub fn walk(
         clip: Some(clip),
         held: false,
         parent: None,
+        visit: None,
     }];
     let mut places: Vec<Place> = Vec::new();
     let max_depth = max_depth.min(MAX_DEPTH);
@@ -287,6 +355,7 @@ pub fn walk(
         let kind = roles::kind(&node.role, node.subrole.as_deref());
         let shown = node.rect.zip(p.clip).and_then(|(r, c)| r.intersect(&c));
         let mut parent = p.parent;
+        let mut action = None;
         if let Some(bounds) = shown {
             let asks = match kind.role() {
                 Some(_) => p.held,
@@ -297,6 +366,7 @@ pub fn walk(
             } else {
                 kind.role().is_some()
             };
+            action = Some(has_action);
             parent = Some(out.raw.len());
             out.raw.push(RawElement {
                 bounds,
@@ -318,6 +388,21 @@ pub fn walk(
         if kind == Kind::Document {
             out.web_area = true;
         }
+        let visit = extra.visits.as_deref_mut().map(|visits| {
+            visits.push(Visit {
+                depth: p.depth,
+                parent: p.visit,
+                role: node.role.clone(),
+                subrole: node.subrole.clone(),
+                frame: node.rect,
+                clip: p.clip,
+                shown,
+                enabled: node.enabled,
+                action,
+                raw: shown.map(|_| out.raw.len() - 1),
+            });
+            visits.len() - 1
+        });
         // An element with an area and nothing of it in sight hides its
         // children too. One without an area may be a plain group.
         let below = if node.rect.is_some() && shown.is_none() {
@@ -344,6 +429,7 @@ pub fn walk(
             clip: below,
             held,
             parent,
+            visit,
         }));
     }
     clickable::grow_tiny(&mut out.raw, &places);
