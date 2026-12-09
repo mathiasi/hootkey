@@ -59,11 +59,15 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
     - Swift failed: its autobuild found nothing to build.
     - The setup API rejects `rust` in a list of languages, even though it detects Rust. So Swift couldn't be left out there without losing Rust.
   - **CodeQL's advanced setup**, on PR #58: all 4 languages passed, under the SHA pinning rule. Rust took 11 minutes, the others under a minute.
+  - **CodeQL's first run on main**, on #58's merge commit `8c5cdfc`: each of the 4 languages uploaded its results, with CodeQL 2.27.6. If `codeql.yml` is ever removed, nothing turns default setup back on.
+    - Actions, Python and Rust found nothing.
+    - JavaScript found 2 alerts, both on one line of a spike, `spikes/mac-capture/pages/scenes.html:73`: it sets a `<video>`'s source from the page's query string (`js/xss` and `js/client-side-unvalidated-url-redirection`).
+  - **Dependabot's first Actions pull request,** #60, was titled `ci(deps): bump the actions group with 2 updates`, which passed the PR title check. Each pin stayed a commit SHA.
+    - Its 2 updates changed no version. The pins for `Swatinem/rust-cache` v2.9.3 and `EmbarkStudios/cargo-deny-action` v2.1.1 were the SHAs of annotated tag objects, not of commits. Dependabot moved each to the commit its tag points to, so the code and the `# v…` comments stayed the same.
 - **Not measured:**
-  - **Whether CodeQL's first run on main uploads results** for all 4 languages. Main has no CodeQL scanning from when default setup was turned off until that run. If `codeql.yml` is ever removed, nothing turns default setup back on.
   - **Whether the policy stops release-please.** It opens its PR with Actions' own token. #55 already exists, so the first test is the release PR after 0.1.0. If release-please can't open it, switch the policy back to everyone until issue #3 is done.
-  - **Whether Dependabot titles its next pull request** as configured, and whether `/spikes/*` matches a spike's security update. #57 was opened before `dependabot.yml` existed, and was retitled by hand.
-  - **Whether Dependabot's first Actions pull request** keeps every pin a SHA and updates its version comment, as GitHub's docs say.
+  - **Whether Dependabot titles a Cargo security update** as configured, and whether `/spikes/*` matches a spike's security update. #57 was opened before `dependabot.yml` existed, and was retitled by hand.
+  - **Whether an Actions update to a new version** updates the pin's `# v…` comment too, as GitHub's docs say.
 
 ## D-060 · 2026-12-09 · Releases: release-please, and GitHub Releases with Windows and macOS zips
 
