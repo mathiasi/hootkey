@@ -29,6 +29,10 @@ const DOCK_LAYER: i32 = 20;
 const MENU_BAR_LAYER: i32 = 24;
 /// Open menus, from the menu bar or a context menu.
 pub const MENU_LAYER: i32 = 101;
+/// Mission Control's backdrop: a window of WindowManager's over each
+/// display, at this layer, while windows below it show as thumbnails
+/// (D-062, macOS 27).
+pub const OVERVIEW_LAYER: i32 = 19;
 
 /// Owners whose windows are never walked and never cover anything:
 /// - Stage Manager's, and notification banners, which have no clickable
@@ -250,14 +254,29 @@ pub fn processes() -> Vec<i32> {
     pids
 }
 
+/// One listing of the screen.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Listing {
+    /// As [`list`] gives them.
+    pub windows: Vec<Listed>,
+    /// The frames of Mission Control's backdrops, one per display it is
+    /// up on; empty when it isn't.
+    pub overviews: Vec<ScreenRect>,
+}
+
 /// The on-screen windows of other processes, topmost first, without the
 /// desktop, windows with no alpha or below the normal layer, and the
 /// skipped owners' windows.
 pub fn list() -> Vec<Listed> {
+    listing().windows
+}
+
+/// [`list`], and where Mission Control is up.
+pub fn listing() -> Listing {
     let option =
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
     let Some(list) = CGWindowListCopyWindowInfo(option, 0) else {
-        return Vec::new();
+        return Listing::default();
     };
     // SAFETY: the call documents an array of dictionaries with CFString
     // keys.
@@ -265,7 +284,7 @@ pub fn list() -> Vec<Listed> {
         unsafe { CFRetained::cast_unchecked(list) };
     let me = i32::try_from(std::process::id()).unwrap_or(-1);
     let keys = Keys::new();
-    let mut out = Vec::new();
+    let mut out = Listing::default();
     let mut dock_seen = false;
     for d in list.iter() {
         // The layer first: most windows below the normal one go at that.
@@ -286,10 +305,13 @@ pub fn list() -> Vec<Listed> {
             continue;
         };
         let exe = exe_of(pid);
+        if is_overview(layer, &exe) {
+            out.overviews.push(rect);
+        }
         let Some(what) = what_of(layer, &exe, &mut dock_seen) else {
             continue;
         };
-        out.push(Listed {
+        out.windows.push(Listed {
             id,
             pid,
             layer,
@@ -298,6 +320,12 @@ pub fn list() -> Vec<Listed> {
         });
     }
     out
+}
+
+/// Whether a window is Mission Control's backdrop. It is still left out
+/// as WindowManager's.
+fn is_overview(layer: i32, exe: &str) -> bool {
+    layer == OVERVIEW_LAYER && exe == "WindowManager"
 }
 
 /// What a listed window at `layer` of the executable `exe` is, or `None`
@@ -386,6 +414,20 @@ mod tests {
         assert_eq!(what(NORMAL_LAYER, "Google Chrome"), Some(What::Window));
         assert_eq!(what(MENU_LAYER, "Google Chrome"), Some(What::Menu));
         assert_eq!(what(MENU_BAR_LAYER, "WindowServer"), Some(What::MenuBar));
+    }
+
+    /// Mission Control on 2026-12-09: WindowManager's backdrop over each
+    /// display at 19, its Spaces strip at 14, and while choosing, a frame at
+    /// 0 and a label at 2. Only the backdrops say it is up, and none is
+    /// listed as a window.
+    #[test]
+    fn mission_controls_backdrop_is_seen_but_not_listed() {
+        assert!(is_overview(19, "WindowManager"));
+        for layer in [14, 2, NORMAL_LAYER] {
+            assert!(!is_overview(layer, "WindowManager"));
+        }
+        assert!(!is_overview(19, "Google Chrome"));
+        assert_eq!(what_of(19, "WindowManager", &mut false), None);
     }
 
     #[test]

@@ -627,6 +627,7 @@ impl App {
             hints = record.hints,
             menus = c.map(|c| c.menus),
             menus_walked = c.map(|c| c.menus_walked),
+            thumbnails = c.map(|c| c.thumbnails).filter(|&n| n > 0),
             t1_ms = record.t1_ms.map(|t| format!("{t:.1}")),
             t2_ms = record.t2_ms.map(|t| format!("{t:.1}")),
             outcome,
