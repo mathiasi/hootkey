@@ -1,0 +1,26 @@
+# Dependabot (D-061): security updates only. open-pull-requests-limit: 0
+# turns version updates off. The rest gives security updates' pull requests a
+# Conventional Commit title, which the PR title check requires, such as
+# "build(deps): bump cookie from 0.18.2 to 0.18.3 in /spikes/overlay-tauri".
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directories:
+      - "/"
+      # Each spike has a Cargo.lock of its own, outside the workspace (D-003).
+      - "/spikes/*"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+    commit-message:
+      prefix: build
+      include: scope
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+    commit-message:
+      prefix: ci
+      include: scope
