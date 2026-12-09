@@ -115,12 +115,18 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
     - **Windows:** 2 min 15 s. The zip is 1.28 MB, with `hootkey.exe` (2,869,248 bytes), `LICENSE` and `THIRD_PARTY_NOTICES.md`. Unzipped on the Windows host, `hootkey.exe report` on a missing file starts, says the file wasn't found and exits with 1.
     - **macOS:** 7 min 5 s, 5 min 38 s of it building rcodesign. The zip is 1.49 MB, with `Hootkey.app` (its executable 3,602,688 bytes, its icon and Info.plist), `LICENSE` and `THIRD_PARTY_NOTICES.md`.
     - **The Mac app's signature:** rcodesign signed it with the release certificate, and `codesign --verify --deep --strict` passes. Its designated requirement is `identifier "dev.hootkey.hootkey" and certificate root = H"c1601149…"`, which is the certificate's own SHA-1, so it stays the same while the certificate does.
+  - **The first release, v0.1.0,** on 2026-12-09:
+    - **The release PR,** #55, opened by GitHub Actions: GitHub held its CI, dry run and title check until you approved them, and they then all passed. Each release PR will wait for that approval.
+    - **Merged,** #55 tagged `v0.1.0` and published the release, with its changelog entry as the notes. The run then built, zipped and attached the files.
+    - **The files:** `hootkey-0.1.0-windows-x64.zip` (1,283,369 bytes), `hootkey-0.1.0-macos-arm64.zip` (1,489,002 bytes) and `SHA256SUMS.txt`. Downloaded, both zips match their sums.
+    - **Inside the zips:** the same files as in the dry run, and the app's Info.plist says 0.1.0. The Mac app has the same designated requirement as in the dry run.
+    - **The attestation:** one covers both zips. `gh attestation verify` passes for each, with `release.yml` on main as the workflow that built them.
 - **Not measured:**
   - `mac-build.sh --bundle` after the change, which needs your Mac.
   - Gatekeeper and SmartScreen on another machine.
   - Permissions surviving an update. D-029 measured it for dev builds only.
   - A Mac with both the dev build and a release: both are `dev.hootkey.hootkey`, under different certificates, so switching between them asks for permissions again.
-  - A real release, which comes when the first release PR is merged.
+  - v0.1.0 opened on a Mac or another PC.
 
 ## D-059 · 2026-12-08 · Each accessibility provider gets its own WinEvent listener
 
