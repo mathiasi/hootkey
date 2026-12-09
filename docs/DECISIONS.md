@@ -61,7 +61,7 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **CodeQL's advanced setup**, on PR #58: all 4 languages passed, under the SHA pinning rule. Rust took 11 minutes, the others under a minute.
   - **CodeQL's first run on main**, on #58's merge commit `8c5cdfc`: each of the 4 languages uploaded its results, with CodeQL 2.27.6. If `codeql.yml` is ever removed, nothing turns default setup back on.
     - Actions, Python and Rust found nothing.
-    - JavaScript found 2 alerts, both on one line of a spike, `spikes/mac-capture/pages/scenes.html:73`: it sets a `<video>`'s source from the page's query string (`js/xss` and `js/client-side-unvalidated-url-redirection`).
+    - JavaScript found 2 alerts, both on one line of a spike, `spikes/mac-capture/pages/scenes.html:73`: it sets a `<video>`'s source from the page's query string (`js/xss` and `js/client-side-unvalidated-url-redirection`). Both were dismissed as false positives, at your request: browsers run no script from a media source, and setting one doesn't navigate. The page is opened only by the spike's own measuring tool.
   - **Dependabot's first Actions pull request,** #60, was titled `ci(deps): bump the actions group with 2 updates`, which passed the PR title check. Each pin stayed a commit SHA.
     - Its 2 updates changed no version. The pins for `Swatinem/rust-cache` v2.9.3 and `EmbarkStudios/cargo-deny-action` v2.1.1 were the SHAs of annotated tag objects, not of commits. Dependabot moved each to the commit its tag points to, so the code and the `# v…` comments stayed the same.
 - **Not measured:**
