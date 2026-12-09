@@ -31,7 +31,7 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
     - Tags are `v0.1.0` and so on.
     - Before 1.0, a breaking change bumps the minor version.
     - History before main's 81f8a35 is skipped.
-    - This PR's `feat:` title makes the first release 0.1.0.
+    - The first release is 0.1.0 (`initial-version`).
   - **`.github/workflows/release.yml`:**
     - On each push to main, release-please opens or updates the release PR. Merging that PR tags and publishes the release.
     - The same run then builds `hootkey` with `--release --locked` on windows-2025 and macos-26, and checks that the tag matches the workspace's version.
@@ -52,13 +52,17 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
 - **Measurements:** on 2026-12-09, on main (81f8a35).
   - **The version bump:** release-please 17.6.1's `simple` strategy, built offline with this config, was given this PR's `feat:` commit on 0.0.0.
     - It proposed `chore(main): release 0.1.0`, with a new `CHANGELOG.md` holding that one feature.
+    - **That check was wrong about the version.** It gave the strategy a 0.0.0 release. On GitHub, release-please looks for that release's tag, `v0.0.0`, and there is none. With no earlier release, it starts at 1.0.0 whatever the commits, so its first release PR, #55, was for 1.0.0. `initial-version: 0.1.0` fixes it (#56). The same offline check with no earlier release gives 1.0.0 without the option and 0.1.0 with it.
     - It changed `Cargo.toml`'s workspace version and the 11 workspace entries in `Cargo.lock`, and no other line. `cargo metadata --locked` accepts the result.
     - It skips `version.txt`, which doesn't exist.
   - **The workflows:** actionlint 1.7.12, with shellcheck, passes all three.
   - **`mac-bundle.sh`,** run with a stand-in binary on the Windows host: the Info.plist and icon are as `mac-build.sh` made them before, with the workspace's version, or the version given.
   - **The PR-title check:** it passes `feat: …`, `fix(a11y)!: …` and release-please's `chore(main): release 0.1.0`, and fails `D-059 accepted`, `Revert "feat: …"` and `feat:` with no space after it.
+  - **The dry run on #54,** on GitHub's runners, at 0.0.0:
+    - **Windows:** 2 min 15 s. The zip is 1.28 MB, with `hootkey.exe` (2,869,248 bytes), `LICENSE` and `THIRD_PARTY_NOTICES.md`. Unzipped on the Windows host, `hootkey.exe report` on a missing file starts, says the file wasn't found and exits with 1.
+    - **macOS:** 7 min 5 s, 5 min 38 s of it building rcodesign. The zip is 1.49 MB, with `Hootkey.app` (its executable 3,602,688 bytes, its icon and Info.plist), `LICENSE` and `THIRD_PARTY_NOTICES.md`.
+    - **The Mac app's signature:** rcodesign signed it with the release certificate, and `codesign --verify --deep --strict` passes. Its designated requirement is `identifier "dev.hootkey.hootkey" and certificate root = H"c1601149…"`, which is the certificate's own SHA-1, so it stays the same while the certificate does.
 - **Not measured:**
-  - The workflows on GitHub, until this PR runs the dry run: the builds on the runners, `rcodesign` there, and the zips.
   - `mac-build.sh --bundle` after the change, which needs your Mac.
   - Gatekeeper and SmartScreen on another machine.
   - Permissions surviving an update. D-029 measured it for dev builds only.
