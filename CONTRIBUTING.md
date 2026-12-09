@@ -6,6 +6,8 @@ Thanks for wanting to help. Hootkey is early: the first usable version (mileston
 
 Hootkey is licensed under GPL-3.0-or-later. Every contributor also signs a contributor licence agreement (CLA) once, before their first pull request is merged. [CLA.md](CLA.md) has the details.
 
+**Not open yet:** the CLA isn't in force ([issue #3](https://github.com/mathiasi/hootkey/issues/3)), so for now only collaborators can open pull requests. Issues are welcome: open one for a bug or an idea.
+
 **Why a CLA:** it lets the project relicense contributions later, for example to publish in the Mac App Store or to offer a paid edition. Neither is possible under the GPL alone.
 
 **What you keep:**

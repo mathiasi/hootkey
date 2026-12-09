@@ -2,6 +2,59 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-061 · 2026-12-09 · The public repository: rules on main, GitHub's security features, and pull requests from collaborators only until the CLA
+
+- **Context:** the repository has been public since about 2026-12-04 (PR #34), and GitHub warned that main wasn't protected.
+  - **What was missing:**
+    - There were no branch or tag rules.
+    - Secret scanning, Dependabot, CodeQL and private vulnerability reporting were all off, and there was no `SECURITY.md`.
+    - Workflows from outside contributors waited for approval only on their first pull request.
+    - 49 remote branches that were already merged were still there.
+  - **The CLA isn't in force** ([issue #3](https://github.com/mathiasi/hootkey/issues/3)): there is no agreement text, no CLA Assistant, and no lawyer's look yet. Issue #3 was meant to be done before going public, and `CLA.md` still said the repository was private. Anyone could open a pull request.
+  - **Two habits the rules must allow:**
+    - Small doc changes go straight to main.
+    - The release PR is opened with Actions' own token, so CI doesn't run on it (D-060).
+  - **Checked first, and fine:**
+    - None of the repository's 289 commits holds a secret. The search covered every commit's diff, for private keys, for GitHub, Anthropic, AWS, Slack and Google tokens, and for password and secret assignments.
+    - The workflows pin each action to a commit SHA and use `pull_request`, not `pull_request_target`. The PR title reaches the shell only through `env`.
+    - `MACOS_SIGNING_PEM` isn't passed to pull requests from forks.
+- **Options:**
+  - **Rules on main:**
+    - **Pull requests with CI's checks, linear history, and no force-push or deletion, with repository admins able to bypass them (chosen).** Everyone else goes through a pull request with green CI. You can still push docs and merge the release PR.
+    - Only no force-push or deletion: that clears the warning but enforces nothing about pull requests.
+    - The same rules with no bypass: doc changes would need pull requests, and the release PR would need a personal access token so CI runs on it, which D-060 turned down.
+  - **Outside pull requests before the CLA:**
+    - **Collaborators only until issue #3 is done (chosen).** Issues stay open to everyone.
+    - Finish the CLA first. That waits on the lawyer's look.
+    - Leave them open and merge none, which nothing enforces.
+- **Decision:** the chosen options, plus GitHub's security features, which are free for public repositories.
+  - **Outside the repo,** done on 2026-12-09 with `gh`, at your request:
+    - **Ruleset "main"**, on the default branch:
+      - Pull requests, squash only. They need no approvals, since you can't approve your own.
+      - The checks `fmt`, `clippy-test` on each of its 3 OSes, `bench`, `deny`, `spdx` and `conventional`, each from GitHub Actions. A branch doesn't have to be up to date with main.
+      - Linear history, and no force-push or deletion.
+      - Repository admins can bypass all of it.
+    - **Ruleset "release tags"**, on `refs/tags/v*`: a tag can't be moved or deleted. Creating one stays open, for release-please. Admins can bypass it.
+    - **Pull requests** are for collaborators only. A branch is deleted when its pull request is merged.
+    - **Security features:** secret scanning with push protection, Dependabot alerts and security updates, private vulnerability reporting, and CodeQL's default setup.
+      - CodeQL covers every language it detects. Its API takes no explicit list that includes Rust.
+    - **Actions:**
+      - Every action must be pinned to a full commit SHA, which the workflows already are.
+      - Workflows from any outside contributor wait for approval, not just those from first-timers.
+      - The read-only default token, and Actions being allowed to open pull requests, stay as D-060 set them.
+    - **Branches:** the 49 remote branches already merged into main were deleted. The two unmerged D-060 branches and the release PR's branch stay.
+  - **In the repo:**
+    - A new `SECURITY.md` points to private reporting.
+    - `CLA.md`, `CONTRIBUTING.md` and `README.md` say that only collaborators can open pull requests until the CLA is in force.
+    - Issue #3 gets a step to switch that back.
+
+  Accepted by the user on 2026-12-09.
+- **Measurements:** none, because these are settings. Each was read back from GitHub's API after it was set.
+  - **Bot pull requests:** Dependabot opened #57 after pull requests were limited to collaborators, so the policy doesn't stop Dependabot.
+- **Not measured:**
+  - **Whether the policy stops release-please.** It opens its PR with Actions' own token. #55 already exists, so the first test is the release PR after 0.1.0. If release-please can't open it, switch the policy back to everyone until issue #3 is done.
+  - **CodeQL's first analysis** was still running when this was written.
+
 ## D-060 · 2026-12-09 · Releases: release-please, and GitHub Releases with Windows and macOS zips
 
 - **Context:** Hootkey has never had a release. The README says to build from source, every crate is at 0.0.0, and there are no tags. The aim is that merging to main keeps a release PR open, with the next version and its changelog, and that merging that PR publishes a GitHub Release with builds for Windows and macOS.

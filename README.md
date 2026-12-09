@@ -60,4 +60,4 @@ To understand the project, start with these:
 
 ## Licence
 
-Hootkey is licensed under [GPL-3.0-or-later](LICENSE). Contributors sign a [contributor licence agreement](CLA.md) once, before their first pull request is merged. Third-party code and fonts, such as Nunito under the SIL Open Font License, are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Hootkey is licensed under [GPL-3.0-or-later](LICENSE). Contributors sign a [contributor licence agreement](CLA.md) once, before their first pull request is merged. Pull requests open to everyone once the CLA is in force; until then, please open an issue. Security problems go to [SECURITY.md](SECURITY.md) instead. Third-party code and fonts, such as Nunito under the SIL Open Font License, are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

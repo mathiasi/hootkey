@@ -1,6 +1,6 @@
 # Contributor licence agreement
 
-> **Not in force yet.** The agreement text and the CLA Assistant check are deferred until Hootkey takes outside contributions ([issue #3](https://github.com/mathiasi/hootkey/issues/3)). Until then, the repository is private and accepts no outside pull requests.
+> **Not in force yet.** The agreement text and the CLA Assistant check are deferred until Hootkey takes outside contributions ([issue #3](https://github.com/mathiasi/hootkey/issues/3)). Until then, only collaborators can open pull requests (D-061). Issues are open to everyone.
 
 Contributors to Hootkey sign the **Harmony Individual Contributor License Agreement, version 1.0**: the licence version (not the assignment version), with **Option Five** chosen for outbound licensing. Signing is electronic, through CLA Assistant on your first pull request. [CONTRIBUTING.md](CONTRIBUTING.md) says why the project has a CLA.
 
