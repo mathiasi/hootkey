@@ -2,6 +2,64 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-060 · 2026-12-09 · Releases: release-please, and GitHub Releases with Windows and macOS zips
+
+- **Context:** Hootkey has never had a release. The README says to build from source, every crate is at 0.0.0, and there are no tags. The aim is that merging to main keeps a release PR open, with the next version and its changelog, and that merging that PR publishes a GitHub Release with builds for Windows and macOS.
+  - release-please reads Conventional Commits (`feat:`, `fix:`). None of main's 213 commits is one, and PRs are merged with merge commits, so as things are it would never open a release PR.
+  - Every crate takes its version from `[workspace.package]` (`version.workspace = true`), and CI builds with `--locked`. So a version bump has to change `Cargo.toml` and the workspace's 11 entries in `Cargo.lock` together.
+  - Without notarisation, macOS warns on first open whatever the signature. Notarisation needs Apple's Developer Program, which costs money. D-029 left it until distribution.
+  - macOS ties a permission such as Accessibility, the one the app needs, to the app's designated requirement. An ad hoc signature's requirement changes with every build, so each update would need Accessibility granted again (D-029).
+- **Options:**
+  - **Commits:**
+    - **Squash-merge each PR, with a Conventional Commit title (chosen).** One changelog line per PR. The branch's own commits no longer reach main.
+    - A Conventional Commit prefix on each commit, with merge commits as now. History is kept, but a PR with several `feat` or `fix` commits gives several changelog lines.
+  - **The version bump:**
+    - **release-please's `simple` type, with two TOML edits (chosen):** `$.workspace.package.version` in `Cargo.toml`, and in `Cargo.lock` every package without a `source`, which is exactly the workspace's 11.
+    - Its `rust` type with the `cargo-workspace` plugin. It bumps each crate's own `package.version`, which no crate here has.
+  - **Signing on macOS:**
+    - **A self-signed release certificate, kept in a repo secret and applied with `rcodesign`, as the dev builds do (chosen).** Permissions survive updates. Without the secret, as on a fork's PR, the build falls back to ad hoc with a warning.
+    - Ad hoc only: no secret, but every update asks for permissions again.
+    - Apple's Developer ID with notarisation: no warning on first open, but it needs the paid programme. Later.
+  - **Signing on Windows:**
+    - **Unsigned (chosen).** SmartScreen warns on first run. D-048's self-signed certificate is trusted only on your own machine, so it would change nothing for anyone else.
+    - A code-signing service. Later.
+  - **release-please's token:**
+    - **GitHub Actions' own token (chosen),** once the repo lets Actions open pull requests. Pull requests it opens don't trigger workflows, so CI doesn't run on the release PR. That PR only changes versions and the changelog, and CI runs on main after the merge.
+    - A personal access token in a secret, so CI also runs on the release PR. It expires and needs renewing.
+- **Decision:** the chosen options.
+  - **`release-please-config.json` and `.release-please-manifest.json`:**
+    - Tags are `v0.1.0` and so on.
+    - Before 1.0, a breaking change bumps the minor version.
+    - History before main's 81f8a35 is skipped.
+    - This PR's `feat:` title makes the first release 0.1.0.
+  - **`.github/workflows/release.yml`:**
+    - On each push to main, release-please opens or updates the release PR. Merging that PR tags and publishes the release.
+    - The same run then builds `hootkey` with `--release --locked` on windows-2025 and macos-26, and checks that the tag matches the workspace's version.
+    - `hootkey-<version>-windows-x64.zip` holds `hootkey.exe`. `hootkey-<version>-macos-arm64.zip` holds `Hootkey.app` (`dev.hootkey.hootkey`), signed with the `MACOS_SIGNING_PEM` secret's certificate. Each zip also has `LICENSE` and `THIRD_PARTY_NOTICES.md`, so Nunito's licence goes with the font (D-057).
+    - `SHA256SUMS.txt` and a build-provenance attestation are attached to the release with the zips.
+    - On a PR that changes the release files, the builds and zips run as a dry run, with nothing published. A manual run builds and uploads an existing release's assets again.
+  - **`.github/workflows/pr-title.yml`:** fails a PR whose title isn't a Conventional Commit.
+  - **`scripts/mac-bundle.sh`:** makes the app, with its Info.plist and icon, for both `mac-build.sh` and the release. The version in Info.plist is now the workspace's, where it was always 0.0.0.
+  - **Outside the repo,** done by you:
+    - Let Actions open pull requests.
+    - Allow squash merges only, with the PR's title and description as the commit.
+    - Make the release certificate and store it as `MACOS_SIGNING_PEM`.
+- **Measurements:** on 2026-12-09, on main (81f8a35).
+  - **The version bump:** release-please 17.6.1's `simple` strategy, built offline with this config, was given this PR's `feat:` commit on 0.0.0.
+    - It proposed `chore(main): release 0.1.0`, with a new `CHANGELOG.md` holding that one feature.
+    - It changed `Cargo.toml`'s workspace version and the 11 workspace entries in `Cargo.lock`, and no other line. `cargo metadata --locked` accepts the result.
+    - It skips `version.txt`, which doesn't exist.
+  - **The workflows:** actionlint 1.7.12, with shellcheck, passes all three.
+  - **`mac-bundle.sh`,** run with a stand-in binary on the Windows host: the Info.plist and icon are as `mac-build.sh` made them before, with the workspace's version, or the version given.
+  - **The PR-title check:** it passes `feat: …`, `fix(a11y)!: …` and release-please's `chore(main): release 0.1.0`, and fails `D-059 accepted`, `Revert "feat: …"` and `feat:` with no space after it.
+- **Not measured:**
+  - The workflows on GitHub, until this PR runs the dry run: the builds on the runners, `rcodesign` there, and the zips.
+  - `mac-build.sh --bundle` after the change, which needs your Mac.
+  - Gatekeeper and SmartScreen on another machine.
+  - Permissions surviving an update. D-029 measured it for dev builds only.
+  - A Mac with both the dev build and a release: both are `dev.hootkey.hootkey`, under different certificates, so switching between them asks for permissions again.
+  - A real release, which comes when the first release PR is merged.
+
 ## D-059 · 2026-12-08 · Each accessibility provider gets its own WinEvent listener
 
 - **Context:** on 2026-12-04 at 16:02, a display change restarted the hints on Windows, and the start failed: "accessibility provider failed: the WinEvent listener is already running". Nothing tried again, so there were no hints until the next display change, 12-05 at 19:18: about 5 waking hours.

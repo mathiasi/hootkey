@@ -108,6 +108,28 @@ bash scripts/check-spdx.sh
 
 ## Pull requests
 
+- **The title is a [Conventional Commit](https://www.conventionalcommits.org/),** such as `feat: hints on the taskbar's previews` or `fix(a11y): a restart while vision holds the provider (D-059)`. Pull requests are squash-merged, so the title becomes the commit on main, and release-please builds the changelog and the next version from it. The PR title check fails a title without a type.
+  - `feat` (a new feature), `fix` (a bug fix) and `perf` (faster) go in the changelog.
+  - `docs`, `refactor`, `test`, `build`, `ci`, `chore`, `style` and `revert` don't.
+  - A `!` after the type, as in `feat!:`, or a `BREAKING CHANGE:` line in the description, marks a breaking change.
+  - A PR for a decision is titled by what it changes, with the decision's number at the end.
+- The PR's description becomes the commit's body. Describe what changed and why, and how you tested it. For anything you could only test on particular hardware, say which machine and monitors.
 - Keep commits small, and make each one compile.
-- Describe what changed and why, and how you tested it. For anything you could only test on particular hardware, say which machine and monitors.
 - Spikes in `spikes/` are throwaway measurement tools. They sit outside the workspace and outside CI ([D-003](docs/DECISIONS.md)).
+
+## Releases
+
+Releases are made by [release-please](https://github.com/googleapis/release-please) and [.github/workflows/release.yml](.github/workflows/release.yml) ([D-060](docs/DECISIONS.md)):
+
+1. Each merge to main updates a release PR, `chore(main): release <version>`, with the next version in `Cargo.toml` and `Cargo.lock` and its entry in `CHANGELOG.md`. Only `feat`, `fix` and `perf` changes start one. Before 1.0, `feat` bumps the minor version, and so does a breaking change.
+2. Merging the release PR tags `v<version>` and publishes the GitHub Release.
+3. The workflow then builds and attaches:
+   - `hootkey-<version>-windows-x64.zip`: `hootkey.exe`, unsigned.
+   - `hootkey-<version>-macos-arm64.zip`: `Hootkey.app`, signed with the release certificate.
+   - `SHA256SUMS.txt`, and a build-provenance attestation: `gh attestation verify <zip> --repo mathiasi/hootkey`.
+
+Each zip also has `LICENSE` and `THIRD_PARTY_NOTICES.md`.
+
+- **The release certificate** is a self-signed one, in the `MACOS_SIGNING_PEM` secret as a PEM file with its key. Its designated requirement stays the same from release to release, so macOS keeps the permissions given to the last one. A new certificate means every user grants them again. Without the secret, the app is signed ad hoc, with a warning.
+- **A failed build** can be run again for an existing release: Actions → Release → Run workflow, with the tag. It replaces the release's assets.
+- **A PR that changes the release files** runs the builds and zips as a dry run, with nothing published. The zips are on the run's page.

@@ -14,10 +14,10 @@
 # which the linker's ad hoc signatures, new with every build, don't allow.
 #
 # --bundle wraps each executable in out/macos/<name>.app, a minimal agent app
-# with no Dock icon; the app's own is Hootkey.app. macOS charges permissions
-# such as Accessibility to the app a binary runs in: for a bare binary
-# started from a terminal, that's the terminal. A bundle started with open
-# gets its own.
+# with no Dock icon, made by scripts/mac-bundle.sh; the app's own is
+# Hootkey.app. macOS charges permissions such as Accessibility to the app a
+# binary runs in: for a bare binary started from a terminal, that's the
+# terminal. A bundle started with open gets its own.
 #
 # --test-binaries builds the tests instead, for scripts/mac-test.sh: it copies
 # them to out/macos/tests/ and lists each one with the folder to run it in.
@@ -112,43 +112,10 @@ make_bundle() {
     # Spikes and examples keep their executable's name.
     local title="$name"
     [[ "$name" == hootkey ]] && title=Hootkey
-    local app="$out/$title.app" tmp="$out/.$title.app.tmp"
-    rm -rf "$tmp"
-    mkdir -p "$tmp/Contents/MacOS"
-    cp "$exe" "$tmp/Contents/MacOS/$name"
-    # Hootkey's icon, which System Settings shows beside its permissions
-    # (D-055). scripts/brand-icons.py draws it.
-    local icon=""
-    if [[ "$name" == hootkey ]]; then
-        mkdir -p "$tmp/Contents/Resources"
-        cp "$repo_root/assets/brand/app-icon/Hootkey.icns" "$tmp/Contents/Resources/"
-        icon="<key>CFBundleIconFile</key><string>Hootkey</string>"
-    fi
-    cat >"$tmp/Contents/Info.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>CFBundleIdentifier</key>
-    <string>$id</string>
-    <key>CFBundleName</key>
-    <string>$title</string>
-    <key>CFBundleExecutable</key>
-    <string>$name</string>
-    <key>CFBundlePackageType</key>
-    <string>APPL</string>
-    <key>CFBundleShortVersionString</key>
-    <string>0.0.0</string>
-    <key>CFBundleVersion</key>
-    <string>0</string>
-    <key>LSMinimumSystemVersion</key>
-    <string>$MACOSX_DEPLOYMENT_TARGET</string>
-    <key>LSUIElement</key>
-    <true/>
-    $icon
-</dict>
-</plist>
-EOF
+    # Built in a folder of its own, since the app's name comes from its path.
+    local app="$out/$title.app" tmp="$out/.bundle/$title.app"
+    # The app with its Info.plist and icon, at the workspace's version.
+    quiet bash "$repo_root/scripts/mac-bundle.sh" "$exe" "$tmp" "$id"
     # The identifier comes from Info.plist.
     quiet rcodesign sign --pem-file "$cert" "$tmp"
     rm -rf "$app"
