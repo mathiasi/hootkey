@@ -40,10 +40,15 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
     - On a PR that changes the release files, the builds and zips run as a dry run, with nothing published. A manual run builds and uploads an existing release's assets again.
   - **`.github/workflows/pr-title.yml`:** fails a PR whose title isn't a Conventional Commit.
   - **`scripts/mac-bundle.sh`:** makes the app, with its Info.plist and icon, for both `mac-build.sh` and the release. The version in Info.plist is now the workspace's, where it was always 0.0.0.
-  - **Outside the repo,** done by you:
-    - Let Actions open pull requests.
-    - Allow squash merges only, with the PR's title and description as the commit.
-    - Make the release certificate and store it as `MACOS_SIGNING_PEM`.
+  - **Outside the repo,** done on 2026-12-09 with `gh`, at your request:
+    - Actions may open pull requests. On GitHub, that same setting lets them approve pull requests too. The workflow token stays read-only by default.
+    - Only squash merges are allowed, with the PR's title and description as the commit. Merge commits and rebase merging are off.
+    - **The release certificate:**
+      - Made on the Windows host with rcodesign 0.29.0, as the dev certificate is.
+      - Valid until 2036-12-06. SHA-256 `D1:AA:8C:8E:E6:AC:B4:12:39:28:FB:83:E8:A9:25:3B:C9:BC:2F:CA:DD:0B:06:B0:CD:BD:64:E6:13:A5:82:17`.
+      - Stored as the `MACOS_SIGNING_PEM` secret. Its key file is yours to keep: a new certificate means every user grants Accessibility again.
+
+  Accepted by the user on 2026-12-09, before the workflows' first run on GitHub.
 - **Measurements:** on 2026-12-09, on main (81f8a35).
   - **The version bump:** release-please 17.6.1's `simple` strategy, built offline with this config, was given this PR's `feat:` commit on 0.0.0.
     - It proposed `chore(main): release 0.1.0`, with a new `CHANGELOG.md` holding that one feature.
