@@ -2,6 +2,40 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-063 · 2026-12-10 · Gaze reads the C920 through Media Foundation, with exclusive use, at 640×480 YUY2 and 10 fps; calls need the tray pause
+
+- **Context:** M4's gaze keeps the camera warm while its toggle is on ([M4.md](plans/M4.md)). Step 1, Spike M ([M-webcam.md](spikes/M-webcam.md)), was to pick the API and the size. It was also to find out whether a video call can still use the C920 while Hootkey reads it (M4.md, Risks: "an always-warm Hootkey would block calls").
+- **Options:**
+  - nokhwa 0.10.11, over its Media Foundation backend
+  - Media Foundation's source reader, through our `windows` crate
+  - WinRT's `MediaCapture` with a frame reader, with exclusive control
+  - `MediaCapture` in shared, read-only mode, which another app can take the camera from
+  - 320×240 or 640×480
+- **Measurements:** Spike M, 2026-12-09 and 12-10, the i7-12700H with the C920:
+  - **Cost** at 10 fps, % of one core, p50 of 3 runs, at 320×240 and 640×480:
+    - Media Foundation: 0.39 and 0.69.
+    - nokhwa: 0.49 and 0.93. It reads through the same reader, then copies each frame.
+    - `MediaCapture` exclusive: 0.55 and 0.74.
+    - Shared mode: 1.84 and 1.80. It can't set the format, so it got the camera's YUY2 640×480 at 15.6 fps and converted every frame.
+    - Windows' camera service, FrameServer, adds 0.38–0.43, and 0.60–0.62 for shared mode.
+  - **Opening and closing:**
+    - From the start of an open to the first frame: 577–706 ms cold at p50 for the exclusive readers, mostly the camera starting; 469–497 ms in shared mode.
+    - Closing: 343–375 ms for Media Foundation, 540–584 ms for `MediaCapture`.
+    - Another app got the camera at its first try after every close (n = 24).
+  - **Two apps on the C920,** with the spike's own readers and with Chrome and the Windows Camera app, n = 1–2 per order:
+    - **Exclusive use can't be shared.** Whoever opens second opens without an error, but gets no frame (0xC00D3704). In every run the first wasn't disturbed or told. Chrome's `getUserMedia` fails with `NotReadableError`. The Camera app silently switches to the laptop's built-in camera, and keeps it.
+    - **Shared mode yields.** A call opening after it takes the camera; Chrome opened in 985 ms, against 663–738 ms for a free camera. Hootkey gets `Failed` with 0xC00D3EA2, and no frames afterwards, even once the call ends.
+    - **But a shared open while another app streams stops that app's video.** The open fails with 0x80070020, and the other app's frames stop: Chrome's (n = 1), the Camera app's (n = 1, the camera then released), and the spike's readers (n = 6; Media Foundation's and nokhwa's hung in a read). Neither app showed an error.
+    - **A Media Foundation open is a safe busy check.** While another app streams, its first read fails with 0xC00D3704 at once, and that app keeps streaming: Chrome, 210 frames in 14 s; the Camera app, FrameServer's load unchanged.
+- **Decision:**
+  - **Media Foundation's source reader,** through the `windows` crate: synchronous, with converters off, on the gaze thread. Not nokhwa: the same reader at 0.1–0.25 points more, and its close doesn't shut the source down. Not `MediaCapture`: it costs more and closes slower, with the same exclusive behaviour.
+  - **640×480 YUY2 at 10 fps,** asked of the camera, so no frames are dropped. That's 0.3 points more than 320×240, for twice the pixels across a face. Spike N may take it down to 320×240 if its model doesn't need them.
+  - **Exclusive use.** Hootkey didn't disturb a call that was already running: Chrome and the Camera app, n = 1 each, which both read exclusively. A call app that reads in shared mode would lose its video when Hootkey opens; none was tried. While a call streams, Hootkey's open succeeds, but its first read fails with 0xC00D3704. Hootkey then treats the camera as busy, closes it, gives no estimate, so the hotkey uses the cursor's monitor, and tries again later. How often is step 5's, with losing the camera. A call that starts while Hootkey reads can't have the C920: you pause Hootkey from the tray first, as the plan's fallback has it.
+  - **Not shared mode.** It costs about 1.1 points more in our process, of the 3% that M4 allows. And its failure is silent: when Hootkey opens second, a running call's video stops with no error. A busy check first leaves a gap between the check and the open that it can't close.
+
+  Accepted by the user on 2026-12-10.
+- **Not measured:** unplugging the camera; other call apps, such as Teams, Zoom and Slack; a way to see a call coming while Hootkey holds the camera (the microphone's audio sessions are one idea, not tried); whether the C920's light goes off within 1 s; the face model's cost and needs (Spike N).
+
 ## D-061 · 2026-12-09 · The public repository: rules on main, GitHub's security features, and pull requests from collaborators only until the CLA
 
 - **Context:** the repository has been public since about 2026-12-04 (PR #34), and GitHub warned that main wasn't protected.
