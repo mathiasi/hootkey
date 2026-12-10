@@ -551,8 +551,9 @@ pub fn single_instance() -> Option<Option<Instance>> {
     let created = unsafe { CreateMutexW(None, false, w!("Local\\Hootkey.SingleInstance")) };
     let mutex = match created {
         Ok(mutex) => mutex,
-        // A Hootkey above this one's integrity level made it, such as the
-        // `uiAccess` build (D-048), and this one may not open it.
+        // Another Hootkey made it, one this process may not open, such as
+        // one run as administrator: that one runs. Not seen: the `uiAccess`
+        // build's opens from medium as "already exists" (D-048).
         Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => return None,
         Err(_) => return Some(None),
     };
