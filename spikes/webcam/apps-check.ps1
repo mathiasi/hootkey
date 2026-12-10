@@ -98,9 +98,17 @@ function StopCameraApp { Get-Process WindowsCamera -ErrorAction SilentlyContinue
 function StartChrome([string]$query) {
     $a = @("--user-data-dir=`"$profileDir`"", '--use-fake-ui-for-media-stream', '--no-first-run',
         '--no-default-browser-check', '--disable-sync', '--new-window', "http://127.0.0.1:$port/$query")
-    Start-Process -FilePath $chrome -ArgumentList $a -PassThru
+    $script:chromeProc = Start-Process -FilePath $chrome -ArgumentList $a -PassThru
+    $script:chromeProc
 }
-function StopChrome($p) { if ($p) { & taskkill.exe /PID $p.Id /T /F 2>&1 | Out-Null } }
+# Ends our Chrome instance and its children, and nothing else.
+function StopChrome($p) {
+    if ($p) { & taskkill.exe /PID $p.Id /T /F 2>&1 | Out-Null }
+    if ($p -and $script:chromeProc -and $p.Id -eq $script:chromeProc.Id) { $script:chromeProc = $null }
+}
+$script:chromeProc = $null
+# A spike that reads until its stop file appears, while one does: @{ s; stop }.
+$script:reading = $null
 
 function Lines([string]$path) {
     if (-not (Test-Path $path)) { return @() }
@@ -134,6 +142,11 @@ function WaitSpike($s, [string[]]$events, [double]$seconds) {
 }
 function WaitExit($s, [double]$seconds) {
     if (-not $s.proc.WaitForExit([int]($seconds * 1000))) { $s.proc.Kill(); Log @{ kind = 'spike_killed'; log = (Split-Path -Leaf $s.log) } }
+}
+# Stops a spike that reads until its stop file appears: 20 s to close, then killed.
+function StopSpike($s, [string]$stop) {
+    if (-not $s.proc.HasExited) { New-Item -ItemType File -Force $stop | Out-Null; WaitExit $s 20 }
+    Remove-Item $stop -ErrorAction SilentlyContinue
 }
 
 if (Get-Process WindowsCamera -ErrorAction SilentlyContinue) { throw 'The Camera app is already open; close it first.' }
@@ -182,6 +195,7 @@ try {
         Say $case
         $stop = Join-Path $logDir "apps-$stamp-$case.stop"
         $s = StartSpike $b $case @('--seconds', '0', '--stop-file', "`"$stop`"")
+        $script:reading = @{ s = $s; stop = $stop }
         $first = WaitSpike $s @('first_frame', 'open_failed') 25
         Log @{ kind = 'case'; case = $case; step = 'spike reading'; first = $first.event }
         Start-Sleep 2
@@ -202,9 +216,8 @@ try {
         StopChrome $c
         Log @{ kind = 'case'; case = $case; step = 'chrome closed' }
         Start-Sleep 3
-        New-Item -ItemType File $stop | Out-Null
-        WaitExit $s 20
-        Remove-Item $stop -ErrorAction SilentlyContinue
+        StopSpike $s $stop
+        $script:reading = $null
         Log @{ kind = 'case'; case = $case; step = 'spike stopped' }
         Start-Sleep 2
 
@@ -237,6 +250,10 @@ try {
         Start-Sleep 3
     }
 } finally {
+    # Whatever stopped the run: the spike reading until told, our Chrome, the
+    # Camera app and the page server. Chrome goes before its profile.
+    if ($script:reading) { StopSpike $script:reading.s $script:reading.stop }
+    StopChrome $script:chromeProc
     StopCameraApp
     Stop-Process -Id $serve.Id -Force -ErrorAction SilentlyContinue
     Start-Sleep 2

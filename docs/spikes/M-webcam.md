@@ -13,7 +13,7 @@ The tool is `spikes/webcam`, run as `out\windows\webcam.exe devices|stream|probe
 - **Each run is a process of its own,** as an app would be. A reader thread opens the camera, reads, and closes it. Frames are kept at 10 a second by time. Each kept frame is converted to grey (the luma plane), every 10th to RGB as well, and then dropped.
 - **Cycles** are counted as `scripts/idle-run.ps1` counts them: the process's cycle counter over a steady window, as a share of one core at the counter's rate (2.67 GHz here, the TSC's). Windows' camera service, FrameServer, runs in its own svchost, which can't be opened without elevation. Its cycles come from the system's process list instead (`SystemProcessInformation`), which any user may read.
 - **Another app** is a probe: a fresh process of the spike that opens the C920 through Media Foundation and retries every 50 ms until it gets a frame.
-- **Two readers at once:** `pair` starts one process reading. 2 s after its first frame, a second process opens the camera and reads for 4 s. `pair` counts the first's frames while the second runs, and in the 3 s after.
+- **Two readers at once:** `pair` starts one process reading. 2 s after its first frame, a second process opens the camera and reads for 4 s. `pair` counts the first's frames while the second runs, and for at least 3 s after. Each count runs between two of the first's status lines, which come every 0.5 s, so a window can be up to 1 s longer.
 - **Real apps:** `apps-check.ps1` runs the spike against the Windows Camera app and against a page in Chrome, in both orders. `apps-camera.ps1` runs the Camera app's cases again, each with the app on the C920.
   - The page is served by `webcam serve` on 127.0.0.1. It opens the C920 with `getUserMedia`, as a video call in the browser would, and counts frames with `MediaStreamTrackProcessor`. It shows no video.
   - Chrome is a separate instance with a throwaway profile in %TEMP%. It's started with `--use-fake-ui-for-media-stream`, so it doesn't ask for the camera. Chrome showed its warning bar for an unsupported command-line flag, but the flag worked: every page opened the camera with no one clicking.
@@ -109,7 +109,7 @@ RGB at 640×480 for every frame would add about 0.7 points at 10 fps. Grey is a 
 
 | The first reads with | The second opens with | The second | The first |
 | --- | --- | --- | --- |
-| Any exclusive (9 orders) | Any exclusive | Opens without an error, but gets no frame. Media Foundation's read fails with 0xC00D3704 (`MF_E_HW_MFT_FAILED_START_STREAMING`), nokhwa reports the same, and `MediaCapture` raises `Failed` with it | Undisturbed: 100–110 frames in the second's 10 s, 35 in the 3 s after |
+| Any exclusive (9 orders) | Any exclusive | Opens without an error, but gets no frame. Media Foundation's read fails with 0xC00D3704 (`MF_E_HW_MFT_FAILED_START_STREAMING`), nokhwa reports the same, and `MediaCapture` raises `Failed` with it | Undisturbed: 100–110 frames while the second ran, about 10 s, and 35 in the 3.5 s after |
 | Any exclusive (3 orders, twice) | Shared | Its initialize fails with 0x80070020, a sharing violation | **Its stream stops:** 1–2 frames, then none, and none after. Media Foundation and nokhwa hung in a read, and their close hadn't returned 10 s later (4 of 4). `MediaCapture` got `Failed` with 0xC00D3E85, `MF_E_SHUTDOWN` (2 of 2) |
 | Shared (3 orders) | Any exclusive | Gets the camera: first frame in 922–935 ms, against 577–651 ms at p50 for a free camera, then 62–67 frames | Gets `Failed` with 0xC00D3EA2 (`MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED`), and no frames, even after the second closes |
 | Shared | Shared | Streams: first frame in 145 ms | Undisturbed |
@@ -149,7 +149,7 @@ In the apps run, the app found the C920 busy in the first case and switched to t
 ## What this means for Hootkey
 
 - **Exclusive use blocks a call that starts later, and Hootkey can't tell.** No API told the spike that another app had tried. A call in the browser shows "camera in use". An app like the Camera app quietly uses another camera.
-- **Exclusive use never breaks a call that's running.** Hootkey's open fails with 0xC00D3704 at its first read, and the call keeps its frames. So Hootkey can open, see that the camera is busy, and try again later, without harm.
+- **Exclusive use never breaks a call that's running.** Hootkey's open succeeds, but its first read fails with 0xC00D3704, and the call keeps its frames. So Hootkey can open, see that the camera is busy, and try again later, without harm.
 - **Shared mode lets calls win, but opening it second stops the other app's video.** That happened every time it was tried: the spike's 3 exclusive readers (n = 2 each), Chrome and the Camera app (n = 1 each). Neither app showed an error. A busy check first, with a Media Foundation open, narrows the danger to the time between the check and the shared open, but can't close it. Shared mode also costs 1.8% of a core against 0.7%, and can't choose the camera's format or rate.
 - So D-063 takes Media Foundation with exclusive use, and the tray pause for calls.
 

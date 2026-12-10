@@ -189,6 +189,11 @@ function WaitSpike($s, [string[]]$events, [double]$seconds) {
 function WaitExit($s, [double]$seconds) {
     if (-not $s.proc.WaitForExit([int]($seconds * 1000))) { $s.proc.Kill(); Log @{ kind = 'spike_killed'; log = (Split-Path -Leaf $s.log) } }
 }
+# Stops a spike that reads until its stop file appears: 20 s to close, then killed.
+function StopSpike($s, [string]$stop) {
+    if (-not $s.proc.HasExited) { New-Item -ItemType File -Force $stop | Out-Null; WaitExit $s 20 }
+    Remove-Item $stop -ErrorAction SilentlyContinue
+}
 # The spike's frames between QPC times a and b, from its status lines.
 function FramesBetween([string]$path, [long]$a, [long]$b) {
     $st = @(Lines $path | Where-Object { $_.event -eq 'status' })
@@ -246,25 +251,24 @@ function SpikeFirst([string]$b) {
     if ($vid -ne $DeviceVid) { Log @{ kind = 'skipped'; case = $case; saved_vid = $vid }; Say "  skipped: the app's saved camera has vendor ID $vid"; return }
     $stop = Join-Path $logDir "apps-cam-$stamp-$case.stop"
     $s = StartSpike $b $case @('--seconds', '0', '--stop-file', "`"$stop`"")
-    $first = WaitSpike $s @('first_frame', 'open_failed') 25
-    if (-not $first -or $first.event -ne 'first_frame') {
-        New-Item -ItemType File $stop | Out-Null; WaitExit $s 20; Remove-Item $stop -ErrorAction SilentlyContinue
-        Say "  skipped: the spike didn't get a frame"; return
+    # The spike reads until its stop file appears, so it's stopped however this ends.
+    try {
+        $first = WaitSpike $s @('first_frame', 'open_failed') 25
+        if (-not $first -or $first.event -ne 'first_frame') { Say "  skipped: the spike didn't get a frame"; return }
+        Start-Sleep 2
+        $load0 = FsLoad 3
+        $tApp = NowUs
+        StartCameraApp
+        Start-Sleep 10
+        $load1 = FsLoad 3
+        $w = CameraAppCodes
+        StopCameraApp
+        $tClosed = NowUs
+        Start-Sleep 4
+        $tEnd = NowUs
+    } finally {
+        StopSpike $s $stop
     }
-    Start-Sleep 2
-    $load0 = FsLoad 3
-    $tApp = NowUs
-    StartCameraApp
-    Start-Sleep 10
-    $load1 = FsLoad 3
-    $w = CameraAppCodes
-    StopCameraApp
-    $tClosed = NowUs
-    Start-Sleep 4
-    $tEnd = NowUs
-    New-Item -ItemType File $stop | Out-Null
-    WaitExit $s 20
-    Remove-Item $stop -ErrorAction SilentlyContinue
     Start-Sleep 1
     $after = SavedVid
     $fApp = FramesBetween $s.log $tApp $tClosed

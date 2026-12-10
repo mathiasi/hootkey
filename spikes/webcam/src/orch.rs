@@ -406,22 +406,39 @@ fn bench_one(
 }
 
 /// Frames counted in A's status lines between two times.
-fn frames_between(kid: &Kid, from: i64, to: i64) -> (Option<u64>, Option<f64>) {
+/// Frames a reader counted from its last status line at or before `from` to
+/// its first at or after `to`; the seconds between those two lines, which is
+/// the window actually counted; and the largest frame age reported between
+/// `from` and `to`.
+fn frames_between(kid: &Kid, from: i64, to: i64) -> (Option<u64>, Option<f64>, Option<f64>) {
     let st: Vec<&Value> = kid.lines.iter().filter(|v| is(v, "status")).collect();
     let at = |v: &Value| v.get("at_us").and_then(Value::as_i64).unwrap_or(0);
     let count = |v: &Value| v.get("frames_in").and_then(Value::as_u64).unwrap_or(0);
     let before = st.iter().rev().find(|v| at(v) <= from);
     let after = st.iter().find(|v| at(v) >= to);
-    let n = match (before, after) {
-        (Some(a), Some(b)) => Some(count(b).saturating_sub(count(a))),
-        _ => None,
+    let (n, secs) = match (before, after) {
+        (Some(a), Some(b)) => (
+            Some(count(b).saturating_sub(count(a))),
+            Some(ms_between(at(a), at(b)) / 1000.0),
+        ),
+        _ => (None, None),
     };
     let max_age = st
         .iter()
         .filter(|v| at(v) >= from && at(v) <= to)
         .filter_map(|v| v.get("last_frame_age_ms").and_then(Value::as_f64))
         .fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.max(x))));
-    (n, max_age)
+    (n, max_age, secs)
+}
+
+/// Whether a reader has sent a status line at or after `t`.
+fn status_since(kid: &Kid, t: i64) -> bool {
+    kid.lines.iter().any(|v| {
+        is(v, "status")
+            && v.get("at_us")
+                .and_then(Value::as_i64)
+                .is_some_and(|a| a >= t)
+    })
 }
 
 pub fn pair(c: &Common, firsts: &[Backend], seconds: &[Backend], size: (u32, u32), out: &Out) {
@@ -453,7 +470,21 @@ pub fn pair(c: &Common, firsts: &[Backend], seconds: &[Backend], size: (u32, u32
             bargs.extend(["--seconds", "4", "--status-ms", "500"].map(String::from));
             let mut kb = match spawn(&bargs) {
                 Ok(k) => k,
-                Err(_) => continue,
+                Err(e) => {
+                    // A reads until told, so stop it before the next pair.
+                    ka.go();
+                    ka.finish(Duration::from_secs(15), out, &atag);
+                    out.value(
+                        &json!({"kind": "pair_result", "pair": tag, "first_opened": true,
+                        "second_spawn_error": e}),
+                    );
+                    eprintln!(
+                        "{:16} then {:16}: the second didn't start: {e}",
+                        a.name(),
+                        b.name()
+                    );
+                    continue;
+                }
             };
             // Read A while B runs, so its lines keep their times.
             let mut b_done = false;
@@ -482,6 +513,12 @@ pub fn pair(c: &Common, firsts: &[Backend], seconds: &[Backend], size: (u32, u32
             let b_end = now_us();
             ka.drain(Duration::from_secs(3), out, &atag);
             let a_after = now_us();
+            // The count after B needs a status line at or after its end; they
+            // come every 500 ms, so wait for the next before stopping A.
+            let wait = Instant::now();
+            while !status_since(&ka, a_after) && wait.elapsed() < Duration::from_millis(1500) {
+                ka.drain(Duration::from_millis(100), out, &atag);
+            }
             ka.go();
             ka.finish(Duration::from_secs(15), out, &atag);
 
@@ -505,8 +542,8 @@ pub fn pair(c: &Common, firsts: &[Backend], seconds: &[Backend], size: (u32, u32
                 .and_then(|v| v.get("format"))
                 .cloned();
             let b_open_to_first = first_frame_ms(&kb, 1);
-            let (a_during, a_max_age) = frames_between(&ka, b_start, b_end);
-            let (a_after_n, _) = frames_between(&ka, b_end, a_after);
+            let (a_during, a_max_age, a_during_s) = frames_between(&ka, b_start, b_end);
+            let (a_after_n, _, a_after_s) = frames_between(&ka, b_end, a_after);
             let a_notes: Vec<Value> = ka
                 .lines
                 .iter()
@@ -527,11 +564,11 @@ pub fn pair(c: &Common, firsts: &[Backend], seconds: &[Backend], size: (u32, u32
                 "second": {"opened": b_open_err.is_none() && kb.find("opened", None).is_some(), "open_error": b_open_err,
                     "got_frame": b_first, "open_to_first_ms": b_open_to_first, "frames_in": b_frames,
                     "read_errors": b_read_errors, "format": b_format},
-                "first_during": {"frames_in": a_during, "max_frame_age_ms": a_max_age, "format": a_format},
-                "first_after": {"frames_in_3s": a_after_n},
+                "first_during": {"frames_in": a_during, "seconds": a_during_s, "max_frame_age_ms": a_max_age, "format": a_format},
+                "first_after": {"frames_in": a_after_n, "seconds": a_after_s},
                 "first_notes": a_notes}));
             eprintln!(
-                "{:16} then {:16}: second opened {}, frames {:?}, error {}; first got {:?} frames meanwhile (max gap {:?} ms), {:?} in the 3 s after",
+                "{:16} then {:16}: second opened {}, frames {:?}, error {}; first got {:?} frames meanwhile (max gap {:?} ms), {:?} in the {:?} s after",
                 a.name(),
                 b.name(),
                 b_open_err.is_none(),
@@ -543,7 +580,8 @@ pub fn pair(c: &Common, firsts: &[Backend], seconds: &[Backend], size: (u32, u32
                     .unwrap_or_else(|| "none".into()),
                 a_during,
                 a_max_age,
-                a_after_n
+                a_after_n,
+                a_after_s
             );
             std::thread::sleep(Duration::from_secs(2));
         }
