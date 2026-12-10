@@ -3,7 +3,7 @@
 Status, 2026-12-10: done. This is M4's step 1 in [M4.md](../plans/M4.md). The decision is D-063:
 - Hootkey reads the C920 through Media Foundation's source reader, with exclusive use.
 - It asks for 640×480 YUY2 at 10 fps.
-- It never disturbs a call that's already running. But a call that starts while Hootkey reads can't have the camera, so you pause Hootkey from the tray first.
+- It didn't disturb a call that was already running: Chrome and the Camera app, n = 1 each. Both read the camera exclusively. A call app that reads in shared mode would lose its video, as the spike's shared reader did; none was tried. And a call that starts while Hootkey reads can't have the camera, so you pause Hootkey from the tray first.
 
 The tool is `spikes/webcam`, run as `out\windows\webcam.exe devices|stream|probe|bench|pair|serve` from the repository's root. It was built in the devcontainer with `bash scripts/win-build.sh --release --manifest-path spikes/webcam/Cargo.toml`, which puts the exe in `out/windows/`. A native `cargo build --release --manifest-path spikes/webcam/Cargo.toml` on Windows builds it too; copy the exe there from the target folder.
 - **Three ways to read the camera, four backends:**
@@ -13,7 +13,7 @@ The tool is `spikes/webcam`, run as `out\windows\webcam.exe devices|stream|probe
 - **Each run is a process of its own,** as an app would be. A reader thread opens the camera, reads, and closes it. Frames are kept at 10 a second by time. Each kept frame is converted to grey (the luma plane), every 10th to RGB as well, and then dropped.
 - **Cycles** are counted as `scripts/idle-run.ps1` counts them: the process's cycle counter over a steady window, as a share of one core at the counter's rate (2.67 GHz here, the TSC's). Windows' camera service, FrameServer, runs in its own svchost, which can't be opened without elevation. Its cycles come from the system's process list instead (`SystemProcessInformation`), which any user may read.
 - **Another app** is a probe: a fresh process of the spike that opens the C920 through Media Foundation and retries every 50 ms until it gets a frame.
-- **Two readers at once:** `pair` starts one process reading. 2 s after its first frame, a second process opens the camera and reads for 4 s. `pair` counts the first's frames while the second runs, and for at least 3 s after. Each count runs between two of the first's status lines, which come every 0.5 s, so a window can be up to 1 s longer.
+- **Two readers at once:** `pair` starts one process reading. 2 s after its first frame, a second process opens the camera. It reads as `stream` does, with a 4 s window that starts 2 s after its first frame, or 5 s after its open if no frame comes. So it ran 7–7.8 s when it got frames (n = 4), 9.6–10.7 s when it opened but got none (n = 9), and 0.5 s when its open failed (n = 6). `pair` counts the first's frames while the second runs, and for at least 3 s after. Each count runs between two of the first's status lines, which come every 0.5 s, so a window can be up to 1 s longer.
 - **Real apps:** `apps-check.ps1` runs the spike against the Windows Camera app and against a page in Chrome, in both orders. `apps-camera.ps1` runs the Camera app's cases again, each with the app on the C920.
   - The page is served by `webcam serve` on 127.0.0.1. It opens the C920 with `getUserMedia`, as a video call in the browser would, and counts frames with `MediaStreamTrackProcessor`. It shows no video.
   - Chrome is a separate instance with a throwaway profile in %TEMP%. It's started with `--use-fake-ui-for-media-stream`, so it doesn't ask for the camera. Chrome showed its warning bar for an unsupported command-line flag, but the flag worked: every page opened the camera with no one clicking.
@@ -149,14 +149,15 @@ In the apps run, the app found the C920 busy in the first case and switched to t
 ## What this means for Hootkey
 
 - **Exclusive use blocks a call that starts later, and Hootkey can't tell.** No API told the spike that another app had tried. A call in the browser shows "camera in use". An app like the Camera app quietly uses another camera.
-- **Exclusive use never breaks a call that's running.** Hootkey's open succeeds, but its first read fails with 0xC00D3704, and the call keeps its frames. So Hootkey can open, see that the camera is busy, and try again later, without harm.
+- **Exclusive use didn't break a call that was running.** Hootkey's open succeeds, but its first read fails with 0xC00D3704, and the call keeps its frames. That held for Chrome and the Camera app (n = 1 each) and for the spike's own exclusive readers. So Hootkey can open, see that the camera is busy, and try again later, without harm to those.
+- **But a call that reads in shared mode would lose its video.** When the spike's shared reader was first, an exclusive open took the camera from it (0xC00D3EA2), and there was no busy read to back off on. Chrome and the Camera app read exclusively: a shared open after them failed with 0x80070020. Whether any call app reads in shared mode wasn't tested.
 - **Shared mode lets calls win, but opening it second stops the other app's video.** That happened every time it was tried: the spike's 3 exclusive readers (n = 2 each), Chrome and the Camera app (n = 1 each). Neither app showed an error. A busy check first, with a Media Foundation open, narrows the danger to the time between the check and the shared open, but can't close it. Shared mode also costs 1.8% of a core against 0.7%, and can't choose the camera's format or rate.
 - So D-063 takes Media Foundation with exclusive use, and the tray pause for calls.
 
 ## Not measured
 
 - **Unplugging** the C920 while it's read, and plugging it in again.
-- **Other call apps:** Teams, Zoom, Slack. Only Chrome and the Camera app were tried.
+- **Other call apps:** Teams, Zoom, Slack. Only Chrome and the Camera app were tried. One that reads in shared mode would lose its video when Hootkey opens.
 - **Whether Chrome's video comes back** after a shared open stopped it: it was watched for 1.5 s. The Camera app's hadn't come back 8–11 s later.
 - **A way to see a call coming** while Hootkey holds the camera. None of the APIs gave one. The microphone's audio sessions are one idea; not tried.
 - **Shared mode with the camera in another format,** for example left at 1920×1080 by a call. It was measured only with the C920 at its default, YUY2 640×480 at 30 fps.

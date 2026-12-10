@@ -101,7 +101,10 @@ function StartChrome([string]$query) {
 }
 # Ends our Chrome instance and its children, and nothing else.
 function StopChrome($p) {
-    if ($p) { & taskkill.exe /PID $p.Id /T /F 2>&1 | Out-Null }
+    # A Chrome that already exited is fine. Under Windows PowerShell 5.1 with
+    # ErrorActionPreference Stop, taskkill's "not found" on stderr would throw
+    # and cut the cleanup short, so it's caught.
+    if ($p -and -not $p.HasExited) { try { & taskkill.exe /PID $p.Id /T /F 2>&1 | Out-Null } catch { } }
     if ($p -and $script:chromeProc -and $p.Id -eq $script:chromeProc.Id) { $script:chromeProc = $null }
 }
 $script:chromeProc = $null
