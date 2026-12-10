@@ -154,6 +154,11 @@ struct App {
     paused: bool,
     /// The session is locked, so nothing runs ([`App::follow_lock`]).
     locked: bool,
+    /// The session's lock and unlock notifications, once registered
+    /// ([`App::watch_session`]).
+    session: Option<sys::SessionWatch>,
+    /// Tries that failed to register them, for the log.
+    session_failures: u32,
     /// The tray's "Pause vision".
     vision_paused: bool,
     /// Visions being dropped, which takes up to a second each.
@@ -701,9 +706,49 @@ impl App {
 
     /// Every second.
     fn tick(&mut self) {
+        self.watch_session();
         self.follow_lock();
         self.check_fullscreen();
         self.apply_power(false);
+    }
+
+    /// Registers for the session's lock and unlock, then reads whether it is
+    /// locked now: a lock before the registration is read, and one after it
+    /// is reported. Windows can refuse the registration early at sign-in,
+    /// before Remote Desktop Services is up. Until it works, this runs each
+    /// tick, so the state is read every second instead. Once registered, it
+    /// does nothing.
+    fn watch_session(&mut self) {
+        if self.session.is_some() {
+            return;
+        }
+        let registered = match self.window.watch_session() {
+            Ok(watch) => {
+                self.session = Some(watch);
+                true
+            }
+            Err(e) => {
+                if self.session_failures == 0 {
+                    tracing::warn!(
+                        "can't watch for the session's lock yet, so it is read every second: {e}"
+                    );
+                }
+                self.session_failures += 1;
+                false
+            }
+        };
+        let locked = sys::session_locked();
+        if let Some(locked) = locked {
+            LOCKED.store(locked, Ordering::Relaxed);
+        }
+        if registered {
+            tracing::info!(
+                ?locked,
+                failed_tries = self.session_failures,
+                "watching the session's lock"
+            );
+        }
+        self.follow_lock();
     }
 
     /// Nothing runs while the session is locked, and it starts again once
@@ -1093,6 +1138,8 @@ pub fn run(measure: bool) -> ExitCode {
         running: None,
         paused: false,
         locked: false,
+        session: None,
+        session_failures: 0,
         vision_paused: false,
         stopping: Vec::new(),
         problem: None,
@@ -1102,6 +1149,8 @@ pub fn run(measure: bool) -> ExitCode {
         run_file,
         quit_why: "",
     };
+    // Before the first start, so Hootkey never starts on a locked session.
+    app.watch_session();
     app.start();
     APP.with(|a| *a.borrow_mut() = Some(app));
 
@@ -1110,10 +1159,6 @@ pub fn run(measure: bool) -> ExitCode {
     let battery_saver = window
         .watch_battery_saver()
         .inspect_err(|e| tracing::warn!("can't watch battery saver: {e}"))
-        .ok();
-    let session = window
-        .watch_session()
-        .inspect_err(|e| tracing::warn!("can't watch for the session's lock: {e}"))
         .ok();
     let foreground = sys::watch_foreground();
     let sent = sys::watch_sent();
@@ -1124,7 +1169,6 @@ pub fn run(measure: bool) -> ExitCode {
     sys::message_loop();
     drop(sent);
     drop(foreground);
-    drop(session);
     drop(battery_saver);
 
     if let Some(mut app) = APP.with(|a| a.borrow_mut().take()) {

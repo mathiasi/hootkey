@@ -6,14 +6,23 @@
 #   .\scripts\win-uiaccess-install.ps1
 #
 # What it does, as administrator:
-# 1. Checks that out\windows\uiaccess\hootkey.exe is signed by the key of
-#    out\windows\uiaccess\hootkey-signing.cer, and unchanged since.
-# 2. Puts that certificate in LocalMachine\Root, if it isn't there yet.
+# 1. Reads out\windows\uiaccess\hootkey-signing.cer once, and checks that
+#    out\windows\uiaccess\hootkey.exe is signed by its key and unchanged
+#    since.
+# 2. Copies hootkey.exe into C:\Program Files\Hootkey\ under a new name,
+#    where only administrators can change it, and checks that copy the same
+#    way. Everything after this uses only the copy and the certificate it
+#    read in step 1.
+# 3. Puts that certificate in LocalMachine\Root, if it isn't there yet.
 #    Windows then trusts whatever its key signs. It shows the certificate
 #    and asks first.
-# 3. Asks a Hootkey running from the install folder to quit, then copies
-#    hootkey.exe into C:\Program Files\Hootkey\. uiAccess needs both: a
-#    trusted signature, and a folder only administrators can write to.
+# 4. Checks that Windows now finds the copy's signature valid, asks a
+#    Hootkey running from the install folder to quit, and moves the copy
+#    over hootkey.exe. uiAccess needs both: a trusted signature, and a
+#    folder only administrators can write to.
+#
+# If a step fails, the old hootkey.exe stays as it was, the copy is
+# deleted, and a certificate this run trusted is taken out again.
 #
 # It doesn't start Hootkey: started from here, it would run as
 # administrator. Start it from a normal PowerShell, or from Explorer.
@@ -33,44 +42,68 @@ $exe = Join-Path $repo 'out\windows\uiaccess\hootkey.exe'
 $cer = Join-Path $repo 'out\windows\uiaccess\hootkey-signing.cer'
 $installDir = Join-Path $env:ProgramFiles 'Hootkey'
 $installed = Join-Path $installDir 'hootkey.exe'
+$staged = Join-Path $installDir 'hootkey.exe.new'
 foreach ($f in $exe, $cer) {
     if (-not (Test-Path $f)) { throw "No $f. Run scripts\win-uiaccess.ps1 first." }
 }
 
-# 1. The signature.
+# Signed by $cert's key, and unchanged since. Before the certificate is
+# trusted, Windows says UnknownError (the root isn't trusted); anything
+# else, such as HashMismatch, means the file changed after signing.
+function Assert-Signed([string]$file, [string[]]$accept) {
+    $signature = Get-AuthenticodeSignature $file
+    if ($signature.SignerCertificate.Thumbprint -ne $cert.Thumbprint) {
+        throw "$file isn't signed by $($cert.Subject), $($cert.Thumbprint)."
+    }
+    if ($signature.Status -notin $accept) {
+        throw "$file's signature: $($signature.Status) $($signature.StatusMessage)"
+    }
+}
+
+# 1. The certificate, read once, and the build.
 $cert = Get-PfxCertificate -FilePath $cer
-$signature = Get-AuthenticodeSignature $exe
-if ($signature.SignerCertificate.Thumbprint -ne $cert.Thumbprint) {
-    throw "$exe isn't signed by $cer."
-}
-# UnknownError: signed, but the root isn't trusted yet. Anything else, such
-# as HashMismatch, means the file changed after signing.
-if ($signature.Status -notin 'Valid', 'UnknownError') {
-    throw "$exe's signature: $($signature.Status) $($signature.StatusMessage)"
-}
+Assert-Signed $exe 'Valid', 'UnknownError'
 
-# 2. Trust the certificate.
-$root = "Cert:\LocalMachine\Root\$($cert.Thumbprint)"
-if (-not (Test-Path $root)) {
-    Write-Host 'This certificate goes into LocalMachine\Root, so Windows trusts what its key signs:'
-    Write-Host "  $($cert.Subject), $($cert.Thumbprint), until $($cert.NotAfter.ToString('yyyy-MM-dd'))"
-    if ((Read-Host 'Trust it? (y/n)') -ne 'y') { throw 'Stopped; nothing changed.' }
-    Import-Certificate -FilePath $cer -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
-}
-$signature = Get-AuthenticodeSignature $exe
-if ($signature.Status -ne 'Valid') {
-    throw "$exe's signature still isn't valid: $($signature.Status) $($signature.StatusMessage)"
-}
-
-# 3. Quit the installed Hootkey, then copy.
-$running = @(Get-Process hootkey -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $installed })
-if ($running.Count -gt 0) {
-    Start-Process -FilePath $installed -ArgumentList quit -Wait
-    $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
-    $running | Where-Object { -not $_.HasExited } | Stop-Process -Force
-}
+# 2. A copy where only administrators can change it.
 New-Item -ItemType Directory -Force $installDir | Out-Null
-Copy-Item $exe $installed -Force
+Copy-Item $exe $staged -Force
+$root = "Cert:\LocalMachine\Root\$($cert.Thumbprint)"
+$trusted = $false
+try {
+    Assert-Signed $staged 'Valid', 'UnknownError'
+
+    # 3. Trust the certificate that was shown, from memory, not the file.
+    if (-not (Test-Path $root)) {
+        Write-Host 'This certificate goes into LocalMachine\Root, so Windows trusts what its key signs:'
+        Write-Host "  $($cert.Subject), $($cert.Thumbprint), until $($cert.NotAfter.ToString('yyyy-MM-dd'))"
+        if ((Read-Host 'Trust it? (y/n)') -ne 'y') { throw 'Stopped; nothing changed.' }
+        $store = [Security.Cryptography.X509Certificates.X509Store]::new('Root', 'LocalMachine')
+        $store.Open('ReadWrite')
+        try { $store.Add($cert) } finally { $store.Close() }
+        $trusted = $true
+    }
+
+    # 4. Valid now, then replace the installed one. The Hootkey asked to
+    # quit is the one in this folder, which only an administrator could
+    # have put there.
+    Assert-Signed $staged 'Valid'
+    $running = @(Get-Process hootkey -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $installed })
+    if ($running.Count -gt 0) {
+        Start-Process -FilePath $installed -ArgumentList quit -Wait
+        $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
+        $running | Where-Object { -not $_.HasExited } | Stop-Process -Force
+    }
+    Move-Item $staged $installed -Force
+} catch {
+    Remove-Item $staged -Force -ErrorAction SilentlyContinue
+    if ($trusted) {
+        $store = [Security.Cryptography.X509Certificates.X509Store]::new('Root', 'LocalMachine')
+        $store.Open('ReadWrite')
+        try { $store.Remove($cert) } finally { $store.Close() }
+        Write-Host "Took $($cert.Thumbprint) out of LocalMachine\Root again."
+    }
+    throw
+}
 
 Write-Host ''
 Write-Host "Installed: $installed"

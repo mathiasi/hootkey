@@ -28,7 +28,9 @@ use windows::Win32::System::Power::{
 };
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::RemoteDesktop::{
-    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+    NOTIFY_FOR_THIS_SESSION, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK,
+    WTS_SESSIONSTATE_UNLOCK, WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW,
+    WTSRegisterSessionNotification, WTSSessionInfoEx, WTSUnRegisterSessionNotification,
 };
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::SystemServices::GUID_POWER_SAVING_STATUS;
@@ -50,7 +52,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW,
     WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
-use windows::core::{HSTRING, Owned, PCWSTR, h, w};
+use windows::core::{HSTRING, Owned, PCWSTR, PWSTR, h, w};
 
 /// Posted when hook events or tray commands are waiting.
 const WM_APP_WAKE: u32 = WM_APP + 1;
@@ -287,6 +289,47 @@ impl Drop for SessionWatch {
     fn drop(&mut self) {
         // SAFETY: plain call, for the window registered.
         let _ = unsafe { WTSUnRegisterSessionNotification(self.0.handle()) };
+    }
+}
+
+/// Whether this session is locked now, as Windows says: `None` if it can't
+/// say, such as before Remote Desktop Services has started at sign-in.
+/// [`AppWindow::watch_session`] reports changes; this is for the state
+/// before it, or without it.
+pub fn session_locked() -> Option<bool> {
+    let mut buffer = PWSTR::null();
+    let mut bytes = 0_u32;
+    // SAFETY: valid out-pointers. On success the buffer is Windows' own,
+    // freed below.
+    unsafe {
+        WTSQuerySessionInformationW(
+            Some(WTS_CURRENT_SERVER_HANDLE),
+            WTS_CURRENT_SESSION,
+            WTSSessionInfoEx,
+            &raw mut buffer,
+            &raw mut bytes,
+        )
+    }
+    .ok()?;
+    let info = buffer.0.cast::<WTSINFOEXW>();
+    let whole = bytes as usize >= size_of::<WTSINFOEXW>();
+    // SAFETY: the buffer holds a WTSINFOEXW of `bytes` bytes, checked
+    // first, and level 1 is the union's arm when `Level` says 1. Only the
+    // flags are read, never the user's or domain's names.
+    let flags =
+        unsafe { (whole && (*info).Level == 1).then(|| (*info).Data.WTSInfoExLevel1.SessionFlags) };
+    // SAFETY: the buffer WTSQuerySessionInformationW allocated, freed once.
+    unsafe { WTSFreeMemory(buffer.0.cast()) };
+    lock_state(flags?)
+}
+
+/// `WTSINFOEX_LEVEL1_W`'s `SessionFlags` as locked or not. Windows 7 had
+/// the two the wrong way round; Hootkey's manifest asks for 10 or later.
+fn lock_state(flags: i32) -> Option<bool> {
+    match u32::try_from(flags).ok()? {
+        WTS_SESSIONSTATE_LOCK => Some(true),
+        WTS_SESSIONSTATE_UNLOCK => Some(false),
+        _ => None,
     }
 }
 
@@ -608,5 +651,14 @@ mod tests {
         );
         assert_eq!(token.above_medium(), token.integrity_name() == "high");
         assert!(!token.ui_access);
+    }
+
+    #[test]
+    fn session_flags_read_as_locked_unlocked_or_unknown() {
+        assert_eq!(lock_state(0), Some(true));
+        assert_eq!(lock_state(1), Some(false));
+        // WTS_SESSIONSTATE_UNKNOWN is 0xFFFFFFFF.
+        assert_eq!(lock_state(-1), None);
+        assert_eq!(lock_state(2), None);
     }
 }

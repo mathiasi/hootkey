@@ -626,10 +626,16 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
     - With `HOOTKEY_UIACCESS=1`, `build.rs` embeds the default manifest with `uiAccess="true"`. CI and tests never set it.
     - `scripts/win-uiaccess.ps1` builds it in `target\uiaccess` and signs it. The certificate is "CN=Hootkey local signing", made in your `CurrentUser\My` with a non-exportable RSA 3072 key. It lasts 5 years, and signing uses no timestamp.
     - As administrator, `scripts/win-uiaccess-install.ps1` trusts the certificate in `LocalMachine\Root` and copies the build to `C:\Program Files\Hootkey\`.
+      - It reads the certificate once, and trusts that copy, not the file.
+      - It checks the build's signature on a copy inside the install folder, where only administrators can change it, before moving it into place.
+      - A failed run leaves the old build as it was, and takes out a root it added.
+      - CodeRabbit found that both the certificate and the build were read again after they were checked.
   - **The macOS release certificate can't sign it.** rcodesign's certificate has two Apple extensions marked critical, which Windows doesn't know, so its chain fails with `HasNotSupportedCriticalExtension`. Built in memory with itself as the only trusted root, Spike K's certificate and the new one had no errors.
   - **What the build adds, as decided:**
     - Above medium integrity, `ChangeWindowMessageFilterEx` lets two messages through: `hootkey quit`'s, and tray-icon's click message (6002). tray-icon already lets `TaskbarCreated` through.
     - Nothing runs while the session is locked, in either build. A lock stops hints as a pause does, and an unlock starts them again, in about 0.4 s, as after a display change.
+      - Hootkey registers for the lock's notifications before hints first start, then reads whether the session is locked now (`WTSSessionInfoEx`). So it never starts on a locked session.
+      - Windows can refuse the registration early at sign-in, before Remote Desktop Services is up. Then Hootkey tries again each second, and reads the lock state each second until it works. If even the state can't be read, it is taken as unlocked.
   - **Checked, with the installed build (n = 1 each):**
     - It ran at High integrity, with `uiAccess`.
     - **With System Update in front:** 3 invokes, at 4.9–7.9 ms to t1. Both clicks were on accessibility hints, and both landed in System Update's windows. Its walks found 8 and 4 clickable, in 60 and 28 ms.

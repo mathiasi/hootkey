@@ -105,7 +105,7 @@ Then, from an administrator's PowerShell:
 .\scripts\win-uiaccess-install.ps1
 ```
 
-It puts the certificate in `LocalMachine\Root` the first time, after asking you. Then it copies the signed build to `C:\Program Files\Hootkey\`. Start it from a normal PowerShell or from Explorer, not from the administrator's shell. Only one Hootkey runs at a time, so quit the default build first.
+It puts the certificate in `LocalMachine\Root` the first time, after asking you. Then it copies the signed build to `C:\Program Files\Hootkey\`, checking the signature on the copy there. If any step fails, the old build stays, and a certificate it just trusted is taken out again. Start it from a normal PowerShell or from Explorer, not from the administrator's shell. Only one Hootkey runs at a time, so quit the default build first.
 
 - **What it runs as:** High integrity, but not as administrator.
 - **`hootkey quit` and clicks on the tray icon** come from normal programs, so the build lets their messages through.
