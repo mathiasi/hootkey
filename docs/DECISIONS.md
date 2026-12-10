@@ -72,7 +72,9 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
     - **Only at the hotkey.** The worker still walks those windows, and the walks fail as before. Gaps from the background loop don't change; vision doesn't run on the Mac yet.
     - **The invoke log line** says `thumbnails=` when there were any.
 
-  Windows doesn't change. Proposed 2026-12-09, for you to accept, with Mission Control's option chosen by you.
+  Windows doesn't change.
+
+  Accepted by the user on 2026-12-10, after a try with this build.
 - **Measurements:** on 2026-12-09, this branch on main (50da09f).
   - **The repro's windows,** above. The probe ran from a shell, and Hootkey was the build from `claude/mac-hint-dump`, with main's window list and compose.
   - **Tests:** 6 new.
