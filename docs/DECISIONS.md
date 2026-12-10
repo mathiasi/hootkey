@@ -99,6 +99,12 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
     - JavaScript found 2 alerts, both on one line of a spike, `spikes/mac-capture/pages/scenes.html:73`: it sets a `<video>`'s source from the page's query string (`js/xss` and `js/client-side-unvalidated-url-redirection`). Both were dismissed as false positives, at your request: browsers run no script from a media source, and setting one doesn't navigate. The page is opened only by the spike's own measuring tool.
   - **Dependabot's first Actions pull request,** #60, was titled `ci(deps): bump the actions group with 2 updates`, which passed the PR title check. Each pin stayed a commit SHA.
     - Its 2 updates changed no version. The pins for `Swatinem/rust-cache` v2.9.3 and `EmbarkStudios/cargo-deny-action` v2.1.1 were the SHAs of annotated tag objects, not of commits. Dependabot moved each to the commit its tag points to, so the code and the `# v…` comments stayed the same.
+  - **Dependabot's first alert,** #1, raised when alerts were turned on: `glib` 0.18.5 in `spikes/overlay-tauri/Cargo.lock`, below 0.20.0, which fixes an unsound `VariantStrIter` ([GHSA-wrw7-89jp-8q8g](https://github.com/advisories/GHSA-wrw7-89jp-8q8g), moderate). It was dismissed as not used on 2026-12-10, at your request:
+    - glib comes in only through Tauri 2.12.5's GTK stack (gtk 0.18), on Linux. For Windows, `cargo tree` finds no glib.
+    - The spike is a Windows binary that nothing builds on Linux or in CI (D-003), and Spike A is decided.
+    - None of the spike, Tauri, wry, tao, muda, webkit2gtk or the gtk-rs 0.18 crates calls `VariantStrIter`.
+    - The workspace, which ships, has no glib.
+    - Dependabot couldn't fix it: the spike pins Tauri to `=2.12.5`, measured in Spike A. Tauri 2.13.0 moves to gtk 0.19 and glib 0.22, so `app/` in M1 should start there.
 - **Not measured:**
   - **Whether the policy stops release-please.** It opens its PR with Actions' own token. #55 already exists, so the first test is the release PR after 0.1.0. If release-please can't open it, switch the policy back to everyone until issue #3 is done.
   - **Whether Dependabot titles a Cargo security update** as configured, and whether `/spikes/*` matches a spike's security update. #57 was opened before `dependabot.yml` existed, and was retitled by hand.
