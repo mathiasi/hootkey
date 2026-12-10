@@ -108,9 +108,9 @@ Then, from an administrator's PowerShell:
 It puts the certificate in `LocalMachine\Root` the first time, after asking you. Then it copies the signed build to `C:\Program Files\Hootkey\`, checking the signature on the copy there. If any step fails, the old build stays, and a certificate it just trusted is taken out again. Start it from a normal PowerShell or from Explorer, not from the administrator's shell. Only one Hootkey runs at a time, so quit the default build first.
 
 - **What it runs as:** High integrity, but not as administrator.
-- **`hootkey quit` and clicks on the tray icon** come from normal programs, so the build lets their messages through.
+- **Clicks on the tray icon** come from Explorer, a normal program, and so does the default build's `hootkey quit`. The build lets both messages through.
 - **While the session is locked,** nothing runs, in either build.
-- **Starting it:** scripts that start it with `std::process::Command` (`CreateProcess`) get error 740; it needs `ShellExecute`, which PowerShell and Explorer use.
+- **Starting it:** scripts that start it with `std::process::Command` (`CreateProcess`) get error 740; it needs `ShellExecute`, which Explorer uses. PowerShell falls back to it, so its own `hootkey quit` runs with `uiAccess` too. It doesn't fall back when the output is captured, as in `$out = & hootkey.exe quit`.
 
 ## Checks
 

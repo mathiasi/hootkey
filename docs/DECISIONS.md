@@ -633,7 +633,7 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **The macOS release certificate can't sign it.** rcodesign's certificate has two Apple extensions marked critical, which Windows doesn't know, so its chain fails with `HasNotSupportedCriticalExtension`. Built in memory with itself as the only trusted root, Spike K's certificate and the new one had no errors.
   - **What the build adds, as decided:**
     - Above medium integrity, `ChangeWindowMessageFilterEx` lets two messages through: `hootkey quit`'s, and tray-icon's click message (6002). tray-icon already lets `TaskbarCreated` through.
-    - Nothing runs while the session is locked, in either build. A lock stops hints as a pause does, and an unlock starts them again, in about 0.4 s, as after a display change.
+    - Nothing runs while the session is locked, in either build. A lock stops hints as a pause does, and an unlock starts them again, as after a display change.
       - Hootkey registers for the lock's notifications before hints first start, then reads whether the session is locked now (`WTSSessionInfoEx`). So it never starts on a locked session.
       - Windows can refuse the registration early at sign-in, before Remote Desktop Services is up. Then Hootkey tries again each second, and reads the lock state each second until it works. If even the state can't be read, it is taken as unlocked.
   - **Checked, with the installed build (n = 1 each):**
@@ -641,7 +641,11 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
     - **With System Update in front:** 3 invokes, at 4.9–7.9 ms to t1. Both clicks were on accessibility hints, and both landed in System Update's windows. Its walks found 8 and 4 clickable, in 60 and 28 ms.
     - **A second Hootkey quits:** the default build, started beside it, quit. The single-instance mutex opens from medium as "already exists".
     - **Its files stay writable:** the `run.json` it wrote from scratch has no integrity label, so medium programs can still write it.
-  - **Not checked:** the tray menu; `hootkey quit` from medium; a lock and unlock; other elevated apps and Windows' popups with this build; idle cost.
+    - **With the lock fixes, reinstalled:**
+      - At start it logged `watching the session's lock locked=Some(false) failed_tries=0`, then started hints.
+      - **A lock and unlock:** the lock was noticed 0.1 s after screen capture lost access, and hints stopped. Hints were ready again 0.82 s after the unlock.
+      - **`hootkey quit` from a normal PowerShell,** with the installed exe, quit it. That doesn't check the message filter, though. Windows refuses to start a `uiAccess` exe from a normal process with `CreateProcess` (740), and PowerShell then starts it through `ShellExecute`. So the quit command itself ran with `uiAccess`.
+  - **Not checked:** the tray menu; a quit sent from medium, such as the default build's `hootkey quit`; other elevated apps and Windows' popups with this build; idle cost.
 
 ## D-047 · 2026-12-03 · A pane with no action is a gap, and a page's elements are cut to the page
 
