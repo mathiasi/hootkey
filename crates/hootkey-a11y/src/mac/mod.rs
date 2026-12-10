@@ -706,13 +706,16 @@ impl MacA11y {
     pub fn walk_front(&self, at_hotkey: FrontWindow) -> Result<FrontWalk, String> {
         // Accessibility finds a window by its app, frame and place among
         // the app's windows with that frame, not by its number: where it
-        // was at both ends of the walk.
+        // was at both ends of the walk. Its place is counted with the
+        // frames matched as `find_window` matches them, within 2 units.
         let place = |listed: &[Listed]| {
             let f = listed.iter().find(|l| l.id == at_hotkey.id)?;
             let nth = listed
                 .iter()
                 .take_while(|l| l.id != f.id)
-                .filter(|l| l.what == What::Window && l.pid == f.pid && l.rect == f.rect)
+                .filter(|l| {
+                    l.what == What::Window && l.pid == f.pid && walk::same_rect(&l.rect, &f.rect)
+                })
                 .count();
             Some((f.pid, f.rect, nth))
         };

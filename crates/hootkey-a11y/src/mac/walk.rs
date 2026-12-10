@@ -203,7 +203,9 @@ fn has_click_action(e: &Element) -> Result<bool, AXError> {
     }
 }
 
-fn same_rect(a: &ScreenRect, b: &ScreenRect) -> bool {
+/// Frames within [`SAME_EDGE`] on every side, as [`find_window`] matches
+/// them.
+pub(crate) fn same_rect(a: &ScreenRect, b: &ScreenRect) -> bool {
     (a.left - b.left).abs() <= SAME_EDGE
         && (a.top - b.top).abs() <= SAME_EDGE
         && (a.right - b.right).abs() <= SAME_EDGE
