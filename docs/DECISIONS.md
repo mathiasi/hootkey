@@ -79,12 +79,16 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
     - In `desk.rs`: the screenshot UI's windows, by the layers seen, are left out, while a system alert, an app's window, a menu and the menu bar are kept. Only the first Dock window is the Dock. Only WindowManager's layer-19 window says Mission Control is up.
     - In `mac/mod.rs`, on the repro's Dell: Chrome's window, walked full size, and Notes', never walked, are thumbnails, but not without a backdrop or with it on the other display. A window as large as its walk keeps its elements. Through `compose`, Chrome's old link inside its thumbnail gives way to one button at each thumbnail's centre, and the snapshot is complete with nothing unwalked.
   - `hootkey-a11y`'s 141 tests and `hootkey`'s 67 pass on the Mac. `cargo fmt` and `cargo clippy` for the Mac pass.
+  - **In the app, 2026-12-10:** you tried this branch's release build (5f55a90), run from the internal disk, with Chrome in front on the Dell.
+    - **⌘⇧5:** 6 invokes, with the toolbar up, during the 5 s timer and just after the shot. Each had 287–303 hints, complete and with nothing unwalked, and a t1, so the Dell had hints each time. Before, these gave 0, 1 and 154. No walk of `screencapture` or `screencaptureui` shows in the day's log.
+    - **Mission Control:** 3 invokes had 54 hints, 12 of them thumbnails, complete and with nothing unwalked. The rest are most likely the Dock's 24 and Chrome's 18 in the menu bar.
+    - **Picking a thumbnail:** you picked two by their labels, and it worked. Each click went once to WindowManager, at the centre of one of Chrome's thumbnails.
 - **Not measured:**
-  - This build in the app, with ⌘⇧5 and its timer, and in Mission Control: that a thumbnail's hint picks its window, and how the labels look. That needs you.
+  - A timed shot with hints in it: Esc took them down before the shot.
   - Whether a click goes through `screencapture`'s windows during the timer. With the toolbar up they take the mouse for choosing what to shoot, so a hint clicked then acts on the screenshot UI.
   - ⌘⇧3 and ⌘⇧4, and other apps that run `screencapture`.
   - What Stage Manager shows at layer 19, and Mission Control with Spaces shared across displays.
-  - Whether the menu bar shows in Mission Control. Its hints stay as they were.
+  - Whether the menu bar shows in Mission Control. Its hints stay as they were, and showed in the try.
 
 ## D-061 · 2026-12-09 · The public repository: rules on main, GitHub's security features, and pull requests from collaborators only until the CLA
 
