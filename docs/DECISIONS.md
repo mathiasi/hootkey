@@ -620,6 +620,22 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
 
   Accepted by the user on 2026-12-03.
 - **Not measured:** vision on the preview; the tray click; the default build's walk over an elevated window; the lock screen on purpose; starting from the Run key, the Startup folder or Task Scheduler; Hootkey's DirectComposition overlay in band 2; other monitors, apps and Windows versions; idle cost. The spike's report lists them.
+- **Built on 2026-12-10,** after you found no hints on Lenovo System Update. Its `Tvsukernel.exe` asks for `requireAdministrator`.
+  - **With the held build:** `invokes.jsonl` had no invoke with it in front, ever. Every walk of its two windows found 0 clickable, in 1–82 ms. This answers "the default build's walk over an elevated window" above.
+  - **How it is built:**
+    - With `HOOTKEY_UIACCESS=1`, `build.rs` embeds the default manifest with `uiAccess="true"`. CI and tests never set it.
+    - `scripts/win-uiaccess.ps1` builds it in `target\uiaccess` and signs it. The certificate is "CN=Hootkey local signing", made in your `CurrentUser\My` with a non-exportable RSA 3072 key. It lasts 5 years, and signing uses no timestamp.
+    - As administrator, `scripts/win-uiaccess-install.ps1` trusts the certificate in `LocalMachine\Root` and copies the build to `C:\Program Files\Hootkey\`.
+  - **The macOS release certificate can't sign it.** rcodesign's certificate has two Apple extensions marked critical, which Windows doesn't know, so its chain fails with `HasNotSupportedCriticalExtension`. Built in memory with itself as the only trusted root, Spike K's certificate and the new one had no errors.
+  - **What the build adds, as decided:**
+    - Above medium integrity, `ChangeWindowMessageFilterEx` lets two messages through: `hootkey quit`'s, and tray-icon's click message (6002). tray-icon already lets `TaskbarCreated` through.
+    - Nothing runs while the session is locked, in either build. A lock stops hints as a pause does, and an unlock starts them again, in about 0.4 s, as after a display change.
+  - **Checked, with the installed build (n = 1 each):**
+    - It ran at High integrity, with `uiAccess`.
+    - **With System Update in front:** 3 invokes, at 4.9–7.9 ms to t1. Both clicks were on accessibility hints, and both landed in System Update's windows. Its walks found 8 and 4 clickable, in 60 and 28 ms.
+    - **A second Hootkey quits:** the default build, started beside it, quit. The single-instance mutex opens from medium as "already exists".
+    - **Its files stay writable:** the `run.json` it wrote from scratch has no integrity label, so medium programs can still write it.
+  - **Not checked:** the tray menu; `hootkey quit` from medium; a lock and unlock; other elevated apps and Windows' popups with this build; idle cost.
 
 ## D-047 · 2026-12-03 · A pane with no action is a gap, and a page's elements are cut to the page
 
