@@ -704,30 +704,37 @@ impl MacA11y {
     /// on, which the user asks for. The same window by its number, or an
     /// error if it went. Never on the hotkey path.
     pub fn walk_front(&self, at_hotkey: FrontWindow) -> Result<FrontWalk, String> {
-        let listed = desk::list();
-        let f = listed
-            .iter()
-            .find(|l| l.id == at_hotkey.id)
-            .ok_or("the hotkey's front window went")?;
-        let nth = listed
-            .iter()
-            .take_while(|l| l.id != f.id)
-            .filter(|l| l.what == What::Window && l.pid == f.pid && l.rect == f.rect)
-            .count();
+        // Accessibility finds a window by its app, frame and place among
+        // the app's windows with that frame, not by its number: where it
+        // was at both ends of the walk.
+        let place = |listed: &[Listed]| {
+            let f = listed.iter().find(|l| l.id == at_hotkey.id)?;
+            let nth = listed
+                .iter()
+                .take_while(|l| l.id != f.id)
+                .filter(|l| l.what == What::Window && l.pid == f.pid && l.rect == f.rect)
+                .count();
+            Some((f.pid, f.rect, nth))
+        };
+        let (pid, rect, nth) = place(&desk::list()).ok_or("the hotkey's front window went")?;
         let names = walk::Names::default();
         let t = Instant::now();
-        let root = walk::find_window(f.pid, f.rect, nth, &names).map_err(|e| format!("{e:?}"))?;
+        let root = walk::find_window(pid, rect, nth, &names).map_err(|e| format!("{e:?}"))?;
         let limits = Config::default().limits;
-        let (walked, visits) =
-            walk::walk_recorded(&root, f.rect, Some(f.rect), 200, limits, &names)
-                .map_err(|e| format!("{e:?}"))?;
+        let (walked, visits) = walk::walk_recorded(&root, rect, Some(rect), 200, limits, &names)
+            .map_err(|e| format!("{e:?}"))?;
+        let walk_time = t.elapsed();
+        if place(&desk::list()) != Some((pid, rect, nth)) {
+            // Another window may have been found in its place.
+            return Err("the hotkey's front window moved or went during the walk".into());
+        }
         Ok(FrontWalk {
-            exe: desk::exe_of(f.pid).to_string(),
-            window: f.rect,
+            exe: desk::exe_of(pid).to_string(),
+            window: rect,
             visits,
             truncated: walked.truncated,
             errors: walked.errors,
-            walk_time: t.elapsed(),
+            walk_time,
         })
     }
 
