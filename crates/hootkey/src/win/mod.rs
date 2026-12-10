@@ -442,6 +442,12 @@ impl App {
         if let Some(mut r) = self.running.take() {
             let vision = r.vision.take();
             drop(r);
+            // The hook is gone. What it sent and wasn't handled yet belongs
+            // to the engine just stopped, not to the next start's.
+            let dropped = self.hook_rx.try_iter().count();
+            if dropped > 0 {
+                tracing::debug!(dropped, "key presses from the stopped hook");
+            }
             // Its capture threads take up to a second to end, which the main
             // thread shouldn't wait for. Its loop holds the accessibility
             // provider until then, so a start right after this runs beside
