@@ -189,17 +189,24 @@ try {
     if (-not $r -or $r.data.phase -ne 'setup done') { throw 'the page could not list the cameras' }
 
     # Is the Camera app on the C920? While it streams from it, a Media
-    # Foundation open of the C920 fails with 0xC00D3704, which doesn't
-    # disturb the app (pair runs). A frame means it uses another camera.
+    # Foundation open of the C920 fails at its first read with 0xC00D3704,
+    # which doesn't disturb the app (pair runs). Only that error says so: a
+    # frame means the app uses another camera, and any other error, say the
+    # C920 not found, says nothing about the app.
     StartCameraApp
     Start-Sleep 10
     $pr = & $exe probe --backend mf --device $Device --size 640x480 --retry-ms 0 --seconds 0.5 2>$null |
         ForEach-Object { try { $_ | ConvertFrom-Json } catch { } } | Where-Object { $_.event -eq 'probe_result' }
     $state = CameraAppState
     StopCameraApp
-    Log @{ kind = 'precheck'; probe_ok = $pr.ok; probe_errors = @($pr.errors | ForEach-Object { "$($_.step) $($_.code)" }); state = $state }
+    $prErrors = @($pr.errors | ForEach-Object { "$($_.step) $($_.code)" })
+    Log @{ kind = 'precheck'; probe_ok = $pr.ok; probe_errors = $prErrors; state = $state }
     Start-Sleep 3
+    if (-not $pr) { throw "The probe of the $($Device) gave no result." }
     if ($pr.ok) { throw "The Camera app isn't using the $($Device): switch it to the $($Device) and run again." }
+    if ($prErrors -notcontains 'read 0xC00D3704') {
+        throw "Couldn't tell whether the Camera app holds the $($Device) (probe: $($prErrors -join ' ')): check that it's plugged in."
+    }
     # The ConsentStore's usage times are logged but not checked: on this
     # machine they stopped updating (no app has an entry from this week, and
     # the spike none at all), so in_use reads false even while the app streams.

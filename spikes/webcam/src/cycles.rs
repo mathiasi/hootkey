@@ -83,25 +83,40 @@ pub fn hz(given: Option<f64>) -> Result<f64, String> {
     }
 }
 
-/// The PID of the FrameServer service, or None when it isn't running.
-pub fn frameserver_pid() -> Option<u32> {
+/// The PID of the FrameServer service: None when it's stopped, and an error
+/// when the service couldn't be asked, which says nothing either way.
+pub fn frameserver_state() -> Result<Option<u32>, String> {
     // SAFETY: handles are closed below; the buffer is sized for the struct.
     unsafe {
-        let scm = OpenSCManagerW(None, None, SC_MANAGER_CONNECT).ok()?;
+        let scm = OpenSCManagerW(None, None, SC_MANAGER_CONNECT)
+            .map_err(|e| format!("OpenSCManagerW: {e}"))?;
         let svc = OpenServiceW(scm, w!("FrameServer"), SERVICE_QUERY_STATUS);
-        let pid = svc.as_ref().ok().and_then(|svc| {
-            let mut buf = [0u8; size_of::<SERVICE_STATUS_PROCESS>()];
-            let mut need = 0u32;
-            QueryServiceStatusEx(*svc, SC_STATUS_PROCESS_INFO, Some(&mut buf), &mut need).ok()?;
-            let st: SERVICE_STATUS_PROCESS = std::ptr::read_unaligned(buf.as_ptr().cast());
-            (st.dwProcessId != 0).then_some(st.dwProcessId)
-        });
+        let state = match &svc {
+            Err(e) => Err(format!("OpenServiceW(FrameServer): {e}")),
+            Ok(svc) => {
+                let mut buf = [0u8; size_of::<SERVICE_STATUS_PROCESS>()];
+                let mut need = 0u32;
+                QueryServiceStatusEx(*svc, SC_STATUS_PROCESS_INFO, Some(&mut buf), &mut need)
+                    .map_err(|e| format!("QueryServiceStatusEx(FrameServer): {e}"))
+                    .map(|()| {
+                        let st: SERVICE_STATUS_PROCESS =
+                            std::ptr::read_unaligned(buf.as_ptr().cast());
+                        (st.dwProcessId != 0).then_some(st.dwProcessId)
+                    })
+            }
+        };
         if let Ok(svc) = svc {
             let _ = CloseServiceHandle(svc);
         }
         let _ = CloseServiceHandle(scm);
-        pid
+        state
     }
+}
+
+/// The PID of the FrameServer service, or None when it isn't running or
+/// couldn't be asked: for measuring, where a missing share is shown as such.
+pub fn frameserver_pid() -> Option<u32> {
+    frameserver_state().ok().flatten()
 }
 
 /// The cycle counter of any process, from the system's process list, with

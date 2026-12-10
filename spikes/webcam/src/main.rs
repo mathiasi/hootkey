@@ -379,13 +379,19 @@ mod windows_main {
             "frameserver" => {
                 let out = Out::new(a.log.as_deref(), true)?;
                 let hz = cycles::hz(a.hz)?;
+                // "Not running" only from a query that worked: a failed
+                // one is an error, never a free camera.
+                let before = cycles::frameserver_state()?;
                 let a0 = cycles::snap();
                 std::thread::sleep(Duration::from_secs_f64(a.seconds.unwrap_or(3.0)));
                 let b0 = cycles::snap();
+                let after = cycles::frameserver_state()?;
                 // frameserver_pct is None when it started, stopped or
-                // restarted within the window.
-                out.value(&json!({"event": "frameserver",
-                    "running": a0.fs_pid.is_some() || b0.fs_pid.is_some(),
+                // restarted within the window, or its cycles couldn't be read.
+                let running = [before, a0.fs_pid, b0.fs_pid, after]
+                    .iter()
+                    .any(Option::is_some);
+                out.value(&json!({"event": "frameserver", "running": running,
                     "cycles": cycles::share(&a0, &b0, hz), "hz": hz}));
                 out.check()?;
                 Ok(0)
