@@ -16,10 +16,10 @@
 # 3. Puts that certificate in LocalMachine\Root, if it isn't there yet.
 #    Windows then trusts whatever its key signs. It shows the certificate
 #    and asks first.
-# 4. Checks that Windows now finds the copy's signature valid, asks a
-#    Hootkey running from the install folder to quit, and moves the copy
-#    over hootkey.exe. uiAccess needs both: a trusted signature, and a
-#    folder only administrators can write to.
+# 4. Checks that Windows now finds the copy's signature valid, has the copy
+#    ask a Hootkey running from the install folder to quit, and puts the
+#    copy in place of hootkey.exe. uiAccess needs both: a trusted
+#    signature, and a folder only administrators can write to.
 #
 # If a step fails, the old hootkey.exe stays as it was, the copy is
 # deleted, and a certificate this run trusted is taken out again.
@@ -42,7 +42,8 @@ $exe = Join-Path $repo 'out\windows\uiaccess\hootkey.exe'
 $cer = Join-Path $repo 'out\windows\uiaccess\hootkey-signing.cer'
 $installDir = Join-Path $env:ProgramFiles 'Hootkey'
 $installed = Join-Path $installDir 'hootkey.exe'
-$staged = Join-Path $installDir 'hootkey.exe.new'
+# An .exe, so it can be started to send `quit` (step 4).
+$staged = Join-Path $installDir 'hootkey-new.exe'
 foreach ($f in $exe, $cer) {
     if (-not (Test-Path $f)) { throw "No $f. Run scripts\win-uiaccess.ps1 first." }
 }
@@ -66,6 +67,12 @@ function Assert-Signed([string]$file, [string[]]$accept) {
 # if the move then fails, such as while a scanner holds the new file open.
 function Set-Installed([string]$new, [string]$target) {
     $old = "$target.old"
+    # A run that failed between the two renames below, and then failed to
+    # put the old build back, left it only as $old: put it back first, so
+    # it isn't deleted.
+    if (-not (Test-Path -LiteralPath $target) -and (Test-Path -LiteralPath $old)) {
+        Rename-Item -LiteralPath $old (Split-Path $target -Leaf)
+    }
     Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
     $hadOld = Test-Path -LiteralPath $target
     if ($hadOld) { Rename-Item -LiteralPath $target (Split-Path $old -Leaf) }
@@ -101,13 +108,23 @@ try {
         $trusted = $true
     }
 
-    # 4. Valid now, then replace the installed one. The Hootkey asked to
-    # quit is the one in this folder, which only an administrator could
-    # have put there.
+    # 4. Valid now, then replace the installed one. A Hootkey running from
+    # this folder is asked to quit by the new copy, just checked: so the
+    # installed one is never run as administrator, and it needn't still
+    # start, as it may not once its signature has expired. `quit` finds
+    # Hootkey by its window, so it reaches only this session's; one in
+    # another user's session, or one that doesn't quit, is stopped.
     Assert-Signed $staged 'Valid'
     $running = @(Get-Process hootkey -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $installed })
     if ($running.Count -gt 0) {
-        Start-Process -FilePath $installed -ArgumentList quit -Wait
+        $session = (Get-Process -Id $PID).SessionId
+        if (@($running | Where-Object { $_.SessionId -eq $session }).Count -gt 0) {
+            try {
+                Start-Process -FilePath $staged -ArgumentList quit -Wait
+            } catch {
+                Write-Warning "Couldn't ask Hootkey to quit, so it is stopped instead: $_"
+            }
+        }
         $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
         $running | Where-Object { -not $_.HasExited } | Stop-Process -Force
     }

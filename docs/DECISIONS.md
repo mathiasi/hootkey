@@ -629,7 +629,9 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
       - It reads the certificate once, and trusts that copy, not the file.
       - It checks the build's signature on a copy inside the install folder, where only administrators can change it, before moving it into place.
       - A failed run leaves the old build as it was, and takes out a root it added. The new build takes the old one's place by renames alone. `Move-Item -Force` deletes the old file first, and keeps it deleted if the move then fails, as it did here with the new file held open.
-      - CodeRabbit found that both the certificate and the build were read again after they were checked, and that `Move-Item -Force` could lose the old build.
+      - If a failed run left the old build only as `hootkey.exe.old`, the next run puts it back first.
+      - The new copy, just checked, sends `quit` to a Hootkey running from the install folder. So the installed exe is never run as administrator, and it needn't still start, as it may not once its signature has expired. `quit` reaches only the script's own session, so it is sent only if Hootkey runs there. A Hootkey in another user's session, or one that doesn't quit in 10 s, is stopped.
+      - CodeRabbit found these: the certificate and the build were read again after they were checked, `Move-Item -Force` could lose the old build, a retry could delete the backup, and the quit could reach the wrong session or fail to start.
   - **The macOS release certificate can't sign it.** rcodesign's certificate has two Apple extensions marked critical, which Windows doesn't know, so its chain fails with `HasNotSupportedCriticalExtension`. Built in memory with itself as the only trusted root, Spike K's certificate and the new one had no errors.
   - **What the build adds, as decided:**
     - Above medium integrity, `ChangeWindowMessageFilterEx` lets two messages through: `hootkey quit`'s, and tray-icon's click message (6002). tray-icon already lets `TaskbarCreated` through.
