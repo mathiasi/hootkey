@@ -92,6 +92,7 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
     - Actions, JavaScript and TypeScript, and Python passed.
     - Swift failed: its autobuild found nothing to build.
     - The setup API rejects `rust` in a list of languages, even though it detects Rust. So Swift couldn't be left out there without losing Rust.
+  - **Default setup's Swift configuration** stayed on CodeQL's tool status page with its 3 errors, as the only configuration left under default setup. The other 4 languages' categories moved to the workflow, whose newer analyses took them over. On 2026-12-10 its one analysis, with no results, was deleted with `gh`, at your request, and the page now lists only the workflow.
   - **CodeQL's advanced setup**, on PR #58: all 4 languages passed, under the SHA pinning rule. Rust took 11 minutes, the others under a minute.
   - **CodeQL's first run on main**, on #58's merge commit `8c5cdfc`: each of the 4 languages uploaded its results, with CodeQL 2.27.6. If `codeql.yml` is ever removed, nothing turns default setup back on.
     - Actions, Python and Rust found nothing.
