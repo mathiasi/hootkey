@@ -20,8 +20,8 @@
 #   any 0x........ error code in its window's text, read through UI
 #   Automation. Only the codes are logged.
 #
-# First it checks that no app is streaming from the C920, then that the Camera
-# app uses it, and stops if not.
+# First it checks that no app is streaming from a camera, by FrameServer's
+# load, then that the Camera app uses the C920, and stops if not.
 #
 # The Chrome is a separate instance with a throwaway profile in %TEMP%,
 # started with --use-fake-ui-for-media-stream so it doesn't ask for the
@@ -151,13 +151,17 @@ function StopSpike($s, [string]$stop) {
 }
 
 if (Get-Process WindowsCamera -ErrorAction SilentlyContinue) { throw 'The Camera app is already open; close it first.' }
-# No other app may be streaming from the C920: shared mode's cases would stop
-# its video. While another app streams, a Media Foundation open fails at its
-# first read with 0xC00D3704 and leaves that app alone.
-$free = & $exe probe --backend mf --device $Device --size 640x480 --retry-ms 0 --seconds 0.5 2>$null |
-    ForEach-Object { try { $_ | ConvertFrom-Json } catch { } } | Where-Object { $_.event -eq 'probe_result' }
-if (-not $free.ok) {
-    throw "The $($Device) isn't free ($(@($free.errors | ForEach-Object { "$($_.step) $($_.code)" }) -join ' ')): close what uses it first."
+# No other app may be streaming from a camera: shared mode's cases would stop
+# its video. This is read without opening the camera, since an exclusive open
+# would itself stop a shared-mode reader. Windows stops FrameServer when no
+# app uses a camera. While it runs, a stream cost it at least 0.36% of a core
+# in bench (n = 26), and no stream 0.017-0.034% (n = 2).
+$fs = & $exe frameserver --seconds 3 2>$null |
+    ForEach-Object { try { $_ | ConvertFrom-Json } catch { } } | Where-Object { $_.event -eq 'frameserver' }
+if (-not $fs) { throw "Couldn't read FrameServer's load." }
+$fsPct = $fs.cycles.frameserver_pct
+if ($fs.running -and -not ($null -ne $fsPct -and $fsPct -lt 0.15)) {
+    throw "An app may be using a camera (FrameServer: $(if ($null -ne $fsPct) { "$([Math]::Round($fsPct, 3)) % of a core" } else { 'started or stopped meanwhile' })): close it first."
 }
 
 # The page server.

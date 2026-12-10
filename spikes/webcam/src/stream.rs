@@ -447,9 +447,13 @@ pub fn stream(a: StreamArgs, out: &Out) -> i32 {
     };
     let (mut ok, stopped) = session(&a, out, hz, 1, a.seconds, !a.reopen, go.as_ref());
     // Told to stop: no second session, which would take the camera again.
+    // That holds for a stop during the pause before it, too.
     if ok && a.reopen && !stopped {
         std::thread::sleep(Duration::from_secs(1));
-        ok = session(&a, out, hz, 2, 3.0, true, go.as_ref()).0;
+        let stop_pending = go.as_ref().is_some_and(|rx| rx.try_recv().is_ok());
+        if !stop_pending {
+            ok = session(&a, out, hz, 2, 3.0, true, go.as_ref()).0;
+        }
     }
     out.value(&json!({"event": "end", "at_us": now_us()}));
     i32::from(!ok)

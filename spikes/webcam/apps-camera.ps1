@@ -4,7 +4,7 @@
 # busy, switched to another camera and stayed on it, so most of its app cases
 # weren't about the C920. Here every case first checks that the app's saved
 # camera is the C920, and skips when it isn't. The run starts only when no
-# app is streaming from the C920.
+# app is streaming from a camera, by FrameServer's load.
 #
 # Hands-off, about 4 minutes: run it only with the user's OK, and not while
 # the session is locked. Set the Camera app to the C920 first. From the
@@ -282,11 +282,15 @@ function SpikeFirst([string]$b) {
 
 $vid = SavedVid
 if ($vid -ne $DeviceVid) { throw "The Camera app's saved camera has vendor ID $vid, not the $($Device)'s $($DeviceVid): switch it to the $($Device) first." }
-# No other app may be streaming from the C920: the shared-mode cases would
-# stop its video. The probe fails with 0xC00D3704 then, and leaves it alone.
-$free = Probe 'start-free'
-if (-not $free.ok) { throw "The $($Device) isn't free ($($free.errors -join ' ')): close what uses it first." }
+# No other app may be streaming from a camera: the shared-mode cases would
+# stop its video. This is read without opening the camera, since an exclusive
+# open would itself stop a shared-mode reader. Windows stops FrameServer when
+# no app uses a camera. While it runs, a stream cost it at least 0.36% of a
+# core in bench (n = 26), and no stream 0.017-0.034% (n = 2).
 $base = FsLoad 3
+if ($base -eq 'changed' -or ($base -is [double] -and $base -ge 0.15)) {
+    throw "An app may be using a camera (FrameServer: $base % of a core): close it first."
+}
 Log @{ kind = 'start'; backends = $Backends; size = $Size; hz = $hz; fs_idle = $base; saved_vid = $vid }
 Say "log $log; FrameServer idle: $base % of a core"
 
@@ -299,7 +303,8 @@ try {
         if (Get-Process LogonUI -ErrorAction SilentlyContinue) { throw 'The session was locked: stopping.' }
         AppFirst $b
     }
-    foreach ($b in 'winrt-shared', 'mf') {
+    # Only the backends asked for, so -Backends can leave shared mode out.
+    foreach ($b in @('winrt-shared', 'mf') | Where-Object { $Backends -contains $_ }) {
         if (Get-Process LogonUI -ErrorAction SilentlyContinue) { throw 'The session was locked: stopping.' }
         SpikeFirst $b
     }

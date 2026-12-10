@@ -10,6 +10,11 @@
 //!   webcam bench [--backends B,..] [--sizes 320x240,640x480] [--runs 3] [--seconds 15]
 //!   webcam pair [--first B,..] [--second B,..] [--size 640x480]
 //!   webcam serve [--port 0]
+//!   webcam frameserver [--seconds 3] [--hz HZ]
+//!
+//! `frameserver` reads whether any app is using a camera without opening
+//! one: FrameServer's share of a core over the window, or that it isn't
+//! running, as Windows has it when no app uses a camera.
 //!
 //! B is nokhwa, mf, winrt-exclusive or winrt-shared.
 //!
@@ -64,7 +69,7 @@ use windows_main::run_cli;
 #[cfg(windows)]
 mod windows_main {
     use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use serde_json::json;
     use windows::Win32::System::Power::{
@@ -370,6 +375,20 @@ mod windows_main {
                 let path = a.log.clone().unwrap_or_else(|| default_log("serve"));
                 let out = Out::new(Some(&path), true)?;
                 serve::serve(a.port, &out).map(|()| 0)
+            }
+            "frameserver" => {
+                let out = Out::new(a.log.as_deref(), true)?;
+                let hz = cycles::hz(a.hz)?;
+                let a0 = cycles::snap();
+                std::thread::sleep(Duration::from_secs_f64(a.seconds.unwrap_or(3.0)));
+                let b0 = cycles::snap();
+                // frameserver_pct is None when it started, stopped or
+                // restarted within the window.
+                out.value(&json!({"event": "frameserver",
+                    "running": a0.fs_pid.is_some() || b0.fs_pid.is_some(),
+                    "cycles": cycles::share(&a0, &b0, hz), "hz": hz}));
+                out.check()?;
+                Ok(0)
             }
             other => Err(format!("unknown command {other}\n{USAGE}")),
         }
