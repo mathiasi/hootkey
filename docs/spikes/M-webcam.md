@@ -5,7 +5,7 @@ Status, 2026-12-10: done. This is M4's step 1 in [M4.md](../plans/M4.md). The de
 - It asks for 640×480 YUY2 at 10 fps.
 - It never disturbs a call that's already running. But a call that starts while Hootkey reads can't have the camera, so you pause Hootkey from the tray first.
 
-The tool is `spikes/webcam`, run as `out\windows\webcam.exe devices|stream|probe|bench|pair|serve` from the repository's root:
+The tool is `spikes/webcam`, run as `out\windows\webcam.exe devices|stream|probe|bench|pair|serve` from the repository's root. It was built in the devcontainer with `bash scripts/win-build.sh --release --manifest-path spikes/webcam/Cargo.toml`, which puts the exe in `out/windows/`. A native `cargo build --release --manifest-path spikes/webcam/Cargo.toml` on Windows builds it too; copy the exe there from the target folder.
 - **Three ways to read the camera, four backends:**
   - `nokhwa`: nokhwa 0.10.11 with its Media Foundation backend, as its README shows: an exact format, `open_stream`, then `frame_raw` per frame.
   - `mf`: Media Foundation through our `windows` crate (0.62.2): the device's activation object, its media source, and a synchronous source reader with converters off.
@@ -18,7 +18,7 @@ The tool is `spikes/webcam`, run as `out\windows\webcam.exe devices|stream|probe
   - The page is served by `webcam serve` on 127.0.0.1. It opens the C920 with `getUserMedia`, as a video call in the browser would, and counts frames with `MediaStreamTrackProcessor`. It shows no video.
   - Chrome is a separate instance with a throwaway profile in %TEMP%. It's started with `--use-fake-ui-for-media-stream`, so it doesn't ask for the camera. Chrome showed its warning bar for an unsupported command-line flag, but the flag worked: every page opened the camera with no one clicking.
   - Whether the Camera app holds the C920 is read with a probe that doesn't retry. Whether its video flows is read from FrameServer's cycles. Which camera it will open is read from the USB vendor ID in its settings file.
-- **Privacy:** frames stay in memory and are dropped after the conversions. The logs, in `spikes/webcam/logs/` (git-ignored), hold times, counts, sizes, cycles, formats and error codes only. The Camera app shows its own preview while it's open; nothing of ours sees it.
+- **Privacy:** frames stay in memory and are dropped after the conversions. The logs, in `spikes/webcam/logs/` (git-ignored), hold times, counts, sizes, cycles, formats and error codes, with the error messages Windows and the browser give for them, such as "Could not start video source". The Camera app shows its own preview while it's open; nothing of ours sees it.
 
 The machine: an i7-12700H, Windows 11 Enterprise 26H2 (build 26300), the C920 on USB. Hootkey's held build ran throughout; it doesn't use the camera.
 

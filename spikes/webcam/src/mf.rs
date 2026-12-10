@@ -5,7 +5,7 @@
 //! the source and the activation object down, as Microsoft's capture
 //! samples do.
 
-use std::sync::Once;
+use std::sync::OnceLock;
 use std::sync::mpsc::Sender;
 
 use serde::Serialize;
@@ -28,14 +28,16 @@ use crate::convert::{Frame, Pix};
 
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 
+/// Starts Media Foundation once per process. Later calls get the first
+/// call's result, failure included.
 pub fn startup() -> Result<(), CamError> {
-    static ONCE: Once = Once::new();
-    let mut r = Ok(());
-    ONCE.call_once(|| {
-        // SAFETY: once per process; MFShutdown is left to process exit.
-        r = unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }.map_err(werr("startup"));
-    });
-    r
+    static RESULT: OnceLock<Result<(), CamError>> = OnceLock::new();
+    RESULT
+        .get_or_init(|| {
+            // SAFETY: once per process; MFShutdown is left to process exit.
+            unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }.map_err(werr("startup"))
+        })
+        .clone()
 }
 
 fn video_attrs() -> Result<IMFAttributes, CamError> {

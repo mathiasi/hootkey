@@ -338,11 +338,46 @@ fn bench_one(
         out,
         tag,
     );
-    if ready.is_none() {
+    // Without the second session there's no release to time, but the first
+    // session's open, steady window and close still count.
+    if ready.is_some() {
+        r.release_ms = release_ms(c, &mut kid, out, tag);
+    } else {
         kid.go();
-        kid.finish(Duration::from_secs(15), out, tag);
-        return r;
     }
+    kid.finish(Duration::from_secs(15), out, tag);
+    r.first_cold = first_frame_ms(&kid, 1);
+    r.first_warm = first_frame_ms(&kid, 2);
+    let frames = kid.find("frames", Some(1));
+    r.grey_p50 = f(frames, &["stats", "grey_ms", "p50"]);
+    r.rgb_p50 = f(frames, &["stats", "rgb_ms", "p50"]);
+    let steady = kid.find("steady", Some(1));
+    r.own_pct = f(steady, &["cycles", "own_pct"]);
+    r.fs_pct = f(steady, &["cycles", "frameserver_pct"]);
+    // Frame rates over the steady window, from the status lines around it.
+    let statuses: Vec<&Value> = kid
+        .lines
+        .iter()
+        .filter(|v| is(v, "status") && v.get("session").and_then(Value::as_u64) == Some(1))
+        .collect();
+    if statuses.len() >= 4 {
+        let (a, b) = (statuses[2], statuses[statuses.len() - 1]);
+        let secs =
+            (f(Some(b), &["at_us"]).unwrap_or(0.0) - f(Some(a), &["at_us"]).unwrap_or(0.0)) / 1e6;
+        let d = |k: &str| f(Some(b), &[k]).unwrap_or(0.0) - f(Some(a), &[k]).unwrap_or(0.0);
+        if secs > 0.0 {
+            r.kept_fps = Some(d("frames_kept") / secs);
+            r.in_fps = Some(d("frames_in") / secs);
+        }
+    }
+    r.close_ms = f(kid.find("closed", Some(1)), &["close_ms"]);
+    r
+}
+
+/// With the reader's second session ready to close: closes it, and times
+/// how long after the close another app's first frame comes.
+fn release_ms(c: &Common, kid: &mut Kid, out: &Out, tag: &Value) -> Option<f64> {
+    let mut release = None;
     let ptag = json!({"probe_for": tag});
     let probe = spawn(
         &[
@@ -372,37 +407,11 @@ fn bench_one(
         p.go();
         let pr = p.until("probe_result", Duration::from_secs(30), out, &ptag);
         if let (Some(end), Some(first)) = (closed_end, f(pr.as_ref(), &["first_frame_us"])) {
-            r.release_ms = Some((first - end) / 1000.0);
+            release = Some((first - end) / 1000.0);
         }
         p.finish(Duration::from_secs(10), out, &ptag);
     }
-    kid.finish(Duration::from_secs(15), out, tag);
-    r.first_cold = first_frame_ms(&kid, 1);
-    r.first_warm = first_frame_ms(&kid, 2);
-    let frames = kid.find("frames", Some(1));
-    r.grey_p50 = f(frames, &["stats", "grey_ms", "p50"]);
-    r.rgb_p50 = f(frames, &["stats", "rgb_ms", "p50"]);
-    let steady = kid.find("steady", Some(1));
-    r.own_pct = f(steady, &["cycles", "own_pct"]);
-    r.fs_pct = f(steady, &["cycles", "frameserver_pct"]);
-    // Frame rates over the steady window, from the status lines around it.
-    let statuses: Vec<&Value> = kid
-        .lines
-        .iter()
-        .filter(|v| is(v, "status") && v.get("session").and_then(Value::as_u64) == Some(1))
-        .collect();
-    if statuses.len() >= 4 {
-        let (a, b) = (statuses[2], statuses[statuses.len() - 1]);
-        let secs =
-            (f(Some(b), &["at_us"]).unwrap_or(0.0) - f(Some(a), &["at_us"]).unwrap_or(0.0)) / 1e6;
-        let d = |k: &str| f(Some(b), &[k]).unwrap_or(0.0) - f(Some(a), &[k]).unwrap_or(0.0);
-        if secs > 0.0 {
-            r.kept_fps = Some(d("frames_kept") / secs);
-            r.in_fps = Some(d("frames_in") / secs);
-        }
-    }
-    r.close_ms = f(kid.find("closed", Some(1)), &["close_ms"]);
-    r
+    release
 }
 
 /// Frames counted in A's status lines between two times.
@@ -526,6 +535,10 @@ pub fn pair(c: &Common, firsts: &[Backend], seconds: &[Backend], size: (u32, u32
                 .find("open_failed", None)
                 .and_then(|v| v.get("error"))
                 .cloned();
+            // Opened only if it said so; a reader that exited before
+            // "opened" or "open_failed" didn't open. The console and the
+            // log use this one value.
+            let b_opened = b_open_err.is_none() && kb.find("opened", None).is_some();
             let b_first = kb.find("first_frame", None).is_some();
             let b_frames = kb
                 .find("frames", None)
@@ -561,7 +574,7 @@ pub fn pair(c: &Common, firsts: &[Backend], seconds: &[Backend], size: (u32, u32
                 .cloned();
             out.value(&json!({"kind": "pair_result", "pair": tag, "first_opened": true,
                 "b_seconds": ms_between(b_start, b_end) / 1000.0,
-                "second": {"opened": b_open_err.is_none() && kb.find("opened", None).is_some(), "open_error": b_open_err,
+                "second": {"opened": b_opened, "open_error": b_open_err,
                     "got_frame": b_first, "open_to_first_ms": b_open_to_first, "frames_in": b_frames,
                     "read_errors": b_read_errors, "format": b_format},
                 "first_during": {"frames_in": a_during, "seconds": a_during_s, "max_frame_age_ms": a_max_age, "format": a_format},
@@ -571,7 +584,7 @@ pub fn pair(c: &Common, firsts: &[Backend], seconds: &[Backend], size: (u32, u32
                 "{:16} then {:16}: second opened {}, frames {:?}, error {}; first got {:?} frames meanwhile (max gap {:?} ms), {:?} in the {:?} s after",
                 a.name(),
                 b.name(),
-                b_open_err.is_none(),
+                b_opened,
                 b_frames,
                 b_open_err
                     .as_ref()

@@ -3,7 +3,8 @@
 # (docs/plans/M4.md, step 1). In apps-check.ps1 the app, finding the C920
 # busy, switched to another camera and stayed on it, so most of its app cases
 # weren't about the C920. Here every case first checks that the app's saved
-# camera is the C920, and skips when it isn't.
+# camera is the C920, and skips when it isn't. The run starts only when no
+# app is streaming from the C920.
 #
 # Hands-off, about 4 minutes: run it only with the user's OK, and not while
 # the session is locked. Set the Camera app to the C920 first. From the
@@ -99,8 +100,6 @@ public static class Fs {
 }
 }
 '@
-# ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED, to keep the display on; no setting changes.
-[void][HootkeyWebcam.Fs]::SetThreadExecutionState([Convert]::ToUInt32('80000003', 16))
 
 $freq = [Diagnostics.Stopwatch]::Frequency
 function NowUs { [long]([Diagnostics.Stopwatch]::GetTimestamp() * 1000000.0 / $freq) }
@@ -283,10 +282,17 @@ function SpikeFirst([string]$b) {
 
 $vid = SavedVid
 if ($vid -ne $DeviceVid) { throw "The Camera app's saved camera has vendor ID $vid, not the $($Device)'s $($DeviceVid): switch it to the $($Device) first." }
+# No other app may be streaming from the C920: the shared-mode cases would
+# stop its video. The probe fails with 0xC00D3704 then, and leaves it alone.
+$free = Probe 'start-free'
+if (-not $free.ok) { throw "The $($Device) isn't free ($($free.errors -join ' ')): close what uses it first." }
 $base = FsLoad 3
 Log @{ kind = 'start'; backends = $Backends; size = $Size; hz = $hz; fs_idle = $base; saved_vid = $vid }
 Say "log $log; FrameServer idle: $base % of a core"
 
+# Keep the display on and the machine awake while this runs; finally clears
+# it. No setting changes. ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED.
+[void][HootkeyWebcam.Fs]::SetThreadExecutionState([Convert]::ToUInt32('80000003', 16))
 try {
     $order = @($Backends | Where-Object { $_ -ne 'winrt-shared' }) + @($Backends | Where-Object { $_ -eq 'winrt-shared' })
     foreach ($b in $order) {
@@ -299,6 +305,8 @@ try {
     }
 } finally {
     StopCameraApp
+    # ES_CONTINUOUS alone: the display and the machine may sleep again.
+    [void][HootkeyWebcam.Fs]::SetThreadExecutionState([Convert]::ToUInt32('80000000', 16))
     Log @{ kind = 'end'; saved_vid = (SavedVid) }
     Say "done; the app's saved camera now has vendor ID $(SavedVid)"
 }

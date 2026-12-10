@@ -105,8 +105,10 @@ fn reader(cfg: Config, keep_fps: f64, stop: Arc<AtomicBool>, c: Arc<Counters>, t
         t0,
     });
 
-    // Keep a frame when it's due, with 15% slack for jitter; a missed slot
-    // isn't made up later in a burst.
+    // Keep a frame when it's due, with 15% slack for jitter. After a gap
+    // longer than a period, the next frame is due at once, so a missed slot
+    // is made up by at most one frame, never a burst. The write-up's runs
+    // used this rule.
     let period_us = (1e6 / keep_fps) as i64;
     let slack_us = period_us * 15 / 100;
     let mut due: Option<i64> = None;
@@ -114,20 +116,13 @@ fn reader(cfg: Config, keep_fps: f64, stop: Arc<AtomicBool>, c: Arc<Counters>, t
     let (mut grey, mut rgb) = (Vec::new(), Vec::new());
     let (mut grey_us, mut rgb_us, mut gaps) = (Vec::new(), Vec::new(), Vec::new());
     let mut bad = 0u64;
+    let mut first_sent = false;
     let mut errors_sent = 0;
     while !stop.load(Ordering::Relaxed) {
         let r = camera.read(&mut |f| {
             let now = now_us();
-            let n = c.frames_in.fetch_add(1, Ordering::Relaxed);
+            c.frames_in.fetch_add(1, Ordering::Relaxed);
             c.last_frame_us.store(now, Ordering::Relaxed);
-            if n == 0 {
-                let _ = tx.send(Msg::FirstFrame {
-                    at: now,
-                    pix: f.pix,
-                    width: f.width,
-                    height: f.height,
-                });
-            }
             if let Some(prev) = last_in {
                 gaps.push(ms_between(prev, now) as f32);
             }
@@ -135,6 +130,16 @@ fn reader(cfg: Config, keep_fps: f64, stop: Arc<AtomicBool>, c: Arc<Counters>, t
             if f.check().is_err() {
                 bad += 1;
                 return;
+            }
+            // The first frame that passes the check, which pair waits for.
+            if !first_sent {
+                first_sent = true;
+                let _ = tx.send(Msg::FirstFrame {
+                    at: now,
+                    pix: f.pix,
+                    width: f.width,
+                    height: f.height,
+                });
             }
             if due.is_some_and(|d| now < d - slack_us) {
                 return;
@@ -251,7 +256,8 @@ fn steps_json(steps: &[(String, f64)]) -> serde_json::Value {
 }
 
 /// Runs one session; `last` decides whether it waits for the handshake
-/// before closing. Returns whether the camera opened.
+/// before closing. Returns whether the camera opened, and whether a line on
+/// stdin or the stop file ended the reading.
 fn session(
     a: &StreamArgs,
     out: &Out,
@@ -260,7 +266,7 @@ fn session(
     seconds: f64,
     last: bool,
     go: Option<&Receiver<()>>,
-) -> bool {
+) -> (bool, bool) {
     let s = Session::start(&a.cfg, a.keep_fps);
     let begun = Instant::now();
     let mut opened_at: Option<Instant> = None;
@@ -300,7 +306,12 @@ fn session(
     };
     let mut pending = Vec::new();
     loop {
-        let wait = next_status.saturating_duration_since(Instant::now());
+        let mut wait = next_status.saturating_duration_since(Instant::now());
+        if a.stop_file.is_some() {
+            // Nothing wakes this loop when the stop file appears, so look
+            // at least every 100 ms, as often as the file is polled.
+            wait = wait.min(Duration::from_millis(100));
+        }
         match s.rx.recv_timeout(wait) {
             Ok(m @ (Msg::Closed { .. } | Msg::Done(_))) => {
                 pending.push(m);
@@ -414,11 +425,17 @@ fn session(
     if let Some(h) = s.handle.take() {
         let _ = h.join();
     }
-    ok
+    (ok, got_go)
 }
 
 pub fn stream(a: StreamArgs, out: &Out) -> i32 {
-    let hz = a.hz.unwrap_or_else(cycles::core_hz);
+    let hz = match cycles::hz(a.hz) {
+        Ok(hz) => hz,
+        Err(e) => {
+            out.value(&json!({"event": "error", "error": e}));
+            return 2;
+        }
+    };
     out.value(
         &json!({"event": "start", "backend": a.cfg.backend, "device": a.cfg.device,
         "width": a.cfg.width, "height": a.cfg.height, "fps": a.cfg.fps, "keep_fps": a.keep_fps,
@@ -428,10 +445,11 @@ pub fn stream(a: StreamArgs, out: &Out) -> i32 {
         Some(f) => Some(stop_file(f.clone())),
         None => a.handshake.then(stdin_lines),
     };
-    let ok = session(&a, out, hz, 1, a.seconds, !a.reopen, go.as_ref());
-    if ok && a.reopen {
+    let (mut ok, stopped) = session(&a, out, hz, 1, a.seconds, !a.reopen, go.as_ref());
+    // Told to stop: no second session, which would take the camera again.
+    if ok && a.reopen && !stopped {
         std::thread::sleep(Duration::from_secs(1));
-        session(&a, out, hz, 2, 3.0, true, go.as_ref());
+        ok = session(&a, out, hz, 2, 3.0, true, go.as_ref()).0;
     }
     out.value(&json!({"event": "end", "at_us": now_us()}));
     i32::from(!ok)
@@ -451,7 +469,13 @@ pub fn probe(a: ProbeArgs, out: &Out) -> i32 {
     if a.cfg.backend == Backend::Mf {
         let _ = crate::mf::startup();
     }
-    // A stuck read must not hang the parent.
+    if a.wait_go {
+        out.value(&json!({"event": "probe_ready", "at_us": now_us()}));
+        let mut line = String::new();
+        let _ = std::io::stdin().lock().read_line(&mut line);
+    }
+    // A stuck read must not hang the parent. The watchdog starts with the
+    // camera work, after "go": the wait for it is the parent's to bound.
     let limit = Duration::from_millis(a.retry_ms)
         + Duration::from_secs_f64(a.seconds)
         + Duration::from_secs(10);
@@ -460,11 +484,6 @@ pub fn probe(a: ProbeArgs, out: &Out) -> i32 {
         println!("{}", json!({"event": "probe_stuck", "at_us": now_us()}));
         std::process::exit(4);
     });
-    if a.wait_go {
-        out.value(&json!({"event": "probe_ready", "at_us": now_us()}));
-        let mut line = String::new();
-        let _ = std::io::stdin().lock().read_line(&mut line);
-    }
     let go = now_us();
     let mut attempts = 0u32;
     let mut errors: Vec<CamError> = Vec::new();
@@ -487,11 +506,14 @@ pub fn probe(a: ProbeArgs, out: &Out) -> i32 {
                 let mut first = None;
                 let mut frames = 0u64;
                 let mut read_err = None;
+                // Only frames that pass the check count: a sample with no
+                // usable picture isn't the camera working.
                 let until = Instant::now() + Duration::from_secs(3);
                 while first.is_none() && Instant::now() < until {
-                    match camera.read(&mut |_| {}) {
-                        Ok(Read::Frame) => first = Some(now_us()),
-                        Ok(Read::Nothing) => {}
+                    let mut valid = false;
+                    match camera.read(&mut |f| valid = f.check().is_ok()) {
+                        Ok(Read::Frame) if valid => first = Some(now_us()),
+                        Ok(_) => {}
                         Err(e) => {
                             read_err = Some(e);
                             break;
@@ -501,7 +523,10 @@ pub fn probe(a: ProbeArgs, out: &Out) -> i32 {
                 if let Some(first) = first {
                     let t = Instant::now();
                     while t.elapsed().as_secs_f64() < a.seconds {
-                        if let Ok(Read::Frame) = camera.read(&mut |_| {}) {
+                        let mut valid = false;
+                        if let Ok(Read::Frame) = camera.read(&mut |f| valid = f.check().is_ok())
+                            && valid
+                        {
                             frames += 1;
                         }
                     }
@@ -526,7 +551,9 @@ pub fn probe(a: ProbeArgs, out: &Out) -> i32 {
                 }
             }
         }
-        if ms_between(go, now_us()) > a.retry_ms as f64 {
+        // No attempt starts after the deadline: give up now if the next
+        // one, 50 ms on, would.
+        if ms_between(go, now_us()) + 50.0 > a.retry_ms as f64 {
             out.value(
                 &json!({"event": "probe_result", "ok": false, "backend": a.cfg.backend,
                 "go_us": go, "attempts": attempts, "errors": errors, "gave_up_us": now_us()}),

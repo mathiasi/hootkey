@@ -20,7 +20,8 @@
 #   any 0x........ error code in its window's text, read through UI
 #   Automation. Only the codes are logged.
 #
-# First it checks that the Camera app uses the C920, and stops if not.
+# First it checks that no app is streaming from the C920, then that the Camera
+# app uses it, and stops if not.
 #
 # The Chrome is a separate instance with a throwaway profile in %TEMP%,
 # started with --use-fake-ui-for-media-stream so it doesn't ask for the
@@ -49,9 +50,6 @@ Add-Type -AssemblyName UIAutomationTypes
 Add-Type -Namespace HootkeyWebcam -Name Native -MemberDefinition @'
 [DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint flags);
 '@
-# Keep the display on and the machine awake while this runs; no setting changes.
-# ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED; a bare 0x80000003 is a negative Int32 here.
-[void][HootkeyWebcam.Native]::SetThreadExecutionState([Convert]::ToUInt32('80000003', 16))
 
 $freq = [Diagnostics.Stopwatch]::Frequency
 # QPC microseconds, as the spike's own `at_us`.
@@ -150,6 +148,14 @@ function StopSpike($s, [string]$stop) {
 }
 
 if (Get-Process WindowsCamera -ErrorAction SilentlyContinue) { throw 'The Camera app is already open; close it first.' }
+# No other app may be streaming from the C920: shared mode's cases would stop
+# its video. While another app streams, a Media Foundation open fails at its
+# first read with 0xC00D3704 and leaves that app alone.
+$free = & $exe probe --backend mf --device $Device --size 640x480 --retry-ms 0 --seconds 0.5 2>$null |
+    ForEach-Object { try { $_ | ConvertFrom-Json } catch { } } | Where-Object { $_.event -eq 'probe_result' }
+if (-not $free.ok) {
+    throw "The $($Device) isn't free ($(@($free.errors | ForEach-Object { "$($_.step) $($_.code)" }) -join ' ')): close what uses it first."
+}
 
 # The page server.
 $serve = Start-Process $exe -ArgumentList @('serve', '--log', "`"$pageLog`"") -PassThru -WindowStyle Hidden -WorkingDirectory $root
@@ -158,10 +164,14 @@ for ($i = 0; $i -lt 40 -and -not $port; $i++) {
     Start-Sleep -Milliseconds 250
     $port = (Lines $pageLog | Where-Object { $_.event -eq 'serving' } | Select-Object -First 1).port
 }
-if (-not $port) { throw 'webcam serve did not start' }
+if (-not $port) { Stop-Process -Id $serve.Id -Force -ErrorAction SilentlyContinue; throw 'webcam serve did not start' }
 Log @{ kind = 'start'; backends = $Backends; size = $Size; port = $port }
 Say "serving the page on port $port; log $log"
 
+# Keep the display on and the machine awake while this runs; finally clears
+# it. No setting changes. ES_CONTINUOUS | ES_DISPLAY_REQUIRED |
+# ES_SYSTEM_REQUIRED; a bare 0x80000003 is a negative Int32 here.
+[void][HootkeyWebcam.Native]::SetThreadExecutionState([Convert]::ToUInt32('80000003', 16))
 try {
     # Once: let the throwaway profile see camera names.
     $c = StartChrome '?setup=1&case=setup'
@@ -258,6 +268,8 @@ try {
     Stop-Process -Id $serve.Id -Force -ErrorAction SilentlyContinue
     Start-Sleep 2
     Remove-Item -Recurse -Force $profileDir -ErrorAction SilentlyContinue
+    # ES_CONTINUOUS alone: the display and the machine may sleep again.
+    [void][HootkeyWebcam.Native]::SetThreadExecutionState([Convert]::ToUInt32('80000000', 16))
     Log @{ kind = 'end' }
     Say 'done'
 }

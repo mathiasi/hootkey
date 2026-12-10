@@ -9,7 +9,7 @@
 //! without elevation, so its cycles come from the system's process list
 //! (`SystemProcessInformation`), which any user may read. Its `CycleTime`
 //! field sits in what the SDK's struct calls `Reserved1`, at offset 24 on
-//! x64; the PID is at offset 80.
+//! x64; `CreateTime` is at offset 32 and the PID at offset 80.
 
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -70,6 +70,19 @@ pub fn core_hz() -> f64 {
     best
 }
 
+/// The cycle rate to count with: `given`, or else `core_hz`'s, which must
+/// come out as a plausible rate.
+pub fn hz(given: Option<f64>) -> Result<f64, String> {
+    let hz = given.unwrap_or_else(core_hz);
+    if hz.is_finite() && hz >= 1e6 {
+        Ok(hz)
+    } else {
+        Err(format!(
+            "the core's cycle rate came out as {hz} a second; give one with --hz"
+        ))
+    }
+}
+
 /// The PID of the FrameServer service, or None when it isn't running.
 pub fn frameserver_pid() -> Option<u32> {
     // SAFETY: handles are closed below; the buffer is sized for the struct.
@@ -91,8 +104,10 @@ pub fn frameserver_pid() -> Option<u32> {
     }
 }
 
-/// The cycle counter of any process, from the system's process list.
-pub fn cycles_of(pid: u32) -> Option<u64> {
+/// The cycle counter of any process, from the system's process list, with
+/// its creation time, which tells a restarted process from the one before
+/// even if the PID was reused.
+pub fn cycles_of(pid: u32) -> Option<(u64, u64)> {
     const MISMATCH: i32 = 0xC000_0004_u32 as i32;
     let mut len = 1usize << 20;
     loop {
@@ -126,7 +141,7 @@ pub fn cycles_of(pid: u32) -> Option<u64> {
                 return None;
             }
             if rd(80) == u64::from(pid) {
-                return Some(rd(24));
+                return Some((rd(24), rd(32)));
             }
             let next = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
             if next == 0 {
@@ -143,7 +158,8 @@ pub struct Snap {
     pub at_us: i64,
     pub own: u64,
     pub fs_pid: Option<u32>,
-    pub fs: Option<u64>,
+    /// FrameServer's cycles and creation time.
+    pub fs: Option<(u64, u64)>,
 }
 
 pub fn snap() -> Snap {
@@ -169,8 +185,11 @@ pub struct Share {
 pub fn share(a: &Snap, b: &Snap, hz: f64) -> Share {
     let secs = (b.at_us - a.at_us) as f64 / 1e6;
     let pct = |c: u64| 100.0 * c as f64 / hz / secs;
+    // The same process at both ends: the same PID and the same creation time.
     let fs = match (a.fs_pid, b.fs_pid, a.fs, b.fs) {
-        (Some(p), Some(q), Some(x), Some(y)) if p == q => Some(pct(y.saturating_sub(x))),
+        (Some(p), Some(q), Some((x, born_x)), Some((y, born_y))) if p == q && born_x == born_y => {
+            Some(pct(y.saturating_sub(x)))
+        }
         _ => None,
     };
     Share {

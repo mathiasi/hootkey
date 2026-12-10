@@ -146,6 +146,14 @@ mod windows_main {
         while let Some(arg) = it.next() {
             let mut value = || it.next().ok_or(format!("{arg} needs a value"));
             let num = |v: String| v.parse::<f64>().map_err(|e| format!("{arg}: {e}"));
+            // A number in [lo, hi], which also rejects NaN and infinities.
+            let within = |v: f64, lo: f64, hi: f64| {
+                if (lo..=hi).contains(&v) {
+                    Ok(v)
+                } else {
+                    Err(format!("{arg} must be from {lo} to {hi}, not {v}"))
+                }
+            };
             match arg.as_str() {
                 "--backend" => {
                     let v = value()?;
@@ -157,12 +165,14 @@ mod windows_main {
                 "--size" => a.size = size(&value()?)?,
                 "--sizes" => a.sizes = value()?.split(',').map(size).collect::<Result<_, _>>()?,
                 "--fps" => a.fps = num(value()?)? as u32,
-                "--keep-fps" => a.keep_fps = num(value()?)?,
-                "--seconds" => a.seconds = Some(num(value()?)?),
+                // At most 1000 a second keeps the period 1 ms or more.
+                "--keep-fps" => a.keep_fps = within(num(value()?)?, 0.001, 1000.0)?,
+                // 0 is the handshake's "until told"; a day is plenty.
+                "--seconds" => a.seconds = Some(within(num(value()?)?, 0.0, 86_400.0)?),
                 "--reopen" => a.reopen = true,
                 "--handshake" => a.handshake = true,
                 "--status-ms" => a.status_ms = num(value()?)? as u64,
-                "--hz" => a.hz = Some(num(value()?)?),
+                "--hz" => a.hz = Some(within(num(value()?)?, 1e6, 1e11)?),
                 "--wait-go" => a.wait_go = true,
                 "--retry-ms" => a.retry_ms = num(value()?)? as u64,
                 "--runs" => a.runs = num(value()?)? as u32,
@@ -298,7 +308,7 @@ mod windows_main {
             "stream" => {
                 let out = Out::new(a.log.as_deref(), !a.quiet)?;
                 let backend = a.backend.ok_or("--backend is needed")?;
-                Ok(stream::stream(
+                let code = stream::stream(
                     StreamArgs {
                         cfg: config(&a, backend),
                         seconds: a.seconds.unwrap_or(15.0),
@@ -310,11 +320,13 @@ mod windows_main {
                         stop_file: a.stop_file.clone(),
                     },
                     &out,
-                ))
+                );
+                out.check()?;
+                Ok(code)
             }
             "probe" => {
                 let out = Out::new(a.log.as_deref(), true)?;
-                Ok(stream::probe(
+                let code = stream::probe(
                     ProbeArgs {
                         cfg: config(&a, a.backend.unwrap_or(Backend::Mf)),
                         wait_go: a.wait_go,
@@ -322,7 +334,9 @@ mod windows_main {
                         seconds: a.seconds.unwrap_or(1.0),
                     },
                     &out,
-                ))
+                );
+                out.check()?;
+                Ok(code)
             }
             "bench" | "pair" => {
                 stay_awake();
@@ -333,7 +347,7 @@ mod windows_main {
                     device: a.device.clone(),
                     fps: a.fps,
                     keep_fps: a.keep_fps,
-                    hz: a.hz.unwrap_or_else(cycles::core_hz),
+                    hz: cycles::hz(a.hz)?,
                 };
                 if a.cmd == "bench" {
                     orch::bench(
@@ -347,6 +361,9 @@ mod windows_main {
                 } else {
                     orch::pair(&c, &a.backends, &a.second_backends, a.size, &out);
                 }
+                // The runs went on, so each closed its camera; but a log
+                // with lines missing must not pass as a complete one.
+                out.check()?;
                 Ok(0)
             }
             "serve" => {

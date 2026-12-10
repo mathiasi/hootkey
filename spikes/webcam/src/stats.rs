@@ -7,6 +7,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -46,6 +47,9 @@ pub fn spread(v: &[f32]) -> Spread {
 pub struct Out {
     log: Option<Mutex<BufWriter<File>>>,
     stdout: bool,
+    /// Set when a line couldn't be written to the log. Writing goes on, so a
+    /// run still closes its camera; `check` reports it at the end.
+    log_failed: AtomicBool,
 }
 
 impl Out {
@@ -64,7 +68,20 @@ impl Out {
             }
             None => None,
         };
-        Ok(Self { log: file, stdout })
+        Ok(Self {
+            log: file,
+            stdout,
+            log_failed: AtomicBool::new(false),
+        })
+    }
+
+    /// An error if any line failed to reach the log.
+    pub fn check(&self) -> Result<(), String> {
+        if self.log_failed.load(Ordering::Relaxed) {
+            Err("some lines couldn't be written to the log, so it's incomplete".into())
+        } else {
+            Ok(())
+        }
     }
 
     pub fn value(&self, v: &Value) {
@@ -76,8 +93,9 @@ impl Out {
         }
         if let Some(w) = &self.log {
             let mut w = w.lock().unwrap();
-            let _ = writeln!(w, "{line}");
-            let _ = w.flush();
+            if writeln!(w, "{line}").and_then(|()| w.flush()).is_err() {
+                self.log_failed.store(true, Ordering::Relaxed);
+            }
         }
     }
 }
