@@ -6,7 +6,8 @@
 #   .\scripts\win-uiaccess-install.ps1
 #
 # What it does, as administrator:
-# 1. Reads out\windows\uiaccess\hootkey-signing.cer once, and checks that
+# 1. Reads out\windows\uiaccess\hootkey-signing.cer once, checks that it
+#    isn't a CA, so it can't sign other certificates, and checks that
 #    out\windows\uiaccess\hootkey.exe is signed by its key and unchanged
 #    since.
 # 2. Copies hootkey.exe into C:\Program Files\Hootkey\ under a new name,
@@ -45,9 +46,6 @@ $cer = Join-Path $repo 'out\windows\uiaccess\hootkey-signing.cer'
 $installDir = Join-Path $env:ProgramFiles 'Hootkey'
 $installed = Join-Path $installDir 'hootkey.exe'
 $staged = Join-Path $installDir 'hootkey-new.exe'
-foreach ($f in $exe, $cer) {
-    if (-not (Test-Path $f)) { throw "No $f. Run scripts\win-uiaccess.ps1 first." }
-}
 
 # Signed by $cert's key, and unchanged since. Before the certificate is
 # trusted, Windows says UnknownError (the root isn't trusted); anything
@@ -125,8 +123,18 @@ try {
         Write-Host "Put the old build back from $backup."
     }
 
-    # 1. The certificate, read once, and the build.
+    # 1. The certificate, read once, and the build. Only an end entity is
+    # trusted: one that says it isn't a CA, so it can't sign other
+    # certificates.
+    foreach ($f in $exe, $cer) {
+        if (-not (Test-Path $f)) { throw "No $f. Run scripts\win-uiaccess.ps1 first." }
+    }
     $cert = Get-PfxCertificate -FilePath $cer
+    $constraints = $cert.Extensions |
+        Where-Object { $_ -is [Security.Cryptography.X509Certificates.X509BasicConstraintsExtension] }
+    if (-not $constraints -or $constraints.CertificateAuthority) {
+        throw "$($cert.Subject), $($cert.Thumbprint) doesn't say it isn't a CA, so it could sign other certificates. Make a new one with scripts\win-uiaccess.ps1 -NewCertificate."
+    }
     Assert-Signed $exe 'Valid', 'UnknownError'
 
     # 2. A copy where only administrators can change it.
@@ -141,6 +149,7 @@ try {
         if (-not (Test-Path $root)) {
             Write-Host 'This certificate goes into LocalMachine\Root, so Windows trusts what its key signs:'
             Write-Host "  $($cert.Subject), $($cert.Thumbprint), until $($cert.NotAfter.ToString('yyyy-MM-dd'))"
+            Write-Host '  Not a CA: it can''t sign other certificates.'
             if ((Read-Host 'Trust it? (y/n)') -ne 'y') { throw 'Stopped; nothing changed.' }
             $store = [Security.Cryptography.X509Certificates.X509Store]::new('Root', 'LocalMachine')
             $store.Open('ReadWrite')

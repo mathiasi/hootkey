@@ -53,22 +53,26 @@ if ($text -notmatch 'level="asInvoker"\s+uiAccess="true"') {
     throw "The build's manifest doesn't ask for uiAccess: $exe"
 }
 
-# 2. The certificate.
+# 2. The certificate. Only an end entity: it says it isn't a CA, so it can't
+# sign other certificates, whether it was made here or found.
+function Test-EndEntity($cert) {
+    $constraints = $cert.Extensions |
+        Where-Object { $_ -is [Security.Cryptography.X509Certificates.X509BasicConstraintsExtension] }
+    [bool]($constraints -and -not $constraints.CertificateAuthority)
+}
 $now = Get-Date
 $certs = @(Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert |
-    Where-Object { $_.Subject -eq $subject -and $_.HasPrivateKey -and $_.NotAfter -gt $now } |
+    Where-Object { $_.Subject -eq $subject -and $_.HasPrivateKey -and $_.NotAfter -gt $now -and (Test-EndEntity $_) } |
     Sort-Object NotAfter -Descending)
 if ($certs.Count -eq 0) {
     if (-not $NewCertificate) {
-        throw "No certificate `"$subject`" with its key in Cert:\CurrentUser\My. Run again with -NewCertificate to make one (see the top of this script)."
+        throw "No certificate `"$subject`" with its key, and not a CA, in Cert:\CurrentUser\My. Run again with -NewCertificate to make one (see the top of this script)."
     }
     $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $subject `
         -CertStoreLocation Cert:\CurrentUser\My -KeyExportPolicy NonExportable `
         -KeyAlgorithm RSA -KeyLength 3072 -HashAlgorithm SHA256 -NotAfter $now.AddYears($Years) `
         -TextExtension @('2.5.29.19={critical}{text}CA=0')
-    $constraints = $cert.Extensions |
-        Where-Object { $_ -is [Security.Cryptography.X509Certificates.X509BasicConstraintsExtension] }
-    if (-not $constraints -or $constraints.CertificateAuthority) {
+    if (-not (Test-EndEntity $cert)) {
         Remove-Item "Cert:\CurrentUser\My\$($cert.Thumbprint)" -DeleteKey
         throw 'The new certificate could sign other certificates, so it was deleted again.'
     }
