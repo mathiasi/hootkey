@@ -79,6 +79,10 @@ static BATTERY_SAVER: AtomicBool = AtomicBool::new(false);
 /// reason.
 static LOCKED: AtomicBool = AtomicBool::new(false);
 
+/// Whether [`LOCKED`] is the session's state now: read once registered for
+/// its changes ([`App::watch_session`]), or a change reported since.
+static LOCK_KNOWN: AtomicBool = AtomicBool::new(false);
+
 /// Raised by the one-second timer, so it stands still if the main thread
 /// stops handling messages.
 static BEAT: AtomicU64 = AtomicU64::new(0);
@@ -715,33 +719,39 @@ impl App {
     /// Registers for the session's lock and unlock, then reads whether it is
     /// locked now: a lock before the registration is read, and one after it
     /// is reported. Windows can refuse the registration early at sign-in,
-    /// before Remote Desktop Services is up. Until it works, this runs each
-    /// tick, so the state is read every second instead. Once registered, it
-    /// does nothing.
+    /// before Remote Desktop Services is up, and the read can find the state
+    /// unknown. Until both have worked, or a change was reported since the
+    /// registration, this runs each tick, so the state is read every second.
+    /// Then it does nothing.
     fn watch_session(&mut self) {
-        if self.session.is_some() {
+        let was_registered = self.session.is_some();
+        if was_registered && LOCK_KNOWN.load(Ordering::Relaxed) {
             return;
         }
-        let registered = match self.window.watch_session() {
-            Ok(watch) => {
-                self.session = Some(watch);
-                true
-            }
-            Err(e) => {
-                if self.session_failures == 0 {
-                    tracing::warn!(
-                        "can't watch for the session's lock yet, so it is read every second: {e}"
-                    );
+        if !was_registered {
+            match self.window.watch_session() {
+                Ok(watch) => self.session = Some(watch),
+                Err(e) => {
+                    if self.session_failures == 0 {
+                        tracing::warn!(
+                            "can't watch for the session's lock yet, so it is read every second: {e}"
+                        );
+                    }
+                    self.session_failures += 1;
                 }
-                self.session_failures += 1;
-                false
             }
-        };
+        }
         let locked = sys::session_locked();
         if let Some(locked) = locked {
             LOCKED.store(locked, Ordering::Relaxed);
         }
-        if registered {
+        // Not known before the registration: a change after this read
+        // wouldn't be reported.
+        LOCK_KNOWN.store(
+            locked.is_some() && self.session.is_some(),
+            Ordering::Relaxed,
+        );
+        if !was_registered && self.session.is_some() {
             tracing::info!(
                 ?locked,
                 failed_tries = self.session_failures,
@@ -978,6 +988,7 @@ fn on_message(window: AppWindow, message: Message) {
         }
         Message::Locked(locked) => {
             LOCKED.store(locked, Ordering::Relaxed);
+            LOCK_KNOWN.store(true, Ordering::Relaxed);
             // If the app is busy, the next tick applies it.
             with_app(App::follow_lock);
         }

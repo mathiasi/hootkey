@@ -60,6 +60,24 @@ function Assert-Signed([string]$file, [string[]]$accept) {
     }
 }
 
+# Puts $new in place of $target with renames alone, which never delete: the
+# old file goes aside first, and comes back if the new one can't take its
+# place. Move-Item -Force deletes the old file first, and keeps it deleted
+# if the move then fails, such as while a scanner holds the new file open.
+function Set-Installed([string]$new, [string]$target) {
+    $old = "$target.old"
+    Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+    $hadOld = Test-Path -LiteralPath $target
+    if ($hadOld) { Rename-Item -LiteralPath $target (Split-Path $old -Leaf) }
+    try {
+        Rename-Item -LiteralPath $new (Split-Path $target -Leaf)
+    } catch {
+        if ($hadOld) { Rename-Item -LiteralPath $old (Split-Path $target -Leaf) }
+        throw
+    }
+    Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+}
+
 # 1. The certificate, read once, and the build.
 $cert = Get-PfxCertificate -FilePath $cer
 Assert-Signed $exe 'Valid', 'UnknownError'
@@ -93,7 +111,7 @@ try {
         $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
         $running | Where-Object { -not $_.HasExited } | Stop-Process -Force
     }
-    Move-Item $staged $installed -Force
+    Set-Installed $staged $installed
 } catch {
     Remove-Item $staged -Force -ErrorAction SilentlyContinue
     if ($trusted) {

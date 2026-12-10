@@ -628,14 +628,14 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
     - As administrator, `scripts/win-uiaccess-install.ps1` trusts the certificate in `LocalMachine\Root` and copies the build to `C:\Program Files\Hootkey\`.
       - It reads the certificate once, and trusts that copy, not the file.
       - It checks the build's signature on a copy inside the install folder, where only administrators can change it, before moving it into place.
-      - A failed run leaves the old build as it was, and takes out a root it added.
-      - CodeRabbit found that both the certificate and the build were read again after they were checked.
+      - A failed run leaves the old build as it was, and takes out a root it added. The new build takes the old one's place by renames alone. `Move-Item -Force` deletes the old file first, and keeps it deleted if the move then fails, as it did here with the new file held open.
+      - CodeRabbit found that both the certificate and the build were read again after they were checked, and that `Move-Item -Force` could lose the old build.
   - **The macOS release certificate can't sign it.** rcodesign's certificate has two Apple extensions marked critical, which Windows doesn't know, so its chain fails with `HasNotSupportedCriticalExtension`. Built in memory with itself as the only trusted root, Spike K's certificate and the new one had no errors.
   - **What the build adds, as decided:**
     - Above medium integrity, `ChangeWindowMessageFilterEx` lets two messages through: `hootkey quit`'s, and tray-icon's click message (6002). tray-icon already lets `TaskbarCreated` through.
     - Nothing runs while the session is locked, in either build. A lock stops hints as a pause does, and an unlock starts them again, as after a display change.
       - Hootkey registers for the lock's notifications before hints first start, then reads whether the session is locked now (`WTSSessionInfoEx`). So it never starts on a locked session.
-      - Windows can refuse the registration early at sign-in, before Remote Desktop Services is up. Then Hootkey tries again each second, and reads the lock state each second until it works. If even the state can't be read, it is taken as unlocked.
+      - Windows can refuse the registration early at sign-in, before Remote Desktop Services is up. Then Hootkey tries again each second, and reads the lock state each second until it works. The read can also find the state unknown. Hootkey goes on reading it each second until a read or a reported change gives it, so an unlock missed before the registration can't leave hints off. Until then, a session never seen locked is taken as unlocked.
   - **Checked, with the installed build (n = 1 each):**
     - It ran at High integrity, with `uiAccess`.
     - **With System Update in front:** 3 invokes, at 4.9–7.9 ms to t1. Both clicks were on accessibility hints, and both landed in System Update's windows. Its walks found 8 and 4 clickable, in 60 and 28 ms.
