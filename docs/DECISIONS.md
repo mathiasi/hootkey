@@ -645,7 +645,8 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
       - At start it logged `watching the session's lock locked=Some(false) failed_tries=0`, then started hints.
       - **A lock and unlock:** the lock was noticed 0.1 s after screen capture lost access, and hints stopped. Hints were ready again 0.82 s after the unlock.
       - **`hootkey quit` from a normal PowerShell,** with the installed exe, quit it. That doesn't check the message filter, though. Windows refuses to start a `uiAccess` exe from a normal process with `CreateProcess` (740), and PowerShell then starts it through `ShellExecute`. So the quit command itself ran with `uiAccess`.
-  - **Not checked:** the tray menu; a quit sent from medium, such as the default build's `hootkey quit`; other elevated apps and Windows' popups with this build; idle cost.
+      - **A quit sent from medium:** the default build's `hootkey quit`, run from a shell at medium integrity (S-1-16-8192), exited 0. Hootkey logged "asked by `hootkey quit`" 0.12 s later and quit. So the message filter lets it through.
+  - **Not checked:** the tray menu; other elevated apps and Windows' popups with this build; idle cost.
 
 ## D-047 · 2026-12-03 · A pane with no action is a gap, and a page's elements are cut to the page
 
