@@ -517,7 +517,7 @@ Each step ends in commits that compile and pass CI, and every run that needs you
        - The tiles changed only under our hints in the check above.
        - Accessibility's 5 ms snapshot wait still uses `Condvar::wait_timeout` (`hootkey-a11y/src/win/mod.rs`), so it may be met late, as vision's was.
        - An owned dialog's elements still come in its owner's walk.
-       - D-048's second, signed build with uiAccess hasn't been made.
+       - D-048's second, signed build with uiAccess was made on 2026-12-10, and gives hints over Lenovo System Update, which runs as administrator. A lock and unlock, a quit sent from a normal-integrity program, and the tray menu all work with it.
 
 **Left out unless it pays: scroll offsets.** The brief wants vertical shifts found by per-row hashes, so that detections move along with a scroll. Searching the tiles again after a scroll may cost so little that it isn't worth it. Step 3 gives that cost: if a whole monitor's tiles take more than 50 ms of one core, scroll offsets become a step between 6 and 7 (open question 4).
 

@@ -12,7 +12,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use windows::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
+    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
+};
+use windows::Win32::Security::{
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_INFORMATION_CLASS,
+    TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel, TokenUIAccess,
 };
 use windows::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
@@ -23,26 +27,32 @@ use windows::Win32::System::Power::{
     UnregisterPowerSettingNotification,
 };
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows::Win32::System::RemoteDesktop::{
+    NOTIFY_FOR_THIS_SESSION, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK,
+    WTS_SESSIONSTATE_UNLOCK, WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW,
+    WTSRegisterSessionNotification, WTSSessionInfoEx, WTSUnRegisterSessionNotification,
+};
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::SystemServices::GUID_POWER_SAVING_STATUS;
 use windows::Win32::System::Threading::{
-    CreateMutexW, GetCurrentThread, GetCurrentThreadId, SetThreadPriority,
-    THREAD_PRIORITY_BELOW_NORMAL,
+    CreateMutexW, GetCurrentProcess, GetCurrentThread, GetCurrentThreadId, OpenProcessToken,
+    SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CWPSTRUCT, CallNextHookEx, CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW,
-    DispatchMessageW, EVENT_SYSTEM_FOREGROUND, FindWindowW, GetMessageW, HHOOK, KillTimer, MSG,
-    PBT_POWERSETTINGCHANGE, PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSMICON,
-    SW_SHOWNORMAL, SetTimer, SetWindowsHookExW, TranslateMessage, WH_CALLWNDPROC,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_ENDSESSION, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW,
-    WS_POPUP,
+    CWPSTRUCT, CallNextHookEx, ChangeWindowMessageFilterEx, CreateWindowExW,
+    DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DispatchMessageW, EVENT_SYSTEM_FOREGROUND,
+    FindWindowW, GetMessageW, HHOOK, KillTimer, MSG, MSGFLT_ALLOW, PBT_POWERSETTINGCHANGE,
+    PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSMICON, SW_SHOWNORMAL, SetTimer,
+    SetWindowsHookExW, TranslateMessage, WH_CALLWNDPROC, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
+    WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
-use windows::core::{HSTRING, Owned, PCWSTR, h, w};
+use windows::core::{HSTRING, Owned, PCWSTR, PWSTR, h, w};
 
 /// Posted when hook events or tray commands are waiting.
 const WM_APP_WAKE: u32 = WM_APP + 1;
@@ -67,6 +77,9 @@ pub enum Message {
     BatterySaver(bool),
     /// Light or dark mode changed.
     Colours,
+    /// The session locked (true) or unlocked, after
+    /// [`AppWindow::watch_session`].
+    Locked(bool),
 }
 
 /// Battery saver's state, if `lparam` of a `PBT_POWERSETTINGCHANGE` is
@@ -112,6 +125,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_TIMER => Message::Timer(wparam.0),
         WM_DISPLAYCHANGE | WM_DPICHANGED => Message::Displays,
         WM_ENDSESSION => Message::EndSession(wparam.0 != 0),
+        WM_WTSSESSION_CHANGE if wparam.0 == WTS_SESSION_LOCK as usize => Message::Locked(true),
+        WM_WTSSESSION_CHANGE if wparam.0 == WTS_SESSION_UNLOCK as usize => Message::Locked(false),
         // SAFETY: for this message, lparam is null or a string valid for the
         // call.
         WM_SETTINGCHANGE if unsafe { colours_changed(lparam) } => Message::Colours,
@@ -183,23 +198,46 @@ impl AppWindow {
         found.ok().map(|h| Self(h.0 as isize))
     }
 
-    fn hwnd(self) -> Option<HWND> {
-        Some(HWND(self.0 as *mut _))
+    fn handle(self) -> HWND {
+        HWND(self.0 as *mut _)
     }
 
-    fn post(self, msg: u32) -> bool {
+    fn hwnd(self) -> Option<HWND> {
+        Some(self.handle())
+    }
+
+    fn post(self, msg: u32) -> Result<(), String> {
         // SAFETY: a message without pointers.
-        unsafe { PostMessageW(self.hwnd(), msg, WPARAM(0), LPARAM(0)) }.is_ok()
+        unsafe { PostMessageW(self.hwnd(), msg, WPARAM(0), LPARAM(0)) }.map_err(|e| e.to_string())
     }
 
     /// Posts a [`Message::Wake`].
     pub fn wake(self) {
-        self.post(WM_APP_WAKE);
+        let _ = self.post(WM_APP_WAKE);
     }
 
-    /// Posts a [`Message::Quit`]. False if it couldn't.
-    pub fn quit(self) -> bool {
+    /// Posts a [`Message::Quit`]. Windows refuses it from a process at a
+    /// lower integrity level, unless that Hootkey let it through with
+    /// [`AppWindow::let_quit_through`].
+    pub fn quit(self) -> Result<(), String> {
         self.post(WM_APP_QUIT)
+    }
+
+    /// Lets `hootkey quit` through from a lower integrity level (UIPI), for
+    /// a Hootkey that runs above medium: with `uiAccess` (D-048), or as
+    /// administrator.
+    pub fn let_quit_through(self) -> Result<(), String> {
+        let_through(self.0, WM_APP_QUIT)
+    }
+
+    /// Has [`Message::Locked`] sent when the session locks or unlocks,
+    /// until the watch is dropped.
+    pub fn watch_session(self) -> Result<SessionWatch, String> {
+        // SAFETY: plain call; this window lives until the message loop
+        // ends, after the watch is dropped.
+        unsafe { WTSRegisterSessionNotification(self.handle(), NOTIFY_FOR_THIS_SESSION) }
+            .map_err(|e| e.to_string())?;
+        Ok(SessionWatch(self))
     }
 
     /// Sends [`Message::Timer`] every `ms` from now on, starting over if the
@@ -241,6 +279,148 @@ impl Drop for PowerWatch {
         // SAFETY: the handle registered, which nothing else unregisters.
         let _ = unsafe { UnregisterPowerSettingNotification(self.0) };
     }
+}
+
+/// The session's lock and unlock notifications, until dropped.
+#[derive(Debug)]
+pub struct SessionWatch(AppWindow);
+
+impl Drop for SessionWatch {
+    fn drop(&mut self) {
+        // SAFETY: plain call, for the window registered.
+        let _ = unsafe { WTSUnRegisterSessionNotification(self.0.handle()) };
+    }
+}
+
+/// Whether this session is locked now, as Windows says: `None` if it can't
+/// say, such as before Remote Desktop Services has started at sign-in.
+/// [`AppWindow::watch_session`] reports changes; this is for the state
+/// before it, or without it.
+pub fn session_locked() -> Option<bool> {
+    let mut buffer = PWSTR::null();
+    let mut bytes = 0_u32;
+    // SAFETY: valid out-pointers. On success the buffer is Windows' own,
+    // freed below.
+    unsafe {
+        WTSQuerySessionInformationW(
+            Some(WTS_CURRENT_SERVER_HANDLE),
+            WTS_CURRENT_SESSION,
+            WTSSessionInfoEx,
+            &raw mut buffer,
+            &raw mut bytes,
+        )
+    }
+    .ok()?;
+    let info = buffer.0.cast::<WTSINFOEXW>();
+    let whole = bytes as usize >= size_of::<WTSINFOEXW>();
+    // SAFETY: the buffer holds a WTSINFOEXW of `bytes` bytes, checked
+    // first, and level 1 is the union's arm when `Level` says 1. Only the
+    // flags are read, never the user's or domain's names.
+    let flags =
+        unsafe { (whole && (*info).Level == 1).then(|| (*info).Data.WTSInfoExLevel1.SessionFlags) };
+    // SAFETY: the buffer WTSQuerySessionInformationW allocated, freed once.
+    unsafe { WTSFreeMemory(buffer.0.cast()) };
+    lock_state(flags?)
+}
+
+/// `WTSINFOEX_LEVEL1_W`'s `SessionFlags` as locked or not. Windows 7 had
+/// the two the wrong way round; Hootkey's manifest asks for 10 or later.
+fn lock_state(flags: i32) -> Option<bool> {
+    match u32::try_from(flags).ok()? {
+        WTS_SESSIONSTATE_LOCK => Some(true),
+        WTS_SESSIONSTATE_UNLOCK => Some(false),
+        _ => None,
+    }
+}
+
+/// Lets `msg` reach `window`, one of this process's, from processes at a
+/// lower integrity level (UIPI). Only for a Hootkey above medium.
+pub fn let_through(window: isize, msg: u32) -> Result<(), String> {
+    let window = HWND(window as *mut _);
+    // SAFETY: plain call; it fails for a window that is gone or another
+    // process's.
+    unsafe { ChangeWindowMessageFilterEx(window, msg, MSGFLT_ALLOW, None) }
+        .map_err(|e| e.to_string())
+}
+
+/// Medium integrity, as `SECURITY_MANDATORY_MEDIUM_RID`: what Hootkey's
+/// default build runs at.
+const MEDIUM: u32 = 0x2000;
+
+/// What this process's token says about UIPI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Token {
+    /// The integrity level, as its RID: 0x2000 medium, 0x3000 high.
+    pub integrity: u32,
+    /// Started with `uiAccess`: signed, trusted and from Program Files.
+    pub ui_access: bool,
+}
+
+impl Token {
+    /// Above medium, so Windows filters what medium processes send it.
+    pub fn above_medium(self) -> bool {
+        self.integrity > MEDIUM
+    }
+
+    pub fn integrity_name(self) -> &'static str {
+        match self.integrity {
+            0x1000 => "low",
+            MEDIUM => "medium",
+            0x2100 => "medium plus",
+            0x3000 => "high",
+            0x4000 => "system",
+            _ => "other",
+        }
+    }
+}
+
+/// A token's information of `class`, in a buffer aligned for any of its
+/// structures.
+fn token_info(token: &Owned<HANDLE>, class: TOKEN_INFORMATION_CLASS) -> Result<Vec<u64>, String> {
+    let mut len = 0_u32;
+    // SAFETY: asks for the size only, which it writes to `len`.
+    let _ = unsafe { GetTokenInformation(**token, class, None, 0, &raw mut len) };
+    let mut buf = vec![0_u64; (len as usize).div_ceil(8).max(1)];
+    // Exactly the size asked for: fixed-size classes fail with any other.
+    let size = len;
+    // SAFETY: the buffer holds at least `size` bytes and outlives the call.
+    unsafe {
+        GetTokenInformation(
+            **token,
+            class,
+            Some(buf.as_mut_ptr().cast()),
+            size,
+            &raw mut len,
+        )
+    }
+    .map_err(|e| e.to_string())?;
+    Ok(buf)
+}
+
+/// This process's integrity level and whether it has `uiAccess`.
+pub fn token() -> Result<Token, String> {
+    let mut handle = HANDLE::default();
+    // SAFETY: this process's pseudo-handle, which needs no closing, and a
+    // valid out-pointer.
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut handle) }
+        .map_err(|e| e.to_string())?;
+    // SAFETY: the token just opened, which nothing else closes.
+    let token = unsafe { Owned::new(handle) };
+    let label = token_info(&token, TokenIntegrityLevel)?;
+    // SAFETY: the buffer holds a TOKEN_MANDATORY_LABEL and the SID it
+    // points to, and outlives these reads. An integrity SID has at least
+    // one sub-authority, the level's RID, as its last.
+    let integrity = unsafe {
+        let sid = (*label.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+        let count = *GetSidSubAuthorityCount(sid);
+        *GetSidSubAuthority(sid, u32::from(count.saturating_sub(1)))
+    };
+    let ui_access = token_info(&token, TokenUIAccess)?;
+    Ok(Token {
+        integrity,
+        // A DWORD, in the buffer's first 4 bytes.
+        ui_access: ui_access[0] as u32 != 0,
+    })
 }
 
 /// The side of the taskbar's small icons in pixels, at the taskbar's
@@ -412,8 +592,13 @@ pub struct Instance {
 pub fn single_instance() -> Option<Option<Instance>> {
     // SAFETY: plain creation call.
     let created = unsafe { CreateMutexW(None, false, w!("Local\\Hootkey.SingleInstance")) };
-    let Ok(mutex) = created else {
-        return Some(None);
+    let mutex = match created {
+        Ok(mutex) => mutex,
+        // Another Hootkey made it, one this process may not open, such as
+        // one run as administrator: that one runs. Not seen: the `uiAccess`
+        // build's opens from medium as "already exists" (D-048).
+        Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => return None,
+        Err(_) => return Some(None),
     };
     // SAFETY: plain query, right after the call that set it.
     let taken = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
@@ -448,5 +633,32 @@ pub fn open(path: &Path, is_file: bool) {
     let target = HSTRING::from(path.as_os_str());
     if !shell_open(&target, None) && is_file {
         shell_open(h!("notepad.exe"), Some(&target));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Tests run at medium, or at high on a CI runner that is an
+    /// administrator, and never with `uiAccess`.
+    #[test]
+    fn this_process_token_reads() {
+        let token = token().unwrap();
+        assert!(
+            matches!(token.integrity_name(), "medium" | "high"),
+            "{token:?}"
+        );
+        assert_eq!(token.above_medium(), token.integrity_name() == "high");
+        assert!(!token.ui_access);
+    }
+
+    #[test]
+    fn session_flags_read_as_locked_unlocked_or_unknown() {
+        assert_eq!(lock_state(0), Some(true));
+        assert_eq!(lock_state(1), Some(false));
+        // WTS_SESSIONSTATE_UNKNOWN is 0xFFFFFFFF.
+        assert_eq!(lock_state(-1), None);
+        assert_eq!(lock_state(2), None);
     }
 }

@@ -661,6 +661,39 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
 
   Accepted by the user on 2026-12-03.
 - **Not measured:** vision on the preview; the tray click; the default build's walk over an elevated window; the lock screen on purpose; starting from the Run key, the Startup folder or Task Scheduler; Hootkey's DirectComposition overlay in band 2; other monitors, apps and Windows versions; idle cost. The spike's report lists them.
+- **Built on 2026-12-10,** after you found no hints on Lenovo System Update. Its `Tvsukernel.exe` asks for `requireAdministrator`.
+  - **With the held build:** `invokes.jsonl` had no invoke with it in front, ever. Every walk of its two windows found 0 clickable, in 1–82 ms. This answers "the default build's walk over an elevated window" above.
+  - **How it is built:**
+    - With `HOOTKEY_UIACCESS=1`, `build.rs` embeds the default manifest with `uiAccess="true"`. CI and tests never set it.
+    - `scripts/win-uiaccess.ps1` builds it in `target\uiaccess` and signs it. The certificate is "CN=Hootkey local signing", made in your `CurrentUser\My` with a non-exportable RSA 3072 key. It lasts 5 years, and signing uses no timestamp. It says it isn't a CA (`CA=0`, critical), so it can't sign other certificates. The script reuses only such a certificate, and the install script trusts no other.
+    - As administrator, `scripts/win-uiaccess-install.ps1` trusts the certificate in `LocalMachine\Root` and copies the build to `C:\Program Files\Hootkey\`.
+      - It reads the certificate once, and trusts that copy, not the file.
+      - It checks the build's signature on a copy inside the install folder, where only administrators can change it, before moving it into place.
+      - A failed run leaves the old build as it was, and takes out a root it added. The new build takes the old one's place by renames alone. `Move-Item -Force` deletes the old file first, and keeps it deleted if the move then fails, as it did here with the new file held open.
+      - If a failed run left the old build only as `hootkey.exe.old`, the next run puts it back before anything else, so it is back even if that run stops early: with no build to install, or at the certificate's question.
+      - The script asks a Hootkey running from the install folder to quit itself: it posts `quit`'s message (`WM_APP + 2`) to Hootkey's window, if that window is in its session and belongs to the installed exe. It runs no Hootkey. Run as administrator, any exe signed by the local key would get more than the `uiAccess` this decision grants it, and any program running as you can sign with that key. A Hootkey in another user's session, or one that doesn't quit in 10 s, is stopped.
+      - One install runs at a time (a mutex, `Global\Hootkey.UiAccessInstall`). Two would share the copy and the backup, so one run could put in place a copy the other checked.
+      - CodeRabbit found these: the certificate and the build were read again after they were checked; `Move-Item -Force` could lose the old build, a retry could delete the backup, or stop before putting it back; the quit could reach the wrong session or fail to start, and sent from the new copy, ran it as administrator; two runs at once could mix their copies; a reused certificate wasn't checked for `CA=0`, and the install script would have trusted a CA.
+  - **The macOS release certificate can't sign it.** rcodesign's certificate has two Apple extensions marked critical, which Windows doesn't know, so its chain fails with `HasNotSupportedCriticalExtension`. Built in memory with itself as the only trusted root, Spike K's certificate and the new one had no errors.
+  - **What the build adds, as decided:**
+    - Above medium integrity, `ChangeWindowMessageFilterEx` lets two messages through: `hootkey quit`'s, and tray-icon's click message (6002). tray-icon already lets `TaskbarCreated` through.
+    - Nothing runs while the session is locked, in either build. A lock stops hints as a pause does, and an unlock starts them again, as after a display change.
+      - Hootkey registers for the lock's notifications before hints first start, then reads whether the session is locked now (`WTSSessionInfoEx`). So it never starts on a locked session.
+      - Windows can refuse the registration early at sign-in, before Remote Desktop Services is up. Then Hootkey tries again each second, and reads the lock state each second until it works. The read can also find the state unknown. Hootkey goes on reading it each second until a read or a reported change gives it, so an unlock missed before the registration can't leave hints off. Until then, a session never seen locked is taken as unlocked.
+      - A lock reported while the app is busy, such as with the tray menu open, is applied before the key presses that came in meanwhile, or at the next second's tick. Hints have stopped by then, so those presses are dropped, and none shows hints on the lock screen. CodeRabbit found that they could.
+      - Stopping hints also drops the key presses the stopped hook sent that weren't handled yet, so none reaches the hints started after an unlock, a pause or a display change. CodeRabbit raised it.
+  - **Checked, with the installed build (n = 1 each):**
+    - It ran at High integrity, with `uiAccess`.
+    - **With System Update in front:** 3 invokes, at 4.9–7.9 ms to t1. Both clicks were on accessibility hints, and both landed in System Update's windows. Its walks found 8 and 4 clickable, in 60 and 28 ms.
+    - **A second Hootkey quits:** the default build, started beside it, quit. The single-instance mutex opens from medium as "already exists".
+    - **Its files stay writable:** the `run.json` it wrote from scratch has no integrity label, so medium programs can still write it.
+    - **With the lock fixes, reinstalled:**
+      - At start it logged `watching the session's lock locked=Some(false) failed_tries=0`, then started hints.
+      - **A lock and unlock:** the lock was noticed 0.1 s after screen capture lost access, and hints stopped. Hints were ready again 0.82 s after the unlock.
+      - **`hootkey quit` from a normal PowerShell,** with the installed exe, quit it. That doesn't check the message filter, though. Windows refuses to start a `uiAccess` exe from a normal process with `CreateProcess` (740), and PowerShell then starts it through `ShellExecute`. So the quit command itself ran with `uiAccess`.
+      - **A quit sent from medium:** the default build's `hootkey quit`, run from a shell at medium integrity (S-1-16-8192), exited 0. Hootkey logged "asked by `hootkey quit`" 0.12 s later and quit. So the message filter lets it through.
+      - **The tray:** a right-click on its icon opened the menu. Explorer sends those clicks from medium, so that filter works too.
+  - **Not checked:** other elevated apps and Windows' popups with this build; idle cost.
 
 ## D-047 · 2026-12-03 · A pane with no action is a gap, and a page's elements are cut to the page
 

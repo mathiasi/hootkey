@@ -75,6 +75,13 @@ const READ_ON_OVERLAY: bool = true;
 /// Whether battery saver is on, from [`Message::BatterySaver`]. Kept here
 /// rather than in the app, so a change isn't lost while the app is busy.
 static BATTERY_SAVER: AtomicBool = AtomicBool::new(false);
+/// Whether the session is locked, from [`Message::Locked`], for the same
+/// reason.
+static LOCKED: AtomicBool = AtomicBool::new(false);
+
+/// Whether [`LOCKED`] is the session's state now: read once registered for
+/// its changes ([`App::watch_session`]), or a change reported since.
+static LOCK_KNOWN: AtomicBool = AtomicBool::new(false);
 
 /// Raised by the one-second timer, so it stands still if the main thread
 /// stops handling messages.
@@ -149,6 +156,13 @@ struct App {
     seen_rx: Receiver<MarkerSeen>,
     running: Option<Running>,
     paused: bool,
+    /// The session is locked, so nothing runs ([`App::follow_lock`]).
+    locked: bool,
+    /// The session's lock and unlock notifications, once registered
+    /// ([`App::watch_session`]).
+    session: Option<sys::SessionWatch>,
+    /// Tries that failed to register them, for the log.
+    session_failures: u32,
     /// The tray's "Pause vision".
     vision_paused: bool,
     /// Visions being dropped, which takes up to a second each.
@@ -269,6 +283,9 @@ fn capture_summary(capture: &[(MonitorId, Capture)]) -> String {
 
 impl App {
     fn pump(&mut self) {
+        // A lock reported while the app was busy is applied first, so no key
+        // press waiting here is handled on the lock screen.
+        self.follow_lock();
         let commands: Vec<Command> = self.commands.try_iter().collect();
         for c in commands {
             self.command(c);
@@ -332,7 +349,7 @@ impl App {
     }
 
     fn start(&mut self) {
-        if self.running.is_some() || self.paused {
+        if self.running.is_some() || self.paused || self.locked {
             return;
         }
         match self.build() {
@@ -425,6 +442,12 @@ impl App {
         if let Some(mut r) = self.running.take() {
             let vision = r.vision.take();
             drop(r);
+            // The hook is gone. What it sent and wasn't handled yet belongs
+            // to the engine just stopped, not to the next start's.
+            let dropped = self.hook_rx.try_iter().count();
+            if dropped > 0 {
+                tracing::debug!(dropped, "key presses from the stopped hook");
+            }
             // Its capture threads take up to a second to end, which the main
             // thread shouldn't wait for. Its loop holds the accessibility
             // provider until then, so a start right after this runs beside
@@ -696,8 +719,74 @@ impl App {
 
     /// Every second.
     fn tick(&mut self) {
+        self.watch_session();
+        self.follow_lock();
         self.check_fullscreen();
         self.apply_power(false);
+    }
+
+    /// Registers for the session's lock and unlock, then reads whether it is
+    /// locked now: a lock before the registration is read, and one after it
+    /// is reported. Windows can refuse the registration early at sign-in,
+    /// before Remote Desktop Services is up, and the read can find the state
+    /// unknown. Until both have worked, or a change was reported since the
+    /// registration, this runs each tick, so the state is read every second.
+    /// Then it does nothing.
+    fn watch_session(&mut self) {
+        let was_registered = self.session.is_some();
+        if was_registered && LOCK_KNOWN.load(Ordering::Relaxed) {
+            return;
+        }
+        if !was_registered {
+            match self.window.watch_session() {
+                Ok(watch) => self.session = Some(watch),
+                Err(e) => {
+                    if self.session_failures == 0 {
+                        tracing::warn!(
+                            "can't watch for the session's lock yet, so it is read every second: {e}"
+                        );
+                    }
+                    self.session_failures += 1;
+                }
+            }
+        }
+        let locked = sys::session_locked();
+        if let Some(locked) = locked {
+            LOCKED.store(locked, Ordering::Relaxed);
+        }
+        // Not known before the registration: a change after this read
+        // wouldn't be reported.
+        LOCK_KNOWN.store(
+            locked.is_some() && self.session.is_some(),
+            Ordering::Relaxed,
+        );
+        if !was_registered && self.session.is_some() {
+            tracing::info!(
+                ?locked,
+                failed_tries = self.session_failures,
+                "watching the session's lock"
+            );
+        }
+        self.follow_lock();
+    }
+
+    /// Nothing runs while the session is locked, and it starts again once
+    /// unlocked (D-048). With `uiAccess` the overlay is drawn over the lock
+    /// screen and the hook sees the keys typed there, so the hotkey mustn't
+    /// grab them. The default build does the same.
+    fn follow_lock(&mut self) {
+        let locked = LOCKED.load(Ordering::Relaxed);
+        if locked == self.locked {
+            return;
+        }
+        self.locked = locked;
+        if locked {
+            self.stop();
+            tracing::info!("the session is locked; hints are off until it is unlocked");
+        } else {
+            tracing::info!("the session is unlocked");
+            self.start();
+        }
     }
 
     /// Another app came to the front, and a taskbar may have come above the
@@ -727,7 +816,7 @@ impl App {
             .running
             .as_ref()
             .is_some_and(|r| r.engine.monitors() == now.as_slice());
-        if same || self.paused {
+        if same || self.paused || self.locked {
             return;
         }
         tracing::info!(
@@ -866,7 +955,7 @@ fn on_message(window: AppWindow, message: Message) {
             };
             if !with_app(quit) {
                 // To try again.
-                window.quit();
+                let _ = window.quit();
             }
         }
         Message::Timer(TIMER_TICK) => {
@@ -906,6 +995,12 @@ fn on_message(window: AppWindow, message: Message) {
             // If the app is busy, the next tick applies it.
             with_app(|app| app.apply_power(false));
         }
+        Message::Locked(locked) => {
+            LOCKED.store(locked, Ordering::Relaxed);
+            LOCK_KNOWN.store(true, Ordering::Relaxed);
+            // If the app is busy, the next tick applies it.
+            with_app(App::follow_lock);
+        }
     }
 }
 
@@ -942,10 +1037,13 @@ fn init_logging(dir: &Path, filter: &str) -> (Option<WorkerGuard>, Option<String
     (Some(guard), note)
 }
 
-/// Asks a running Hootkey to quit, as its tray menu would. False if none
-/// is running.
-pub fn quit_running() -> bool {
-    AppWindow::find().is_some_and(AppWindow::quit)
+/// Asks a running Hootkey to quit, as its tray menu would. `Ok(false)` if
+/// none is running.
+pub fn quit_running() -> Result<bool, String> {
+    match AppWindow::find() {
+        Some(window) => window.quit().map(|()| true),
+        None => Ok(false),
+    }
 }
 
 /// Starts this run's record, and logs it if the run before never ended.
@@ -983,10 +1081,27 @@ pub fn run(measure: bool) -> ExitCode {
     let _ = std::fs::create_dir_all(&paths.logs);
     let (settings, notes) = config::load(&paths.config);
     let (_log, log_note) = init_logging(&paths.logs, &settings.log);
-    tracing::info!(version = env!("CARGO_PKG_VERSION"), "Hootkey starting");
+    let token = sys::token();
+    let (integrity, ui_access) = match &token {
+        Ok(t) => (t.integrity_name(), t.ui_access),
+        Err(_) => ("?", false),
+    };
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        integrity,
+        ui_access,
+        "Hootkey starting"
+    );
+    if let Err(e) = &token {
+        tracing::warn!("can't read this process's token: {e}");
+    }
     for n in notes.iter().chain(log_note.iter()) {
         tracing::warn!("config: {n}");
     }
+    // Above medium, with `uiAccess` or as administrator, Windows drops what
+    // medium processes send this one (UIPI): `hootkey quit`, and Explorer's
+    // clicks on the tray icon (D-048).
+    let above_medium = token.is_ok_and(sys::Token::above_medium);
 
     let Some(_instance) = sys::single_instance() else {
         tracing::info!("Hootkey is already running; this one quits");
@@ -1005,6 +1120,9 @@ pub fn run(measure: bool) -> ExitCode {
         }
     };
     WINDOW.with(|w| w.set(window));
+    if above_medium && let Err(e) = window.let_quit_through() {
+        tracing::warn!("`hootkey quit` can't reach this Hootkey: {e}");
+    }
 
     let (commands_tx, commands) = channel();
     let tray = match Tray::new(commands_tx, move || window.wake()) {
@@ -1015,6 +1133,9 @@ pub fn run(measure: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if above_medium && let Err(e) = tray.let_clicks_through() {
+        tracing::warn!("clicks on the tray icon can't reach this Hootkey: {e}");
+    }
     let (hook_tx, hook_rx) = channel();
     let (presented_tx, presented_rx) = channel();
     let (walks_tx, walks_rx) = channel();
@@ -1036,6 +1157,9 @@ pub fn run(measure: bool) -> ExitCode {
         seen_rx,
         running: None,
         paused: false,
+        locked: false,
+        session: None,
+        session_failures: 0,
         vision_paused: false,
         stopping: Vec::new(),
         problem: None,
@@ -1045,6 +1169,8 @@ pub fn run(measure: bool) -> ExitCode {
         run_file,
         quit_why: "",
     };
+    // Before the first start, so Hootkey never starts on a locked session.
+    app.watch_session();
     app.start();
     APP.with(|a| *a.borrow_mut() = Some(app));
 

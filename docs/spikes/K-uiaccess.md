@@ -1,6 +1,6 @@
 # Spike K: what `uiAccess` gives Hootkey on Windows
 
-Status, 2026-12-03: measured, with the gaps listed under "Not measured". The decision is D-048, accepted on 2026-12-03. The default build is unchanged, and the signed build isn't made yet.
+Status, 2026-12-03: measured, with the gaps listed under "Not measured". The decision is D-048, accepted on 2026-12-03. The default build is unchanged. The signed build was made on 2026-12-10; D-048 says how, and what was checked with it.
 
 The tool is [spikes/uiaccess](../../spikes/uiaccess/src/lib.rs). It builds two programs from one source that differ only in their manifest: `uiaccess-probe` asks for `uiAccess`, and `uiaccess-plain` doesn't. The logs are in `%LOCALAPPDATA%\hootkey-spike-k\`, outside the repository. They hold executable names, window classes, bands, sizes, counts and times. They hold no window titles, element names, text or pixels.
 
