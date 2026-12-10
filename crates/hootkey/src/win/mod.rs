@@ -283,6 +283,9 @@ fn capture_summary(capture: &[(MonitorId, Capture)]) -> String {
 
 impl App {
     fn pump(&mut self) {
+        // A lock reported while the app was busy is applied first, so no key
+        // press waiting here is handled on the lock screen.
+        self.follow_lock();
         let commands: Vec<Command> = self.commands.try_iter().collect();
         for c in commands {
             self.command(c);
