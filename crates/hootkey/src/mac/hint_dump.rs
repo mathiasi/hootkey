@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! "Save hints at each hotkey" (`crate::dump`): the front window walked
-//! again while the hints are up, on a thread of its own so that the hotkey
-//! and the run loop don't wait for it, then written to the log folder with
-//! the newest [`dump::KEEP`] kept.
+//! "Save hints at each hotkey" (`crate::dump`): the hotkey's front window
+//! walked again while the hints are up, on a thread of its own so that the
+//! hotkey and the run loop don't wait for it, then written to the log
+//! folder with the newest [`dump::KEEP`] kept.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use hootkey_a11y::geom::ScreenRect;
-use hootkey_a11y::mac::{MacA11y, StoredWalk, Visit};
+use hootkey_a11y::mac::{FrontWindow, MacA11y, StoredWalk, Visit};
 use hootkey_core::{Element, Monitor, Timestamp};
 
 use crate::dump::{self, Edges, Node, Stored, Walk};
@@ -42,8 +42,8 @@ fn node(v: Visit) -> Node {
     Node {
         depth: v.depth,
         parent: v.parent,
-        role: v.role,
-        subrole: v.subrole,
+        role: dump::identifier(v.role),
+        subrole: v.subrole.map(dump::identifier),
         frame: v.frame.map(edges),
         clip: v.clip.map(edges),
         shown: v.shown.map(edges),
@@ -68,14 +68,17 @@ pub struct Invoke {
     pub monitors: Vec<Monitor>,
     /// The front app's executable.
     pub exe: String,
+    /// The front window when the hints were composed, and its stored walk
+    /// that they came from.
+    pub front: Option<FrontWindow>,
     /// When the hook saw the hotkey...
     pub hotkey: Timestamp,
     /// ...and when that was by the wall clock.
     pub unix_ms: u64,
 }
 
-/// Walks the front window and writes the dump of `invoke`'s hints with it
-/// to `logs`, on a thread of its own. While `saving` says one is under
+/// Walks the hotkey's front window again and writes the dump of `invoke`'s
+/// hints with it to `logs`, on a thread of its own. While `saving` says one is under
 /// way, this saves nothing: a walk of a big page takes a third of a
 /// second.
 pub fn start(saving: &Arc<AtomicBool>, a11y: Arc<MacA11y>, invoke: Invoke, logs: &Path) {
@@ -89,6 +92,7 @@ pub fn start(saving: &Arc<AtomicBool>, a11y: Arc<MacA11y>, invoke: Invoke, logs:
         hints,
         monitors,
         exe,
+        front,
         hotkey,
         unix_ms,
     } = invoke;
@@ -97,12 +101,14 @@ pub fn start(saving: &Arc<AtomicBool>, a11y: Arc<MacA11y>, invoke: Invoke, logs:
         .name("hint dump".into())
         .spawn(move || {
             let _busy = busy;
-            let (walk, nodes) = match a11y.walk_front() {
+            let walked = front
+                .ok_or_else(|| "no front window at the hotkey".to_string())
+                .and_then(|f| a11y.walk_front(f));
+            let (walk, nodes) = match walked {
                 Ok(f) => (
                     Ok(Walk {
                         exe: f.exe,
                         window: edges(f.window),
-                        stored: f.stored.map(|s| stored(s, hotkey)),
                         truncated: f.truncated,
                         errors: f.errors,
                         walk_ms: f.walk_time.as_secs_f64() * 1000.0,
@@ -111,7 +117,8 @@ pub fn start(saving: &Arc<AtomicBool>, a11y: Arc<MacA11y>, invoke: Invoke, logs:
                 ),
                 Err(e) => (Err(e), Vec::new()),
             };
-            let d = dump::dump(unix_ms, &exe, &hints, &monitors, walk, nodes);
+            let mut d = dump::dump(unix_ms, &exe, &hints, &monitors, walk, nodes);
+            d.stored = front.and_then(|f| f.stored).map(|s| stored(s, hotkey));
             if let Err(e) = dump::write(&path, &d) {
                 tracing::warn!("couldn't save the hints to {}: {e}", path.display());
                 return;
@@ -127,10 +134,8 @@ pub fn start(saving: &Arc<AtomicBool>, a11y: Arc<MacA11y>, invoke: Invoke, logs:
                 elements = d.elements.len(),
                 walk_error = d.walk.as_ref().err().map(String::as_str),
                 stored_before_hotkey_ms = d
-                    .walk
+                    .stored
                     .as_ref()
-                    .ok()
-                    .and_then(|w| w.stored.as_ref())
                     .map(|s| format!("{:.0}", s.before_hotkey_ms)),
                 removed = pruned.ok(),
                 "hints saved"

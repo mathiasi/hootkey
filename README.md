@@ -33,7 +33,7 @@ Download the zip for your system from [Releases](https://github.com/mathiasi/hoo
 
 Hootkey writes its settings to `config.toml` on first start: `%APPDATA%\Hootkey\config.toml` on Windows, `~/Library/Application Support/Hootkey/config.toml` on macOS. Change the hotkey, the label keys or the labels' look there, then choose "Reload config" in Hootkey's tray or menu-bar menu.
 
-**Hints in odd places?** On macOS, tick "Save hints at each hotkey" in Hootkey's menu and use Hootkey as usual. Each hotkey then saves `hints-<time>.json` in the log folder ("Open log folder" in the menu), and the newest 20 are kept: each hint's label and place, and the front window's elements with their roles and frames, never titles or text. When hints land oddly, attach the file from that moment to an issue, with a screenshot of the hints if you can. Untick it when you're done.
+**Hints in odd places?** On macOS, tick "Save hints at each hotkey" in Hootkey's menu and use Hootkey as usual. Each hotkey that shows hints then saves `hints-<time>.json` in the log folder ("Open log folder" in the menu), and the newest 20 are kept: each hint's label and place, and the front window's elements with their roles and frames, never titles or text. A hotkey that hides the hints saves nothing, and neither does one pressed while the last save is still being written, which can take half a second on a big page; the log says "hints not saved" then. When hints land oddly, attach the file from that moment to an issue, with a screenshot of the hints if you can. Untick it when you're done.
 
 ## Status
 

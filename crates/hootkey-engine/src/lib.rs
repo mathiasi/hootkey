@@ -297,14 +297,15 @@ where
     }
 
     /// The hints up now, best-ranked first: each label as it was drawn,
-    /// and its element. Empty while none are up. For a dump of what the
+    /// and its element. Only those the keys typed so far still match, as
+    /// the overlay shows; empty while none are up. For a dump of what the
     /// hints are on, which the user asks for.
     pub fn hints_up(&self) -> Vec<(String, Element)> {
         let State::Showing {
             labels,
             elements,
+            typed,
             printed,
-            ..
         } = &self.state
         else {
             return Vec::new();
@@ -312,6 +313,7 @@ where
         labels
             .iter()
             .zip(elements)
+            .filter(|(label, _)| label.keys().starts_with(typed))
             .map(|(label, e)| {
                 let text = glyphs(label, printed)[..label.keys().len()]
                     .iter()

@@ -452,11 +452,13 @@ impl App {
                         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0));
                     let exe = front_exe().unwrap_or_else(|| "?".into());
+                    let composed = r.a11y.last_composed();
                     if self.save_hints {
                         let invoke = hint_dump::Invoke {
                             hints: r.engine.hints_up(),
                             monitors: r.engine.monitors().to_vec(),
                             exe: exe.clone(),
+                            front: composed.as_ref().and_then(|c| c.front),
                             hotkey: stats.at,
                             unix_ms,
                         };
@@ -464,7 +466,7 @@ impl App {
                     }
                     self.pending = Some(Pending {
                         stats,
-                        composed: r.a11y.last_composed(),
+                        composed,
                         exe,
                         unix_ms,
                         keys: 0,

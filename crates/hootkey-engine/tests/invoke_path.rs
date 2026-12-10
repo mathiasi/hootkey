@@ -427,6 +427,16 @@ fn hints_up_gives_each_label_as_drawn_with_its_element_until_they_go() {
     assert_eq!(up[0], ("A".to_string(), button(PRIMARY, 0)));
     assert_eq!(up[9], ("HA".to_string(), button(PRIMARY, 9)));
 
+    // Typing H leaves only the labels that start with it, as drawn.
+    rig.press(PhysicalKey::KeyH);
+    let typed = rig.engine.hints_up();
+    assert!(!typed.is_empty() && typed.len() < 12);
+    assert!(typed.iter().all(|(label, _)| label.starts_with('H')));
+    assert_eq!(typed[0], ("HA".to_string(), button(PRIMARY, 9)));
+    // Backspace brings them all back.
+    rig.press(PhysicalKey::Backspace);
+    assert_eq!(rig.engine.hints_up(), up);
+
     rig.press(PhysicalKey::Escape);
     assert!(rig.engine.hints_up().is_empty());
 }

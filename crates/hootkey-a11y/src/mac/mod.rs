@@ -184,6 +184,9 @@ pub struct WalkReport {
 #[derive(Clone, Debug)]
 pub struct Composed {
     pub monitors: Vec<(MonitorId, Arc<A11ySnapshot>)>,
+    /// The front window then, and its stored walk that the hints came
+    /// from: for a dump of them ([`MacA11y::walk_front`]).
+    pub front: Option<FrontWindow>,
     pub windows: usize,
     pub unwalked: usize,
     /// Open menus listed, and those of them with a walk.
@@ -273,8 +276,7 @@ pub struct Freshness {
     pub walk_time: Duration,
 }
 
-/// The front window's stored walk, which its hints come from, as it was
-/// just before [`MacA11y::walk_front`] walked it again.
+/// A window's stored walk, as compose took it for the hints.
 #[derive(Clone, Copy, Debug)]
 pub struct StoredWalk {
     /// When that walk started.
@@ -287,14 +289,32 @@ pub struct StoredWalk {
     pub complete: bool,
 }
 
+impl StoredWalk {
+    fn of(s: &WindowSnapshot) -> Self {
+        Self {
+            taken_at: s.taken_at,
+            window: s.rect,
+            items: s.items.len(),
+            complete: s.complete,
+        }
+    }
+}
+
+/// The front window when the hints were composed.
+#[derive(Clone, Copy, Debug)]
+pub struct FrontWindow {
+    /// Its window server number.
+    pub id: u32,
+    /// Its stored walk that compose used; `None` when it had none.
+    pub stored: Option<StoredWalk>,
+}
+
 /// The front window, walked now with every element it read
 /// ([`MacA11y::walk_front`]).
 #[derive(Clone, Debug)]
 pub struct FrontWalk {
     pub exe: String,
     pub window: ScreenRect,
-    /// Its stored walk; `None` when it had none.
-    pub stored: Option<StoredWalk>,
     /// In walk order; each names its parent's index.
     pub visits: Vec<Visit>,
     /// The walk reached a limit, so some elements are missing.
@@ -597,6 +617,10 @@ impl MacA11y {
             .map(|l| l.id)
             .collect();
         let menus_walked = menus.iter().filter(|id| snapshots.contains_key(id)).count();
+        let front = front(listed).map(|f| FrontWindow {
+            id: f.id,
+            stored: snapshots.get(&f.id).map(|s| StoredWalk::of(s)),
+        });
         let Composition {
             monitors: per_monitor,
             unwalked,
@@ -614,6 +638,7 @@ impl MacA11y {
                 .into_iter()
                 .map(|(id, s)| (id, Arc::new(s)))
                 .collect(),
+            front,
             windows: windows.len(),
             unwalked,
             menus: menus.len(),
@@ -674,26 +699,21 @@ impl MacA11y {
         })
     }
 
-    /// Walks the front window now, on the calling thread, recording every
-    /// element it reads: for a dump of what the hints are on, which the
-    /// user asks for. Never on the hotkey path.
-    pub fn walk_front(&self) -> Result<FrontWalk, String> {
+    /// Walks the hotkey's front window again now, on the calling thread,
+    /// recording every element it reads: for a dump of what the hints are
+    /// on, which the user asks for. The same window by its number, or an
+    /// error if it went. Never on the hotkey path.
+    pub fn walk_front(&self, at_hotkey: FrontWindow) -> Result<FrontWalk, String> {
         let listed = desk::list();
-        let f = front(&listed).ok_or("no front window")?;
+        let f = listed
+            .iter()
+            .find(|l| l.id == at_hotkey.id)
+            .ok_or("the hotkey's front window went")?;
         let nth = listed
             .iter()
             .take_while(|l| l.id != f.id)
             .filter(|l| l.what == What::Window && l.pid == f.pid && l.rect == f.rect)
             .count();
-        let stored = lock(&self.shared.state)
-            .snapshots
-            .get(&f.id)
-            .map(|s| StoredWalk {
-                taken_at: s.taken_at,
-                window: s.rect,
-                items: s.items.len(),
-                complete: s.complete,
-            });
         let names = walk::Names::default();
         let t = Instant::now();
         let root = walk::find_window(f.pid, f.rect, nth, &names).map_err(|e| format!("{e:?}"))?;
@@ -704,7 +724,6 @@ impl MacA11y {
         Ok(FrontWalk {
             exe: desk::exe_of(f.pid).to_string(),
             window: f.rect,
-            stored,
             visits,
             truncated: walked.truncated,
             errors: walked.errors,

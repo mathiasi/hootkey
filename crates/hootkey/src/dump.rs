@@ -36,6 +36,9 @@ pub fn path_in(logs: &Path, unix_ms: u64) -> PathBuf {
     logs.join(format!("hints-{unix_ms}.json"))
 }
 
+/// A dump being written: `hints-<unix_ms>.json.part`.
+const PART: &str = "json.part";
+
 /// The time in a dump's file name, or `None` for any other file.
 fn unix_ms_of(name: &str) -> Option<u64> {
     name.strip_prefix("hints-")?
@@ -44,23 +47,36 @@ fn unix_ms_of(name: &str) -> Option<u64> {
         .ok()
 }
 
-/// Removes all but the newest [`KEEP`] dumps in `logs`, and says how many
-/// went.
+/// Removes all but the newest [`KEEP`] dumps in `logs`, and the parts of
+/// any whose save stopped, and says how many went. Saves don't overlap, so
+/// every part is one of those. Goes on past a file it can't remove, and
+/// gives the first such error after.
 pub fn prune(logs: &Path) -> std::io::Result<usize> {
-    let mut dumps: Vec<(u64, PathBuf)> = std::fs::read_dir(logs)?
-        .filter_map(Result::ok)
-        .filter_map(|e| {
-            let at = unix_ms_of(e.file_name().to_str()?)?;
-            Some((at, e.path()))
-        })
-        .collect();
+    let mut dumps: Vec<(u64, PathBuf)> = Vec::new();
+    let mut parts: Vec<PathBuf> = Vec::new();
+    for e in std::fs::read_dir(logs)?.filter_map(Result::ok) {
+        let name = e.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if let Some(at) = unix_ms_of(name) {
+            dumps.push((at, e.path()));
+        } else if name.strip_suffix(".part").and_then(unix_ms_of).is_some() {
+            parts.push(e.path());
+        }
+    }
     dumps.sort_by_key(|d| std::cmp::Reverse(d.0));
     let mut removed = 0;
-    for (_, path) in dumps.iter().skip(KEEP) {
-        std::fs::remove_file(path)?;
-        removed += 1;
+    let mut failed = None;
+    for path in dumps.iter().skip(KEEP).map(|d| &d.1).chain(&parts) {
+        match std::fs::remove_file(path) {
+            Ok(()) => removed += 1,
+            Err(e) => {
+                failed.get_or_insert(e);
+            }
+        }
     }
-    Ok(removed)
+    failed.map_or(Ok(removed), Err)
 }
 
 /// One element that the fresh walk read.
@@ -88,17 +104,15 @@ pub struct Node {
 pub struct Walk {
     pub exe: String,
     pub window: Edges,
-    /// The window's stored walk, which its hints came from; `None` when it
-    /// had none.
-    pub stored: Option<Stored>,
     pub truncated: bool,
     /// Elements that couldn't be read.
     pub errors: usize,
     pub walk_ms: f64,
 }
 
-/// The front window's stored walk, read just before the walk in [`Walk`].
-/// A hint the fresh walk doesn't have came from it.
+/// The front window's stored walk that the hints came from, as compose
+/// took it at the hotkey. A hint the fresh walk doesn't have came from it
+/// or from another window's.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Stored {
     /// How long before the hotkey that walk started. Negative when it
@@ -142,13 +156,17 @@ pub struct Dump {
     pub monitors: Vec<MonitorOut>,
     /// Best-ranked first, on every monitor.
     pub hints: Vec<HintOut>,
-    /// The front window, or why it couldn't be walked.
+    /// The front window's stored walk at the hotkey; `None` when there was
+    /// no front window or it had no walk.
+    pub stored: Option<Stored>,
+    /// The front window walked again, or why it couldn't be.
     pub walk: Result<Walk, String>,
     /// In walk order.
     pub elements: Vec<Node>,
 }
 
 /// The dump of `hints` and of the front window's walk, `nodes` from it.
+/// Its `stored` is `None`, for the caller to set.
 pub fn dump(
     unix_ms: u64,
     exe: &str,
@@ -190,6 +208,7 @@ pub fn dump(
             })
             .collect(),
         hints,
+        stored: None,
         walk,
         elements: nodes,
     }
@@ -224,7 +243,20 @@ fn matching(nodes: &[Node], bounds: [f64; 4]) -> Vec<usize> {
 pub fn write(path: &Path, dump: &Dump) -> std::io::Result<()> {
     let mut bytes = serde_json::to_vec(dump).map_err(std::io::Error::other)?;
     bytes.push(b'\n');
-    std::fs::write(path, bytes)
+    // Whole or not at all: a save that stops leaves only the part, which
+    // the next prune removes.
+    let part = path.with_extension(PART);
+    std::fs::write(&part, bytes)?;
+    std::fs::rename(&part, path)
+}
+
+/// What an accessibility role or subrole may hold in a dump: an
+/// identifier, as theirs are (`AXButton`). Anything else an app puts there
+/// becomes `?`, so no text of its can get into a report.
+pub fn identifier(s: String) -> String {
+    let ok =
+        !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if ok { s } else { "?".into() }
 }
 
 #[cfg(test)]
@@ -365,7 +397,7 @@ mod tests {
         assert_eq!(ok["unix_ms"], 7);
         assert_eq!(ok["monitors"][0]["px_per_global"], 2.0);
         assert_eq!(ok["walk"]["Ok"]["exe"], "");
-        assert_eq!(ok["walk"]["Ok"]["stored"], serde_json::Value::Null);
+        assert_eq!(ok["stored"], serde_json::Value::Null);
         assert_eq!(ok["elements"][0]["role"], "AXGroup");
         assert_eq!(ok["elements"][0]["shown"], serde_json::Value::Null);
         assert_eq!(failed["walk"]["Err"], "no front window");
@@ -389,9 +421,20 @@ mod tests {
 
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text.lines().count(), 1);
+        assert!(!path.with_extension(PART).exists());
         let back: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(back["exe"], "Finder");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn roles_are_kept_only_as_identifiers() {
+        assert_eq!(identifier("AXButton".into()), "AXButton");
+        assert_eq!(identifier("AXEmptyGroup".into()), "AXEmptyGroup");
+        assert_eq!(identifier("a title, not a role".into()), "?");
+        assert_eq!(identifier("Größe".into()), "?");
+        assert_eq!(identifier(String::new()), "?");
+        assert_eq!(identifier("A".repeat(65)), "?");
     }
 
     #[test]
@@ -404,17 +447,25 @@ mod tests {
         for &at in times.iter().rev() {
             std::fs::write(path_in(&dir, at), "{}").unwrap();
         }
-        for other in ["invokes.jsonl", "hints-x.json", "hints-5.txt"] {
+        for other in [
+            "invokes.jsonl",
+            "hints-x.json",
+            "hints-5.txt",
+            "hints-x.json.part",
+        ] {
             std::fs::write(dir.join(other), "").unwrap();
         }
+        // A save that stopped before its rename.
+        std::fs::write(path_in(&dir, 5000).with_extension(PART), "{").unwrap();
 
-        assert_eq!(prune(&dir).unwrap(), 2);
+        assert_eq!(prune(&dir).unwrap(), 3);
 
         assert!(!path_in(&dir, 900).exists());
         assert!(!path_in(&dir, 1000).exists());
         assert!(path_in(&dir, 2000).exists());
+        assert!(!path_in(&dir, 5000).with_extension(PART).exists());
         let left = std::fs::read_dir(&dir).unwrap().count();
-        assert_eq!(left, KEEP + 3);
+        assert_eq!(left, KEEP + 4);
         assert_eq!(prune(&dir).unwrap(), 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
