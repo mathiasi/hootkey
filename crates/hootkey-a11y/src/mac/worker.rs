@@ -45,6 +45,20 @@ const EXTRAS_SCAN_EVERY: Duration = Duration::from_secs(10);
 /// After an app's tree was switched on, its windows are walked again this
 /// long after: it takes 1–3 s (D-030).
 const REWALKS_AFTER_WAKE: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(3)];
+/// After a display change, the Dock is walked again this long after it.
+/// Its window moves to the displays there are now, its items a moment
+/// later, and nothing else walks it again: its notifications can be an
+/// hour apart, and its window is the size of its display, which isn't
+/// taken as a resize. Without these, the items stayed where they were on
+/// the built-in display while the Dell was asleep, which is the middle of
+/// the Dell once it's back: a row of hints across it (2026-12-10). A walk
+/// of the Dock takes 3-5 ms.
+const DOCK_REWALKS_AFTER_DISPLAYS: [Duration; 4] = [
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+];
 /// An opened menu is kept this long while no menu window of its app shows
 /// yet.
 const MENU_GRACE: Duration = Duration::from_secs(2);
@@ -378,6 +392,12 @@ impl Worker {
         match msg {
             Msg::Stop => return false,
             Msg::Relist => self.relist_soon(Timestamp::now()),
+            Msg::Displays => {
+                let now = Timestamp::now();
+                self.relist_soon(now);
+                self.rewalks
+                    .extend(dock_rewalks(self.windows.values(), now));
+            }
             Msg::Invalidate(monitor) => self.invalidate(monitor),
             Msg::Notice(n) => self.notice(n),
         }
@@ -1076,6 +1096,10 @@ impl Worker {
         let stored = match &result {
             Ok(found) => {
                 let rect = if what == What::Dock {
+                    if state.dock_area != found.area {
+                        // Rare: the Dock moved, grew or hid.
+                        tracing::info!(area = ?found.area, "the Dock's items moved");
+                    }
                     state.dock_area = found.area;
                     found.area.unwrap_or(rect)
                 } else {
@@ -1424,4 +1448,77 @@ pub(super) fn changed_count(old: &[Item], new: &[Item]) -> usize {
     let old: HashSet<&Item> = old.iter().collect();
     let new: HashSet<&Item> = new.iter().collect();
     old.symmetric_difference(&new).count()
+}
+
+/// The walks of the Dock wanted after a display change at `now`, as
+/// `(when, pid)` for `Worker::rewalks`: none when no Dock is listed.
+fn dock_rewalks<'a>(
+    windows: impl IntoIterator<Item = &'a Window>,
+    now: Timestamp,
+) -> Vec<(Timestamp, i32)> {
+    let Some(pid) = windows
+        .into_iter()
+        .find(|w| w.what == What::Dock && w.listed)
+        .map(|w| w.pid)
+    else {
+        return Vec::new();
+    };
+    DOCK_REWALKS_AFTER_DISPLAYS
+        .iter()
+        .map(|&after| (now.saturating_add(after), pid))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn window(pid: i32, what: What, listed: bool) -> Window {
+        Window {
+            pid,
+            exe: Arc::from("x"),
+            what,
+            rect: ScreenRect::new(0, 0, 100, 100),
+            nth: 0,
+            listed,
+            unlisted_since: None,
+            root: None,
+            subrole: None,
+            found: None,
+            frame: None,
+            misses: 0,
+            stopped: false,
+        }
+    }
+
+    #[test]
+    fn a_display_change_walks_the_dock_again_over_the_next_seconds() {
+        let now = Timestamp(5_000_000_000);
+        let windows = [
+            window(10, What::Window, true),
+            window(20, What::Dock, true),
+            window(30, What::Menu, true),
+        ];
+
+        let wanted = dock_rewalks(&windows, now);
+
+        let secs: Vec<u64> = wanted
+            .iter()
+            .map(|(t, _)| t.duration_since(now).as_secs())
+            .collect();
+        assert_eq!(secs, [1, 3, 10, 30]);
+        assert!(wanted.iter().all(|&(_, pid)| pid == 20));
+    }
+
+    #[test]
+    fn without_a_listed_dock_nothing_is_walked_again() {
+        let now = Timestamp(1);
+        let windows = [
+            window(10, What::Window, true),
+            window(20, What::Dock, false),
+        ];
+
+        assert!(dock_rewalks(&windows, now).is_empty());
+        assert!(dock_rewalks(&[], now).is_empty());
+    }
 }

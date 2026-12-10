@@ -324,8 +324,11 @@ pub(crate) enum Target {
 enum Msg {
     Notice(Notice),
     Invalidate(Option<MonitorId>),
-    /// The monitors changed: list the windows again.
+    /// List the windows again.
     Relist,
+    /// The monitors changed: list the windows again, and walk the Dock
+    /// again over the next seconds.
+    Displays,
     Stop,
 }
 
@@ -496,7 +499,7 @@ impl MacA11y {
             monitors.iter().map(MonitorArea::from_monitor).collect();
         *lock(&self.last) = None;
         *lock(&self.background) = None;
-        let _ = self.tx.send(Msg::Relist);
+        let _ = self.tx.send(Msg::Displays);
     }
 
     /// The executable name of the app whose window is topmost at a point,
