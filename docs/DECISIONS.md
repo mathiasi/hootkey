@@ -1419,7 +1419,8 @@ Chosen by the user on 2026-12-02, and the rule's numbers accepted the same day.
   - **Password fields:** with secure input on, the tap saw 2 events of about 20 typed.
   - **Clicks:** enigo 0.6.1 and plain CGEvents, 40 of 40 each on two displays, 0 points off.
 - **Decision:** an active session-level event tap at the head, on its own thread, needing Accessibility only, running `grab.rs` unchanged on Mac key codes translated to scan codes. The hotkey's ⌘ and ⌥ releases go through: the Windows release disguise is off. The tap re-enables itself when macOS switches it off. When secure input blocks it, Hootkey says so. Clicks go through enigo, as on Windows (D-012). Labels are read on the main thread. **The default hotkey is ⌘⇧Space,** chosen by the user on 2026-11-27, after dropping Caps Lock on 2026-11-26. Accepted by the user on 2026-11-26.
-- **Not measured:** the freeze reported when Accessibility is revoked with an active tap (not tested, as agreed); the Caps Lock remap; whether FluidVoice's tap still saw the keys ours swallowed; the ISO and ANSI key swap.
+- **Not measured:** the freeze reported when Accessibility is revoked with an active tap (not tested, as agreed); whether FluidVoice's tap still saw the keys ours swallowed; the ISO and ANSI key swap.
+- **Later:** the Caps Lock remap was measured on 2026-12-11 ([I-keys.md](spikes/I-keys.md), "Caps Lock remapped"). With Caps Lock mapped to F18 in `UserKeyMapping`, which macOS applies before it delays Caps Lock and switches caps lock, 22 presses gave 22 hotkeys, caps lock never changed, and the tap had each in 0.36 ms at most. Shift + Caps Lock switched caps lock by hand. The app sets the mapping itself, with no root or entitlement, and it was put back however the run ended. An event tap alone still can't, so the tap stands; the default hotkey is open again, for you to choose.
 
 ## D-031 · 2026-11-26 · On macOS, hints are drawn with Core Animation layers
 

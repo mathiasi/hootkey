@@ -2,6 +2,8 @@
 
 Status, 2026-11-26: **done, decision accepted** (see "The decision"). Caps Lock is out as the Mac's hotkey, by your choice after runs 1–3; on 2026-11-27 you chose ⌘⇧Space instead.
 
+**Run 8, 2026-12-11:** Caps Lock remapped to F18 at the HID level passes the Caps Lock rule that the tap failed. Whether Caps Lock becomes the Mac's default again is your choice (see "Caps Lock remapped").
+
 The plan is [M3-spikes.md](../plans/M3-spikes.md), and the tool is [spikes/mac-keys](../../spikes/mac-keys/src/main.rs). Each run's output is in its git-ignored `logs/`. No typed key was recorded: only counts, times, event kinds, and what Caps Lock and the modifiers send.
 
 **Setup.** MacBook Air M1, macOS 27.2.1, its built-in keyboard, Danish layout. One active tap at the session level, inserted at the head, on a thread of its own. It ended itself after at most 55 s, and a watchdog process would have killed the spike 5 s later; none had to. Accessibility was never changed while a tap ran.
@@ -25,7 +27,55 @@ Runs 1, 2 and 3, with the light and the letters watched by you.
 - **Dropping the events doesn't stop it.** In run 2 all 18 of Caps Lock's events were dropped, and caps lock still switched on all 11 presses, light and letters. Apps and the system then disagreed about caps lock for up to 8 s.
 - **The grab leaked with Caps Lock** (run 3, step 1): the letters after it appeared. The late hotkey is the likely reason, since a letter typed within the 80 ms comes before it. Not proven: the repeat (run 3b) caught no Caps Lock press.
 
-So an event tap can't make Caps Lock a hotkey on the Mac. The remap to F18 (plan question 3) wasn't tried, since you dropped Caps Lock as the trigger.
+So an event tap can't make Caps Lock a hotkey on the Mac. The remap to F18 (plan question 3) wasn't tried then, since you dropped Caps Lock as the trigger. It can, below the tap: see the next section.
+
+## Caps Lock remapped
+
+Run 8, 2026-12-11, `mac-keys remap`, asked after Karabiner-Elements was seen to remap Caps Lock cleanly. Its restore paths were checked on 2026-12-08 without key presses.
+
+**Why a tap can't, and Karabiner can.** macOS handles Caps Lock in `IOHIDKeyboardFilter`, a plugin of the HID event system between the keyboard's service and WindowServer. Its `filter()` ([IOHIDFamily](https://github.com/apple-oss-distributions/IOHIDFamily/blob/main/IOHIDEventSystemPlugIns/IOHIDKeyboardFilter.mm)) runs three steps in this order:
+1. It remaps keys (`processKeyMappings`).
+2. It holds Caps Lock back (`processCapsLockDelay`, `kCapsLockDelayMS` 75): the 80 ms above, and why quick taps vanish.
+3. It switches caps lock and the light on the press (`processCapsLockState`).
+
+A session-level tap sees events only after all three, which is why dropping them changed nothing in run 2. Karabiner doesn't capture keys with a tap; its `DEVELOPMENT.md` gives the same reason. A root daemon seizes each keyboard (`kIOHIDOptionsTypeSeizeDevice`) and reads its raw keys. What its rules make goes out through its own DriverKit virtual keyboard, the only keyboard the filter then sees. That costs a root daemon, a system extension you approve, DriverKit entitlements that Apple grants, and Input Monitoring.
+
+**The remap.** `UserKeyMapping` ([TN2450](https://developer.apple.com/library/archive/technotes/tn2450/_index.html), what `hidutil property --set` writes) is applied in step 1. So Caps Lock mapped to F18 (`0x700000039` to `0x70000006D`) never reaches the delay or the switch. The filter restricts only remaps of letters, digits and punctuation (`_IOHIDIsAlphaNumericKey` in [IOKitUser](https://github.com/apple-oss-distributions/IOKitUser/blob/main/hid.subproj/IOHIDLibPrivate.c)), and Caps Lock is none of them.
+- **Set by the spike itself,** an ordinary signed app: `IOHIDEventSystemClientSetProperty` on a simple client, the first of the three ways it tries. Every keyboard read it back within 0.5 s. No root, no entitlement, no hidutil.
+- **Put back** however the run ended, checked with `mac-keys mapping`:
+
+  | How the run ended | Put back by |
+  | --- | --- |
+  | Normally | the spike, at its end |
+  | SIGINT to the spike | its watchdog, 0.16 s later |
+  | The spike frozen (SIGSTOP) | its watchdog, which killed it at its deadline and put the mapping back 0.2 s later |
+  | SIGKILL to the spike and its watchdog | `mac-keys unmap` |
+
+- **The original** waits in `~/Library/Application Support/dev.hootkey.mac-keys/remap-restore.json`. It is written before anything changes and deleted only once every keyboard reads it back. No mapping comes back as an empty list, which hidutil shows as `(` rather than `(null)`. The filter treats both as no mapping.
+
+**Against the rule,** with you watching the light and the letters. Same Mac and macOS as runs 1–7, the built-in keyboard. Hootkey was running too; its tap ignores F18.
+
+| Rule | Runs 1–3, the tap only | Run 8, remapped |
+| --- | --- | --- |
+| One press gives exactly one hotkey | **fails:** quick taps send nothing | **passes:** 22 presses, 22 hotkeys, 4 quick taps of 50–65 ms included |
+| Never toggles caps lock | **fails** | **passes:** caps lock never changed |
+| Adds at most 10 ms | **fails:** about 80 ms | **passes:** 0.22 ms at p50, 0.36 ms at most, event to callback |
+
+- **The hotkey comes on the press,** 50–120 ms before each release. Run 1's switch came at or after the release.
+- **Caps Lock itself never showed:** no raw system event (subtype 211), no modifier change.
+- **Held for 1.5 s:** one hotkey, and 12 repeats, all swallowed.
+- **The grab:** six rounds of Caps Lock and two letters, and one of Caps Lock and Esc. Every label key was swallowed, and only your 3 control letters reached the window. Six other key-downs passed with the grab off and typed nothing. No key stuck.
+- **Shift + Caps Lock** (run 8b, 20 s): the tap swallows Shift + F18, and the spike sets caps lock on each keyboard service (`HIDCapsLockState`, which Apple documents to set the light too). 6 presses switched it on and off in turn, 20–40 ms after each, the first way every time. The first switch flickered on, off, on within 130 ms; the others were clean. The two other ways, the client-level property and the old `IOHIDSetModifierLockState`, switch it too (`mac-keys caps-set`).
+- **Run 8's first try crashed** at its first Shift + Caps Lock. The keyboards' service clients outlived the event system client they came from, and IOKit aborts on a property set then. The spike now ties each keyboard to its client's lifetime. The watchdog put the mapping back 0.04 s after the crash.
+
+So Caps Lock can be the Mac's hotkey, through the remap, while Hootkey runs.
+
+**Not measured:**
+- A keyboard connected while the mapping is set: whether the client-level property reaches it.
+- Sleep and wake.
+- A `UserKeyMapping` you already have. It is merged and put back by design, but this Mac had none.
+- Caps Lock changed in System Settings' modifier keys. That remap is applied before `UserKeyMapping`, so Caps Lock would arrive as what it was changed to.
+- Whether the light follows on an external keyboard.
 
 ## The grab
 
@@ -124,6 +174,7 @@ Accepted on 2026-11-26; the default hotkey was chosen on 2026-11-27. It is D-032
 
 ## Open
 
+- Whether Caps Lock, through the remap, becomes the Mac's default hotkey again (run 8). Your choice; D-032's hotkey part would change with it.
 - Whether the hook needs a watchdog of its own, given the freeze reported when Accessibility is revoked with an active tap (not tested, as agreed).
 - ~~The ISO and ANSI swap, by pressing the two keys.~~ Done 2026-11-27 (Labels): ISO's codes, and the keyboard type comes from each event.
 - What sent the key events marked ANSI on 2026-11-27, and what type a real ANSI keyboard's events carry (none here).
