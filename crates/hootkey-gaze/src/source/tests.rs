@@ -893,6 +893,17 @@ fn stick(world: &World) {
     until("a read waiting", || world.waiting.load(Ordering::SeqCst));
 }
 
+/// The monitors, each numbered `by` higher.
+fn renumbered(by: u32) -> Vec<Monitor> {
+    monitors()
+        .into_iter()
+        .map(|m| Monitor {
+            id: MonitorId(m.id.0 + by),
+            ..m
+        })
+        .collect()
+}
+
 /// Each open was closed before the next, the last perhaps still open.
 fn one_camera_at_a_time(world: &World) {
     let events = lock(&world.events);
@@ -983,14 +994,7 @@ fn new_monitors_during_a_read_that_never_returns_keep_the_camera() {
     world.stuck.store(false, Ordering::SeqCst);
     world.hang.store(true, Ordering::SeqCst);
     let woken = world.woken.load(Ordering::SeqCst);
-    let renumbered: Vec<Monitor> = monitors()
-        .into_iter()
-        .map(|m| Monitor {
-            id: MonitorId(m.id.0 + 10),
-            ..m
-        })
-        .collect();
-    control.set_monitors(renumbered);
+    control.set_monitors(renumbered(10));
     // The wait ends, the tracker is made anew, and the next read waits for
     // that frame. The camera stays open.
     until("the wait ended", || {
@@ -1012,6 +1016,86 @@ fn new_monitors_during_a_read_that_never_returns_keep_the_camera() {
     let tag = gaze.shared.slot.read().map(|(_, tag)| tag);
     assert_ne!(tag, Some(gaze.shared.generation()), "an estimate from it");
     assert_eq!(gaze.current(), None);
+    world.hang.store(false, Ordering::SeqCst);
+    until("the new number", || {
+        gaze.current().is_some_and(|e| e.monitor == MonitorId(16))
+    });
+}
+
+#[test]
+fn a_frame_asked_for_between_two_changes_gives_no_estimate() {
+    let (gaze, control, world, _file) = start_timed("stuck-between", NO_STALL);
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    // A change while a read is held: its wake is left for a later read.
+    world.hang.store(true, Ordering::SeqCst);
+    until("a read held", || world.held.load(Ordering::SeqCst));
+    control.set_monitors(renumbered(10));
+    // That read gives its frame. The next asks for one for the new
+    // monitors, and the wake left ends it at once, with no frame.
+    world.stuck.store(true, Ordering::SeqCst);
+    let woken = world.woken.load(Ordering::SeqCst);
+    *lock(&world.passes) = 1;
+    until("the wake left", || {
+        world.woken.load(Ordering::SeqCst) > woken
+    });
+    until("the read after waiting", || {
+        world.waiting.load(Ordering::SeqCst)
+    });
+    // A second change: the frame that comes next was asked for before it,
+    // and gives no estimate (D-071).
+    world.stuck.store(false, Ordering::SeqCst);
+    let woken = world.woken.load(Ordering::SeqCst);
+    control.set_monitors(renumbered(20));
+    until("the wait ended", || {
+        world.woken.load(Ordering::SeqCst) > woken
+    });
+    until("the next read held", || world.held.load(Ordering::SeqCst));
+    let delivered = world.delivered.load(Ordering::SeqCst);
+    *lock(&world.passes) = 1;
+    until("the frame asked for before the second change", || {
+        world.delivered.load(Ordering::SeqCst) > delivered
+    });
+    until("the read after it held", || {
+        world.held.load(Ordering::SeqCst)
+    });
+    let tag = gaze.shared.slot.read().map(|(_, tag)| tag);
+    assert_ne!(tag, Some(gaze.shared.generation()), "an estimate from it");
+    assert_eq!(gaze.current(), None);
+    world.hang.store(false, Ordering::SeqCst);
+    until("the second number", || {
+        gaze.current().is_some_and(|e| e.monitor == MonitorId(26))
+    });
+    assert_eq!(world.opens.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_refused_frame_asked_for_before_a_change_sets_nothing() {
+    let (gaze, control, world, _file) = start_timed("stuck-refused", NO_STALL);
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    stick(&world);
+    // The frame asked for comes after new monitors, and fails the check.
+    world.stuck.store(false, Ordering::SeqCst);
+    world.hang.store(true, Ordering::SeqCst);
+    world.short.store(true, Ordering::SeqCst);
+    let woken = world.woken.load(Ordering::SeqCst);
+    control.set_monitors(renumbered(10));
+    until("the wait ended", || {
+        world.woken.load(Ordering::SeqCst) > woken
+    });
+    until("the next read held", || world.held.load(Ordering::SeqCst));
+    let delivered = world.delivered.load(Ordering::SeqCst);
+    *lock(&world.passes) = 1;
+    until("the refused frame", || {
+        world.delivered.load(Ordering::SeqCst) > delivered
+    });
+    until("the read after it held", || {
+        world.held.load(Ordering::SeqCst)
+    });
+    // It says nothing of the face now: no No face (D-071).
+    assert_eq!(gaze.status(), GazeStatus::Tracking);
+    world.short.store(false, Ordering::SeqCst);
     world.hang.store(false, Ordering::SeqCst);
     until("the new number", || {
         gaze.current().is_some_and(|e| e.monitor == MonitorId(16))

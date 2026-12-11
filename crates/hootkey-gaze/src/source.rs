@@ -997,9 +997,10 @@ impl<P: Platform> Worker<P> {
         let mut failing_since: Option<Instant> = None;
         let stall = self.timing.stall;
         let _reading = Reading::new(&self.shared, camera.waker());
-        // The next frame was asked for before the control last changed: a
-        // change ended the read that asked for it (D-071).
-        let mut stale = false;
+        // The generation the frame on its way was asked for in, if one is.
+        // A read that gives no frame leaves it on its way, to come to a
+        // later read (D-071).
+        let mut asked_in: Option<u64> = None;
         loop {
             if self.shared.generation() != generation {
                 let snap = self.shared.snapshot();
@@ -1031,13 +1032,18 @@ impl<P: Platform> Worker<P> {
             let mut model_error: Option<ModelError> = None;
             // A read waits no longer than the stall allows (D-071).
             let timeout = stall.saturating_sub(last_frame.elapsed());
-            let asked_before = stale;
+            // The frame this read gets was asked for before the control
+            // last changed: it sets nothing (D-071).
+            let stale = *asked_in.get_or_insert(generation) != generation;
             let read = camera.read(timeout, &mut |frame: &Frame<'_>| {
                 delivered = true;
                 if frame.check().is_err() {
+                    refused = true;
+                    if stale {
+                        return;
+                    }
                     // Refused, before the schedule: no estimate from it, and
                     // the next frame finds the face afresh.
-                    refused = true;
                     follower.reset();
                     if let Some((_, h)) = head.as_mut() {
                         h.reset();
@@ -1046,9 +1052,9 @@ impl<P: Platform> Worker<P> {
                     return;
                 }
                 usable = true;
-                // From before the change: no estimate or state from it, as
-                // a frame read across a change gave none before (D-071).
-                if asked_before {
+                // Counted as read, refused or not, but no estimate or state
+                // from it, as a frame read across a change gave none before.
+                if stale {
                     return;
                 }
                 let start = Instant::now();
@@ -1094,14 +1100,9 @@ impl<P: Platform> Worker<P> {
                 };
                 return Ended::Lost(why);
             }
-            // No frame, and the control changed: the frame this read asked
-            // for may still come, to the next read.
-            stale = if delivered {
-                false
-            } else {
-                stale || self.shared.generation() != generation
-            };
             if delivered {
+                // The next read asks for a frame afresh.
+                asked_in = None;
                 first = false;
                 self.minute.frame_read();
             }
@@ -1109,7 +1110,11 @@ impl<P: Platform> Worker<P> {
                 // An error, counted before the stall can end the try; no
                 // frame of the models'.
                 self.minute.error();
-                self.set_status(GazeStatus::NoFace);
+                // A frame asked for before the change says nothing of the
+                // face now (D-071).
+                if !stale {
+                    self.set_status(GazeStatus::NoFace);
+                }
             }
             if usable {
                 last_frame = Instant::now();
