@@ -1090,7 +1090,13 @@ fn a_new_calibration_tries_a_lost_camera_at_once() {
     let control = gaze.control();
     control.set_monitors(monitors());
     control.set_on(true);
-    until("lost", || gaze.status() == GazeStatus::Lost);
+    // A try has failed and closed the camera: the thread's own Lost, not the
+    // watchdog's, which can come before any try.
+    until("a failed try", || {
+        world.closes.load(Ordering::SeqCst) >= 1
+            && gaze.shared.worker_status().1 == GazeStatus::Lost
+    });
+    assert_eq!(world.opens.load(Ordering::SeqCst), 1);
     // The next try is 4 s away; a calibration doesn't wait for it.
     world.busy.store(false, Ordering::SeqCst);
     let (tx, rx) = channel();

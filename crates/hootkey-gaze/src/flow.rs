@@ -11,10 +11,13 @@
 //! thread's [`CalibrationEvent`]s, draws what [`Flow::tick`] says on its
 //! overlays, plays its sounds, and saves what [`Flow::finish`] makes.
 //!
-//! The dots' times start at the camera's first frame, not at the click:
-//! the camera takes about a second to give one (D-068). Until then the
-//! first dot is up, captioned "Starting the camera". A frame belongs to the
-//! dot whose sampling window holds the time it was read.
+//! Each dot's time starts when it is shown: the first's at the camera's
+//! first frame, not at the click, as the camera takes about a second to
+//! give one (D-068). Until then the first dot is up, captioned "Starting
+//! the camera". A frame is a sample of the dot that was up when it was
+//! read, if that was in the dot's samples' time. A tick that comes late
+//! delays the next dot, so frames read while the last one was still up go
+//! to no dot.
 
 #![forbid(unsafe_code)]
 
@@ -128,8 +131,11 @@ pub struct Flow {
     timing: FlowTiming,
     created: Timestamp,
     camera: Option<String>,
-    /// The first frame's time: the dots' times start here.
+    /// The first frame's time: the samples' times count from here.
     first: Option<Timestamp>,
+    /// When each dot shown so far went up: the first at the first frame,
+    /// the others at the tick that showed them.
+    shown: Vec<Timestamp>,
     last_frame: Option<Timestamp>,
     last_face: Option<Timestamp>,
     /// Why the camera can't be read, while the thread tries again.
@@ -182,6 +188,7 @@ impl Flow {
             created: now,
             camera: None,
             first: None,
+            shown: Vec::new(),
             last_frame: None,
             last_face: None,
             lost: None,
@@ -222,25 +229,28 @@ impl Flow {
             return;
         }
         let first = *self.first.get_or_insert(at);
+        if self.shown.is_empty() {
+            self.shown.push(first);
+        }
         self.last_frame = Some(self.last_frame.map_or(at, |l| l.max(at)));
         if pose.is_some() {
             self.last_face = Some(self.last_face.map_or(at, |l| l.max(at)));
         }
-        let t = at.duration_since(first);
-        let (dot, settle) = (self.timing.dot().as_nanos(), self.timing.settle.as_nanos());
-        if dot == 0 {
+        // The dot up when it was read, and whether that was in its samples'
+        // time: not while settling, nor after, before the next was shown.
+        let Some(i) = self.shown.iter().rposition(|&s| s <= at) else {
+            return;
+        };
+        let since = at.duration_since(self.shown[i]);
+        if since < self.timing.settle || since >= self.timing.dot() {
             return;
         }
-        let i = usize::try_from(t.as_nanos() / dot).unwrap_or(usize::MAX);
         let Some(point) = self.points.get_mut(i) else {
             return;
         };
-        if t.as_nanos() % dot < settle {
-            return;
-        }
         point.frames += 1;
         if let Some(pose) = pose {
-            let t_ms = u32::try_from(t.as_millis()).unwrap_or(u32::MAX);
+            let t_ms = u32::try_from(at.duration_since(first).as_millis()).unwrap_or(u32::MAX);
             point.samples.push(HeadSample::new(t_ms, &pose));
         }
     }
@@ -276,21 +286,28 @@ impl Flow {
             };
             return self.dot_view(0, caption);
         };
-        let t = now.duration_since(first);
-        let all = self.timing.dot().saturating_mul(self.dots() as u32);
-        if t >= all + self.timing.grace {
-            return View::Done;
-        }
+        // Before done: a tick that comes late, after the camera stopped,
+        // mustn't end it as done.
         if self
             .last_frame
             .is_some_and(|l| now.duration_since(l) > self.timing.stall)
         {
             return self.fail("the camera stopped giving frames".to_owned());
         }
-        let dot = self.timing.dot().as_nanos().max(1);
-        let i = usize::try_from(t.as_nanos() / dot)
-            .unwrap_or(usize::MAX)
-            .min(self.dots() - 1);
+        let mut i = self.shown.len().saturating_sub(1);
+        let up = self
+            .shown
+            .get(i)
+            .map_or(Duration::ZERO, |&s| now.duration_since(s));
+        if up >= self.timing.dot() {
+            if i + 1 < self.dots() {
+                // The next dot, from now: it is drawn on this tick.
+                self.shown.push(now);
+                i += 1;
+            } else if up >= self.timing.dot() + self.timing.grace {
+                return View::Done;
+            }
+        }
         // The benefit of the doubt for the first frames.
         let seen = self.last_face.unwrap_or(first);
         let first_line = if now.duration_since(seen) > self.timing.face_lost {
@@ -321,10 +338,13 @@ impl Flow {
         }
     }
 
-    /// The newest sound whose time has passed since the last call.
+    /// The newest sound whose time has passed since the last call: the
+    /// shown dot's samples' start, and their end.
     fn sound(&mut self, now: Timestamp) -> Option<Sound> {
-        let first = self.first?;
-        let passed = self.sounds_by(now.duration_since(first));
+        let i = self.shown.len().checked_sub(1)?;
+        let up = now.duration_since(self.shown[i]);
+        let passed =
+            2 * i + usize::from(up >= self.timing.settle) + usize::from(up >= self.timing.dot());
         if passed <= self.cued {
             return None;
         }
@@ -336,24 +356,13 @@ impl Flow {
         })
     }
 
-    /// How many sounds' times are at or before `t` from the first frame:
-    /// each dot's samples' start and end.
-    fn sounds_by(&self, t: Duration) -> usize {
-        let (dot, settle) = (self.timing.dot().as_nanos(), self.timing.settle.as_nanos());
-        let all = 2 * self.dots();
-        if dot == 0 {
-            return all;
-        }
-        let i = usize::try_from(t.as_nanos() / dot).unwrap_or(usize::MAX);
-        if i >= self.dots() {
-            return all;
-        }
-        2 * i + usize::from(t.as_nanos() % dot >= settle)
-    }
-
     /// The calibration, made at `made_unix_ms`, and its report. Err if no
-    /// camera was ever opened.
+    /// camera was ever opened, or if the flow failed: a loss read only
+    /// after the last dot still keeps the old file.
     pub fn finish(self, made_unix_ms: u64) -> Result<Finished, String> {
+        if let Some(why) = self.failed {
+            return Err(why);
+        }
         let camera = self
             .camera
             .ok_or_else(|| "the camera was never opened".to_owned())?;
@@ -544,7 +553,15 @@ mod tests {
         }
     }
 
-    /// A frame every 200 ms, the head at `yaw`, from `from` ms to `to`.
+    /// A frame at `ms`, then a tick then, as the app does: it reads the
+    /// frames that came, then ticks.
+    fn step(f: &mut Flow, ms: u64, yaw: Option<f64>) -> Tick {
+        f.event(frame(ms, yaw));
+        f.tick(t(ms))
+    }
+
+    /// A frame every 200 ms, the head at `yaw`, from `from` ms to `to`,
+    /// with no tick: the app is busy.
     fn feed(f: &mut Flow, from: u64, to: u64, yaw: f64) {
         for ms in (from..=to).step_by(200) {
             f.event(frame(ms, Some(yaw)));
@@ -565,16 +582,16 @@ mod tests {
         }
     }
 
-    /// The head at each monitor's yaw, a frame every 200 ms from `from` ms:
-    /// the laptop at 25°, the middle at 0°, the right at −30°, the edges
-    /// 6° to the sides.
+    /// The head at each monitor's yaw, a frame and a tick every 200 ms from
+    /// `from` ms: the laptop at 25°, the middle at 0°, the right at −30°,
+    /// the edges 6° to the sides.
     fn run(f: &mut Flow, from: u64) {
         let yaws = [25.0, 0.0, -30.0];
         let mut ms = from;
         while ms < from + 27_000 {
             let i = ((ms - from) / 3000) as usize;
             let edge = [0.0, 6.0, -6.0][i % 3];
-            f.event(frame(ms, Some(yaws[i / 3] + edge)));
+            step(f, ms, Some(yaws[i / 3] + edge));
             ms += 200;
         }
     }
@@ -776,6 +793,59 @@ mod tests {
     }
 
     #[test]
+    fn a_late_tick_delays_the_next_dot_and_its_frames_go_nowhere() {
+        let mut f = Flow::new(&desk(), t(0), FlowTiming::DEFAULT).unwrap();
+        f.event(opened());
+        for ms in (1000..4000).step_by(200) {
+            step(&mut f, ms, Some(25.0));
+        }
+        // The first dot's samples end at 4000, but the app is busy for a
+        // second: the frames wait, read with the first dot still up.
+        feed(&mut f, 4000, 4800, 25.0);
+        // The next tick shows the second dot, from then.
+        let v = step(&mut f, 5000, Some(25.0));
+        assert!(caption(&v.view).contains("2 of 9"), "{v:?}");
+        assert_eq!(v.sound, Some(Sound::End));
+        for ms in (5200..8000).step_by(200) {
+            step(&mut f, ms, Some(19.0));
+        }
+        let p = f.finish(1).unwrap().calibration.points;
+        assert_eq!((p[0].frames, p[0].samples.len()), (7, 7));
+        // 1.5 s after it was shown: 6600 to 7800, none of the waiting ones.
+        assert_eq!(p[1].frames, 7);
+        assert!(
+            p[1].samples
+                .iter()
+                .all(|s| s.t_ms >= 5500 && (s.yaw - 19.0).abs() < 0.5),
+            "{:?}",
+            p[1].samples
+        );
+    }
+
+    #[test]
+    fn a_late_tick_after_the_camera_stopped_fails_rather_than_finishes() {
+        let mut f = Flow::new(&desk(), t(0), FlowTiming::DEFAULT).unwrap();
+        f.event(opened());
+        run(&mut f, 1000);
+        // The last frame came at 27 800; the app ticks again 3.2 s later.
+        assert_eq!(
+            f.tick(t(31_000)).view,
+            View::Failed("the camera stopped giving frames".into())
+        );
+    }
+
+    #[test]
+    fn a_loss_read_after_the_last_dot_means_no_calibration() {
+        let mut f = Flow::new(&desk(), t(0), FlowTiming::DEFAULT).unwrap();
+        f.event(opened());
+        run(&mut f, 1000);
+        assert_eq!(f.tick(t(1000 + 27_300)).view, View::Done);
+        // Sent before the app ended the calibration, read after.
+        f.event(CalibrationEvent::Lost("read failed".into()));
+        assert_eq!(f.finish(1).unwrap_err(), "the camera stopped: read failed");
+    }
+
+    #[test]
     fn a_monitor_with_no_face_isnt_fitted() {
         let mut f = Flow::new(&desk(), t(0), FlowTiming::DEFAULT).unwrap();
         f.event(opened());
@@ -783,7 +853,7 @@ mod tests {
         while ms < 1000 + 27_000 {
             // No face at the right monitor's dots.
             let face = (ms - 1000) < 18_000;
-            f.event(frame(ms, face.then_some(0.0)));
+            step(&mut f, ms, face.then_some(0.0));
             ms += 200;
         }
         let done = f.finish(1).unwrap();
@@ -805,7 +875,7 @@ mod tests {
             let i = ((ms - 1000) / 3000) as usize;
             // The right monitor's right edge finds the face 1 time in 4.
             let face = i != 8 || k % 4 == 0;
-            f.event(frame(ms, face.then_some(yaws[i / 3])));
+            step(&mut f, ms, face.then_some(yaws[i / 3]));
             ms += 200;
             k += 1;
         }
