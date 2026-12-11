@@ -65,6 +65,7 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
     - Hints in Mission Control, then Mission Control closed: no `app` or `space`; the label then typed: `stale`. That is the case CodeRabbit found.
     - The first run's two misses were the driver's: it typed one key of a two-key label.
     - `mark_ms`: 1.03 ms p50, 0.57 to 2.97 ms (n = 22).
+    - **Again after CodeRabbit's fixes, on the build merged with main** (#65's changes): all ten as expected, and no warning or error in Hootkey's log. `mark_ms`: 1.02 ms p50, 4.66 ms at most (n = 11).
 - **Not measured:**
   - Windows: none of it tried in the app.
   - A Space or desktop switch with hints up: each display here has one Space.
