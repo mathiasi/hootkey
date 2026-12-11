@@ -54,6 +54,8 @@ struct World {
     delivered: AtomicU32,
     /// Closing waits while it is set.
     close_gate: AtomicBool,
+    /// Frames come a byte short, so they fail the check.
+    short: AtomicBool,
 }
 
 impl World {
@@ -155,7 +157,11 @@ impl Camera for FakeCamera {
             height: 480,
             stride: 1280,
             bottom_up: false,
-            data: &self.data,
+            data: if self.world.short.load(Ordering::SeqCst) {
+                &self.data[1..]
+            } else {
+                &self.data
+            },
         });
         self.world.delivered.fetch_add(1, Ordering::SeqCst);
         Ok(true)
@@ -407,6 +413,49 @@ fn an_estimate_from_before_new_monitors_is_refused() {
 }
 
 #[test]
+fn a_state_from_before_gaze_was_switched_on_again_isnt_shown() {
+    let (gaze, control, world, _file) = start("reactivated");
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    world.hang.store(true, Ordering::SeqCst);
+    until("a read held", || world.held.load(Ordering::SeqCst));
+    let (before, _) = gaze.shared.worker_status();
+    // Off and on within the read: the thread hasn't seen either.
+    control.set_on(false);
+    control.set_on(true);
+    assert_eq!(gaze.shared.worker_status(), (before, GazeStatus::Tracking));
+    assert_ne!(gaze.status(), GazeStatus::Tracking, "at once");
+    // The held read's frame is written for the old activation too.
+    let delivered = world.delivered.load(Ordering::SeqCst);
+    *lock(&world.passes) = 1;
+    until("the held read's frame", || {
+        world.delivered.load(Ordering::SeqCst) > delivered
+    });
+    until("the next read held", || world.held.load(Ordering::SeqCst));
+    assert_ne!(gaze.status(), GazeStatus::Tracking, "after its frame");
+    world.hang.store(false, Ordering::SeqCst);
+    until("tracking", || tracking(&gaze));
+    assert!(gaze.shared.worker_status().0 > before);
+}
+
+#[test]
+fn frames_that_fail_the_check_are_lost_after_the_stall() {
+    let (gaze, control, world, _file) = start("short-frames");
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    // Unplugged too, so the tries after stay Lost while the test looks.
+    world.unplugged.store(true, Ordering::SeqCst);
+    world.short.store(true, Ordering::SeqCst);
+    until("lost, as the thread wrote it", || {
+        gaze.shared.worker_status().1 == GazeStatus::Lost
+    });
+    until("closed", || world.closes.load(Ordering::SeqCst) >= 1);
+    world.short.store(false, Ordering::SeqCst);
+    world.unplugged.store(false, Ordering::SeqCst);
+    until("tracking", || tracking(&gaze));
+}
+
+#[test]
 fn the_state_shows_before_the_camera_has_closed() {
     let (gaze, control, world, _file) = start("state-first");
     control.set_on(true);
@@ -425,7 +474,7 @@ fn the_state_shows_before_the_camera_has_closed() {
     world.failing.store(true, Ordering::SeqCst);
     // The thread's own state, not `status()`'s Lost after a stall.
     until("lost, as the thread wrote it", || {
-        status_of(gaze.shared.status.load(Ordering::SeqCst)) == GazeStatus::Lost
+        gaze.shared.worker_status().1 == GazeStatus::Lost
     });
     assert_eq!(gaze.status(), GazeStatus::Lost);
     assert_eq!(world.closes.load(Ordering::SeqCst), 1, "still closing");
