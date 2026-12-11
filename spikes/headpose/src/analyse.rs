@@ -40,12 +40,16 @@ struct Pose {
 struct Cand {
     ok: bool,
     pl: bool,
-    nf: u32,
+    /// Faces the detector found; None on a frame where it didn't run.
+    nf: Option<u32>,
     pose: Option<Pose>,
     dp: Option<[f64; 3]>,
     /// (model, wall ms, cpu ms)
     tm: Vec<(String, f64, f64)>,
+    /// PnP's wall time, ms.
     pnp_ms: f64,
+    /// PnP's thread cycles, ms; None in logs from before they were logged.
+    pnp_cpu: Option<f64>,
     /// The box followed the last frame's landmarks.
     tr: bool,
     /// On a detector frame after following: the followed box's overlap
@@ -197,7 +201,9 @@ fn load(path: &str) -> Result<Log, String> {
                     log.cam_fps = (d > 0.0).then_some(n / d);
                 }
             }
-            Some("posture-end") => log.bounds.push(v["t"].as_i64().unwrap_or(0)),
+            Some("posture-end") | Some("dots-end") => {
+                log.bounds.push(v["t"].as_i64().unwrap_or(0));
+            }
             Some("end") => {
                 log.bounds.push(v["t"].as_i64().unwrap_or(0));
                 log.complete = v["complete"].as_bool();
@@ -226,7 +232,19 @@ fn load(path: &str) -> Result<Log, String> {
                         Cand {
                             ok: x["ok"].as_bool().unwrap_or(false),
                             pl: x["pl"].as_bool().unwrap_or(false),
-                            nf: x["nf"].as_u64().unwrap_or(0) as u32,
+                            // The detector's count of faces. Unmeasured on a
+                            // frame that failed, and on a followed frame with
+                            // only the landmark model's time, which ran no
+                            // detector (older logs say 1 there). A frame
+                            // with no face doesn't log it: 0.
+                            nf: if x.get("err").is_some()
+                                || (x["tr"].as_bool() == Some(true)
+                                    && x["tm"].as_array().is_some_and(|a| a.len() < 2))
+                            {
+                                None
+                            } else {
+                                Some(x["nf"].as_u64().unwrap_or(0) as u32)
+                            },
                             pose,
                             dp: x["dp"].as_array().map(|d| [f(&d[0]), f(&d[1]), f(&d[2])]),
                             tm: x["tm"]
@@ -238,6 +256,7 @@ fn load(path: &str) -> Result<Log, String> {
                                 })
                                 .collect(),
                             pnp_ms: x["pnp_ms"].as_f64().unwrap_or(0.0),
+                            pnp_cpu: x["pnp_cpu"].as_f64(),
                             tr: x["tr"].as_bool().unwrap_or(false),
                             ti: x["ti"].as_f64(),
                             eyes,
@@ -448,7 +467,7 @@ fn score(
     {
         if let Some(x) = features(src, s.frame, feat) {
             n += 1;
-            if model.rank(&x)[0].0 == s.step.mon as u32 {
+            if model.nearest(&x) == Some(s.step.mon as u32) {
                 right += 1;
             }
         }
@@ -536,12 +555,20 @@ fn report_pass(log: &Log) {
     }
 
     println!("\n## Second faces: sample frames where the detector found more than one\n");
+    println!(
+        "Out of the sample frames on which the detector ran, with or without a face; a followed frame ran none.\n"
+    );
     for c in &log.cands {
-        let n = set
+        let ran: Vec<u32> = set
             .iter()
-            .filter(|s| s.frame.c.get(c).is_some_and(|x| x.nf > 1))
-            .count();
-        println!("- {c}: {n} of {}", set.len());
+            .filter_map(|s| s.frame.c.get(c).and_then(|x| x.nf))
+            .collect();
+        let n = ran.iter().filter(|&&k| k > 1).count();
+        println!(
+            "- {c}: {n} of {} (of {} sample frames)",
+            ran.len(),
+            set.len()
+        );
     }
 
     let pr: Vec<&str> = postures.iter().map(String::as_str).collect();
@@ -641,7 +668,7 @@ fn report_pass(log: &Log) {
             {
                 if let Some(x) = features(src, s.frame, Feat::Angles) {
                     n += 1;
-                    if m.rank(&x)[0].0 == s.step.mon as u32 {
+                    if m.nearest(&x) == Some(s.step.mon as u32) {
                         r += 1;
                     }
                 }
@@ -767,7 +794,7 @@ fn report_pass(log: &Log) {
 
     println!("\n## Time per candidate, all its models per frame, ms of one core's cycles\n");
     println!(
-        "The mean counts a detector that runs only on some frames at its share. Not counted: the frame's conversion and the pyramid, which all share.\n"
+        "The mean counts a detector that runs only on some frames at its share. Not counted: the frame's conversion and the pyramid, which all share. PnP is counted by its thread's cycles, or by wall time in logs from before those were logged.\n"
     );
     println!("| Candidate | n | mean | p50 | p95 | % of a core at 10 fps (mean) | at 5 fps |");
     println!("| --- | --- | --- | --- | --- | --- | --- |");
@@ -776,7 +803,7 @@ fn report_pass(log: &Log) {
             .frames
             .iter()
             .filter_map(|fr| fr.c.get(c))
-            .map(|x| x.tm.iter().map(|t| t.2).sum::<f64>() + x.pnp_ms)
+            .map(cpu_ms)
             .collect();
         let mean = v.iter().sum::<f64>() / v.len().max(1) as f64;
         let n = v.len();
@@ -813,20 +840,27 @@ fn report_pass(log: &Log) {
     println!(
         "Calibrated on the other two postures (as in \"left out\"), yaw and pitch. One Euro: 1 Hz when still, beta 0.3 per °/s. Hysteresis: 0.5. Moves whose dot was cut short are left out.\n"
     );
+    // The rate the camera ran at, and the replay at half of it.
+    let native = log.cam_fps.unwrap_or(log.fps);
     println!(
-        "The 5 fps rows replay every other frame of this 10 fps run. The candidate saw every frame, so a tracker's state comes from frames the replay drops: pair-track's detector ran every 10th frame of the run: once in the time of 5 kept frames, not 10, and sometimes on a frame the replay drops. They are not a measure of a pipeline captured at 5 fps.\n"
+        "The rows at {native} fps use every frame, as captured. The rows at {} fps replay every other frame of this run. The candidate saw every frame, so a tracker's state comes from frames the replay drops: pair-track's detector ran every 10th frame of the run, so once in the time of 5 kept frames, not 10, and sometimes on a frame the replay drops. They are not a measure of a pipeline captured at that rate.\n",
+        native / 2.0
     );
     println!(
         "| Source | fps | Filter | From the dot | From the head turning | Settled | Head turned 5°+ |"
     );
     println!("| --- | --- | --- | --- | --- | --- | --- |");
     for src in &srcs {
-        for fps in [10u32, 5] {
+        for half in [false, true] {
             for filter in [true, false] {
-                let r = delays(log, &set, src, Feat::Angles, &pr, fps, filter, 0.5);
+                let r = delays(log, &set, src, Feat::Angles, &pr, half, filter, 0.5);
                 println!(
                     "| {src} | {} | {} | {} | {} | {} of {} | {} |",
-                    if fps == 5 { "5, replayed" } else { "10" },
+                    if half {
+                        format!("{}, replayed", native / 2.0)
+                    } else {
+                        format!("{native}")
+                    },
                     if filter { "on" } else { "off" },
                     r.dot,
                     r.head,
@@ -854,7 +888,7 @@ fn delays(
     src: &str,
     feat: Feat,
     postures: &[&str],
-    fps: u32,
+    half: bool,
     filter: bool,
     margin: f64,
 ) -> Delays {
@@ -892,14 +926,19 @@ fn delays(
         let mut last_t: Option<i64> = None;
         // (time the estimate is ready, estimate)
         let mut est: Vec<(i64, Option<u32>)> = Vec::new();
+        // One worker, this source alone, frames in order: a frame's work
+        // starts when it arrives or when the previous one's ends, whichever
+        // is later. So no estimate is ready before the one before it.
+        let mut busy_until = i64::MIN;
         for fr in log.frames.iter().filter(|f| f.t >= t0 && f.t < t1) {
-            if fps == 5 && fr.seq % 2 == 1 {
+            if half && fr.seq % 2 == 1 {
                 continue;
             }
-            let ready = fr.t
-                + fr.c.get(src.trim_end_matches("-3dmm")).map_or(0.0, |c| {
-                    (c.tm.iter().map(|t| t.1).sum::<f64>() + c.pnp_ms) * 1000.0
-                }) as i64;
+            let work = fr.c.get(src.trim_end_matches("-3dmm")).map_or(0.0, |c| {
+                (c.tm.iter().map(|t| t.1).sum::<f64>() + c.pnp_ms) * 1000.0
+            }) as i64;
+            let ready = fr.t.max(busy_until) + work;
+            busy_until = ready;
             let Some(x) = features(src, fr, feat) else {
                 est.push((ready, None));
                 continue;
@@ -921,9 +960,6 @@ fn delays(
             };
             est.push((ready, sticky.update(&model.rank(&xs), margin)));
         }
-        // The estimates were made in capture order; they are read in the
-        // order they were ready (a stable sort keeps ties in capture order).
-        est.sort_by_key(|e| e.0);
         for w in steps.windows(2) {
             let (prev, s) = (w[0].1, w[1].1);
             if prev.mon == s.mon || !s.full {
@@ -1028,7 +1064,8 @@ fn split(model: &Model, set: &[&Sample], src: &str, feat: Feat) -> Split {
             continue;
         };
         let r = model.rank(&v);
-        let ok = r[0].0 == x.step.mon as u32;
+        // No estimate counts as wrong, and isn't kept by the gate.
+        let ok = r.first().is_some_and(|f| f.0 == x.step.mon as u32);
         let part = if x.step.pt == "left" || x.step.pt == "right" {
             &mut s.edges
         } else {
@@ -1038,13 +1075,16 @@ fn split(model: &Model, set: &[&Sample], src: &str, feat: Feat) -> Split {
             c.1 += 1;
             c.0 += ok as usize;
         }
-        if r.len() < 2 || r[1].1 - r[0].1 >= GAP {
+        if !r.is_empty() && (r.len() < 2 || r[1].1 - r[0].1 >= GAP) {
             s.kept.1 += 1;
             s.kept.0 += ok as usize;
         }
     }
     s
 }
+
+/// (source, features, calibration) → each ordered pair's shares.
+type Summary<'a> = BTreeMap<(String, &'a str, &'a str), Vec<[Option<f64>; 3]>>;
 
 /// One pass's calibration applied to another's frames: posture drift
 /// across sessions. Calibrated on all three postures, and as M4's
@@ -1059,9 +1099,10 @@ fn across(passes: &[&Log]) {
     );
     println!("| --- | --- | --- | --- | --- | --- | --- | --- |");
     let ps = ["sit", "back", "in"];
-    // (source, features, calibration) → each ordered pair's shares: all, inner, edges.
-    let mut sum: BTreeMap<(String, &str, &str), Vec<[f64; 3]>> = BTreeMap::new();
-    let share = |c: (usize, usize)| 100.0 * c.0 as f64 / c.1.max(1) as f64;
+    // (source, features, calibration) → each ordered pair's shares: all,
+    // inner, edges; None where the pair had no frames in that column.
+    let mut sum: Summary = BTreeMap::new();
+    let share = |c: (usize, usize)| (c.1 > 0).then(|| 100.0 * c.0 as f64 / c.1 as f64);
     for a in passes {
         for b in passes {
             if std::ptr::eq(*a, *b) {
@@ -1115,9 +1156,14 @@ fn across(passes: &[&Log]) {
     println!("| Source | Features | Calibration | Pairs | All points | Inner | Edges |");
     println!("| --- | --- | --- | --- | --- | --- | --- |");
     for ((src, feat, calib), v) in &sum {
+        // Each column over the pairs that had frames in it; a real 0 stays.
         let col = |i: usize| {
-            let mean = v.iter().map(|x| x[i]).sum::<f64>() / v.len() as f64;
-            let min = v.iter().map(|x| x[i]).fold(f64::INFINITY, f64::min);
+            let xs: Vec<f64> = v.iter().filter_map(|x| x[i]).collect();
+            if xs.is_empty() {
+                return "–".to_string();
+            }
+            let mean = xs.iter().sum::<f64>() / xs.len() as f64;
+            let min = xs.iter().copied().fold(f64::INFINITY, f64::min);
             format!("{mean:.1} ({min:.1})")
         };
         println!(
@@ -1135,7 +1181,8 @@ fn report_trial(t: &Log, calib: Option<&Log>) {
     let set: Vec<&Sample> = all.iter().collect();
     println!("\n# {} (trial)\n", t.name);
     incomplete_note(t);
-    let calib = calib.filter(|c| {
+    // Scored on a pass only when both runs are complete.
+    let calib = calib.filter(|_| t.complete()).filter(|c| {
         let same = c.same_monitors(t);
         if !same {
             println!(
@@ -1177,12 +1224,17 @@ fn report_trial(t: &Log, calib: Option<&Log>) {
                 .collect();
             let multi = fs
                 .iter()
-                .filter(|s| s.frame.c.get(&cand).is_some_and(|x| x.nf > 1))
+                .filter(|s| {
+                    s.frame
+                        .c
+                        .get(&cand)
+                        .is_some_and(|x| x.nf.is_some_and(|n| n > 1))
+                })
                 .count();
             let right = model.as_ref().map_or("–".to_string(), |m| {
                 let r = good
                     .iter()
-                    .filter(|(s, x)| m.rank(x)[0].0 == s.step.mon as u32)
+                    .filter(|(s, x)| m.nearest(x) == Some(s.step.mon as u32))
                     .count();
                 format!("{} (n {})", pct(r, good.len()), good.len())
             });
@@ -1214,7 +1266,7 @@ fn report_live(lives: &[&Log]) {
             .frames
             .iter()
             .flat_map(|fr| fr.c.values())
-            .map(|x| x.tm.iter().map(|t| t.2).sum::<f64>() + x.pnp_ms)
+            .map(cpu_ms)
             .sum::<f64>()
             / n;
         let conv = l.frames.iter().map(|fr| fr.conv_ms).sum::<f64>() / n;
@@ -1253,4 +1305,10 @@ fn incomplete_note(log: &Log) {
             "**No end line:** the run didn't finish writing. Reported for diagnosis only, and not compared or calibrated on.\n"
         ),
     }
+}
+
+/// A candidate's cost on a frame, ms of one core: its models' thread
+/// cycles, and PnP's (its wall time in logs from before those were logged).
+fn cpu_ms(x: &Cand) -> f64 {
+    x.tm.iter().map(|t| t.2).sum::<f64>() + x.pnp_cpu.unwrap_or(x.pnp_ms)
 }

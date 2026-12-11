@@ -94,6 +94,7 @@ impl Mp {
             order: Order::Rgb,
             scale: 1.0 / 127.5,
             offset: -1.0,
+            clip: None,
         };
         tensor(pyr, m, &spec, &mut self.buf);
         let outs = self.det.run(&[1, 128, 128, 3], &self.buf, t)?;
@@ -109,7 +110,8 @@ impl Mp {
         let mut v = Vec::new();
         for (i, a) in self.anchors.iter().enumerate() {
             let score = sigmoid(cls.data[i]);
-            if score < self.det_thresh {
+            // A NaN would pass the threshold and could win NMS.
+            if !score.is_finite() || score < self.det_thresh {
                 continue;
             }
             let r = &reg.data[16 * i..16 * i + 16];
@@ -149,6 +151,7 @@ impl Mp {
             order: Order::Rgb,
             scale: 1.0 / 255.0,
             offset: 0.0,
+            clip: None,
         };
         tensor(pyr, m, &spec, &mut self.buf);
         let outs = self.lm.run(&[1, 256, 256, 3], &self.buf, t)?;
@@ -225,7 +228,28 @@ impl Mp {
             let angle = f64::from(e1[1] - e0[1]).atan2(f64::from(e1[0] - e0[0]));
             (c, 1.5 * f64::from(d.bbox[2].max(d.bbox[3])), angle)
         };
-        // The tracked crop first; if it lost the face, the detector's.
+        let make = |all: &[[f32; 2]], presence: f32, tracked: bool| {
+            let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for p in all {
+                x0 = x0.min(p[0]);
+                y0 = y0.min(p[1]);
+                x1 = x1.max(p[0]);
+                y1 = y1.max(p[1]);
+            }
+            Face {
+                score: best.as_ref().map_or(0.0, |d| d.score),
+                presence: Some(presence),
+                bbox: [x0, y0, x1 - x0, y1 - y0],
+                pts: KEEP.iter().map(|&i| all[i]).collect(),
+                n_faces: Some(dets.len() as u32),
+                det_kps: best.as_ref().map(|d| d.kps.clone()).unwrap_or_default(),
+                tracked,
+                ..Default::default()
+            }
+        };
+        // The tracked crop first; if it lost the face or its landmarks fail
+        // the plausibility check, the detector's. Only a plausible face is
+        // followed into the next frame.
         let mut tries = Vec::with_capacity(2);
         if let Some(prev) = &self.track {
             tries.push((roi(prev, 33, 263), true));
@@ -233,37 +257,23 @@ impl Mp {
         if let Some(d) = &best {
             tries.push((from_det(d), false));
         }
-        let mut found = None;
+        let mut fallback = None;
         for ((centre, size, angle), tracked) in tries {
             let (all, presence) = self.landmarks(pyr, centre, size, angle, t)?;
-            if presence >= self.presence_thresh {
-                found = Some((all, presence, tracked));
-                break;
+            if presence < self.presence_thresh {
+                continue;
             }
+            let face = make(&all, presence, tracked);
+            if crate::cand::plausible(&face, self.eyes()) {
+                self.track = Some(all);
+                return Ok(Some(face));
+            }
+            fallback.get_or_insert(face);
         }
-        let Some((all, presence, tracked)) = found else {
-            self.track = None;
-            return Ok(None);
-        };
-        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-        for p in &all {
-            x0 = x0.min(p[0]);
-            y0 = y0.min(p[1]);
-            x1 = x1.max(p[0]);
-            y1 = y1.max(p[1]);
-        }
-        let face = Face {
-            score: best.as_ref().map_or(0.0, |d| d.score),
-            presence: Some(presence),
-            bbox: [x0, y0, x1 - x0, y1 - y0],
-            pts: KEEP.iter().map(|&i| all[i]).collect(),
-            n_faces: dets.len() as u32,
-            det_kps: best.map(|d| d.kps).unwrap_or_default(),
-            tracked,
-            ..Default::default()
-        };
-        self.track = Some(all);
-        Ok(Some(face))
+        // No plausible face: nothing to follow. A face that only failed the
+        // check is still reported, and gets no pose.
+        self.track = None;
+        Ok(fallback)
     }
 }
 

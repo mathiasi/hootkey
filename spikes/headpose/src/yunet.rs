@@ -58,6 +58,7 @@ impl YuNet {
             order: Order::Bgr,
             scale: 1.0,
             offset: 0.0,
+            clip: None,
         };
         let m = Affine([1.0 / self.k, 0.0, 0.0, 0.0, 1.0 / self.k, 0.0]);
         tensor(pyr, m, &spec, &mut self.buf);
@@ -112,7 +113,8 @@ fn decode(outs: &[Out], w: usize, h: usize, thresh: f32) -> Result<Vec<Det>, Str
             for c in 0..cols {
                 let idx = r * cols + c;
                 let score = (cls.data[idx].clamp(0.0, 1.0) * obj.data[idx].clamp(0.0, 1.0)).sqrt();
-                if score < thresh {
+                // A NaN would pass the threshold and could win NMS.
+                if !score.is_finite() || score < thresh {
                     continue;
                 }
                 let b = &bbox.data[4 * idx..4 * idx + 4];
@@ -170,7 +172,7 @@ impl Candidate for YuNet {
             presence: None,
             bbox: d.bbox,
             pts: five(&d.kps),
-            n_faces: dets.len() as u32,
+            n_faces: Some(dets.len() as u32),
             ..Default::default()
         }))
     }

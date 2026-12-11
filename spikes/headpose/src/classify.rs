@@ -121,15 +121,23 @@ impl Model {
         if s < 0.0 { 0.0 } else { s.sqrt() }
     }
 
-    /// Every monitor with its distance from `x`, nearest first.
+    /// Every monitor with its distance from `x`, nearest first. A distance
+    /// that isn't a finite number (a NaN, or an overflow from a wild
+    /// feature) is left out; empty if none is left, which is no estimate.
     pub fn rank(&self, x: &[f64]) -> Vec<(u32, f64)> {
         let mut v: Vec<(u32, f64)> = self
             .means
             .iter()
             .map(|(l, m)| (*l, self.dist(x, m)))
+            .filter(|(_, d)| d.is_finite())
             .collect();
         v.sort_by(|a, b| a.1.total_cmp(&b.1));
         v
+    }
+
+    /// The nearest monitor, or None if there is no estimate.
+    pub fn nearest(&self, x: &[f64]) -> Option<u32> {
+        self.rank(x).first().map(|r| r.0)
     }
 
     pub fn mean(&self, label: u32) -> Option<&[f64]> {
@@ -191,6 +199,9 @@ mod tests {
         assert_eq!(m.rank(&[-25.0, 10.0])[0].0, 1);
         assert_eq!(m.rank(&[3.0, -20.0])[0].0, 2);
         assert_eq!(m.rank(&[40.0, 0.0])[0].0, 3);
+        // No estimate from features that aren't numbers or overflow.
+        assert_eq!(m.nearest(&[f64::NAN, 0.0]), None);
+        assert_eq!(m.nearest(&[1e200, 0.0]), None);
         // Pitch's floor makes it count less than yaw.
         let s12 = m.separation(1, 2).unwrap();
         assert!(s12 > 5.0, "{s12}");

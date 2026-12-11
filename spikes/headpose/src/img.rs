@@ -156,6 +156,10 @@ pub struct Spec {
     pub order: Order,
     pub scale: f32,
     pub offset: f32,
+    /// If set, samples come only from these pixels of the frame: left, top,
+    /// right, bottom, inclusive. Past the edge, the edge pixel repeats, as
+    /// resizing a cropped image does.
+    pub clip: Option<[f32; 4]>,
 }
 
 /// Samples the destination through `m` from the pyramid level whose scale
@@ -173,12 +177,21 @@ pub fn tensor(pyr: &Pyramid, m: Affine, spec: &Spec, out: &mut Vec<f32>) {
     out.clear();
     out.resize(w * h * 3, 0.0);
     let plane = w * h;
+    // The clip's pixel centres at this level, as limits on the sample point.
+    let lim = spec.clip.map(|[l, t, r, b]| {
+        let at = |p: f32| ((f64::from(p) + 0.5) * k) as f32;
+        [at(l), at(t), at(r), at(b)]
+    });
     for y in 0..h {
         let yc = y as f64 + 0.5;
         for x in 0..w {
             let xc = x as f64 + 0.5;
-            let u = (mm[0] * xc + mm[1] * yc + mm[2]) as f32;
-            let v = (mm[3] * xc + mm[4] * yc + mm[5]) as f32;
+            let mut u = (mm[0] * xc + mm[1] * yc + mm[2]) as f32;
+            let mut v = (mm[3] * xc + mm[4] * yc + mm[5]) as f32;
+            if let Some([l, t, r, b]) = lim {
+                u = u.clamp(l, r);
+                v = v.clamp(t, b);
+            }
             let p = src.sample(u, v);
             let p = match spec.order {
                 Order::Rgb => p,
@@ -250,6 +263,7 @@ mod tests {
             order: Order::Bgr,
             scale: 1.0,
             offset: 0.0,
+            clip: None,
         };
         let (m, _) = Affine::letterbox(64.0, 48.0, 16.0, 12.0);
         let mut out = Vec::new();
@@ -267,5 +281,45 @@ mod tests {
         };
         tensor(&pyr, m, &nhwc, &mut out);
         assert!((out[2] - 7.0).abs() < 0.6);
+    }
+
+    #[test]
+    fn a_clip_keeps_pixels_outside_the_crop_out() {
+        // Black, with a white column just left of the crop and one just
+        // right of it.
+        let (w, h) = (32, 16);
+        let mut px = vec![0u8; w * h * 3];
+        for y in 0..h {
+            for x in [7, 16] {
+                px[(y * w + x) * 3..(y * w + x) * 3 + 3].copy_from_slice(&[255; 3]);
+            }
+        }
+        let pyr = Pyramid {
+            levels: vec![Rgb { w, h, px }],
+        };
+        // The crop is columns 8 to 15, rows 4 to 11, scaled up to 16×16:
+        // the outer samples fall between the crop's edge and its neighbours.
+        let m = Affine([0.5, 0.0, 8.0, 0.0, 0.5, 4.0]);
+        let spec = Spec {
+            w: 16,
+            h: 16,
+            nchw: false,
+            order: Order::Rgb,
+            scale: 1.0,
+            offset: 0.0,
+            clip: None,
+        };
+        let mut out = Vec::new();
+        tensor(&pyr, m, &spec, &mut out);
+        assert!(
+            out.iter().any(|v| *v > 0.0),
+            "unclipped, the white leaks in"
+        );
+        let clipped = Spec {
+            clip: Some([8.0, 4.0, 15.0, 11.0]),
+            ..spec
+        };
+        tensor(&pyr, m, &clipped, &mut out);
+        assert!(out.iter().all(|v| *v == 0.0), "{out:?}");
     }
 }

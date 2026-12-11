@@ -85,8 +85,35 @@ fn parse() -> Result<Args, String> {
     Ok(Args { cmd, flags, files })
 }
 
+/// Rejects an option the command doesn't take, such as a misspelt
+/// `--no-preveiw`, before anything opens.
+fn check_flags(a: &Args) -> Result<(), String> {
+    const COMMON: [&str; 8] = [
+        "cands", "models", "ort", "device", "fps", "hfov", "log-dir", "setup",
+    ];
+    let own: &[&str] = match a.cmd.as_str() {
+        "analyse" => &[],
+        "models" => &["cands", "models", "ort"],
+        "bench" => &["cands", "models", "ort", "runs"],
+        "live" => &["seconds", "no-preview"],
+        "pass" => &["settle-ms", "sample-ms", "postures", "preview"],
+        "trial" => &["what", "dot-ms", "rounds", "preview"],
+        _ => return Ok(()),
+    };
+    let common = matches!(a.cmd.as_str(), "live" | "pass" | "trial");
+    for k in a.flags.keys() {
+        if !own.contains(&k.as_str()) && !(common && COMMON.contains(&k.as_str())) {
+            return Err(format!("{}: unknown option --{k}", a.cmd));
+        }
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
-    match parse().and_then(go) {
+    match parse().and_then(|a| {
+        check_flags(&a)?;
+        go(a)
+    }) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{e}");
@@ -123,7 +150,9 @@ fn go(a: Args) -> Result<(), String> {
             "fps" => (1.0, 60.0),
             "hfov" => (20.0, 160.0),
             "seconds" => (0.1, 3600.0),
-            "settle-ms" | "sample-ms" => (0.0, 60_000.0),
+            "settle-ms" => (0.0, 60_000.0),
+            // At least 1 ms, or no frame is ever sampled.
+            "sample-ms" => (1.0, 60_000.0),
             // The analyser takes a trial's first 1.5 s as settling.
             "dot-ms" => (1600.0, 60_000.0),
             "rounds" => (1.0, 100.0),
@@ -146,6 +175,12 @@ fn go(a: Args) -> Result<(), String> {
         .split(',')
         .map(str::to_string)
         .collect();
+    // Each candidate once: the log keys its results by name.
+    for (i, n) in names.iter().enumerate() {
+        if names[..i].contains(n) {
+            return Err(format!("--cands: {n} is named twice"));
+        }
+    }
     let mut cands: Vec<Box<dyn cand::Candidate>> = Vec::new();
     let mut described = Vec::new();
     for n in &names {

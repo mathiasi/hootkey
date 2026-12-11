@@ -40,6 +40,18 @@ pub const MODEL3D_KEPT: [V3; 10] = [
     face::SUBNASALE,
 ];
 
+/// The number of values a .npy header's shape declares: `(204,)` is 204,
+/// `(2, 3)` is 6, `()` is 1.
+fn npy_count(head: &str) -> Option<usize> {
+    let rest = &head[head.find("'shape':")? + 8..];
+    let inner = &rest[rest.find('(')? + 1..rest.find(')')?];
+    inner
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .try_fold(1usize, |acc, d| acc.checked_mul(d.parse().ok()?))
+}
+
 /// Reads a little-endian f32 .npy file, version 1, C order.
 pub fn npy_f32(path: &Path) -> Result<Vec<f32>, String> {
     let b = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -59,6 +71,17 @@ pub fn npy_f32(path: &Path) -> Result<Vec<f32>, String> {
         return Err(format!(
             "{}: want <f4 in C order, got {head}",
             path.display()
+        ));
+    }
+    // The payload must be exactly what the shape declares: a truncated file
+    // fails here instead of loading with a wrong stride.
+    let n = npy_count(&head).ok_or_else(|| format!("{}: no shape in {head}", path.display()))?;
+    let have = b.len() - 10 - hlen;
+    if have != 4 * n {
+        return Err(format!(
+            "{}: the shape wants {n} values ({} bytes), the file has {have} bytes",
+            path.display(),
+            4 * n
         ));
     }
     Ok(b[10 + hlen..]
@@ -204,6 +227,9 @@ impl Facemap {
             ch / 128.0,
             f64::from(tp),
         ]);
+        // Sampled from inside the crop only, as Qualcomm's app resizes the
+        // cropped image: its edge pixels repeat rather than blend with
+        // pixels outside.
         let spec = Spec {
             w: 128,
             h: 128,
@@ -211,6 +237,7 @@ impl Facemap {
             order: Order::Rgb,
             scale: 1.0 / 255.0,
             offset: 0.0,
+            clip: Some([l, tp, r, b]),
         };
         tensor(pyr, m, &spec, &mut self.buf);
         let outs = self.lm.run(&[1, 3, 128, 128], &self.buf, t)?;
@@ -332,10 +359,25 @@ impl Candidate for Qc {
             presence: None,
             bbox: d.bbox,
             pts: kept(&all),
-            n_faces: dets.len() as u32,
+            n_faces: Some(dets.len() as u32),
             det_kps: d.kps,
             direct: Some(ang),
             ..Default::default()
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::npy_count;
+
+    #[test]
+    fn npy_shapes() {
+        let h = "{'descr': '<f4', 'fortran_order': False, 'shape': (204,), }";
+        assert_eq!(npy_count(h), Some(204));
+        let h = "{'descr': '<f4', 'fortran_order': False, 'shape': (204, 219), }";
+        assert_eq!(npy_count(h), Some(204 * 219));
+        let h = "{'descr': '<f4', 'fortran_order': False, 'shape': (), }";
+        assert_eq!(npy_count(h), Some(1));
     }
 }

@@ -45,14 +45,12 @@ impl CamError {
         }
     }
 
-    /// After these, the reader may not be used again: Media Foundation's
-    /// error flag, the end of the stream, or a new format the fixed
-    /// 640×480 pipeline can't take.
+    /// After any error from the read itself, the reader isn't used again: a
+    /// failed ReadSample (a camera unplugged, say), Media Foundation's error
+    /// flag, the end of the stream, or a new format the fixed 640×480
+    /// pipeline can't take. Only the buffer's own steps may be retried.
     pub fn terminal(&self) -> bool {
-        matches!(
-            self.code.as_str(),
-            "flag-error" | "end-of-stream" | "type-changed"
-        )
+        self.step == "read"
     }
 }
 
@@ -109,9 +107,31 @@ pub trait Cam {
     fn close(self: Box<Self>, marks: &mut Marks) -> Result<(), CamError>;
 }
 
-/// Media Foundation runs on the MTA.
-pub fn init_thread() {
+/// COM on this thread, for as long as it lives; dropping it uninitialises.
+/// Keep it until every camera object is released.
+pub struct Com(std::marker::PhantomData<*const ()>);
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        // SAFETY: pairs the successful CoInitializeEx on this same thread
+        // (the guard isn't Send).
+        unsafe { windows::Win32::System::Com::CoUninitialize() };
+    }
+}
+
+/// Media Foundation runs on the MTA. S_OK and S_FALSE both need a matching
+/// uninitialise, which the guard does; any other result is an error.
+pub fn init_thread() -> Result<Com, CamError> {
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
     // SAFETY: once per thread, before any COM call on it.
-    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    if hr.is_ok() {
+        Ok(Com(std::marker::PhantomData))
+    } else {
+        Err(CamError::new(
+            "com",
+            format!("0x{:08X}", hr.0 as u32),
+            hr.message(),
+        ))
+    }
 }

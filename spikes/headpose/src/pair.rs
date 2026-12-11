@@ -140,8 +140,8 @@ impl Candidate for Pair {
         let mut face = Face::default();
         let bbox = match followed {
             Some(b) if self.since < self.every && inside(b) => {
+                // No detector ran, so the count of faces is unmeasured.
                 face.tracked = true;
-                face.n_faces = 1;
                 face.score = self.score;
                 b
             }
@@ -158,7 +158,7 @@ impl Candidate for Pair {
                     return Ok(None);
                 };
                 face.score = d.score;
-                face.n_faces = dets.len() as u32;
+                face.n_faces = Some(dets.len() as u32);
                 face.track_iou = followed.map(|b| iou(b, d.bbox));
                 face.det_kps = d.kps;
                 d.bbox

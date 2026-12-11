@@ -95,8 +95,8 @@ pub struct Preview {
 pub enum Cmd {
     /// The dot's centre, in physical pixels of the virtual screen. Once it is
     /// painted and the desktop composed, the window thread sends the time
-    /// back (QPC µs).
-    Dot(i32, i32, Sender<i64>),
+    /// back (QPC µs), or the call that failed.
+    Dot(i32, i32, Sender<Result<i64, String>>),
     HideDot,
     Banner {
         rect: [i32; 4],
@@ -284,12 +284,13 @@ impl Ui {
     pub fn show_dot(&self, x: i32, y: i32, timeout: Duration) -> Result<i64, String> {
         let (atx, arx) = channel();
         self.send(Cmd::Dot(x, y, atx));
-        arx.recv_timeout(timeout).map_err(|_| {
-            format!(
+        match arx.recv_timeout(timeout) {
+            Ok(r) => r.map_err(|e| format!("the dot at {x}, {y} wasn't shown: {e}")),
+            Err(_) => Err(format!(
                 "the dot at {x}, {y} wasn't shown within {} ms",
                 timeout.as_millis()
-            )
-        })
+            )),
+        }
     }
 }
 
@@ -417,57 +418,76 @@ fn ui_thread_inner(
 }
 
 fn show_preview(p: Preview) {
-    STATE.with_borrow_mut(|s| {
+    let pv = STATE.with_borrow_mut(|s| {
         if !s.preview.is_invalid() {
             s.frame = Some(p);
-            // SAFETY: our own window, on its thread.
-            let _ = unsafe { InvalidateRect(Some(s.preview), None, false) };
         }
+        s.preview
     });
+    if !pv.is_invalid() {
+        // SAFETY: our own window, on its thread; no borrow of STATE is held.
+        let _ = unsafe { InvalidateRect(Some(pv), None, false) };
+    }
 }
 
 fn apply(c: Cmd) {
     let flags = SWP_NOACTIVATE;
-    STATE.with_borrow_mut(|s| {
-        // SAFETY: our own windows, on their thread.
-        unsafe {
-            match c {
-                Cmd::Dot(x, y, shown) => {
-                    let _ = SetWindowPos(
-                        s.dot,
-                        Some(HWND_TOPMOST),
-                        x - DOT / 2,
-                        y - DOT / 2,
-                        DOT,
-                        DOT,
-                        flags,
-                    );
-                    let _ = ShowWindow(s.dot, SW_SHOWNOACTIVATE);
-                    let _ = InvalidateRect(Some(s.dot), None, true);
-                    // Paint now, then wait for the desktop's next composition:
-                    // the dot is on screen at the next refresh.
-                    let _ = UpdateWindow(s.dot);
-                    let _ = DwmFlush();
-                    let _ = shown.send(crate::cycles::now_us());
-                }
-                Cmd::HideDot => {
-                    let _ = ShowWindow(s.dot, SW_HIDE);
-                }
-                Cmd::Banner { rect, lines } => {
-                    s.banner_lines = lines;
-                    let (w, h) = (1100, 60 * s.banner_lines.len() as i32 + 48);
-                    let x = (rect[0] + rect[2]) / 2 - w / 2;
-                    let y = (rect[1] + rect[3]) / 2 - h / 2;
-                    let _ = SetWindowPos(s.banner, Some(HWND_TOPMOST), x, y, w, h, flags);
-                    let _ = ShowWindow(s.banner, SW_SHOWNOACTIVATE);
-                    let _ = InvalidateRect(Some(s.banner), None, true);
-                }
-                Cmd::HideBanner => {
-                    let _ = ShowWindow(s.banner, SW_HIDE);
-                }
+    // The handles are copied out and the borrow ends before any Win32 call:
+    // some paint at once (UpdateWindow), and painting borrows STATE.
+    let (dot, banner) = STATE.with_borrow(|s| (s.dot, s.banner));
+    // SAFETY: our own windows, on their thread.
+    unsafe {
+        match c {
+            Cmd::Dot(x, y, shown) => {
+                let _ = shown.send(present_dot(dot, x, y));
+            }
+            Cmd::HideDot => {
+                let _ = ShowWindow(dot, SW_HIDE);
+            }
+            Cmd::Banner { rect, lines } => {
+                let n = lines.len() as i32;
+                STATE.with_borrow_mut(|s| s.banner_lines = lines);
+                let (w, h) = (1100, 60 * n + 48);
+                let x = (rect[0] + rect[2]) / 2 - w / 2;
+                let y = (rect[1] + rect[3]) / 2 - h / 2;
+                let _ = SetWindowPos(banner, Some(HWND_TOPMOST), x, y, w, h, flags);
+                let _ = ShowWindow(banner, SW_SHOWNOACTIVATE);
+                let _ = InvalidateRect(Some(banner), None, true);
+            }
+            Cmd::HideBanner => {
+                let _ = ShowWindow(banner, SW_HIDE);
             }
         }
-    });
+    }
+}
+
+/// Moves and shows the dot, paints it now, and waits for the desktop's next
+/// composition: then it is on screen at the next refresh. The time after
+/// (QPC µs), or the call that failed. Call with no borrow of STATE held.
+fn present_dot(dot: HWND, x: i32, y: i32) -> Result<i64, String> {
+    // SAFETY: our own window, on its thread.
+    unsafe {
+        SetWindowPos(
+            dot,
+            Some(HWND_TOPMOST),
+            x - DOT / 2,
+            y - DOT / 2,
+            DOT,
+            DOT,
+            SWP_NOACTIVATE,
+        )
+        .map_err(|e| format!("SetWindowPos: {e}"))?;
+        // Its result is whether the window was visible before, not an error.
+        let _ = ShowWindow(dot, SW_SHOWNOACTIVATE);
+        if !InvalidateRect(Some(dot), None, true).as_bool() {
+            return Err("InvalidateRect failed".into());
+        }
+        if !UpdateWindow(dot).as_bool() {
+            return Err("UpdateWindow failed".into());
+        }
+        DwmFlush().map_err(|e| format!("DwmFlush: {e}"))?;
+    }
+    Ok(crate::cycles::now_us())
 }
 
 /// A short beep, off this thread.

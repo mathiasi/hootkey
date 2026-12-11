@@ -28,8 +28,9 @@ pub struct Face {
     pub bbox: [f32; 4],
     /// The landmarks kept, in the frame's pixels.
     pub pts: Vec<[f32; 2]>,
-    /// Faces the detector found above its threshold, this one included.
-    pub n_faces: u32,
+    /// Faces the detector found above its threshold, this one included;
+    /// None on a frame where no detector ran.
+    pub n_faces: Option<u32>,
     /// A two-stage candidate's detector keypoints, in the frame's pixels.
     pub det_kps: Vec<[f32; 2]>,
     /// A pose the model gives itself, degrees, in its own convention.

@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use crate::cam::{self, Cam, Config, Marks, Read};
 use crate::cand::{self, Candidate, Timing};
 use crate::convert::{self, to_rgb};
-use crate::cycles::{ms_between, now_us, own_cycles};
+use crate::cycles::{ms_between, now_us, own_cycles, thread_cycles};
 use crate::img::{Pyramid, Rgb};
 use crate::pnp::{self, Camera, Pose};
 use crate::ui::{self, Cmd, MonitorInfo, Ui};
@@ -48,7 +48,11 @@ pub struct Opts {
 
 /// Lines to the log file, from any thread.
 #[derive(Clone)]
-pub struct Log(Sender<Value>);
+pub struct Log {
+    tx: Sender<Value>,
+    /// Set by the writer at its first failed write: the run should stop.
+    broken: Arc<AtomicBool>,
+}
 
 /// The log's writer thread: its result says whether every line was written.
 pub type Writer = JoinHandle<Result<(), String>>;
@@ -81,6 +85,8 @@ impl Log {
         }
         let (f, path) = found.ok_or_else(|| format!("{}: no free log name", dir.display()))?;
         let (tx, rx) = channel::<Value>();
+        let broken = Arc::new(AtomicBool::new(false));
+        let br = broken.clone();
         let h = std::thread::spawn(move || {
             let mut w = BufWriter::new(f);
             let mut err = None;
@@ -90,6 +96,9 @@ impl Log {
                         .map_err(|e| e.to_string())
                         .and_then(|()| w.write_all(b"\n").map_err(|e| e.to_string()));
                     err = r.err();
+                    if err.is_some() {
+                        br.store(true, Ordering::SeqCst);
+                    }
                 }
                 // The end line is the last: a thread still holding the log
                 // (a camera read that never returned) can't keep it open.
@@ -102,11 +111,16 @@ impl Log {
                 None => w.flush().map_err(|e| e.to_string()),
             }
         });
-        Ok((Log(tx), path, h))
+        Ok((Log { tx, broken }, path, h))
     }
 
     pub fn put(&self, v: Value) {
-        let _ = self.0.send(v);
+        let _ = self.tx.send(v);
+    }
+
+    /// Whether a write has failed; nothing after it is recorded.
+    pub fn broken(&self) -> bool {
+        self.broken.load(Ordering::SeqCst)
     }
 }
 
@@ -143,7 +157,16 @@ fn reader(
     c: Arc<Counters>,
     log: Log,
 ) {
-    cam::init_thread();
+    // Dropped last, after the camera is closed or failed to open.
+    let _com = match cam::init_thread() {
+        Ok(g) => g,
+        Err(e) => {
+            log.put(json!({"k": "camera-error", "t": now_us(), "err": e}));
+            set_fault(&fault, format!("COM didn't start: {e}"));
+            stop.store(true, Ordering::SeqCst);
+            return;
+        }
+    };
     let (ntx, nrx) = channel();
     let mut marks = Marks::start();
     let mut cam: Box<dyn Cam> = match crate::mf::Mf::open(&cfg, ntx, &mut marks) {
@@ -288,6 +311,7 @@ fn preview(
     ui::Preview { w, h, bgr, lines }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn worker(
     rx: Receiver<RgbFrame>,
     pool: Sender<Vec<u8>>,
@@ -296,6 +320,7 @@ fn worker(
     ui: Option<Arc<Ui>>,
     c: Arc<Counters>,
     log: Log,
+    hz: f64,
 ) {
     let mut pyr = Pyramid {
         levels: vec![Rgb::default()],
@@ -330,6 +355,7 @@ fn worker(
                 Ok(Some(f)) => {
                     let plaus = cand::plausible(&f, cd.eyes());
                     let t1 = now_us();
+                    let c1 = thread_cycles();
                     // A face that fails the check gives no pose, and doesn't
                     // seed the next frame's solve.
                     let p = if plaus {
@@ -338,6 +364,7 @@ fn worker(
                         None
                     };
                     let pnp_ms = ms_between(t1, now_us());
+                    let pnp_cpu = (thread_cycles() - c1) as f64 / hz * 1000.0;
                     let (bx, by, bw, bh) =
                         (f.bbox[0], f.bbox[1], f.bbox[2].max(1.0), f.bbox[3].max(1.0));
                     v["ok"] = json!(true);
@@ -345,7 +372,9 @@ fn worker(
                     if let Some(pr) = f.presence {
                         v["pr"] = json!(r4(pr));
                     }
-                    v["nf"] = json!(f.n_faces);
+                    if let Some(n) = f.n_faces {
+                        v["nf"] = json!(n);
+                    }
                     v["b"] = json!([
                         r2(f64::from(bx)),
                         r2(f64::from(by)),
@@ -377,6 +406,7 @@ fn worker(
                         v["ti"] = json!(r4(iou));
                     }
                     v["pnp_ms"] = json!(r2(pnp_ms * 100.0) / 100.0);
+                    v["pnp_cpu"] = json!(r2(pnp_cpu * 100.0) / 100.0);
                     if let Some(p) = p {
                         let a = pnp::angles(&p.r);
                         v["pose"] = json!({
@@ -422,6 +452,7 @@ pub struct Pipeline {
     reader: Option<JoinHandle<()>>,
     worker: Option<JoinHandle<()>>,
     pub counters: Arc<Counters>,
+    log: Log,
     started: Instant,
     cycles0: u64,
     hz: f64,
@@ -457,8 +488,8 @@ impl Pipeline {
             std::thread::spawn(move || reader(cfg, ftx, prx, stop, fault, c, log))
         };
         let wk = {
-            let (c, log) = (counters.clone(), log.clone());
-            std::thread::spawn(move || worker(frx, ptx, cands, cam_model, ui, c, log))
+            let (c, log, hz) = (counters.clone(), log.clone(), o.hz);
+            std::thread::spawn(move || worker(frx, ptx, cands, cam_model, ui, c, log, hz))
         };
         Pipeline {
             stop,
@@ -466,14 +497,16 @@ impl Pipeline {
             reader: Some(r),
             worker: Some(wk),
             counters,
+            log,
             started: Instant::now(),
             cycles0: own_cycles(),
             hz: o.hz,
         }
     }
 
+    /// The camera failed, or the log can't be written: the run should stop.
     pub fn failed(&self) -> bool {
-        self.stop.load(Ordering::SeqCst)
+        self.stop.load(Ordering::SeqCst) || self.log.broken()
     }
 
     /// Stops reading, closes the camera, and gives the process's share of a
@@ -734,6 +767,8 @@ pub fn pass(
     }
     ui.send(Cmd::HideDot);
     ui.send(Cmd::HideBanner);
+    // No dot from here: frames the camera still returns belong to none.
+    log.put(json!({"k": "dots-end", "t": now_us()}));
     let (summary, fault) = p.stop();
     ui::beep(660, 200);
     finish(log, writer, path, ok, summary, ui_fault.or(fault))
@@ -846,6 +881,8 @@ pub fn trial(
     }
     ui.send(Cmd::HideDot);
     ui.send(Cmd::HideBanner);
+    // No dot from here: frames the camera still returns belong to none.
+    log.put(json!({"k": "dots-end", "t": now_us()}));
     let (summary, fault) = p.stop();
     ui::beep(660, 200);
     finish(log, writer, path, ok, summary, ui_fault.or(fault))

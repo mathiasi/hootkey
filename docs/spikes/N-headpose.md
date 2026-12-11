@@ -11,7 +11,7 @@ The tool is `spikes/headpose`, built natively with `cargo build --release --mani
 - **Candidates,** all on the same frames, one after another on one worker thread:
   - `yunet640` and `yunet320`: YuNet alone, its box and 5 points, on the frame at 640×480, or at 320×240 padded to 320×256.
   - `mediapipe`: BlazeFace short range on every frame, then the Face Landmarker on a 256×256 crop, 1.5 times the face and turned upright by the eyes. The crop follows the last frame's landmarks, and BlazeFace's box when there are none. 9 of its 478 points go to the pose.
-  - `qualcomm`: Face-Det-Lite on the grey frame, then facemap_3dmm on the box, 10% larger, as Qualcomm's app does. Its 265 parameters give 68 points through Qualcomm's mean face and bases; 10 go to the pose. The 3DMM also gives its own pitch, yaw and roll ("qualcomm-3dmm").
+  - `qualcomm`: Face-Det-Lite on the grey frame, then facemap_3dmm on the box, 10% larger, as Qualcomm's app does. Its 265 parameters give 68 points through Qualcomm's mean face and bases; 10 go to the pose. The 3DMM also gives its own pitch, yaw and roll ("qualcomm-3dmm"). In these runs its input's outermost samples blended in the pixels just outside the box; Qualcomm's app repeats the box's edge, and the tool now does too. Not rerun.
   - `pair` and `pair-track`, added after pass 2: YuNet at 320×240 for the box, then the 3DMM. YuNet 320's box is Face-Det-Lite's within a few percent: width ×0.98, height ×1.02, centre 1–2% off, medians over 4,559 frames of passes 1 and 2. `pair` runs YuNet on every frame. `pair-track` runs it every 10th frame, or after a frame with no plausible face; in between, the box keeps the relation to the 68 points' centre and spread that it had on the last detector frame.
 - **ONNX Runtime 1.31.1** on the CPU, loaded by `ort` =2.0.0-rc.15 (`load-dynamic`): one session per model, one thread each, graph optimisation level 3. The time per model is the worker thread's cycles over the run, at the core's rate (2.66 GHz).
 - **Pose:** our PnP, damped Gauss-Newton on rotation and translation, started from the last frame's pose and 5 fixed guesses. A generic face in mm, with the nose tip at the origin. The camera is assumed to see 60° across; it wasn't calibrated. Yaw and pitch come from the face's forward direction: yaw positive towards the laptop, on your left, and pitch positive up. "Hit" is where the nose's line meets the camera's plane.
@@ -157,7 +157,7 @@ The closest pair was the laptop and the middle monitor in 19 of these 20 cells. 
 | facedetlite | 2,279 | 22.94 | 31.72 |
 | facemap3dmm | 6,709 | 3.65 | 5.04 |
 
-Our PnP took 0.02 ms at p50 and 0.04–0.05 ms at p95. On a synthetic frame (`bench`, n = 200) the models' p50 was 4–14% higher.
+Our PnP took 0.02 ms at p50 and 0.04–0.05 ms at p95. That's wall time, and the per-candidate costs below include it; the tool now logs PnP's thread cycles instead. On a synthetic frame (`bench`, n = 200) the models' p50 was 4–14% higher.
 
 **Per candidate,** all its models per frame, mean ms in pass 3: yunet320 2.08, pair-track 4.05, pair 5.77, mediapipe 7.05 (BlazeFace on every frame), qualcomm 28.24.
 
