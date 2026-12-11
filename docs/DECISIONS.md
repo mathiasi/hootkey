@@ -49,15 +49,27 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
     - `under`: per point, `WindowFromPoint`'s top-level window, as composing does for each element, and its frame from DWM.
 
   Accepted by the user on 2026-12-11.
-- **Measurements:** the Mac's `invokes.jsonl`, 2,440 invokes from 2026-12-03 to 12-10, many of them driven runs:
-  - The window listing on the hotkey path (`list_ms`): 1.62 ms p50, 2.88 ms p90, 6.76 ms p99, 17.05 ms at most.
-  - How long hints are up: until a pick, 0.81 s p50 and 1.84 s p90 (n = 1,447); until a cancel, 0.52 s p50 (n = 992).
+- **Measurements:**
+  - Before, from the Mac's `invokes.jsonl`: 2,440 invokes from 2026-12-03 to 12-10, many of them driven runs.
+    - The window listing on the hotkey path (`list_ms`): 1.62 ms p50, 2.88 ms p90, 6.76 ms p99, 17.05 ms at most.
+    - How long hints are up: until a pick, 0.81 s p50 and 1.84 s p90 (n = 1,447); until a cancel, 0.52 s p50 (n = 992).
+  - **A driven run on the Mac, 2026-12-11, with your OK** (`drive ends`, `crates/hootkey/examples/drive.rs`). This branch's release build ran from the internal disk, with injected events and a Finder window of the driver's own on the main display. Hints were 435–495 a session, 52 in Mission Control. Ten cases, twice; the second time all ten went as expected:
+    - A pick with nothing changed clicked, and a move only moved, onto the target.
+    - A click, and a scroll, with hints up: `mouse`.
+    - A scroll that moves nothing, then 1.5 s idle: the hints stayed up until the hotkey (`cancel`). No session in either run ended by itself, so showing the hints posts no app change.
+    - Another app brought to the front through Accessibility: `app`.
+    - ⌘Tab: the grab took it, and the hints stayed up until the hotkey.
+    - Our window moved 300 pt, then its label typed: `stale`, and the cursor didn't move.
+    - Mission Control opened with hints up: no `app` or `space`; the label then typed: `stale`. In Mission Control the window list has another window at the point.
+    - Hints in Mission Control, then Mission Control closed: no `app` or `space`; the label then typed: `stale`. That is the case CodeRabbit found.
+    - The first run's two misses were the driver's: it typed one key of a two-key label.
+    - `mark_ms`: 1.03 ms p50, 0.57 to 2.97 ms (n = 22).
 - **Not measured:**
-  - Any of it in the app, on either platform, and what `mark_ms` costs there. On the Mac it is one more listing like `list_ms`; on Windows, one `WindowFromPoint` per hint.
-  - Whether showing the hints ever posts an app change, which would end every session at once. The Mac's panels are non-activating and Windows' overlays `WS_EX_NOACTIVATE`, and Windows' foreground hook skips Hootkey's own windows.
-  - Whether ⌘Tab, Ctrl+←, Ctrl+→ and Ctrl+↑ get past the Mac's tap while the keyboard is grabbed. macOS may act on its own shortcuts before a session tap sees them. The Mission Control key comes as a system-defined event, which the tap doesn't ask for.
+  - Windows: none of it tried in the app.
+  - A Space or desktop switch with hints up: each display here has one Space.
+  - Whether Ctrl+←, Ctrl+→ and Ctrl+↑ get past the Mac's tap while the keyboard is grabbed, as ⌘Tab doesn't. The Mission Control key comes as a system-defined event, which the tap doesn't ask for.
   - Whether trackpad swipes reach a session tap as events that A or B could see, on the Mac or on Windows.
-  - Whether Mission Control opening or closing changes the app in front or the Space.
+  - Real hands: the run's keys, clicks and scrolls were injected at the HID tap, where the system's own go through.
 
 ## D-063 · 2026-12-10 · Gaze reads the C920 through Media Foundation, with exclusive use, at 640×480 YUY2 and 10 fps; calls need the tray pause
 
