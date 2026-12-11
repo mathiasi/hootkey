@@ -286,9 +286,15 @@ impl App {
             }
             return;
         }
-        if macremap::needs_remap(self.settings.hotkey)
-            && !self.caps_guard.as_mut().is_some_and(Guard::alive)
-        {
+        let needs_remap = macremap::needs_remap(self.settings.hotkey);
+        // Before the guard: one started now would share an unresolved
+        // leftover's name if that run had this process's ID.
+        let leftovers = if needs_remap {
+            self.resolve_leftovers()
+        } else {
+            Ok(())
+        };
+        if needs_remap && leftovers.is_ok() && !self.caps_guard.as_mut().is_some_and(Guard::alive) {
             match Guard::spawn(&self.paths.caps_lock_remap()) {
                 Ok(guard) => self.caps_guard = Some(guard),
                 Err(e) => tracing::warn!(
@@ -307,7 +313,8 @@ impl App {
                 .map_err(|e| format!("accessibility: {e}")),
         };
         let built = a11y.and_then(|a11y| {
-            self.build(monitors, a11y.clone())
+            leftovers
+                .and_then(|()| self.build(monitors, a11y.clone()))
                 .inspect_err(|_| self.retire(a11y))
         });
         match built {
@@ -329,15 +336,16 @@ impl App {
         }
     }
 
-    /// Before a remap, when a remap left by an earlier run couldn't be put
-    /// back at the start: tries again, and refuses the remap while any is
-    /// left. A hotkey without Caps Lock doesn't come here.
+    /// Before a remap and its guard, when a remap left by an earlier run
+    /// couldn't be put back at the start: tries again, every file included,
+    /// and refuses the remap while any is left. Until this succeeds this run
+    /// has neither a file nor a guard, so one with its process ID is an
+    /// earlier run's. A hotkey without Caps Lock doesn't come here.
     fn resolve_leftovers(&self) -> Result<(), String> {
         if !self.caps_unresolved.get() {
             return Ok(());
         }
-        let own = self.paths.caps_lock_remap();
-        let left = log_leftovers(guard::restore_leftovers(&self.paths, Some(&own)));
+        let left = log_leftovers(guard::restore_leftovers(&self.paths));
         self.caps_unresolved.set(left);
         if left {
             return Err(
@@ -358,9 +366,6 @@ impl App {
                 dog.unpark();
             }
         };
-        if macremap::needs_remap(self.settings.hotkey) {
-            self.resolve_leftovers()?;
-        }
         let mut keyboard = MacKeyboard::with_waker(waker).map_err(|e| format!("keyboard: {e}"))?;
         keyboard.set_restore_file(self.paths.caps_lock_remap());
         keyboard
@@ -1136,7 +1141,7 @@ pub fn run(measure: bool) -> ExitCode {
     let run_file = begin_run(&paths);
     // Before anything maps Caps Lock: remaps that runs, and their guards,
     // ended without putting back.
-    let caps_unresolved = log_leftovers(guard::restore_leftovers(&paths, None));
+    let caps_unresolved = log_leftovers(guard::restore_leftovers(&paths));
     if measure && !measure::allowed() {
         // Lists Hootkey under Screen Recording, switched off.
         measure::ask();

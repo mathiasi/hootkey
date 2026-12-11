@@ -33,13 +33,13 @@ pub use machid::{GUARD_ARG as ARG, Guard};
 const GUARD_WAIT: Duration = Duration::from_secs(3);
 
 /// What runs that ended without putting Caps Lock back left, and their
-/// guards did not: done before anything maps Caps Lock. Every run's file is
-/// looked at, this process's ID included, which can only be an earlier
-/// run's at the start; `skip` leaves out this run's own on a later try.
-/// Each run's guard is waited for ([`machid::wait_for_guard`]), so that two
-/// processes never write the mapping at once. Says what was done with each;
-/// an error leaves that run's files for a later try.
-pub fn restore_leftovers(paths: &Paths, skip: Option<&Path>) -> Vec<Result<String, String>> {
+/// guards did not: done before this run maps Caps Lock or starts its guard.
+/// Every run's file is looked at, this process's ID included: until then
+/// this run has none, so one by that name is an earlier run's. Each run's
+/// guard is waited for ([`machid::wait_for_guard`]), so that two processes
+/// never write the mapping at once. Says what was done with each; an error
+/// leaves that run's files for a later try.
+pub fn restore_leftovers(paths: &Paths) -> Vec<Result<String, String>> {
     let files = match paths.caps_lock_leftovers() {
         Ok(files) => files,
         // The remap's own file goes in the same folder, so applying it
@@ -48,7 +48,6 @@ pub fn restore_leftovers(paths: &Paths, skip: Option<&Path>) -> Vec<Result<Strin
     };
     files
         .into_iter()
-        .filter(|file| Some(file.as_path()) != skip)
         .filter_map(|file| restore_one(&file).transpose())
         .collect()
 }
