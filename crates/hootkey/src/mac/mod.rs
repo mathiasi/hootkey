@@ -6,6 +6,7 @@ mod access;
 mod app;
 mod clicks;
 mod displays;
+mod front;
 mod measure;
 mod menu;
 pub mod signals;

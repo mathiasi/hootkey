@@ -54,6 +54,7 @@ use tracing_subscriber::prelude::*;
 use super::access::AccessWindow;
 use super::clicks::{self, Checks};
 use super::displays::{self, SETTLE, Settle, Watch};
+use super::front::{self, Front};
 use super::measure::{self, MarkerSeen, Measure};
 use super::menu::{Command, MenuBar, State};
 use super::walks::{WalkStats, what_name};
@@ -151,6 +152,8 @@ struct App {
     access: AccessWindow,
     settle: Settle,
     _displays: Watch,
+    /// Another app or Space coming to the front ends the hints (D-064).
+    _front: front::Watch,
     state: State,
     ticks: u64,
     run_file: Option<RunFile>,
@@ -321,6 +324,7 @@ impl App {
         overlay.set_marker(self.measure);
         let injector = MacInjector::new().map_err(|e| format!("mouse input: {e}"))?;
         let grab = keyboard.grab_release();
+        let mouse = keyboard.mouse_report();
         let watching = Watching {
             grab: grab.clone(),
             shown: overlay.shown(),
@@ -351,10 +355,10 @@ impl App {
         let measure = self
             .measure
             .then(|| Measure::start(engine.monitors(), self.seen_tx.clone()));
-        let clicks = ClickWatch::start(self.clicks_tx.clone())
+        let clicks = ClickWatch::start(self.clicks_tx.clone(), mouse)
             .inspect_err(|e| {
                 tracing::warn!(
-                    "the click watch: {e}; clicks are logged without what reached the apps"
+                    "the click watch: {e}; clicks are logged without what reached the apps, and the mouse doesn't end the hints"
                 );
             })
             .ok();
@@ -471,7 +475,19 @@ impl App {
                 let check = (action != Action::Move).then_some((before, at));
                 self.finish_invoke(action_name(action), now, target, check);
             }
+            Ok(Outcome::Stale { at }) => {
+                // Where the click would have gone, and what is there now.
+                let mut target = target(&r.a11y, r.engine.monitors(), at);
+                if let Some(e) = r.engine.last_target() {
+                    clicks::describe(&mut target, &e, r.engine.monitors(), at);
+                }
+                if let Some(p) = &mut self.pending {
+                    p.keys += 1;
+                }
+                self.finish_invoke("stale", now, target, None);
+            }
             Ok(Outcome::Cancelled) => self.finish_invoke("cancel", now, Target::default(), None),
+            Ok(Outcome::Mouse) => self.finish_invoke("mouse", now, Target::default(), None),
             Ok(Outcome::NothingToHint) => tracing::info!("hotkey: nothing to hint"),
             Ok(Outcome::Ignored) => {}
             Err(e) => {
@@ -500,6 +516,19 @@ impl App {
             tracing::warn!("the keyboard was released with hints up; they're taken down");
             self.finish_invoke("released", Timestamp::now(), Target::default(), None);
         }
+    }
+
+    /// Another app or Space came to the front: hints up sit on a screen
+    /// that changed, so they go (D-064).
+    fn front_changed(&mut self, front: Front) {
+        let Some(r) = &mut self.running else {
+            return;
+        };
+        if !r.engine.is_showing() {
+            return;
+        }
+        r.engine.cancel();
+        self.finish_invoke(front.name(), Timestamp::now(), Target::default(), None);
     }
 
     /// macOS switched the tap off since the last look, for a callback too
@@ -601,6 +630,7 @@ impl App {
             vision_ms: None,
             labels_ms: ms_between(s.vision, s.labelled),
             show_ms: ms_between(s.labelled, s.shown),
+            mark_ms: Some(ms_between(s.shown, s.marked)),
             t1_ms: t1.map(|t| ms_between(s.at, t)),
             t2_ms: t2.map(|t| ms_between(s.at, t)),
             list_ms: c.map(|c| ms(c.list_time)),
@@ -855,6 +885,14 @@ fn on_screens_changed() {
     });
 }
 
+/// From the front watch, inside NSWorkspace's notification: on to the app
+/// once that is done.
+fn on_front_changed(front: Front) {
+    DispatchQueue::main().exec_async(move || {
+        with_app(|app| app.front_changed(front));
+    });
+}
+
 /// The same as Windows' (`win/mod.rs`), until the two can share it after
 /// M2 ends.
 fn style(s: &HintStyle) -> Style {
@@ -1035,6 +1073,7 @@ pub fn run(measure: bool) -> ExitCode {
         access: AccessWindow::new(mtm),
         settle: Settle::default(),
         _displays: Watch::new(mtm, on_screens_changed),
+        _front: front::Watch::new(mtm, on_front_changed),
         state,
         ticks: 0,
         run_file,

@@ -6,6 +6,8 @@
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
+use hootkey_a11y::Under;
+use hootkey_a11y::geom::ScreenRect;
 use hootkey_a11y::mock::MockA11y;
 use hootkey_core::merge::VisionBox;
 use hootkey_core::{
@@ -155,6 +157,20 @@ impl Rig {
 
     fn hotkey(&mut self) -> Option<Outcome> {
         self.press_with(HOTKEY.key, HOTKEY.modifiers)
+    }
+
+    /// The user's mouse; `None` when the hook didn't report it.
+    fn mouse(&mut self) -> Option<Outcome> {
+        if !self.keyboard.mouse() {
+            return None;
+        }
+        let event = self.events.try_recv().unwrap();
+        Some(self.engine.handle(event).unwrap())
+    }
+
+    /// What the provider finds on top at every point from now.
+    fn set_under(&self, under: Option<Under>) {
+        self.engine.parts().a11y.set_under(under);
     }
 
     fn shown_on(&self) -> Vec<(MonitorId, usize)> {
@@ -365,6 +381,115 @@ fn a_key_matching_no_label_keeps_the_hints_up() {
 }
 
 #[test]
+fn the_users_mouse_takes_the_hints_down_and_lets_keys_through() {
+    let mut rig = rig(3, 2, None);
+    rig.hotkey();
+
+    assert_eq!(rig.mouse(), Some(Outcome::Mouse));
+    assert!(!rig.engine.is_showing());
+    assert!(!rig.keyboard.is_grabbed());
+    assert_eq!(rig.overlay.calls().last(), Some(&OverlayCall::HideAll));
+    assert!(
+        rig.input.calls().is_empty(),
+        "the user's click is the app's"
+    );
+    assert_eq!(rig.press(PhysicalKey::KeyA), None);
+    assert_eq!(rig.mouse(), None, "not reported without the grab");
+}
+
+#[test]
+fn a_mouse_event_without_hints_up_is_ignored() {
+    let mut rig = rig(3, 2, None);
+    let at = Timestamp::now();
+
+    assert_eq!(
+        rig.engine.handle(HookEvent::Mouse { at }).unwrap(),
+        Outcome::Ignored
+    );
+    // One that was on its way when the hints went.
+    rig.hotkey();
+    rig.press(PhysicalKey::Escape);
+    assert_eq!(
+        rig.engine.handle(HookEvent::Mouse { at }).unwrap(),
+        Outcome::Ignored
+    );
+}
+
+const WINDOW: Under = Under::Window {
+    id: 7,
+    frame: ScreenRect::new(0, 0, 1280, 800),
+};
+
+#[test]
+fn a_label_clicks_when_the_same_window_is_still_under_it() {
+    let mut rig = rig(3, 2, None);
+    rig.set_under(Some(WINDOW));
+    rig.hotkey();
+
+    assert!(matches!(
+        rig.press(PhysicalKey::KeyA),
+        Some(Outcome::Clicked { .. })
+    ));
+}
+
+#[test]
+fn a_label_clicks_nothing_once_its_window_changed_under_it() {
+    let at = GlobalPoint::new(140.0, 115.0);
+    let changes = [
+        // Mission Control closed: the window is back at its own frame.
+        Some(Under::Window {
+            id: 7,
+            frame: ScreenRect::new(0, 0, 1440, 900),
+        }),
+        // Another window came above it.
+        Some(Under::Window {
+            id: 8,
+            frame: ScreenRect::new(0, 0, 1280, 800),
+        }),
+        // It closed, and the desktop is there.
+        Some(Under::Nothing),
+    ];
+    for now in changes {
+        let mut rig = rig(3, 2, None);
+        rig.set_under(Some(WINDOW));
+        rig.hotkey();
+        rig.set_under(now);
+
+        assert_eq!(
+            rig.press(PhysicalKey::KeyA),
+            Some(Outcome::Stale { at }),
+            "{now:?}"
+        );
+        assert!(rig.input.calls().is_empty(), "no move or click");
+        assert!(!rig.keyboard.is_grabbed());
+        assert!(!rig.engine.is_showing());
+        assert_eq!(rig.overlay.calls().last(), Some(&OverlayCall::HideAll));
+    }
+}
+
+#[test]
+fn a_label_clicks_where_the_provider_cant_tell_what_is_under_it() {
+    // Not at the invoke: nothing to compare with.
+    let mut at_invoke = rig(3, 2, None);
+    at_invoke.hotkey();
+    at_invoke.set_under(Some(Under::Nothing));
+    assert!(matches!(
+        at_invoke.press(PhysicalKey::KeyA),
+        Some(Outcome::Clicked { .. })
+    ));
+
+    // Not at the pick.
+    let mut at_pick = rig(3, 2, None);
+    at_pick.set_under(Some(WINDOW));
+    at_pick.hotkey();
+    at_pick.set_under(None);
+    assert!(matches!(
+        at_pick.press(PhysicalKey::KeyA),
+        Some(Outcome::Clicked { .. })
+    ));
+}
+
+#[test]
 fn keys_pass_through_while_no_hints_are_shown() {
     let mut rig = rig(3, 2, None);
     assert_eq!(rig.press(PhysicalKey::KeyA), None);
@@ -565,6 +690,7 @@ fn an_invoke_records_its_step_times() {
     assert!(stats.snapshots <= stats.vision);
     assert!(stats.vision <= stats.labelled);
     assert!(stats.labelled <= stats.shown);
+    assert!(stats.shown <= stats.marked);
     assert!(stats.oldest_snapshot <= stats.started);
     // No vision: nothing from it.
     assert_eq!((stats.vision_hints, stats.vision_boxes), (0, 0));

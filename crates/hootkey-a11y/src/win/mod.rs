@@ -27,11 +27,11 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use hootkey_core::{Monitor, MonitorId, Rect, Timestamp};
+use hootkey_core::{GlobalPoint, Monitor, MonitorId, Rect, Timestamp};
 
 use crate::compose::{Composition, MonitorArea, WindowNow, WindowSnapshot, compose};
 use crate::schedule::{Policy, Reason};
-use crate::{A11yError, A11yEvent, A11ySnapshot, AccessibilityProvider};
+use crate::{A11yError, A11yEvent, A11ySnapshot, AccessibilityProvider, Under};
 use desk::Key;
 use events::{Filter, Listener, RawEvent};
 
@@ -39,6 +39,12 @@ use events::{Filter, Listener, RawEvent};
 /// `chrome.exe`, for logs. Never the window title.
 pub fn foreground_exe() -> Option<String> {
     desk::foreground().map(desk::exe_of)
+}
+
+/// The top-level window in front, as a number to tell it from another, if
+/// there is one.
+pub fn foreground_window() -> Option<i64> {
+    desk::foreground().map(|k| k as i64)
 }
 
 /// The executable name and window class of the top-level window at a
@@ -416,6 +422,22 @@ impl AccessibilityProvider for WinA11y {
         let (tx, rx) = sync_channel(64);
         lock(&self.shared.subscribers).push(tx);
         rx
+    }
+
+    /// The top-level window at each point (`WindowFromPoint`, as composing
+    /// does for each element), and its frame.
+    fn under(&self, points: &[GlobalPoint]) -> Option<Vec<Under>> {
+        let under = |p: &GlobalPoint| {
+            let k = desk::root_at(p.x.round() as i32, p.y.round() as i32);
+            if k == 0 {
+                return Under::Nothing;
+            }
+            Under::Window {
+                id: k as i64,
+                frame: desk::window_rect(k).unwrap_or_default(),
+            }
+        };
+        Some(points.iter().map(under).collect())
     }
 
     fn gaps(&self, monitor: MonitorId) -> Option<Arc<[Rect]>> {

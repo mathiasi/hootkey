@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use hootkey_core::{Element, MonitorId, Rect, Timestamp};
+use hootkey_core::{Element, GlobalPoint, MonitorId, Rect, Timestamp};
 
-use crate::{A11yEvent, A11ySnapshot, AccessibilityProvider};
+use crate::{A11yEvent, A11ySnapshot, AccessibilityProvider, Under};
 
 #[derive(Debug, Default)]
 pub struct MockA11y {
@@ -17,6 +17,7 @@ pub struct MockA11y {
     invalidations: AtomicUsize,
     gaps: Mutex<HashMap<MonitorId, Arc<[Rect]>>>,
     gap_asks: AtomicUsize,
+    under: Mutex<Option<Under>>,
 }
 
 // A panicking test thread must not hide the mock's state from other asserts.
@@ -74,6 +75,12 @@ impl MockA11y {
     pub fn gap_asks(&self) -> usize {
         self.gap_asks.load(Ordering::Relaxed)
     }
+
+    /// What [`AccessibilityProvider::under`] finds at every point from now.
+    /// `None`, the default, is a provider that can't tell.
+    pub fn set_under(&self, under: Option<Under>) {
+        *lock(&self.under) = under;
+    }
 }
 
 impl AccessibilityProvider for MockA11y {
@@ -102,6 +109,10 @@ impl AccessibilityProvider for MockA11y {
     fn gaps(&self, monitor: MonitorId) -> Option<Arc<[Rect]>> {
         self.gap_asks.fetch_add(1, Ordering::Relaxed);
         lock(&self.gaps).get(&monitor).cloned()
+    }
+
+    fn under(&self, points: &[GlobalPoint]) -> Option<Vec<Under>> {
+        lock(&self.under).map(|u| vec![u; points.len()])
     }
 }
 

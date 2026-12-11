@@ -10,7 +10,9 @@
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
-use hootkey_core::{Element, MonitorId, Rect, Timestamp};
+use hootkey_core::{Element, GlobalPoint, MonitorId, Rect, Timestamp};
+
+use crate::geom::ScreenRect;
 
 pub mod clickable;
 pub mod compose;
@@ -43,6 +45,17 @@ pub struct A11ySnapshot {
     pub gaps: Vec<Rect>,
 }
 
+/// What is on top at a point on screen, so the engine can tell before a
+/// click whether it changed since the hints showed (D-064).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Under {
+    /// No window that the provider lists: the desktop, say.
+    Nothing,
+    /// A window, by the system's number for it, and its frame in the global
+    /// desktop space.
+    Window { id: i64, frame: ScreenRect },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum A11yEvent {
     ForegroundChanged,
@@ -69,6 +82,14 @@ pub trait AccessibilityProvider: Send + Sync {
         let _ = monitor;
         None
     }
+
+    /// What is on top at each point, in global coordinates, now. Each point
+    /// is rounded as a click to it is. `None` if the provider can't tell, as
+    /// by default.
+    fn under(&self, points: &[GlobalPoint]) -> Option<Vec<Under>> {
+        let _ = points;
+        None
+    }
 }
 
 /// So the engine can own a provider that the app also keeps a handle to,
@@ -88,6 +109,10 @@ impl<T: AccessibilityProvider + ?Sized> AccessibilityProvider for Arc<T> {
 
     fn gaps(&self, monitor: MonitorId) -> Option<Arc<[Rect]>> {
         (**self).gaps(monitor)
+    }
+
+    fn under(&self, points: &[GlobalPoint]) -> Option<Vec<Under>> {
+        (**self).under(points)
     }
 }
 
