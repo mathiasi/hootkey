@@ -96,8 +96,8 @@ pub struct Preview {
 
 pub enum Cmd {
     /// The dot's centre, in physical pixels of the virtual screen. Once it is
-    /// painted and the desktop composed, the window thread sends the time
-    /// back (QPC µs), or the call that failed.
+    /// painted, the window thread sends back the time DwmFlush returned (QPC
+    /// µs), or what failed. When the panel lit isn't measured.
     Dot(i32, i32, Sender<Result<i64, String>>),
     HideDot,
     Banner {

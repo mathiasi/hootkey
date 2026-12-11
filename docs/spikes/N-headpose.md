@@ -183,7 +183,7 @@ Our PnP took 0.02 ms at p50 and 0.04–0.05 ms at p95. That's wall time, and the
 
 ## Delay
 
-From the dot appearing, and from the head starting to turn, to a settled estimate, ms, p50 / p90. The head starts to turn at the first frame whose raw yaw is 5° from where it was. The estimate is settled when it's the dot's monitor and stays so until the next dot. A One Euro filter (1 Hz when still, beta 0.3 per °/s) and hysteresis of 0.5. Calibrated with one posture left out. Pass 3, filter on.
+From the dot being sent to its window, and from the head starting to turn, to a settled estimate, ms, p50 / p90. The first includes painting and showing the dot (under Not measured). The head starts to turn at the first frame whose raw yaw is 5° from where it was. The estimate is settled when it's the dot's monitor and stays so until the next dot. A One Euro filter (1 Hz when still, beta 0.3 per °/s) and hysteresis of 0.5. Calibrated with one posture left out. Pass 3, filter on.
 
 The 5 fps columns replay every other frame of the 10 fps pass. The candidates saw every frame, so pair-track's detector ran every 10th frame of the pass: once in the time of 5 kept frames, not 10 as it would at 5 fps, and sometimes on a frame the replay drops. They show what dropping half the frames does, not the delay of the chosen setup at 5 fps.
 

@@ -15,11 +15,14 @@
 //!   calibrated on; others are reported for diagnosis. Runs are compared
 //!   only when Windows gave the same monitors in the same places.
 //! - **Delay:** frames at 10 fps, or every other one for 5 fps (a replay of
-//!   the 10 fps run, not a capture at 5 fps), through a One Euro filter and the classifier with hysteresis. The estimate is
-//!   settled when it is the dot's monitor and stays so until the dot moves.
-//!   It is timed from the dot's appearing, and from the head starting to
-//!   turn: the first frame at 10 fps whose raw yaw is 5° or more from where
-//!   it was before the dot moved.
+//!   the 10 fps run, not a capture at 5 fps), through a One Euro filter and
+//!   the classifier with hysteresis. The estimate is settled when it is the
+//!   dot's monitor and stays so until the dot moves. It is timed from the
+//!   dot's logged time, and from the head starting to turn: the first frame
+//!   at 10 fps whose raw yaw is 5° or more from where it was before the dot
+//!   moved. The dot's time is when it was sent to its window in the spike's
+//!   runs, and when DwmFlush returned after its paint in later logs; neither
+//!   is when the panel lit, which wasn't measured.
 
 use std::collections::{BTreeMap, HashMap};
 
