@@ -12,6 +12,8 @@
 //! how poses are computed, such as the face shape or the camera's assumed
 //! field of view, is a new version.
 
+#![forbid(unsafe_code)]
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 

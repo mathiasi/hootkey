@@ -414,10 +414,13 @@ name = "hootkey-gaze"
 version = "0.2.1"
 dependencies = [
  "hootkey-core",
+ "known-folders",
  "ort",
  "serde",
  "serde_json",
  "thiserror",
+ "tracing",
+ "windows 0.62.2",
 ]
 
 [[package]]
