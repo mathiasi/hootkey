@@ -11,12 +11,21 @@ use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuIt
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use super::sys;
+use crate::config;
 use crate::icons::{self, Look};
 
 /// The message Explorer sends tray-icon's window for clicks on the icon:
 /// `WM_USER_TRAYICON` in tray-icon 0.26's Windows code, which doesn't
 /// export it. Check it again when tray-icon is upgraded.
 const TRAY_CALLBACK: u32 = 6002;
+
+/// The tooltip's length in UTF-16 units. Windows holds 127; this leaves a
+/// margin.
+const TOOLTIP_MAX: usize = 120;
+/// What [`Tray::show_state`] puts before a problem.
+const PROBLEM_PREFIX: &str = "Hootkey: ";
+/// The most of a problem the tooltip shows.
+pub const PROBLEM_MAX: usize = TOOLTIP_MAX - PROBLEM_PREFIX.len();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -129,12 +138,11 @@ impl Tray {
             self.redraw();
         }
         let tooltip = match (problem, paused) {
-            (Some(p), _) => format!("Hootkey: {p}"),
+            (Some(p), _) => format!("{PROBLEM_PREFIX}{p}"),
             (None, true) => "Hootkey (paused)".to_string(),
             (None, false) => "Hootkey".to_string(),
         };
-        // The tooltip is limited to 127 characters.
-        let tooltip: String = tooltip.chars().take(120).collect();
+        let tooltip = config::utf16_prefix(&tooltip, TOOLTIP_MAX);
         let _ = self.icon.set_tooltip(Some(tooltip));
     }
 

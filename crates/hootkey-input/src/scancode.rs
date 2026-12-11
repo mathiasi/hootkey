@@ -80,6 +80,20 @@ const TABLE: &[(PhysicalKey, u32)] = {
         (F10, 0x44),
         (F11, 0x57),
         (F12, 0x58),
+        // What Windows maps VK_F13 to VK_F24 to (checked 2026-12-11), and
+        // what HID keyboards' F13 to F24 send. F24 isn't next to F23.
+        (F13, 0x64),
+        (F14, 0x65),
+        (F15, 0x66),
+        (F16, 0x67),
+        (F17, 0x68),
+        (F18, 0x69),
+        (F19, 0x6A),
+        (F20, 0x6B),
+        (F21, 0x6C),
+        (F22, 0x6D),
+        (F23, 0x6E),
+        (F24, 0x76),
     ]
 };
 

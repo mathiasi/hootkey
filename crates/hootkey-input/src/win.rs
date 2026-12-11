@@ -528,6 +528,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn injected_function_keys_map_to_the_tables_scan_codes() {
+        // Macro tools often send F13 to F24 by virtual key alone, with no
+        // scan code: `handle` asks Windows for it, and it must be the
+        // table's, or the hotkey wouldn't match.
+        use PhysicalKey::*;
+        let keys = [F13, F14, F15, F16, F17, F18, F19, F20, F21, F22, F23, F24];
+        for (vk, key) in (0x7C..=0x87).zip(keys) {
+            let scan = map_key(vk, MAPVK_VK_TO_VSC_EX, None);
+            assert_eq!(scancode::to_physical(scan), key, "VK {vk:#x}");
+        }
+    }
+
+    #[test]
     fn button_downs_and_the_wheel_end_the_hints_but_moves_and_releases_dont() {
         for m in [
             WM_LBUTTONDOWN,

@@ -44,6 +44,9 @@ pub struct State {
     pub secure_input: bool,
     /// The hints couldn't start; the log says why.
     pub failed: bool,
+    /// A config value couldn't be used, and its default is; the log says
+    /// which.
+    pub bad_config: bool,
     /// Hints are up.
     pub showing: bool,
 }
@@ -52,7 +55,7 @@ impl State {
     /// What the owl shows: a dot when the user has something to do, closed
     /// eyes when the hotkey can't work, filled in while hints are up.
     pub fn look(self) -> Look {
-        if !self.trusted || self.failed {
+        if !self.trusted || self.failed || self.bad_config {
             Look::Attention
         } else if self.paused || self.secure_input {
             Look::Off
@@ -68,6 +71,8 @@ impl State {
             "Hootkey: Accessibility is off"
         } else if self.failed {
             "Hootkey: the hints couldn't start; the log says why"
+        } else if self.bad_config {
+            "Hootkey: a value in config.toml is wrong; the log says which"
         } else if self.secure_input {
             "Hootkey: secure input is on, so the hotkey can't work"
         } else if self.paused {
@@ -231,6 +236,7 @@ mod tests {
             trusted: true,
             secure_input: false,
             failed: false,
+            bad_config: false,
             showing: false,
         };
         assert_eq!(fine.look(), Look::On);
@@ -269,9 +275,19 @@ mod tests {
             "Hootkey: secure input is on, so the hotkey can't work"
         );
 
+        let bad_config = State {
+            bad_config: true,
+            ..secure
+        };
+        assert_eq!(bad_config.look(), Look::Attention, "the dot wins too");
+        assert_eq!(
+            bad_config.tooltip(),
+            "Hootkey: a value in config.toml is wrong; the log says which"
+        );
+
         let failed = State {
             failed: true,
-            ..secure
+            ..bad_config
         };
         assert_eq!(failed.look(), Look::Attention);
         assert_eq!(

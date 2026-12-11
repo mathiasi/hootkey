@@ -23,6 +23,8 @@ serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 tracing.workspace = true
+# Logging, and checking the config's `log` filter.
+tracing-subscriber.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
@@ -89,7 +91,6 @@ objc2-screen-capture-kit = { workspace = true, features = [
     "objc2-core-media",
 ] }
 tracing-appender.workspace = true
-tracing-subscriber.workspace = true
 tray-icon.workspace = true
 
 [target.'cfg(windows)'.dependencies]
@@ -100,7 +101,6 @@ hootkey-overlay.workspace = true
 hootkey-vision.workspace = true
 known-folders.workspace = true
 tracing-appender.workspace = true
-tracing-subscriber.workspace = true
 tray-icon.workspace = true
 windows = { workspace = true, features = [
     "Win32_Foundation",

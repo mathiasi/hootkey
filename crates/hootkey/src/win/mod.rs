@@ -172,6 +172,9 @@ struct App {
     /// Visions being dropped, which takes up to a second each.
     stopping: Vec<JoinHandle<()>>,
     problem: Option<String>,
+    /// A config value Hootkey couldn't use, which [`config::summary`] puts
+    /// in words. Apart from `problem`, which a start clears.
+    config_problem: Option<String>,
     pending: Option<Pending>,
     invokes: Option<File>,
     walk_stats: WalkStats,
@@ -301,7 +304,9 @@ impl App {
     }
 
     fn show_state(&self) {
-        self.tray.show_state(self.paused, self.problem.as_deref());
+        let problem = self.problem.as_deref();
+        self.tray
+            .show_state(self.paused, problem.or(self.config_problem.as_deref()));
         let off = self.settings.vision == VisionMode::Off;
         self.tray.show_vision(self.vision_paused, off);
     }
@@ -327,9 +332,8 @@ impl App {
             Command::OpenConfig => sys::open(&self.paths.config, true),
             Command::ReloadConfig => {
                 let (settings, notes) = config::load(&self.paths.config);
-                for n in &notes {
-                    tracing::warn!("config: {n}");
-                }
+                config::log_notes(&notes);
+                self.config_problem = config::summary(&notes, tray::PROBLEM_MAX);
                 if settings.log != self.settings.log {
                     tracing::info!("the log setting applies from the next start");
                 }
@@ -1053,6 +1057,7 @@ fn init_logging(dir: &Path, filter: &str) -> (Option<WorkerGuard>, Option<String
             Some(format!("log: {e}; using \"info\"")),
         ),
     };
+    let targets = config::with_notes(targets);
     let appender = RollingFileAppender::builder()
         .rotation(Rotation::DAILY)
         .filename_prefix("hootkey")
@@ -1131,9 +1136,9 @@ pub fn run(measure: bool) -> ExitCode {
     if let Err(e) = &token {
         tracing::warn!("can't read this process's token: {e}");
     }
-    for n in notes.iter().chain(log_note.iter()) {
-        tracing::warn!("config: {n}");
-    }
+    let notes: Vec<String> = notes.into_iter().chain(log_note).collect();
+    config::log_notes(&notes);
+    let config_problem = config::summary(&notes, tray::PROBLEM_MAX);
     // Above medium, with `uiAccess` or as administrator, Windows drops what
     // medium processes send this one (UIPI): `hootkey quit`, and Explorer's
     // clicks on the tray icon (D-048).
@@ -1199,6 +1204,7 @@ pub fn run(measure: bool) -> ExitCode {
         vision_paused: false,
         stopping: Vec::new(),
         problem: None,
+        config_problem,
         pending: None,
         invokes: None,
         walk_stats: WalkStats::default(),

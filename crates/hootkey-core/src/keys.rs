@@ -71,6 +71,18 @@ pub enum PhysicalKey {
     F10,
     F11,
     F12,
+    F13,
+    F14,
+    F15,
+    F16,
+    F17,
+    F18,
+    F19,
+    F20,
+    F21,
+    F22,
+    F23,
+    F24,
     /// A key without a name here; the value is the platform scan code.
     Other(u32),
 }
@@ -194,6 +206,18 @@ named_keys!(
     F10,
     F11,
     F12,
+    F13,
+    F14,
+    F15,
+    F16,
+    F17,
+    F18,
+    F19,
+    F20,
+    F21,
+    F22,
+    F23,
+    F24,
 );
 
 impl PhysicalKey {
@@ -201,6 +225,37 @@ impl PhysicalKey {
     /// `None` for [`PhysicalKey::Other`].
     pub fn name(self) -> Option<&'static str> {
         NAMED.iter().find(|(k, _)| *k == self).map(|(_, n)| *n)
+    }
+
+    /// F1 to F24. They print nothing on any layout.
+    pub fn is_function_key(self) -> bool {
+        use PhysicalKey::*;
+        matches!(
+            self,
+            F1 | F2
+                | F3
+                | F4
+                | F5
+                | F6
+                | F7
+                | F8
+                | F9
+                | F10
+                | F11
+                | F12
+                | F13
+                | F14
+                | F15
+                | F16
+                | F17
+                | F18
+                | F19
+                | F20
+                | F21
+                | F22
+                | F23
+                | F24
+        )
     }
 
     /// A key by its W3C `code` name, ignoring case.
@@ -232,6 +287,15 @@ mod tests {
         );
         assert_eq!(PhysicalKey::from_name("Caps"), None);
         assert_eq!(PhysicalKey::Other(0x56).name(), None);
+    }
+
+    #[test]
+    fn function_keys_are_f1_to_f24() {
+        let named = NAMED.iter().filter(|(k, _)| k.is_function_key());
+        let names: Vec<&str> = named.map(|(_, n)| *n).collect();
+        let expected: Vec<String> = (1..=24).map(|n| format!("F{n}")).collect();
+        assert_eq!(names, expected);
+        assert!(!PhysicalKey::Other(0x76).is_function_key());
     }
 
     #[test]

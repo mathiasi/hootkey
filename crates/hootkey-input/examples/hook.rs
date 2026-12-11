@@ -4,11 +4,12 @@
 //!
 //! On Windows:
 //!
-//!   hook [seconds] [ctrl-alt-space] [mask key, hex]   (defaults: 60, Caps Lock, e8)
+//!   hook [seconds] [ctrl-alt-space | key] [mask key, hex]   (defaults: 60, Caps Lock, e8)
 //!
-//! Press the hotkey (Caps Lock by default): the hook grabs the keyboard,
-//! plays a high tone, and prints what the ten label keys print on the
-//! foreground window's layout. While grabbed, every key is swallowed and
+//! A key goes by its W3C name, such as `F24`, with no modifiers. Press the
+//! hotkey (Caps Lock by default): the hook grabs the keyboard, plays a high
+//! tone, and prints what the ten label keys print on the foreground window's
+//! layout. While grabbed, every key is swallowed and
 //! printed with the modifiers pressed during the grab. Esc, the hotkey again,
 //! or 10 seconds without a key releases the grab, with a low tone.
 //!
@@ -157,19 +158,31 @@ fn main() {
 
     let args: Vec<String> = std::env::args().collect();
     let seconds: u64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(60);
-    let (hotkey, name) = if args.get(2).is_some_and(|a| a == "ctrl-alt-space") {
-        let ctrl_alt = Modifiers {
-            ctrl: true,
-            alt: true,
-            ..Modifiers::NONE
-        };
-        let hotkey = Hotkey {
-            modifiers: ctrl_alt,
-            key: PhysicalKey::Space,
-        };
-        (hotkey, "Ctrl + Alt + Space")
-    } else {
-        (Hotkey::DEFAULT, "Caps Lock")
+    let (hotkey, name) = match args.get(2).map(String::as_str) {
+        Some("ctrl-alt-space") => {
+            let ctrl_alt = Modifiers {
+                ctrl: true,
+                alt: true,
+                ..Modifiers::NONE
+            };
+            let hotkey = Hotkey {
+                modifiers: ctrl_alt,
+                key: PhysicalKey::Space,
+            };
+            (hotkey, "Ctrl + Alt + Space")
+        }
+        Some(key) => {
+            let Some(key) = PhysicalKey::from_name(key) else {
+                eprintln!("unknown key {key:?}");
+                return;
+            };
+            let hotkey = Hotkey {
+                modifiers: Modifiers::NONE,
+                key,
+            };
+            (hotkey, key.name().unwrap_or("the key"))
+        }
+        _ => (Hotkey::DEFAULT, "Caps Lock"),
     };
     let mask = args
         .get(3)
