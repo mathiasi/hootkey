@@ -101,6 +101,8 @@ struct FakeCamera {
     data: Vec<u8>,
     /// What a `stuck` read waits on; nothing is ever put in it.
     frames: Arc<Mailbox<()>>,
+    /// A `stuck` read left its frame asked for.
+    asked: bool,
 }
 
 struct FakeModels(Arc<World>);
@@ -140,6 +142,7 @@ impl Platform for FakePlatform {
             reads: 0,
             data: vec![0; 640 * 480 * 2],
             frames: Arc::default(),
+            asked: false,
         })
     }
 
@@ -164,6 +167,7 @@ impl Camera for FakeCamera {
         f: &mut dyn FnMut(&Frame<'_>),
     ) -> Result<bool, CameraError> {
         if self.world.stuck.load(Ordering::SeqCst) {
+            self.asked = true;
             self.world.waiting.store(true, Ordering::SeqCst);
             let waited = self.frames.wait(timeout);
             while self.world.wake_gate.load(Ordering::SeqCst) {
@@ -175,6 +179,8 @@ impl Camera for FakeCamera {
             }
             return Ok(false);
         }
+        // Any other read has its answer: a frame, none, or an error.
+        self.asked = false;
         while self.world.hang.load(Ordering::SeqCst) {
             self.world.held.store(true, Ordering::SeqCst);
             {
@@ -221,6 +227,10 @@ impl Camera for FakeCamera {
 
     fn waker(&self) -> Arc<dyn Wake> {
         Arc::clone(&self.frames) as Arc<dyn Wake>
+    }
+
+    fn asked(&self) -> bool {
+        self.asked
     }
 }
 
@@ -1027,23 +1037,49 @@ fn new_monitors_during_a_read_that_never_returns_keep_the_camera() {
     });
 }
 
-/// At the top of the read loop, once a wake has ended a read after
-/// `woken`: the reads stop getting stuck, and the monitors change again.
-#[derive(Debug)]
-struct SecondChange {
-    world: Arc<World>,
-    control: GazeControl,
-    woken: u32,
+/// Runs `then` once, at the top of the first pass of the read loop where
+/// `when` holds.
+struct BetweenReads {
+    when: Box<dyn Fn() -> bool + Send + Sync>,
+    then: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     done: AtomicBool,
 }
 
-impl Wake for SecondChange {
+impl BetweenReads {
+    fn new(
+        when: impl Fn() -> bool + Send + Sync + 'static,
+        then: impl FnOnce() + Send + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            when: Box::new(when),
+            then: Mutex::new(Some(Box::new(then))),
+            done: AtomicBool::new(false),
+        })
+    }
+
+    /// Runs it at the top of each pass of `gaze`'s read loop.
+    fn hook(self: &Arc<Self>, gaze: &Gaze) {
+        lock(&gaze.shared.control).between_reads = Some(Arc::clone(self) as Arc<dyn Wake>);
+    }
+}
+
+impl std::fmt::Debug for BetweenReads {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BetweenReads")
+            .field("done", &self.done)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Wake for BetweenReads {
     fn wake(&self) {
-        if self.world.woken.load(Ordering::SeqCst) > self.woken
-            && !self.done.swap(true, Ordering::SeqCst)
-        {
-            self.world.stuck.store(false, Ordering::SeqCst);
-            self.control.set_monitors(renumbered(20));
+        if !(self.when)() {
+            return;
+        }
+        let then = lock(&self.then).take();
+        if let Some(then) = then {
+            then();
+            self.done.store(true, Ordering::SeqCst);
         }
     }
 }
@@ -1061,13 +1097,21 @@ fn a_frame_asked_for_between_two_changes_gives_no_estimate() {
     // monitors, and the wake left ends it at once, with no frame. A second
     // change comes then, between that read and the thread's next look at
     // the control.
-    let second = Arc::new(SecondChange {
-        world: Arc::clone(&world),
-        control,
-        woken: world.woken.load(Ordering::SeqCst),
-        done: AtomicBool::new(false),
-    });
-    lock(&gaze.shared.control).between_reads = Some(second.clone());
+    let woken = world.woken.load(Ordering::SeqCst);
+    let second = BetweenReads::new(
+        {
+            let world = Arc::clone(&world);
+            move || world.woken.load(Ordering::SeqCst) > woken
+        },
+        {
+            let world = Arc::clone(&world);
+            move || {
+                world.stuck.store(false, Ordering::SeqCst);
+                control.set_monitors(renumbered(20));
+            }
+        },
+    );
+    second.hook(&gaze);
     world.stuck.store(true, Ordering::SeqCst);
     *lock(&world.passes) = 1;
     until("the second change", || second.done.load(Ordering::SeqCst));
@@ -1153,6 +1197,78 @@ fn a_failed_frame_asked_for_before_an_off_and_on_doesnt_delay_the_open() {
     assert_eq!(world.closes.load(Ordering::SeqCst), 1);
     assert_ne!(gaze.status(), GazeStatus::Lost);
     world.failing.store(false, Ordering::SeqCst);
+    world.open_gate.store(false, Ordering::SeqCst);
+    until("tracking again", || tracking(&gaze));
+    assert_eq!(world.opens.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_frame_asked_for_after_an_empty_answer_and_a_change_gives_an_estimate() {
+    let (gaze, control, world, _file) = start_timed("empty-then-change", NO_STALL);
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    // A read answered with no frame: the frame it asked for won't come.
+    world.hang.store(true, Ordering::SeqCst);
+    until("a read held", || world.held.load(Ordering::SeqCst));
+    world.empty.store(true, Ordering::SeqCst);
+    // New monitors between that read and the next, which asks afresh.
+    let change = BetweenReads::new(|| true, {
+        let world = Arc::clone(&world);
+        move || {
+            world.empty.store(false, Ordering::SeqCst);
+            control.set_monitors(renumbered(10));
+        }
+    });
+    change.hook(&gaze);
+    *lock(&world.passes) = 1;
+    until("the change", || change.done.load(Ordering::SeqCst));
+    until("the next read held", || world.held.load(Ordering::SeqCst));
+    // Its frame was asked for after the change: an estimate for the new
+    // monitors at once (D-071).
+    let delivered = world.delivered.load(Ordering::SeqCst);
+    *lock(&world.passes) = 1;
+    until("the frame asked for after the change", || {
+        world.delivered.load(Ordering::SeqCst) > delivered
+    });
+    until("the read after it held", || {
+        world.held.load(Ordering::SeqCst)
+    });
+    let now = gaze.shared.generation();
+    let read = gaze.shared.slot.read();
+    assert!(
+        read.as_ref()
+            .is_some_and(|(e, tag)| *tag == now && e.monitor == MonitorId(16)),
+        "{read:?}"
+    );
+    world.hang.store(false, Ordering::SeqCst);
+}
+
+#[test]
+fn a_timeout_on_a_frame_asked_for_before_an_off_and_on_doesnt_delay_the_open() {
+    // A second's stall, so the off and on come well before it.
+    let timing = Timing {
+        stall: Duration::from_secs(1),
+        retry_first: Duration::from_secs(60),
+        retry_max: Duration::from_secs(60),
+        ..TIMING
+    };
+    let (gaze, control, world, _file) = start_timed("stuck-timeout", timing);
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    stick(&world);
+    // Off and on, which the thread sees together, before the stall: the
+    // next read's time runs out on the frame asked for before them.
+    world.wake_gate.store(true, Ordering::SeqCst);
+    control.set_on(false);
+    control.set_on(true);
+    world.open_gate.store(true, Ordering::SeqCst);
+    world.wake_gate.store(false, Ordering::SeqCst);
+    // The stall was the old activation's: the camera opens again at once,
+    // not after the minute's back-off, and this one isn't Lost (D-071).
+    until("the next open", || world.opening.load(Ordering::SeqCst));
+    assert_eq!(world.closes.load(Ordering::SeqCst), 1);
+    assert_ne!(gaze.status(), GazeStatus::Lost);
+    world.stuck.store(false, Ordering::SeqCst);
     world.open_gate.store(false, Ordering::SeqCst);
     until("tracking again", || tracking(&gaze));
     assert_eq!(world.opens.load(Ordering::SeqCst), 2);

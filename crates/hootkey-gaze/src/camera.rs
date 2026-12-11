@@ -141,8 +141,8 @@ pub trait Camera {
     /// Waits up to `timeout` for the next frame and lends it to `f`. False
     /// if no frame came: the read gave none, the time ran out, or the
     /// camera's [`Camera::waker`] ended the wait. A frame still on its way
-    /// is kept for the next call. After an error the camera is dropped,
-    /// not read again.
+    /// is kept for the next call: see [`Camera::asked`]. After an error the
+    /// camera is dropped, not read again.
     fn read(
         &mut self,
         timeout: Duration,
@@ -152,6 +152,14 @@ pub trait Camera {
     /// Ends a read's wait from another thread, or the next read's if none
     /// is waiting.
     fn waker(&self) -> Arc<dyn Wake>;
+
+    /// A frame was asked for and hasn't come: the last read ended before it
+    /// did, and the next gets it. False once a read has had its answer,
+    /// a frame or none, and for a camera that waits for each frame in the
+    /// read itself.
+    fn asked(&self) -> bool {
+        false
+    }
 
     /// The rate the camera was set to, frames a second, if known.
     fn frame_rate(&self) -> Option<f64> {

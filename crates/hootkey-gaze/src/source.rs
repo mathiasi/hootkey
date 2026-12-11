@@ -1126,9 +1126,12 @@ impl<P: Platform> Worker<P> {
                 };
                 return Ended::Lost(why);
             }
-            if delivered {
-                // The next read asks for a frame afresh.
+            // The next read asks for a frame afresh, unless the one asked
+            // for is still on its way.
+            if !camera.asked() {
                 asked_in = None;
+            }
+            if delivered {
                 first = false;
                 self.minute.frame_read();
             }
@@ -1149,7 +1152,10 @@ impl<P: Platform> Worker<P> {
                 self.shared.progress();
             } else if last_frame.elapsed() >= stall {
                 // Reads that give no frame, or only frames that fail the
-                // check, again and again.
+                // check, again and again. If the time ran out on a frame
+                // asked for before an off and on, or a pause and resume, it
+                // is that activation's, as a failure is (D-071).
+                self.activation = asked_activation;
                 self.shared.slot.clear();
                 return Ended::Lost(format!(
                     "the camera gave no usable frame for {} s",

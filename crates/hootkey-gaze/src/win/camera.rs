@@ -366,6 +366,10 @@ impl Camera for MfCamera {
         Arc::clone(&self.mailbox) as Arc<dyn Wake>
     }
 
+    fn asked(&self) -> bool {
+        self.asked
+    }
+
     fn read(
         &mut self,
         timeout: Duration,
