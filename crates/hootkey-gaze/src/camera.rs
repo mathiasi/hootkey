@@ -125,6 +125,11 @@ pub trait Camera {
     /// gave no frame. After an error the camera is dropped, not read
     /// again.
     fn read(&mut self, f: &mut dyn FnMut(&Frame<'_>)) -> Result<bool, CameraError>;
+
+    /// The rate the camera was set to, frames a second, if known.
+    fn frame_rate(&self) -> Option<f64> {
+        None
+    }
 }
 
 #[cfg(test)]

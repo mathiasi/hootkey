@@ -47,6 +47,14 @@ struct World {
     load_gate: AtomicBool,
     /// Each open (true) and close (false), and when.
     events: Mutex<Vec<(bool, Instant)>>,
+    /// A read is waiting in `hang`.
+    held: AtomicBool,
+    /// Each lets one read past `hang`.
+    passes: Mutex<u32>,
+    /// Frames whose callback has returned.
+    delivered: AtomicU32,
+    /// Closing waits while it is set.
+    close_gate: AtomicBool,
 }
 
 impl World {
@@ -115,8 +123,17 @@ impl Platform for FakePlatform {
 impl Camera for FakeCamera {
     fn read(&mut self, f: &mut dyn FnMut(&Frame<'_>)) -> Result<bool, CameraError> {
         while self.world.hang.load(Ordering::SeqCst) {
+            self.world.held.store(true, Ordering::SeqCst);
+            {
+                let mut passes = lock(&self.world.passes);
+                if *passes > 0 {
+                    *passes -= 1;
+                    break;
+                }
+            }
             sleep(Duration::from_millis(2));
         }
+        self.world.held.store(false, Ordering::SeqCst);
         sleep(Duration::from_millis(10));
         if self.world.empty.load(Ordering::SeqCst) {
             return Ok(false);
@@ -141,12 +158,16 @@ impl Camera for FakeCamera {
             bottom_up: false,
             data: &self.data,
         });
+        self.world.delivered.fetch_add(1, Ordering::SeqCst);
         Ok(true)
     }
 }
 
 impl Drop for FakeCamera {
     fn drop(&mut self) {
+        while self.world.close_gate.load(Ordering::SeqCst) {
+            sleep(Duration::from_millis(2));
+        }
         lock(&self.world.events).push((false, Instant::now()));
         self.world.open_now.store(false, Ordering::SeqCst);
         self.world.closes.fetch_add(1, Ordering::SeqCst);
@@ -358,9 +379,9 @@ fn an_estimate_from_before_new_monitors_is_refused() {
     let (gaze, control, world, _file) = start("superseded");
     control.set_on(true);
     until("tracking", || tracking(&gaze));
-    // Reads stop, so no frame of the new setup comes; one already being
-    // read publishes for the old one.
+    // A read is held, begun for the old monitors.
     world.hang.store(true, Ordering::SeqCst);
+    until("a read held", || world.held.load(Ordering::SeqCst));
     let renumbered: Vec<Monitor> = monitors()
         .into_iter()
         .map(|m| Monitor {
@@ -371,12 +392,61 @@ fn an_estimate_from_before_new_monitors_is_refused() {
     assert!(gaze.current().is_some());
     control.set_monitors(renumbered);
     assert_eq!(gaze.current(), None, "at once");
-    sleep(Duration::from_millis(50));
-    assert_eq!(gaze.current(), None, "after the frame being read");
+    // Its frame comes after the change; the read after it is held.
+    let delivered = world.delivered.load(Ordering::SeqCst);
+    *lock(&world.passes) = 1;
+    until("the old read's frame", || {
+        world.delivered.load(Ordering::SeqCst) > delivered
+    });
+    let (_, tag) = gaze.shared.slot.read().expect("the old frame's estimate");
+    assert_ne!(tag, gaze.shared.generation(), "tagged for the old monitors");
+    assert_eq!(gaze.current(), None, "and refused");
     world.hang.store(false, Ordering::SeqCst);
     until("the new number", || {
         gaze.current().is_some_and(|e| e.monitor == MonitorId(16))
     });
+}
+
+#[test]
+fn the_state_shows_before_the_camera_has_closed() {
+    let (gaze, control, world, _file) = start("state-first");
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    // Monitors the calibration doesn't fit, and a close that takes long.
+    world.close_gate.store(true, Ordering::SeqCst);
+    control.set_monitors(monitors()[..2].to_vec());
+    until("uncalibrated", || gaze.status() == GazeStatus::Uncalibrated);
+    assert_eq!(world.closes.load(Ordering::SeqCst), 0, "still closing");
+    world.close_gate.store(false, Ordering::SeqCst);
+    until("closed", || world.closes.load(Ordering::SeqCst) == 1);
+    // The same for a read that fails.
+    control.set_monitors(monitors());
+    until("tracking again", || tracking(&gaze));
+    world.close_gate.store(true, Ordering::SeqCst);
+    world.failing.store(true, Ordering::SeqCst);
+    until("lost", || gaze.status() == GazeStatus::Lost);
+    assert_eq!(world.closes.load(Ordering::SeqCst), 1, "still closing");
+    world.failing.store(false, Ordering::SeqCst);
+    world.close_gate.store(false, Ordering::SeqCst);
+    until("closed", || world.closes.load(Ordering::SeqCst) == 2);
+}
+
+#[test]
+fn a_camera_at_5_fps_or_less_runs_the_models_on_each_frame() {
+    let t = Instant::now();
+    let ms = |v: f64| t + Duration::from_secs_f64(v / 1000.0);
+    let every = Duration::from_millis(200);
+    // Each within 40 ms of 0, 200 and 400 ms: the schedule, anchored on
+    // the first, would drop the second.
+    let frames = [40.0, 160.0, 400.0];
+    let kept = |mut c: Cadence| frames.iter().filter(|&&f| c.take(ms(f))).count();
+    assert_eq!(kept(Cadence::new(every)), 2);
+    assert_eq!(kept(Cadence::for_camera(every, Some(5.0))), 3);
+    assert_eq!(kept(Cadence::for_camera(every, Some(2.5))), 3);
+    // Faster, or not known: the schedule.
+    assert_eq!(kept(Cadence::for_camera(every, Some(30.0))), 2);
+    assert_eq!(kept(Cadence::for_camera(every, None)), 2);
+    assert_eq!(kept(Cadence::for_camera(every, Some(0.0))), 2);
 }
 
 #[test]

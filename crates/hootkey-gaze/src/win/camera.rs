@@ -278,6 +278,10 @@ impl MfCamera {
 }
 
 impl Camera for MfCamera {
+    fn frame_rate(&self) -> Option<f64> {
+        Some(self.format.fps)
+    }
+
     fn read(&mut self, f: &mut dyn FnMut(&Frame<'_>)) -> Result<bool, CameraError> {
         let Some(reader) = self.reader.as_ref() else {
             return Err(CameraError::Failed {
