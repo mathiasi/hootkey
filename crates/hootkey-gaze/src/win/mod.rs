@@ -93,3 +93,99 @@ impl Platform for WinPlatform {
         monitor_device(&monitor.name)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+    use crate::camera::{Camera, pick_camera};
+    use crate::face::{FaceShape, HeadPose};
+    use crate::follow::Follower;
+    use crate::frame::Frame;
+    use crate::source::HFOV_DEG;
+    use crate::stats::Minute;
+
+    /// The camera and the models, live, for 150 frames: 30 s at 5 fps.
+    /// Prints counts and times only; no frame leaves memory. Opens the
+    /// camera, so it runs only with the user's OK:
+    /// `cargo test --release -p hootkey-gaze live -- --ignored --nocapture`,
+    /// with `HOOTKEY_MODELS` set to the models' folder, and
+    /// `HOOTKEY_CAMERA` to pick a camera other than the C920.
+    #[test]
+    #[ignore = "opens the camera: run it only with the user's OK"]
+    fn the_live_camera_reads_and_the_models_find_the_face() {
+        let dir = std::env::var_os("HOOTKEY_MODELS").expect("HOOTKEY_MODELS");
+        let choice = std::env::var("HOOTKEY_CAMERA")
+            .unwrap_or_else(|_| GazeConfig::DEFAULT_CAMERA.to_owned());
+        let mut p = WinPlatform::new(ModelFiles::in_dir(Path::new(&dir)));
+        let cameras = p.cameras().expect("the cameras are listed");
+        let names: Vec<&str> = cameras.iter().map(|c| c.name.as_str()).collect();
+        println!("cameras: {names:?}");
+        let info = pick_camera(&cameras, &choice).expect("the camera").clone();
+        let mut models = p.load_models().expect("the models load");
+        let opened = Instant::now();
+        let mut cam = p.open(&info).expect("the camera opens");
+        let open_ms = opened.elapsed().as_millis();
+        let mut follower = Follower::new();
+        let mut head: Option<HeadPose> = None;
+        let mut minute = Minute::default();
+        let mut first = None;
+        let mut format = String::new();
+        let mut plausible = 0;
+        while minute.frames < 150 {
+            let got = cam
+                .read(&mut |f: &Frame<'_>| {
+                    first.get_or_insert_with(|| opened.elapsed());
+                    if format.is_empty() {
+                        format = format!(
+                            "{:?} {}×{}, stride {}, bottom up {}",
+                            f.format, f.width, f.height, f.stride, f.bottom_up
+                        );
+                    }
+                    f.check().expect("a whole frame");
+                    let t = Instant::now();
+                    let h = head.get_or_insert_with(|| {
+                        let c = crate::pose::Camera::from_hfov(
+                            f.width as f64,
+                            f.height as f64,
+                            HFOV_DEG,
+                        );
+                        HeadPose::new(FaceShape::GENERIC, c)
+                    });
+                    let face = follower.next(f, &mut models).expect("the models run");
+                    plausible += u32::from(face.is_some_and(|x| x.plausible));
+                    let pose = face.and_then(|x| h.solve(&x.landmarks, x.face_box));
+                    minute.frame(
+                        t.elapsed().as_secs_f32() * 1000.0,
+                        pose.is_some(),
+                        face.is_none_or(|x| x.detected),
+                    );
+                })
+                .expect("the camera reads");
+            if !got {
+                println!("a read gave no frame");
+            }
+        }
+        let wall = opened.elapsed();
+        let closing = Instant::now();
+        drop(cam);
+        let close_ms = closing.elapsed().as_millis();
+        let first = first.unwrap_or_default();
+        let fps = f64::from(minute.frames - 1) / (wall - first).as_secs_f64();
+        println!("{} at {format}", info.name);
+        println!(
+            "open {open_ms} ms, first frame {} ms, close {close_ms} ms, {fps:.2} fps",
+            first.as_millis()
+        );
+        println!(
+            "{} frames: {} with a pose, {plausible} plausible, YuNet on {}; \
+             {:.2} ms p50, {:.2} ms p95 a frame",
+            minute.frames,
+            minute.faces,
+            minute.detections,
+            minute.ms_at(50.0),
+            minute.ms_at(95.0)
+        );
+    }
+}
