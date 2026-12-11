@@ -824,8 +824,11 @@ impl<P: Platform> Worker<P> {
                 Want::Run | Want::Calibrate => {
                     let number = snap.calibrating.unwrap_or(0);
                     if snap.want == Want::Calibrate && number != self.calibration {
+                        // A new calibration is a new run: it tries at once,
+                        // and logs its opening and any loss afresh.
                         self.calibration = number;
                         self.retry.reset();
+                        self.said = None;
                     }
                     if let Some(wait) = self.retry.remaining(Instant::now()) {
                         self.sleep(GazeStatus::Lost, snap.generation, Some(wait));
@@ -1003,11 +1006,14 @@ impl<P: Platform> Worker<P> {
             self.models = Some(models);
             return Ended::Changed;
         }
+        // A retry after Lost logs nothing of its own: the warning that
+        // follows a failed try says it, once until it changes.
+        let retrying = matches!(self.said, Some((GazeStatus::Lost, _)));
         let opened = Instant::now();
         let ended = match self.platform.open(&camera) {
             Ok(mut cam) => {
-                let why = match &sink {
-                    Sink::Track(_) => format!("opening {}", camera.name),
+                let purpose = match &sink {
+                    Sink::Track(_) => "",
                     Sink::Calibrate(n) => {
                         self.shared.tell(
                             *n,
@@ -1016,10 +1022,12 @@ impl<P: Platform> Worker<P> {
                                 name: camera.name.clone(),
                             },
                         );
-                        format!("opening {} to calibrate", camera.name)
+                        " to calibrate"
                     }
                 };
-                self.say(GazeStatus::Starting, why);
+                if !retrying {
+                    tracing::info!(state = "starting", "gaze: opening {}{purpose}", camera.name);
+                }
                 let ended = self.read(&mut cam, &mut models, &camera, generation, sink, opened);
                 // The state from now, not once the camera has closed.
                 match &ended {
@@ -1038,10 +1046,12 @@ impl<P: Platform> Worker<P> {
                 }
                 let closing = Instant::now();
                 drop(cam);
-                tracing::info!(
-                    close_ms = closing.elapsed().as_millis() as u64,
-                    "gaze closed the camera"
-                );
+                if !(retrying && matches!(ended, Ended::Lost(_))) {
+                    tracing::info!(
+                        close_ms = closing.elapsed().as_millis() as u64,
+                        "gaze closed the camera"
+                    );
+                }
                 ended
             }
             Err(e) => self.lost(calibrating, e.to_string()),
@@ -1194,6 +1204,8 @@ impl<P: Platform> Worker<P> {
                         "gaze is reading {}",
                         info.name
                     );
+                    // Reading: the next Lost or other state is news.
+                    self.said = None;
                 }
                 if let Some(e) = &model_error
                     && !model_error_said

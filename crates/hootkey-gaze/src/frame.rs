@@ -419,6 +419,31 @@ mod tests {
     }
 
     #[test]
+    fn half_bgr_puts_blue_first_and_red_last() {
+        let (w, h) = (640, 480);
+        // Reddish: V above 128, U below, so red and blue differ.
+        let data: Vec<u8> = [128u8, 64, 128, 200]
+            .iter()
+            .copied()
+            .cycle()
+            .take(2 * w * h)
+            .collect();
+        let f = yuy2(&data, w, h, 2 * w);
+        f.check().unwrap();
+        let [r, g, b] = f.rgb(0, 0);
+        assert!(r > b + 50, "{r} {b}");
+        let mut out = Vec::new();
+        half_bgr(&f, &mut out);
+        let plane = 320 * 256;
+        for i in [0, 7 * 320 + 9] {
+            assert_eq!(
+                [out[i], out[plane + i], out[2 * plane + i]],
+                [f32::from(b), f32::from(g), f32::from(r)]
+            );
+        }
+    }
+
+    #[test]
     fn the_crop_is_the_box_10_percent_larger_if_it_fits() {
         let b = FaceBox {
             x: 200.4,

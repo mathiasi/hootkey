@@ -14,9 +14,9 @@ pub const WIDTH: u32 = 640;
 pub const HEIGHT: u32 = 480;
 /// The rate it asks for (D-066).
 pub const FPS: u32 = 5;
-/// The slowest rate it takes. A pause waits for the frame being read, and
-/// closing took 469 ms (D-068): at 2 fps, the camera is still released
-/// within M4's 1 s.
+/// The slowest rate it takes. A pause waits for the read to return, and
+/// closing took 469 ms in D-068's one live run: slower, M4's release
+/// within 1 s would be out of reach even when reads don't stall.
 pub const MIN_FPS: f64 = 2.0;
 
 /// A camera the system lists.
@@ -75,7 +75,13 @@ pub fn pick_format(formats: &[Format]) -> Option<usize> {
             })
             .collect();
         let rate = |i: &usize| formats[*i].fps;
-        if let Some(&i) = sized.iter().find(|i| (rate(i) - want).abs() < 0.01) {
+        // 5 fps, the nearest of those within 0.01: 5/1 before 5000/1001.
+        let off = |i: &&usize| (rate(i) - want).abs();
+        if let Some(&i) = sized
+            .iter()
+            .filter(|i| off(i) < 0.01)
+            .min_by(|a, b| off(a).total_cmp(&off(b)))
+        {
             return Some(i);
         }
         if let Some(&i) = sized
@@ -189,6 +195,12 @@ mod tests {
             f(Yuy2, 640, 10.0),
         ];
         assert_eq!(pick_format(&formats), Some(3));
+        // An exact 5 fps before one a hair under it, in either order.
+        let ntsc = f(Yuy2, 640, 5000.0 / 1001.0);
+        let five = f(Yuy2, 640, 5.0);
+        assert_eq!(pick_format(&[ntsc, five]), Some(1));
+        assert_eq!(pick_format(&[five, ntsc]), Some(0));
+        assert_eq!(pick_format(&[ntsc]), Some(0));
         // Without 5 fps, the slowest above it; without one above, the
         // fastest.
         assert_eq!(pick_format(&formats[..3]), Some(0));
