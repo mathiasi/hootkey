@@ -44,6 +44,8 @@ struct World {
     models_fail: AtomicBool,
     /// Loading the models waits while it is set.
     load_gate: AtomicBool,
+    /// Each open (true) and close (false), and when.
+    events: Mutex<Vec<(bool, Instant)>>,
 }
 
 impl World {
@@ -85,6 +87,7 @@ impl Platform for FakePlatform {
     }
 
     fn open(&mut self, _: &CameraInfo) -> Result<FakeCamera, CameraError> {
+        lock(&self.0.events).push((true, Instant::now()));
         self.0.opens.fetch_add(1, Ordering::SeqCst);
         self.0.open_now.store(true, Ordering::SeqCst);
         Ok(FakeCamera {
@@ -143,6 +146,7 @@ impl Camera for FakeCamera {
 
 impl Drop for FakeCamera {
     fn drop(&mut self) {
+        lock(&self.world.events).push((false, Instant::now()));
         self.world.open_now.store(false, Ordering::SeqCst);
         self.world.closes.fetch_add(1, Ordering::SeqCst);
     }
@@ -379,11 +383,14 @@ fn reads_without_a_frame_are_lost_after_the_stall() {
     let (gaze, control, world, _file) = start("empty-reads");
     control.set_on(true);
     until("tracking", || tracking(&gaze));
+    // Unplugged too, so the tries after stay Lost while the test looks.
+    world.unplugged.store(true, Ordering::SeqCst);
     world.empty.store(true, Ordering::SeqCst);
+    until("lost", || gaze.status() == GazeStatus::Lost);
     until("closed", || world.closes.load(Ordering::SeqCst) >= 1);
-    assert_eq!(gaze.status(), GazeStatus::Lost);
     assert_eq!(gaze.current(), None);
     world.empty.store(false, Ordering::SeqCst);
+    world.unplugged.store(false, Ordering::SeqCst);
     until("tracking", || tracking(&gaze));
     assert!(world.opens.load(Ordering::SeqCst) >= 2);
 }
@@ -394,10 +401,14 @@ fn models_that_fail_on_every_frame_are_lost_and_loaded_again() {
     control.set_on(true);
     until("tracking", || tracking(&gaze));
     assert_eq!(world.loads.load(Ordering::SeqCst), 1);
+    // Unplugged too, so the tries after stay Lost while the test looks.
+    world.unplugged.store(true, Ordering::SeqCst);
     world.models_fail.store(true, Ordering::SeqCst);
+    until("lost", || gaze.status() == GazeStatus::Lost);
     until("closed", || world.closes.load(Ordering::SeqCst) >= 1);
-    assert_eq!(gaze.status(), GazeStatus::Lost);
+    assert_eq!(gaze.current(), None);
     world.models_fail.store(false, Ordering::SeqCst);
+    world.unplugged.store(false, Ordering::SeqCst);
     until("tracking", || tracking(&gaze));
     assert!(world.loads.load(Ordering::SeqCst) >= 2, "loaded afresh");
 }
@@ -532,14 +543,61 @@ fn a_busy_camera_is_lost_and_tried_again_with_a_backoff() {
     world.busy.store(true, Ordering::SeqCst);
     control.set_on(true);
     until("lost", || gaze.status() == GazeStatus::Lost);
-    until("three tries", || world.opens.load(Ordering::SeqCst) >= 3);
-    assert_eq!(gaze.current(), None);
-    // Each try closed the camera again.
-    until("closed", || {
-        world.closes.load(Ordering::SeqCst) + 1 >= world.opens.load(Ordering::SeqCst)
+    until("three tries closed", || {
+        world.closes.load(Ordering::SeqCst) >= 3
     });
+    assert_eq!(gaze.current(), None);
+    let events = lock(&world.events).clone();
+    let at = |open: bool| -> Vec<Instant> {
+        events
+            .iter()
+            .filter(|(o, _)| *o == open)
+            .map(|(_, t)| *t)
+            .collect()
+    };
+    let (opens, closes) = (at(true), at(false));
+    // Each try closed the camera before the next opened it, after the
+    // back-off's wait: 20 ms, then 40.
+    for (k, wait_ms) in [(0, 20), (1, 40)] {
+        let waited = opens[k + 1].duration_since(closes[k]);
+        assert!(
+            waited >= Duration::from_millis(wait_ms),
+            "try {k}: {waited:?}"
+        );
+    }
+    assert!(opens.len() <= closes.len() + 1);
     world.busy.store(false, Ordering::SeqCst);
     until("tracking", || tracking(&gaze));
+}
+
+#[test]
+fn a_faster_camera_runs_the_models_5_times_a_second() {
+    let t = Instant::now();
+    let ms = |v: f64| t + Duration::from_secs_f64(v / 1000.0);
+    let kept = |c: &mut Cadence, frames: &[f64]| frames.iter().filter(|&&f| c.take(ms(f))).count();
+    // 10 s at 30 fps: the first frame, then one every 200 ms, 51 in all;
+    // a gap of 150 ms kept every fifth, 60.
+    let thirty: Vec<f64> = (0..300).map(|i| f64::from(i) * 1000.0 / 30.0).collect();
+    assert_eq!(
+        kept(&mut Cadence::new(Duration::from_millis(200)), &thirty),
+        51
+    );
+    // 10 s at 5 fps, each frame up to 40 ms early or late: all 50.
+    let five: Vec<f64> = (0..50)
+        .map(|i| f64::from(i) * 200.0 + 40.0 * (f64::from(i) * 2.3).sin())
+        .collect();
+    assert_eq!(
+        kept(&mut Cadence::new(Duration::from_millis(200)), &five),
+        50
+    );
+    // After a 1 s gap the schedule starts from the late frame: no burst.
+    let mut c = Cadence::new(Duration::from_millis(200));
+    assert!(c.take(ms(0.0)));
+    assert!(c.take(ms(1000.0)));
+    assert!(!c.take(ms(1100.0)));
+    assert!(c.take(ms(1166.7)));
+    // A zero period keeps them all.
+    assert_eq!(kept(&mut Cadence::new(Duration::ZERO), &thirty), 300);
 }
 
 #[test]
