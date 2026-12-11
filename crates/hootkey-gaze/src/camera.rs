@@ -14,9 +14,9 @@ pub const WIDTH: u32 = 640;
 pub const HEIGHT: u32 = 480;
 /// The rate it asks for (D-066).
 pub const FPS: u32 = 5;
-/// The slowest rate it takes. A pause waits for the frame being read, and
-/// closing took 469 ms (D-068): at 2 fps, the camera is still released
-/// within M4's 1 s.
+/// The slowest rate it takes. A pause waits for the read to return, and
+/// closing took 469 ms in D-068's one live run: slower, M4's release
+/// within 1 s would be out of reach even when reads don't stall.
 pub const MIN_FPS: f64 = 2.0;
 
 /// A camera the system lists.
