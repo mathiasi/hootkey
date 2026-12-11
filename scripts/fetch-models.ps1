@@ -23,6 +23,9 @@ $ProgressPreference = "SilentlyContinue"
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 if (-not $Dest) { $Dest = Join-Path (Split-Path -Parent $PSScriptRoot) "models" }
+# Against PowerShell's location, not the process's: .NET's calls below would
+# take a relative path from the process's directory.
+$Dest = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Dest)
 
 # Each download: where it comes from, its size and SHA-256, and the files it
 # gives, by their place under -Dest. `Entry` is the file's name in a zip.
@@ -109,6 +112,12 @@ try {
         }
         if ($missing.Count -eq 0) { continue }
         if ($Check) { $bad += $missing.Count; continue }
+        # A folder where a file goes would take the file inside it.
+        foreach ($f in $missing) {
+            foreach ($p in (Join-Path $Dest $f.To), "$(Join-Path $Dest $f.To).part") {
+                if (Test-Path -LiteralPath $p -PathType Container) { throw "$p is a folder; remove it and run again" }
+            }
+        }
 
         # A new, empty folder for this download alone.
         if (-not $work) {
@@ -145,6 +154,7 @@ try {
                     throw "$($f.To): SHA-256 $sum, expected $($f.Sha256)"
                 }
                 Move-Item -LiteralPath $part -Destination $to -Force
+                if (-not (Test-Placed $to $f.Sha256)) { throw "$($f.To): not in place after the move" }
                 Write-Host "placed            $to"
             }
         } finally {
