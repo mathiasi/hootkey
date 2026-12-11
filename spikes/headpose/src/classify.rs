@@ -56,6 +56,12 @@ impl Model {
     /// fewer than two labels or a singular covariance.
     pub fn fit(samples: &[(u32, Vec<f64>)], floors: &[f64]) -> Option<Self> {
         let d = floors.len();
+        let kept: Vec<(u32, Vec<f64>)> = samples
+            .iter()
+            .filter(|s| s.1.len() == d && s.1.iter().all(|x| x.is_finite()))
+            .cloned()
+            .collect();
+        let samples = kept.as_slice();
         let mut labels: Vec<u32> = samples.iter().map(|s| s.0).collect();
         labels.sort_unstable();
         labels.dedup();
@@ -110,7 +116,9 @@ impl Model {
                 s += di * self.inv[i][j] * dj;
             }
         }
-        s.max(0.0).sqrt()
+        // Round-off can take a true zero just below it; a NaN stays a NaN,
+        // so it ranks last rather than as a match.
+        if s < 0.0 { 0.0 } else { s.sqrt() }
     }
 
     /// Every monitor with its distance from `x`, nearest first.

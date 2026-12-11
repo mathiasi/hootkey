@@ -207,14 +207,46 @@ impl Mf {
         let activate = find(&cfg.device)?;
         marks.mark("enumerate");
         // SAFETY: plain COM calls on objects we own.
-        let source: IMFMediaSource =
-            unsafe { activate.ActivateObject() }.map_err(werr("activate"))?;
+        let source: IMFMediaSource = match unsafe { activate.ActivateObject() } {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = unsafe { activate.ShutdownObject() };
+                return Err(werr("activate")(e));
+            }
+        };
         marks.mark("activate");
+        // Past here a failure shuts down what was made; `Mf` owns it only
+        // once it is set up.
+        match Self::setup(cfg, &source, marks) {
+            Ok((reader, format, pix, stride)) => Ok(Self {
+                activate,
+                source,
+                reader: Some(reader),
+                format,
+                pix,
+                stride,
+                notes,
+            }),
+            Err(e) => {
+                // SAFETY: shuts down objects we own; nothing uses them after.
+                let _ = unsafe { source.Shutdown() };
+                let _ = unsafe { activate.ShutdownObject() };
+                Err(e)
+            }
+        }
+    }
+
+    /// The reader on the source, at the format asked for.
+    fn setup(
+        cfg: &Config,
+        source: &IMFMediaSource,
+        marks: &mut Marks,
+    ) -> Result<(IMFSourceReader, Format, Pix, usize), CamError> {
         let mut attrs: Option<IMFAttributes> = None;
         unsafe { MFCreateAttributes(&mut attrs, 1) }.map_err(werr("reader"))?;
         let attrs = attrs.ok_or_else(|| CamError::new("reader", "null", ""))?;
         unsafe { attrs.SetUINT32(&MF_READWRITE_DISABLE_CONVERTERS, 1) }.map_err(werr("reader"))?;
-        let reader = unsafe { MFCreateSourceReaderFromMediaSource(&source, &attrs) }
+        let reader = unsafe { MFCreateSourceReaderFromMediaSource(source, &attrs) }
             .map_err(werr("reader"))?;
         marks.mark("reader");
         let types = native_types(&reader);
@@ -243,22 +275,15 @@ impl Mf {
         let stride = unsafe { mt.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
             .map(|s| (s as i32).unsigned_abs())
             .unwrap_or(default_stride) as usize;
-        Ok(Self {
-            activate,
-            source,
-            reader: Some(reader),
-            format: Format {
-                subtype: t.subtype.clone(),
-                width: t.width,
-                height: t.height,
-                fps_num: t.fps_num,
-                fps_den: t.fps_den,
-                set: true,
-            },
-            pix,
-            stride,
-            notes,
-        })
+        let format = Format {
+            subtype: t.subtype.clone(),
+            width: t.width,
+            height: t.height,
+            fps_num: t.fps_num,
+            fps_den: t.fps_den,
+            set: true,
+        };
+        Ok((reader, format, pix, stride))
     }
 }
 
@@ -296,7 +321,14 @@ impl Cam for Mf {
             return Err(CamError::new("read", "end-of-stream", ""));
         }
         if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 != 0 {
+            // The layout saved at open may no longer hold, so the sample isn't
+            // decoded with it; the run stops instead.
             note(&self.notes, "mf: current media type changed");
+            return Err(CamError::new(
+                "read",
+                "type-changed",
+                "MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED",
+            ));
         }
         if flags & MF_SOURCE_READERF_STREAMTICK.0 != 0 {
             note(&self.notes, "mf: stream tick");
@@ -332,13 +364,22 @@ impl Cam for Mf {
         // SAFETY: shuts down objects we own; nothing uses them after.
         // Releasing the reader usually shut the source down already
         // (MF_E_SHUTDOWN), since it owns it.
-        match unsafe { self.source.Shutdown() } {
-            Ok(()) => marks.mark("source shut down"),
-            Err(e) if e.code() == MF_E_SHUTDOWN => marks.mark("source was shut down by the reader"),
-            Err(e) => return Err(werr("source shutdown")(e)),
+        // Both shutdowns are tried; the first real error is returned after.
+        let source = match unsafe { self.source.Shutdown() } {
+            Ok(()) => {
+                marks.mark("source shut down");
+                Ok(())
+            }
+            Err(e) if e.code() == MF_E_SHUTDOWN => {
+                marks.mark("source was shut down by the reader");
+                Ok(())
+            }
+            Err(e) => Err(werr("source shutdown")(e)),
+        };
+        let activate = unsafe { self.activate.ShutdownObject() }.map_err(werr("activate shutdown"));
+        if activate.is_ok() {
+            marks.mark("activate shut down");
         }
-        unsafe { self.activate.ShutdownObject() }.map_err(werr("activate shutdown"))?;
-        marks.mark("activate shut down");
-        Ok(())
+        source.and(activate)
     }
 }

@@ -188,13 +188,14 @@ fn sq_err(model: &[V3], img: &[[f64; 2]], cam: &Camera, r: &M3, t: &V3) -> Optio
     for (x, u) in model.iter().zip(img) {
         let rx = mul(r, *x);
         let p = [rx[0] + t[0], rx[1] + t[1], rx[2] + t[2]];
-        if p[2] < 1.0 {
+        if p[2].is_nan() || p[2] < 1.0 {
             return None;
         }
         let q = cam.project(p);
         e += (q[0] - u[0]).powi(2) + (q[1] - u[1]).powi(2);
     }
-    Some(e)
+    // A point or camera that isn't a number gives no pose.
+    e.is_finite().then_some(e)
 }
 
 /// Solves A x = b by Gaussian elimination with partial pivoting.

@@ -9,4 +9,4 @@ Every model and dataset Hootkey uses, with where it came from and its licence. O
 
 The classical baseline in M2 uses no model. The face models came with M4's Spike N ([N-headpose.md](spikes/N-headpose.md)); UI-DETR-1 and the student model arrive in M5.
 
-**The face models' training data isn't permissive.** WIDER FACE and SCRFD's labels are for non-commercial use, and Qualcomm's dataset's terms are unknown. M4 keeps M0's answer 5: permissive weights are enough for the free edition, and before any paid edition the model is replaced or a lawyer is asked.
+**The face models' training data isn't permissive.** WIDER FACE and SCRFD's labels are for non-commercial use, and Qualcomm's dataset's terms are unknown. M4 keeps M0's answer 5: permissive weights are enough for the free edition, and before any paid or App Store edition the model is replaced or a lawyer is asked.

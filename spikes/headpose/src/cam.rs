@@ -44,6 +44,16 @@ impl CamError {
             msg: msg.into(),
         }
     }
+
+    /// After these, the reader may not be used again: Media Foundation's
+    /// error flag, the end of the stream, or a new format the fixed
+    /// 640×480 pipeline can't take.
+    pub fn terminal(&self) -> bool {
+        matches!(
+            self.code.as_str(),
+            "flag-error" | "end-of-stream" | "type-changed"
+        )
+    }
 }
 
 impl std::fmt::Display for CamError {

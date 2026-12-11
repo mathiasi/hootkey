@@ -203,6 +203,17 @@ impl Candidate for Mp {
     }
 
     fn run(&mut self, pyr: &Pyramid, t: &mut Vec<Timing>) -> Result<Option<Face>, String> {
+        let r = self.run_inner(pyr, t);
+        // A failed frame doesn't leave its old crop for the next.
+        if r.is_err() {
+            self.track = None;
+        }
+        r
+    }
+}
+
+impl Mp {
+    fn run_inner(&mut self, pyr: &Pyramid, t: &mut Vec<Timing>) -> Result<Option<Face>, String> {
         let dets = self.detect(pyr, t)?;
         let best = det::largest(&dets).cloned();
         let from_det = |d: &Det| {
@@ -217,20 +228,20 @@ impl Candidate for Mp {
         // The tracked crop first; if it lost the face, the detector's.
         let mut tries = Vec::with_capacity(2);
         if let Some(prev) = &self.track {
-            tries.push(roi(prev, 33, 263));
+            tries.push((roi(prev, 33, 263), true));
         }
         if let Some(d) = &best {
-            tries.push(from_det(d));
+            tries.push((from_det(d), false));
         }
         let mut found = None;
-        for (centre, size, angle) in tries {
+        for ((centre, size, angle), tracked) in tries {
             let (all, presence) = self.landmarks(pyr, centre, size, angle, t)?;
             if presence >= self.presence_thresh {
-                found = Some((all, presence));
+                found = Some((all, presence, tracked));
                 break;
             }
         }
-        let Some((all, presence)) = found else {
+        let Some((all, presence, tracked)) = found else {
             self.track = None;
             return Ok(None);
         };
@@ -248,6 +259,7 @@ impl Candidate for Mp {
             pts: KEEP.iter().map(|&i| all[i]).collect(),
             n_faces: dets.len() as u32,
             det_kps: best.map(|d| d.kps).unwrap_or_default(),
+            tracked,
             ..Default::default()
         };
         self.track = Some(all);

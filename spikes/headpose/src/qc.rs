@@ -47,6 +47,13 @@ pub fn npy_f32(path: &Path) -> Result<Vec<f32>, String> {
         return Err(format!("{}: not a version 1 .npy", path.display()));
     }
     let hlen = usize::from(u16::from_le_bytes([b[8], b[9]]));
+    if b.len() < 10 + hlen {
+        return Err(format!(
+            "{}: header says {hlen} bytes, file has {}",
+            path.display(),
+            b.len() - 10
+        ));
+    }
     let head = String::from_utf8_lossy(&b[10..10 + hlen]);
     if !head.contains("'<f4'") || !head.contains("'fortran_order': False") {
         return Err(format!(

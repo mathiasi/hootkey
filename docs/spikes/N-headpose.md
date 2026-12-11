@@ -4,9 +4,9 @@ Status, 2026-12-11: done. This is M4's step 2 in [M4.md](../plans/M4.md). The de
 - **YuNet finds the face, and Qualcomm's 3DMM fits it.** YuNet runs at 320×240, once every 10 frames or when the face is lost. The 3DMM runs on every frame, and between detections its box follows the last frame's landmarks.
 - **Yaw and pitch from our PnP** are the features, as M4 planned. The head's position isn't.
 - **5 fps, not 10.** The pair costs 3.08% of a core at 5 fps in the spike, and 6.17% at 10.
-- **Head pose alone separates the monitors' middles, but not their shared edges.** Calibrated as you sit and tested on another pass, Qualcomm's landmarks put 95–97% of frames on the right monitor at each monitor's middle column of dots, and 73–75% at the side dots. M4's 95% check in step 8 shows what that means for real invokes.
+- **Head pose alone separates the monitors' middles, but not their shared edges.** Calibrated as you sit and tested on another pass, Qualcomm's landmarks put 95–97% of frames on the right monitor at the monitors' middle columns of dots, and 73–75% at the side dots. Both are pooled over the three monitors; each monitor's own share wasn't tabulated. M4's 95% check in step 8 shows what that means for real invokes.
 
-The tool is `spikes/headpose`, built natively with `cargo build --release --manifest-path spikes/headpose/Cargo.toml` and run as `spikes\headpose\target\release\headpose.exe models|bench|live|pass|trial|analyse` from the repository's root. It needs ONNX Runtime's DLL and the model files in `%LOCALAPPDATA%\hootkey-spike-n\` (`ort\`, `models\`); `--ort` and `--models` point elsewhere.
+The tool is `spikes/headpose`, built natively with `cargo build --release --manifest-path spikes/headpose/Cargo.toml` and run as `spikes\headpose\target\release\headpose.exe models|bench|live|pass|trial|analyse` from the repository's root. It needs ONNX Runtime's DLL and the model files in `%LOCALAPPDATA%\hootkey-spike-n\` (`ort\`, `models\`); `--ort` and `--models` point elsewhere. In `models\`, the files keep their downloaded names: `face_detection_yunet_2026may.onnx` (`yunet_2026may.onnx` also loads), Qualcomm's `facemap_3dmm.onnx` and `.data`, `meanFace.npy`, `shapeBasis.npy`, `blendShape.npy` and `face_det_lite.onnx`, and MediaPipe's two models converted to `face_detector.onnx` and `face_landmarks_detector.onnx`.
 - **Frames** come from Spike M's Media Foundation reader: the C920 at 640×480 YUY2, exclusive, 10 fps (5 fps in one cost run). Each frame becomes RGB (BT.601), then a pyramid at 640, 320 and 160 wide. Each model takes its input from the pyramid by an affine map with bilinear sampling.
 - **Candidates,** all on the same frames, one after another on one worker thread:
   - `yunet640` and `yunet320`: YuNet alone, its box and 5 points, on the frame at 640×480, or at 320×240 padded to 320×256.
@@ -16,6 +16,7 @@ The tool is `spikes/headpose`, built natively with `cargo build --release --mani
 - **ONNX Runtime 1.31.1** on the CPU, loaded by `ort` =2.0.0-rc.15 (`load-dynamic`): one session per model, one thread each, graph optimisation level 3. The time per model is the worker thread's cycles over the run, at the core's rate (2.66 GHz).
 - **Pose:** our PnP, damped Gauss-Newton on rotation and translation, started from the last frame's pose and 5 fixed guesses. A generic face in mm, with the nose tip at the origin. The camera is assumed to see 60° across; it wasn't calibrated. Yaw and pitch come from the face's forward direction: yaw positive towards the laptop, on your left, and pitch positive up. "Hit" is where the nose's line meets the camera's plane.
 - **Plausibility check,** M4's: the eyes' spacing across over 0.2 of the box's width, and their difference up and down under 0.7 of that spacing. A frame that fails gives no pose.
+- **A run's result:** a run that is stopped, loses the camera, can't show a dot or can't write its log ends with an error and says why. The analysis compares and calibrates only on complete runs, and only between runs where Windows gave the same monitors in the same places. These checks came after the runs here, which all ended complete with the same monitors.
 - **A pass** shows a red dot at 5 points per monitor: the centre, the left and right edges at 6% and 94% of its width, and the top and bottom at 8% and 92% of its height. It does this in three postures: as you sit, leaning back, and leaning in. Each posture's 15 dots are shuffled so that the next dot is always on another monitor. Each dot gets 1.5 s to settle and 3 s of samples, and an 8 s banner comes before each posture. That's 45 dots in 3 min 48 s.
 - **The analysis,** `headpose analyse`, follows M4's classifier: each monitor's mean over its calibration frames, one covariance pooled over the monitors, a floor added to each feature's variance (1° for yaw, 5° for pitch, GazeSwitch's), and the nearest monitor by Mahalanobis distance. It calibrates on the centre and the left and right edges, as M4's calibration will, and tests on all 5 points.
 - **Privacy:** frames stay in memory, and each is dropped when the next comes. The logs, in `spikes/headpose/logs/` (git-ignored), hold numbers only:
@@ -180,7 +181,9 @@ Our PnP took 0.02 ms at p50 and 0.04–0.05 ms at p95. On a synthetic frame (`be
 
 ## Delay
 
-From the dot appearing, and from the head starting to turn, to a settled estimate, ms, p50 / p90. The head starts to turn at the first frame whose raw yaw is 5° from where it was. The estimate is settled when it's the dot's monitor and stays so until the next dot. A One Euro filter (1 Hz when still, beta 0.3 per °/s) and hysteresis of 0.5. 5 fps uses every other frame. Calibrated with one posture left out. Pass 3, filter on:
+From the dot appearing, and from the head starting to turn, to a settled estimate, ms, p50 / p90. The head starts to turn at the first frame whose raw yaw is 5° from where it was. The estimate is settled when it's the dot's monitor and stays so until the next dot. A One Euro filter (1 Hz when still, beta 0.3 per °/s) and hysteresis of 0.5. Calibrated with one posture left out. Pass 3, filter on.
+
+The 5 fps columns replay every other frame of the 10 fps pass. The candidates saw every frame, so pair-track's detector ran every 10th frame of the pass: once in the time of 5 kept frames, not 10 as it would at 5 fps, and sometimes on a frame the replay drops. They show what dropping half the frames does, not the delay of the chosen setup at 5 fps.
 
 | Source | 10 fps, from the dot | from the head | 5 fps, from the dot | from the head | Settled |
 | --- | --- | --- | --- | --- | --- |
@@ -191,7 +194,7 @@ From the dot appearing, and from the head starting to turn, to a settled estimat
 | pair-track | 827 / 1307 | 115 / 404 | 840 / 1307 | 211 / 500 | 33 of 42 |
 
 - **Most of the delay is the person:** 0.8–0.93 s from the dot at p50, at either rate, in all three passes.
-- **5 fps added 0–100 ms at p50 after the head turned,** in all three passes, and up to about 200 ms at p90 for the landmark models.
+- **The 5 fps replay added 0–100 ms at p50 after the head turned,** in all three passes, and up to about 200 ms at p90 for the landmark models.
 - **The filter cost 0–80 ms at p50** after the turn, and nothing for most sources.
 - 6–9 of the 42 moves never settled within the dot's 4.5 s. Which dots they were wasn't tabulated.
 
@@ -228,15 +231,16 @@ So the limits catch YuNet's bad points leaning in, and hardly touch the landmark
 
 - **The landmark models are about equal; the detectors aren't.** Qualcomm's 3DMM and MediaPipe's landmarker were within 0–5 points of each other. They were about twice as steady as YuNet's 5 points, and 3–6 points better across passes. Qualcomm's Face-Det-Lite costs 23 ms a frame, so the pair puts the 3DMM on YuNet 320's box instead, at 2–4 points below Qualcomm's own detector in pass 3. MediaPipe lost the face leaning in towards the right monitor, in all three passes.
 - **Following the face is as good as detecting it.** pair-track was as steady and as often right as pair (87.2 against 86.8 with a posture left out), for 1.7 ms less a frame.
-- **5 fps costs about 0.1 s after a turn,** against half the cycles.
+- **5 fps costs about 0.1 s after a turn** in the replay, against half the cycles. A pass at 5 fps, with the detector every 10th frame, would give the chosen setup's own delay; not measured.
 - **Yaw and pitch are enough as features.** The hit and the head's position didn't help consistently, and position hurt when calibrated as you sit. The calibration still saves position, as M4 planned, for tuning later.
-- **The 95% bar is at risk near shared edges.** At the monitors' middle column, Qualcomm's landmarks calibrated as you sit were right on 95.0–96.6% across passes; at the side edges, 72.9–74.7%. A target near the edge beside another monitor is where head pose alone will miss. M4's check in step 8 has buttons anywhere on a monitor and will say how often that happens in use. Eye signals stay the known next step (M4.md, "Not in M4").
+- **The 95% bar is at risk near shared edges.** At the monitors' middle columns, pooled over the three monitors, Qualcomm's landmarks calibrated as you sit were right on 95.0–96.6% across passes; at the side edges, 72.9–74.7%. A target near the edge beside another monitor is where head pose alone will miss. M4's check in step 8 has buttons anywhere on a monitor and will say how often that happens in use. Eye signals stay the known next step (M4.md, "Not in M4").
 - So D-066 takes YuNet 320 with Qualcomm's 3DMM, following between detections, yaw and pitch, at 5 fps.
 
 ## Not measured
 
 - **The pair across passes,** and in the hand trial: it ran only in pass 3. Its parts were each measured across passes and in the trial.
-- **The pair at 5 fps in a pass:** pass 3 ran at 10 fps, and 5 fps was every other of its frames. The camera at 5 fps ran only in the cost run, with no dots.
+- **The pair at 5 fps in a pass:** pass 3 ran at 10 fps, and 5 fps was every other of its frames, with pair-track's detector once in the time of 5 kept frames. The camera at 5 fps ran only in the cost run, with no dots.
+- **The screen's own delay:** in these runs a dot's time was when it was sent to its window, so "from the dot" includes painting and showing it, likely a refresh or two. The tool now logs the time after the desktop has composed the dot.
 - **Hootkey's own cost:** without the spike's full-frame conversion, pyramid and log, at 5 fps. Nor Windows' camera service at 5 fps.
 - **320×240 for the 3DMM:** its crop came from the 640×480 frame. D-063's size stays.
 - **The camera's real field of view.** The pose assumed 60° across; the calibration absorbs a wrong focal length for yaw and pitch, but not exactly.

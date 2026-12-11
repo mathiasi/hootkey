@@ -11,8 +11,11 @@
 //!   passed the plausibility check, and the pose solved.
 //! - **Calibration** uses the centre and both side edges of each monitor,
 //!   as M4's calibration will. The test uses all five points.
-//! - **Delay:** frames at 10 fps, or every other one for 5 fps, through a
-//!   One Euro filter and the classifier with hysteresis. The estimate is
+//! - **Runs:** only complete runs (an end line saying so) are compared or
+//!   calibrated on; others are reported for diagnosis. Runs are compared
+//!   only when Windows gave the same monitors in the same places.
+//! - **Delay:** frames at 10 fps, or every other one for 5 fps (a replay of
+//!   the 10 fps run, not a capture at 5 fps), through a One Euro filter and the classifier with hysteresis. The estimate is
 //!   settled when it is the dot's monitor and stays so until the dot moves.
 //!   It is timed from the dot's appearing, and from the head starting to
 //!   turn: the first frame at 10 fps whose raw yaw is 5° or more from where
@@ -68,12 +71,28 @@ struct Step {
     posture: String,
     mon: usize,
     pt: String,
+    /// When its window ends: the settle and sample time after `t`, or
+    /// earlier if the run moved on or stopped first.
+    end: i64,
+    /// Whether the window ran its full length.
+    full: bool,
 }
 
 struct Log {
     name: String,
     kind: String,
     n_mon: usize,
+    /// Each monitor's name and rectangle, as Windows gave them.
+    mons: Vec<(String, [i64; 4])>,
+    /// From the end line; None if there is none.
+    complete: Option<bool>,
+    /// Whether the preview was on; None in logs from before it was logged.
+    preview: Option<bool>,
+    /// The frame rate the camera agreed to.
+    cam_fps: Option<f64>,
+    setup_run: Option<String>,
+    /// Times the run stopped showing dots: posture ends and the end line.
+    bounds: Vec<i64>,
     settle_us: i64,
     sample_us: i64,
     steps: Vec<Step>,
@@ -97,6 +116,12 @@ fn load(path: &str) -> Result<Log, String> {
         name: path.to_string(),
         kind: String::new(),
         n_mon: 0,
+        mons: Vec::new(),
+        complete: None,
+        preview: None,
+        cam_fps: None,
+        setup_run: None,
+        bounds: Vec::new(),
         settle_us: 0,
         sample_us: 3_000_000,
         steps: Vec::new(),
@@ -113,6 +138,20 @@ fn load(path: &str) -> Result<Log, String> {
             Some("head") => {
                 log.kind = v["kind"].as_str().unwrap_or("").to_string();
                 log.n_mon = v["monitors"].as_array().map_or(0, Vec::len);
+                log.mons = v["monitors"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|m| {
+                        let r = |i: usize| m["rect"][i].as_i64().unwrap_or(0);
+                        (
+                            m["name"].as_str().unwrap_or("").to_string(),
+                            [r(0), r(1), r(2), r(3)],
+                        )
+                    })
+                    .collect();
+                log.preview = v["preview"].as_bool();
+                log.setup_run = v["setup"]["run"].as_str().map(str::to_string);
                 log.cands = v["cands"]
                     .as_array()
                     .map(|a| {
@@ -149,8 +188,19 @@ fn load(path: &str) -> Result<Log, String> {
                 posture: v["posture"].as_str().unwrap_or("").to_string(),
                 mon: v["mon"].as_u64().unwrap_or(0) as usize,
                 pt: v["pt"].as_str().unwrap_or("").to_string(),
+                end: 0,
+                full: false,
             }),
+            Some("camera") => {
+                let fm = &v["format"];
+                if let (Some(n), Some(d)) = (fm["fps_num"].as_f64(), fm["fps_den"].as_f64()) {
+                    log.cam_fps = (d > 0.0).then_some(n / d);
+                }
+            }
+            Some("posture-end") => log.bounds.push(v["t"].as_i64().unwrap_or(0)),
             Some("end") => {
+                log.bounds.push(v["t"].as_i64().unwrap_or(0));
+                log.complete = v["complete"].as_bool();
                 log.core_pct = v["summary"]["process_core_pct"].as_f64();
                 log.secs = f(&v["summary"]["secs"]);
             }
@@ -205,7 +255,35 @@ fn load(path: &str) -> Result<Log, String> {
             _ => {}
         }
     }
+    // Each dot's window ends at its full length, or when the next dot, a
+    // posture's end or the run's end came first.
+    let nominal = log.settle_us + log.sample_us;
+    let starts: Vec<i64> = log.steps.iter().map(|s| s.t).collect();
+    for (i, s) in log.steps.iter_mut().enumerate() {
+        let next = starts.get(i + 1).copied().unwrap_or(i64::MAX);
+        let bound = log
+            .bounds
+            .iter()
+            .copied()
+            .filter(|&b| b > s.t)
+            .min()
+            .unwrap_or(i64::MAX);
+        let cut = next.min(bound);
+        s.end = (s.t + nominal).min(cut);
+        s.full = cut >= s.t + nominal;
+    }
     Ok(log)
+}
+
+impl Log {
+    fn complete(&self) -> bool {
+        self.complete == Some(true)
+    }
+
+    /// Whether `other`'s monitor numbers mean the same monitors as this log's.
+    fn same_monitors(&self, other: &Log) -> bool {
+        self.mons == other.mons
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -247,8 +325,13 @@ impl Feat {
     }
 }
 
-/// A pose source's features for a frame, if it has a usable face.
+/// A pose source's features for a frame, if it has a usable face and every
+/// value is a number (a `null` in the log reads as NaN).
 fn features(src: &str, fr: &Frame, feat: Feat) -> Option<Vec<f64>> {
+    raw_features(src, fr, feat).filter(|v| v.iter().all(|x| x.is_finite()))
+}
+
+fn raw_features(src: &str, fr: &Frame, feat: Feat) -> Option<Vec<f64>> {
     let (cand, direct) = match src.strip_suffix("-3dmm") {
         Some(c) => (c, true),
         None => (src, false),
@@ -289,8 +372,7 @@ fn sources(log: &Log) -> Vec<String> {
 fn step_at(log: &Log, t: i64) -> Option<(usize, bool)> {
     let i = log.steps.partition_point(|s| s.t <= t).checked_sub(1)?;
     let s = &log.steps[i];
-    let end = s.t + log.settle_us + log.sample_us;
-    if t >= end {
+    if t >= s.end {
         return None;
     }
     Some((i, t >= s.t + log.settle_us))
@@ -382,11 +464,13 @@ pub fn main(files: &[String], _flags: &HashMap<String, String>) -> Result<(), St
     for log in &passes {
         report_pass(log);
     }
-    if passes.len() > 1 {
-        across(&passes);
+    // Only complete passes are compared or used to calibrate others.
+    let whole: Vec<&Log> = passes.iter().copied().filter(|l| l.complete()).collect();
+    if whole.len() > 1 {
+        across(&whole);
     }
     for t in &trials {
-        report_trial(t, passes.first().copied());
+        report_trial(t, whole.first().copied());
     }
     if !lives.is_empty() {
         report_live(&lives);
@@ -408,6 +492,7 @@ fn report_pass(log: &Log) {
         v
     };
     println!("\n# {}\n", log.name);
+    incomplete_note(log);
     println!(
         "{} frames, {} steps, {} sample frames. Monitors 0 to {}, left to right.\n",
         log.frames.len(),
@@ -514,14 +599,22 @@ fn report_pass(log: &Log) {
                 match fit(&set, src, feat, &train) {
                     Some(m) => {
                         let (r, n) = score(&m, &set, src, feat, &[p.as_str()]);
-                        shares.push(100.0 * r as f64 / n.max(1) as f64);
+                        // A posture with no test frames has no share; one
+                        // with frames all wrong has 0.
+                        if n > 0 {
+                            shares.push(100.0 * r as f64 / n as f64);
+                        }
                         row += &format!(" {} (n {n}) |", pct(r, n));
                     }
                     None => row += " – |",
                 }
             }
-            let mean = shares.iter().sum::<f64>() / shares.len().max(1) as f64;
-            row += &format!(" {mean:.1} |");
+            if shares.is_empty() {
+                row += " – |";
+            } else {
+                let mean = shares.iter().sum::<f64>() / shares.len() as f64;
+                row += &format!(" {mean:.1} |");
+            }
             match fit(&set, src, feat, &["sit"]) {
                 Some(m) => {
                     let (r, n) = score(&m, &set, src, feat, &["back", "in"]);
@@ -718,7 +811,10 @@ fn report_pass(log: &Log) {
 
     println!("\n## Delay to a settled estimate, ms, p50 / p90 (settled of moves)\n");
     println!(
-        "Calibrated on the other two postures (as in \"left out\"), yaw and pitch. One Euro: 1 Hz when still, beta 0.3 per °/s. Hysteresis: 0.5.\n"
+        "Calibrated on the other two postures (as in \"left out\"), yaw and pitch. One Euro: 1 Hz when still, beta 0.3 per °/s. Hysteresis: 0.5. Moves whose dot was cut short are left out.\n"
+    );
+    println!(
+        "The 5 fps rows replay every other frame of this 10 fps run. The candidate saw every frame, so a tracker's state comes from frames the replay drops: pair-track's detector ran every 10th frame of the run: once in the time of 5 kept frames, not 10, and sometimes on a frame the replay drops. They are not a measure of a pipeline captured at 5 fps.\n"
     );
     println!(
         "| Source | fps | Filter | From the dot | From the head turning | Settled | Head turned 5°+ |"
@@ -729,7 +825,8 @@ fn report_pass(log: &Log) {
             for filter in [true, false] {
                 let r = delays(log, &set, src, Feat::Angles, &pr, fps, filter, 0.5);
                 println!(
-                    "| {src} | {fps} | {} | {} | {} | {} of {} | {} |",
+                    "| {src} | {} | {} | {} | {} | {} of {} | {} |",
+                    if fps == 5 { "5, replayed" } else { "10" },
                     if filter { "on" } else { "off" },
                     r.dot,
                     r.head,
@@ -779,7 +876,7 @@ fn delays(
         let Some(first) = steps.first() else { continue };
         let last = steps.last().unwrap();
         let t0 = first.1.t;
-        let t1 = last.1.t + log.settle_us + log.sample_us;
+        let t1 = last.1.end;
         let mut filters: Vec<OneEuro> = feat
             .betas()
             .iter()
@@ -824,13 +921,38 @@ fn delays(
             };
             est.push((ready, sticky.update(&model.rank(&xs), margin)));
         }
+        // The estimates were made in capture order; they are read in the
+        // order they were ready (a stable sort keeps ties in capture order).
+        est.sort_by_key(|e| e.0);
         for w in steps.windows(2) {
             let (prev, s) = (w[0].1, w[1].1);
-            if prev.mon == s.mon {
+            if prev.mon == s.mon || !s.full {
                 continue;
             }
             moves += 1;
-            let end = s.t + log.settle_us + log.sample_us;
+            let end = s.end;
+            // The head's turn, from the raw yaw at 10 fps, counted on every
+            // move, settled or not.
+            let yaw = |fr: &Frame| features(src, fr, Feat::Angles).map(|x| x[0]);
+            let mut before: Vec<f64> = log
+                .frames
+                .iter()
+                .filter(|fr| fr.t >= s.t - 300_000 && fr.t < s.t)
+                .filter_map(yaw)
+                .collect();
+            let turn = if before.is_empty() {
+                None
+            } else {
+                let y0 = quantile(&mut before, 0.5);
+                log.frames
+                    .iter()
+                    .filter(|fr| fr.t >= s.t && fr.t < end)
+                    .find(|fr| yaw(fr).is_some_and(|y| (y - y0).abs() >= 5.0))
+                    .map(|fr| fr.t)
+            };
+            if turn.is_some() {
+                turned += 1;
+            }
             let win: Vec<&(i64, Option<u32>)> =
                 est.iter().filter(|e| e.0 >= s.t && e.0 < end).collect();
             let target = Some(s.mon as u32);
@@ -854,26 +976,8 @@ fn delays(
             let Some(at) = at else { continue };
             settled += 1;
             from_dot.push((at - s.t) as f64 / 1000.0);
-            // The head's turn, from the raw yaw at 10 fps.
-            let yaw = |fr: &Frame| features(src, fr, Feat::Angles).map(|x| x[0]);
-            let mut before: Vec<f64> = log
-                .frames
-                .iter()
-                .filter(|fr| fr.t >= s.t - 300_000 && fr.t < s.t)
-                .filter_map(yaw)
-                .collect();
-            if before.is_empty() {
-                continue;
-            }
-            let y0 = quantile(&mut before, 0.5);
-            if let Some(fr) = log
-                .frames
-                .iter()
-                .filter(|fr| fr.t >= s.t && fr.t < end)
-                .find(|fr| yaw(fr).is_some_and(|y| (y - y0).abs() >= 5.0))
-            {
-                turned += 1;
-                from_head.push(((at - fr.t) as f64 / 1000.0).max(0.0));
+            if let Some(tt) = turn {
+                from_head.push(((at - tt) as f64 / 1000.0).max(0.0));
             }
         }
     }
@@ -963,6 +1067,14 @@ fn across(passes: &[&Log]) {
             if std::ptr::eq(*a, *b) {
                 continue;
             }
+            if !a.same_monitors(b) {
+                println!(
+                    "| {} → {}: not compared, Windows gave other monitors or places | | | | | | | |",
+                    short(&a.name),
+                    short(&b.name)
+                );
+                continue;
+            }
             let sa = samples(a);
             let sb = samples(b);
             let seta: Vec<&Sample> = sa.iter().collect();
@@ -1022,6 +1134,17 @@ fn report_trial(t: &Log, calib: Option<&Log>) {
     let all = samples(t);
     let set: Vec<&Sample> = all.iter().collect();
     println!("\n# {} (trial)\n", t.name);
+    incomplete_note(t);
+    let calib = calib.filter(|c| {
+        let same = c.same_monitors(t);
+        if !same {
+            println!(
+                "Not scored on {}: Windows gave other monitors or places.\n",
+                short(&c.name)
+            );
+        }
+        same
+    });
     let phases: Vec<String> = {
         let mut v: Vec<String> = Vec::new();
         for s in &t.steps {
@@ -1073,16 +1196,18 @@ fn report_trial(t: &Log, calib: Option<&Log>) {
     }
 }
 
-/// The cost runs: one candidate alone, no preview, a face in view.
+/// The live runs. Cost runs are those with one candidate and no preview, a
+/// face in view; older logs don't say whether the preview was on, so their
+/// setup's "run" is shown too.
 fn report_live(lives: &[&Log]) {
-    println!("\n# Cost runs: one candidate alone, no preview, no dots\n");
+    println!("\n# Live runs, no dots\n");
     println!(
-        "The process's share of a core covers everything: reading the camera, the conversion, the models and writing the log.\n"
+        "A cost run has one candidate and no preview. The process's share of a core covers everything: reading the camera, the conversion, the models and writing the log. fps: asked for, then what the camera agreed to. Preview: \"not logged\" in logs from before it was.\n"
     );
     println!(
-        "| Log | Candidates | fps | Frames | Seconds | Process, % of a core | Models, mean ms per frame | Conversion, mean ms per frame |"
+        "| Log | Setup | Complete | Candidates | Preview | fps | Frames | Seconds | Process, % of a core | Models, mean ms per frame | Conversion, mean ms per frame |"
     );
-    println!("| --- | --- | --- | --- | --- | --- | --- | --- |");
+    println!("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
     for l in lives {
         let n = l.frames.len().max(1) as f64;
         let models: f64 = l
@@ -1094,13 +1219,38 @@ fn report_live(lives: &[&Log]) {
             / n;
         let conv = l.frames.iter().map(|fr| fr.conv_ms).sum::<f64>() / n;
         println!(
-            "| {} | {} | {} | {} | {:.1} | {} | {models:.2} | {conv:.2} |",
+            "| {} | {} | {} | {} | {} | {} / {} | {} | {:.1} | {} | {models:.2} | {conv:.2} |",
             short(&l.name),
+            l.setup_run.as_deref().unwrap_or("–"),
+            match l.complete {
+                Some(true) => "yes",
+                Some(false) => "no",
+                None => "no end line",
+            },
             l.cands.join(", "),
+            match l.preview {
+                Some(true) => "on",
+                Some(false) => "off",
+                None => "not logged",
+            },
             l.fps,
+            l.cam_fps.map_or("–".into(), |f| format!("{f}")),
             l.frames.len(),
             l.secs,
             l.core_pct.map_or("–".into(), |p| format!("{p:.2}")),
         );
+    }
+}
+
+/// Says so when a run isn't complete: its numbers are for diagnosis only.
+fn incomplete_note(log: &Log) {
+    match log.complete {
+        Some(true) => {}
+        Some(false) => println!(
+            "**Stopped early:** reported for diagnosis only, and not compared or calibrated on.\n"
+        ),
+        None => println!(
+            "**No end line:** the run didn't finish writing. Reported for diagnosis only, and not compared or calibrated on.\n"
+        ),
     }
 }

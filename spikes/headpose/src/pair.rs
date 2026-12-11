@@ -97,6 +97,14 @@ impl Pair {
     }
 }
 
+impl Pair {
+    /// Forgets the face, so the next frame runs the detector.
+    fn lose(&mut self) {
+        self.prev = None;
+        self.rel = None;
+    }
+}
+
 impl Candidate for Pair {
     fn name(&self) -> &'static str {
         self.name
@@ -132,21 +140,23 @@ impl Candidate for Pair {
         let mut face = Face::default();
         let bbox = match followed {
             Some(b) if self.since < self.every && inside(b) => {
-                self.since += 1;
                 face.tracked = true;
                 face.n_faces = 1;
                 face.score = self.score;
                 b
             }
             _ => {
-                let dets = self.yn.detect(pyr, t)?;
+                let dets = match self.yn.detect(pyr, t) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        self.lose();
+                        return Err(e);
+                    }
+                };
                 let Some(d) = det::largest(&dets).cloned() else {
-                    self.prev = None;
-                    self.rel = None;
+                    self.lose();
                     return Ok(None);
                 };
-                self.since = 1;
-                self.score = d.score;
                 face.score = d.score;
                 face.n_faces = dets.len() as u32;
                 face.track_iou = followed.map(|b| iou(b, d.bbox));
@@ -154,7 +164,21 @@ impl Candidate for Pair {
                 d.bbox
             }
         };
-        let (all, ang) = self.fm.landmarks(pyr, bbox, t)?;
+        // The cadence and the detector's score move on only once the fit
+        // worked; a failed fit means the next frame detects afresh.
+        let (all, ang) = match self.fm.landmarks(pyr, bbox, t) {
+            Ok(r) => r,
+            Err(e) => {
+                self.lose();
+                return Err(e);
+            }
+        };
+        if face.tracked {
+            self.since += 1;
+        } else {
+            self.since = 1;
+            self.score = face.score;
+        }
         face.bbox = bbox;
         face.pts = kept(&all);
         face.direct = Some(ang);

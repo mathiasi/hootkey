@@ -13,8 +13,8 @@
 //!   candidate, whether a face was found, its box, the landmarks in
 //!   face-box coordinates, the pose, and the times.
 
-use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::fs::OpenOptions;
+use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError, channel, sync_channel};
@@ -50,23 +50,57 @@ pub struct Opts {
 #[derive(Clone)]
 pub struct Log(Sender<Value>);
 
+/// The log's writer thread: its result says whether every line was written.
+pub type Writer = JoinHandle<Result<(), String>>;
+
 impl Log {
-    pub fn open(dir: &Path, kind: &str) -> Result<(Log, PathBuf, JoinHandle<()>), String> {
+    /// A new file per run: `kind-unixsecs.jsonl`, or with `-1`, `-2` … if a
+    /// run in the same second already has that name. Never overwrites one.
+    pub fn open(dir: &Path, kind: &str) -> Result<(Log, PathBuf, Writer), String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let path = dir.join(format!("{kind}-{secs}.jsonl"));
-        let f = File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut found = None;
+        for i in 0..100 {
+            let name = if i == 0 {
+                format!("{kind}-{secs}.jsonl")
+            } else {
+                format!("{kind}-{secs}-{i}.jsonl")
+            };
+            let path = dir.join(name);
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(f) => {
+                    found = Some((f, path));
+                    break;
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("{}: {e}", path.display())),
+            }
+        }
+        let (f, path) = found.ok_or_else(|| format!("{}: no free log name", dir.display()))?;
         let (tx, rx) = channel::<Value>();
         let h = std::thread::spawn(move || {
             let mut w = BufWriter::new(f);
+            let mut err = None;
             for v in rx {
-                let _ = serde_json::to_writer(&mut w, &v);
-                let _ = w.write_all(b"\n");
+                if err.is_none() {
+                    let r = serde_json::to_writer(&mut w, &v)
+                        .map_err(|e| e.to_string())
+                        .and_then(|()| w.write_all(b"\n").map_err(|e| e.to_string()));
+                    err = r.err();
+                }
+                // The end line is the last: a thread still holding the log
+                // (a camera read that never returned) can't keep it open.
+                if v["k"] == "end" {
+                    break;
+                }
             }
-            let _ = w.flush();
+            match err {
+                Some(e) => Err(e),
+                None => w.flush().map_err(|e| e.to_string()),
+            }
         });
         Ok((Log(tx), path, h))
     }
@@ -91,11 +125,21 @@ pub struct Counters {
     pub processed: AtomicU64,
 }
 
+/// Why a run failed, as opposed to Esc stopping it: the first fault wins.
+type Fault = Arc<Mutex<Option<String>>>;
+
+fn set_fault(f: &Fault, why: String) {
+    if let Ok(mut g) = f.lock() {
+        g.get_or_insert(why);
+    }
+}
+
 fn reader(
     cfg: Config,
     tx: SyncSender<RgbFrame>,
     pool: Receiver<Vec<u8>>,
     stop: Arc<AtomicBool>,
+    fault: Fault,
     c: Arc<Counters>,
     log: Log,
 ) {
@@ -107,6 +151,7 @@ fn reader(
         Err(e) => {
             log.put(json!({"k": "camera-error", "t": now_us(), "err": e}));
             eprintln!("camera: {e}");
+            set_fault(&fault, format!("camera didn't open: {e}"));
             stop.store(true, Ordering::SeqCst);
             return;
         }
@@ -147,6 +192,12 @@ fn reader(
             Err(e) => {
                 c.errors.fetch_add(1, Ordering::Relaxed);
                 log.put(json!({"k": "read-error", "t": now_us(), "err": e}));
+                if e.terminal() {
+                    // The reader may not be called again after these.
+                    set_fault(&fault, format!("camera stopped: {e}"));
+                    stop.store(true, Ordering::SeqCst);
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(200));
             }
         }
@@ -154,9 +205,17 @@ fn reader(
             log.put(json!({"k": "note", "t": n.at_us, "what": n.what}));
         }
     }
+    while let Ok(n) = nrx.try_recv() {
+        log.put(json!({"k": "note", "t": n.at_us, "what": n.what}));
+    }
     let mut marks = Marks::start();
-    let _ = cam.close(&mut marks);
-    log.put(json!({"k": "camera-closed", "t": now_us(), "close_ms": marks.steps}));
+    match cam.close(&mut marks) {
+        Ok(()) => log.put(json!({"k": "camera-closed", "t": now_us(), "close_ms": marks.steps})),
+        Err(e) => {
+            log.put(json!({"k": "camera-close-error", "t": now_us(), "err": e, "close_ms": marks.steps}));
+            set_fault(&fault, format!("camera didn't close cleanly: {e}"));
+        }
+    }
 }
 
 fn r4(v: f32) -> f64 {
@@ -271,7 +330,13 @@ fn worker(
                 Ok(Some(f)) => {
                     let plaus = cand::plausible(&f, cd.eyes());
                     let t1 = now_us();
-                    let p = cand::pose(cd.as_ref(), &f, &cam_model, prev[k].as_ref());
+                    // A face that fails the check gives no pose, and doesn't
+                    // seed the next frame's solve.
+                    let p = if plaus {
+                        cand::pose(cd.as_ref(), &f, &cam_model, prev[k].as_ref())
+                    } else {
+                        None
+                    };
                     let pnp_ms = ms_between(t1, now_us());
                     let (bx, by, bw, bh) =
                         (f.bbox[0], f.bbox[1], f.bbox[2].max(1.0), f.bbox[3].max(1.0));
@@ -344,7 +409,7 @@ fn worker(
         }));
         c.processed.fetch_add(1, Ordering::Relaxed);
         if let Some(ui) = &ui {
-            ui.send(Cmd::Preview(preview(pyr.base(), &outs)));
+            ui.preview(preview(pyr.base(), &outs));
         }
         let buf = std::mem::take(&mut pyr.levels[0].px);
         let _ = pool.send(buf);
@@ -353,6 +418,7 @@ fn worker(
 
 pub struct Pipeline {
     stop: Arc<AtomicBool>,
+    fault: Fault,
     reader: Option<JoinHandle<()>>,
     worker: Option<JoinHandle<()>>,
     pub counters: Arc<Counters>,
@@ -369,6 +435,7 @@ impl Pipeline {
         log: Log,
     ) -> Pipeline {
         let stop = Arc::new(AtomicBool::new(false));
+        let fault: Fault = Arc::new(Mutex::new(None));
         let counters = Arc::new(Counters {
             frames: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
@@ -385,8 +452,9 @@ impl Pipeline {
         };
         let cam_model = Camera::from_hfov(640.0, 480.0, o.hfov);
         let r = {
-            let (stop, c, log) = (stop.clone(), counters.clone(), log.clone());
-            std::thread::spawn(move || reader(cfg, ftx, prx, stop, c, log))
+            let (stop, fault, c, log) =
+                (stop.clone(), fault.clone(), counters.clone(), log.clone());
+            std::thread::spawn(move || reader(cfg, ftx, prx, stop, fault, c, log))
         };
         let wk = {
             let (c, log) = (counters.clone(), log.clone());
@@ -394,6 +462,7 @@ impl Pipeline {
         };
         Pipeline {
             stop,
+            fault,
             reader: Some(r),
             worker: Some(wk),
             counters,
@@ -408,27 +477,89 @@ impl Pipeline {
     }
 
     /// Stops reading, closes the camera, and gives the process's share of a
-    /// core over the run.
-    pub fn stop(mut self) -> Value {
+    /// core over the run, and the fault if the run failed.
+    ///
+    /// The camera's read is synchronous, and Spike M saw one never return
+    /// when a shared reader opened beside it. So the threads get
+    /// `STOP_WAIT` to finish; one that hasn't is left behind as a fault, the
+    /// camera unclosed, and the run ends anyway. The process's exit releases
+    /// the camera.
+    pub fn stop(mut self) -> (Value, Option<String>) {
+        const STOP_WAIT: Duration = Duration::from_secs(5);
         let secs = self.started.elapsed().as_secs_f64();
         let cyc = own_cycles() - self.cycles0;
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(h) = self.reader.take() {
-            let _ = h.join();
+        let deadline = Instant::now() + STOP_WAIT;
+        for (h, what) in [
+            (self.reader.take(), "camera"),
+            (self.worker.take(), "model"),
+        ] {
+            let Some(h) = h else { continue };
+            while !h.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if !h.is_finished() {
+                set_fault(
+                    &self.fault,
+                    format!(
+                        "the {what} thread didn't stop within {} s",
+                        STOP_WAIT.as_secs()
+                    ),
+                );
+            } else if h.join().is_err() {
+                set_fault(&self.fault, format!("the {what} thread panicked"));
+            }
         }
-        if let Some(h) = self.worker.take() {
-            let _ = h.join();
-        }
+        let fault = self.fault.lock().ok().and_then(|g| g.clone());
         let c = &self.counters;
-        json!({
+        let summary = json!({
             "secs": r2(secs),
             "frames": c.frames.load(Ordering::Relaxed),
             "dropped": c.dropped.load(Ordering::Relaxed),
             "processed": c.processed.load(Ordering::Relaxed),
             "read_errors": c.errors.load(Ordering::Relaxed),
             "process_core_pct": r2(cyc as f64 / self.hz / secs * 100.0),
-        })
+            "fault": fault,
+        });
+        (summary, fault)
     }
+}
+
+/// Ends a run: the log's last line, then whether it all went as asked.
+/// Esc gives "stopped early"; a camera or thread fault says what failed;
+/// a log that couldn't be written fails too.
+fn finish(
+    log: Log,
+    writer: Writer,
+    path: PathBuf,
+    ok: bool,
+    summary: Value,
+    fault: Option<String>,
+) -> Result<PathBuf, String> {
+    let complete = ok && fault.is_none();
+    log.put(json!({"k": "end", "t": now_us(), "complete": complete, "summary": summary}));
+    drop(log);
+    let written = match writer.join() {
+        Ok(r) => r,
+        Err(_) => Err("the log's writer panicked".into()),
+    };
+    eprintln!("{summary}");
+    if let Err(e) = written {
+        return Err(format!(
+            "{}: not all of the log was written: {e}",
+            path.display()
+        ));
+    }
+    if let Some(f) = fault {
+        return Err(format!("{f}; what was recorded is in {}", path.display()));
+    }
+    if !ok {
+        return Err(format!(
+            "stopped early; what was recorded is in {}",
+            path.display()
+        ));
+    }
+    Ok(path)
 }
 
 /// Waits, and returns false if Esc was pressed or the camera failed.
@@ -519,6 +650,7 @@ pub fn header(
     json!({
         "k": "head", "kind": kind, "version": 1, "unix": when, "t": now_us(),
         "monitors": mons, "setup": o.setup, "fps": o.fps, "hfov": o.hfov, "hz": o.hz,
+        "preview": o.preview,
         "cands": cands.iter().map(|c| json!({
             "n": c.name(), "pnp_idx": c.pnp_idx(), "eyes": [c.eyes().0, c.eyes().1],
             "model3d": c.model3d(),
@@ -541,6 +673,7 @@ pub fn pass(
         return Err("no monitors".into());
     }
     let seed = (now_us() as u64) | 1;
+    let ui = Arc::new(Ui::start(o.preview)?);
     let (log, path, writer) = Log::open(&o.log_dir, "pass")?;
     log.put(header(
         "pass",
@@ -551,10 +684,10 @@ pub fn pass(
                "points": POINTS.map(|p| json!([p.0, p.1, p.2])),
                "postures": postures.iter().map(|&i| POSTURES[i].0).collect::<Vec<_>>()}),
     ));
-    let ui = Arc::new(Ui::start(o.preview));
     let p = Pipeline::start(o, cands, o.preview.then(|| ui.clone()), log.clone());
     let primary = mons.iter().find(|m| m.primary).unwrap_or(&mons[0]).clone();
     let mut rng = Rng(seed);
+    let mut ui_fault = None;
     let mut ok = wait(1500, &p);
     'postures: for (k, &pi) in postures.iter().enumerate() {
         if !ok {
@@ -579,12 +712,19 @@ pub fn pass(
         ui::beep(880, 120);
         for (m, pt) in order(&mut rng, mons.len()) {
             let (x, y) = point(&mons[m], pt);
-            ui.send(Cmd::Dot(x, y));
-            log.put(
-                json!({"k": "step", "t": now_us(), "posture": pname, "mon": m,
-                           "pt": POINTS[pt].0, "x": x, "y": y}),
-            );
-            if !wait(settle_ms + sample_ms, &p) {
+            let Some(left) = show(
+                &ui,
+                &log,
+                &mut ui_fault,
+                x,
+                y,
+                settle_ms + sample_ms,
+                || json!({"posture": pname, "mon": m, "pt": POINTS[pt].0}),
+            ) else {
+                ok = false;
+                break 'postures;
+            };
+            if !wait(left, &p) {
                 ok = false;
                 break 'postures;
             }
@@ -594,19 +734,41 @@ pub fn pass(
     }
     ui.send(Cmd::HideDot);
     ui.send(Cmd::HideBanner);
-    let summary = p.stop();
-    log.put(json!({"k": "end", "t": now_us(), "complete": ok, "summary": summary}));
+    let (summary, fault) = p.stop();
     ui::beep(660, 200);
-    drop(log);
-    let _ = writer.join();
-    eprintln!("{summary}");
-    if ok {
-        Ok(path)
-    } else {
-        Err(format!(
-            "stopped early; what was recorded is in {}",
-            path.display()
-        ))
+    finish(log, writer, path, ok, summary, ui_fault.or(fault))
+}
+
+/// Shows a dot and logs its step at the time it was on screen, and gives
+/// the ms left of `ms` from then. None, with the fault set and logged, if
+/// the dot wasn't shown.
+fn show(
+    ui: &Ui,
+    log: &Log,
+    fault: &mut Option<String>,
+    x: i32,
+    y: i32,
+    ms: u64,
+    step: impl Fn() -> Value,
+) -> Option<u64> {
+    let queued = now_us();
+    match ui.show_dot(x, y, Duration::from_secs(2)) {
+        Ok(shown) => {
+            let mut v = step();
+            v["k"] = json!("step");
+            v["t"] = json!(shown);
+            v["queued"] = json!(queued);
+            v["x"] = json!(x);
+            v["y"] = json!(y);
+            log.put(v);
+            let gone = (now_us() - shown).max(0) as u64 / 1000;
+            Some(ms.saturating_sub(gone))
+        }
+        Err(e) => {
+            log.put(json!({"k": "dot-error", "t": now_us(), "err": e}));
+            *fault = Some(e);
+            None
+        }
     }
 }
 
@@ -621,6 +783,10 @@ pub fn trial(
     rounds: usize,
 ) -> Result<PathBuf, String> {
     let mons = ui::monitors();
+    if mons.is_empty() {
+        return Err("no monitors".into());
+    }
+    let ui = Arc::new(Ui::start(o.preview)?);
     let (log, path, writer) = Log::open(&o.log_dir, &format!("trial-{what}"))?;
     log.put(header(
         "trial",
@@ -629,9 +795,9 @@ pub fn trial(
         &cands,
         json!({"what": what, "dot_ms": dot_ms, "rounds": rounds}),
     ));
-    let ui = Arc::new(Ui::start(o.preview));
     let p = Pipeline::start(o, cands, o.preview.then(|| ui.clone()), log.clone());
     let primary = mons.iter().find(|m| m.primary).unwrap_or(&mons[0]).clone();
+    let mut ui_fault = None;
     let mut ok = wait(1500, &p);
     for (phase, words) in [
         (what, say),
@@ -662,39 +828,44 @@ pub fn trial(
                     break;
                 }
                 let (x, y) = point(mon, 0);
-                ui.send(Cmd::Dot(x, y));
-                log.put(json!({"k": "step", "t": now_us(), "posture": phase, "mon": m, "pt": "centre", "x": x, "y": y}));
-                ok = wait(dot_ms, &p);
+                ok = match show(
+                    &ui,
+                    &log,
+                    &mut ui_fault,
+                    x,
+                    y,
+                    dot_ms,
+                    || json!({"posture": phase, "mon": m, "pt": "centre"}),
+                ) {
+                    Some(left) => wait(left, &p),
+                    None => false,
+                };
             }
         }
         ui.send(Cmd::HideDot);
     }
     ui.send(Cmd::HideDot);
     ui.send(Cmd::HideBanner);
-    let summary = p.stop();
-    log.put(json!({"k": "end", "t": now_us(), "complete": ok, "summary": summary}));
+    let (summary, fault) = p.stop();
     ui::beep(660, 200);
-    drop(log);
-    let _ = writer.join();
-    eprintln!("{summary}");
-    Ok(path)
+    finish(log, writer, path, ok, summary, ui_fault.or(fault))
 }
 
 /// Runs for `secs` with no dots: for the preview, and for the cost of a
 /// candidate alone with a face in view.
 pub fn live(o: &Opts, cands: Vec<Box<dyn Candidate>>, secs: f64) -> Result<PathBuf, String> {
     let mons = ui::monitors();
+    let ui = if o.preview {
+        Some(Arc::new(Ui::start(true)?))
+    } else {
+        None
+    };
     let (log, path, writer) = Log::open(&o.log_dir, "live")?;
     log.put(header("live", o, &mons, &cands, json!({"secs": secs})));
-    let ui = o.preview.then(|| Arc::new(Ui::start(true)));
     let p = Pipeline::start(o, cands, ui.clone(), log.clone());
     let ok = wait((secs * 1000.0) as u64, &p);
-    let summary = p.stop();
-    log.put(json!({"k": "end", "t": now_us(), "complete": ok, "summary": summary}));
-    drop(log);
-    let _ = writer.join();
-    eprintln!("{summary}");
-    Ok(path)
+    let (summary, fault) = p.stop();
+    finish(log, writer, path, ok, summary, fault)
 }
 
 #[allow(unused)]

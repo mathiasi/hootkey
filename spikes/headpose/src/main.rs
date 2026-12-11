@@ -116,10 +116,27 @@ fn go(a: Args) -> Result<(), String> {
     let get = |k: &str| a.flags.get(k).cloned();
     let models = get("models").map_or(base.join("models"), PathBuf::from);
     let dll = get("ort").map_or(base.join("ort").join("onnxruntime.dll"), PathBuf::from);
+    // Each number is checked before the camera opens: finite, and in a range
+    // the run can use.
     let num = |k: &str, d: f64| -> Result<f64, String> {
-        get(k).map_or(Ok(d), |v| {
+        let (lo, hi) = match k {
+            "fps" => (1.0, 60.0),
+            "hfov" => (20.0, 160.0),
+            "seconds" => (0.1, 3600.0),
+            "settle-ms" | "sample-ms" => (0.0, 60_000.0),
+            // The analyser takes a trial's first 1.5 s as settling.
+            "dot-ms" => (1600.0, 60_000.0),
+            "rounds" => (1.0, 100.0),
+            "runs" => (1.0, 100_000.0),
+            _ => (f64::MIN, f64::MAX),
+        };
+        let v: f64 = get(k).map_or(Ok(d), |v| {
             v.parse().map_err(|_| format!("--{k}: not a number"))
-        })
+        })?;
+        if !v.is_finite() || v < lo || v > hi {
+            return Err(format!("--{k}: {v} is outside {lo}..={hi}"));
+        }
+        Ok(v)
     };
     ui::dpi_aware();
     let hz = cycles::core_hz();

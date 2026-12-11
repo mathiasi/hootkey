@@ -6,15 +6,18 @@
 
 use std::cell::RefCell;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CreateEllipticRgn, CreateFontW,
     CreateSolidBrush, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER, DT_LEFT, DT_NOPREFIX,
     DT_SINGLELINE, DT_TOP, DT_WORDBREAK, DeleteObject, DrawTextW, Ellipse, EndPaint,
     EnumDisplayMonitors, FW_BOLD, FW_NORMAL, FillRect, GetMonitorInfoW, HBRUSH, HDC, HFONT,
     HGDIOBJ, HMONITOR, InvalidateRect, MONITORINFO, MONITORINFOEXW, PAINTSTRUCT, SRCCOPY,
-    SelectObject, SetBkMode, SetTextColor, SetWindowRgn, StretchDIBits, TRANSPARENT,
+    SelectObject, SetBkMode, SetTextColor, SetWindowRgn, StretchDIBits, TRANSPARENT, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -90,16 +93,20 @@ pub struct Preview {
 }
 
 pub enum Cmd {
-    /// The dot's centre, in physical pixels of the virtual screen.
-    Dot(i32, i32),
+    /// The dot's centre, in physical pixels of the virtual screen. Once it is
+    /// painted and the desktop composed, the window thread sends the time
+    /// back (QPC µs).
+    Dot(i32, i32, Sender<i64>),
     HideDot,
     Banner {
         rect: [i32; 4],
         lines: Vec<String>,
     },
     HideBanner,
-    Preview(Preview),
 }
+
+/// The newest preview not yet drawn; a newer one replaces it.
+type Latest = Arc<Mutex<Option<Preview>>>;
 
 #[derive(Default)]
 struct State {
@@ -233,24 +240,56 @@ fn paint(s: &State, hwnd: HWND, hdc: HDC) {
 
 pub struct Ui {
     tx: Sender<Cmd>,
+    latest: Latest,
     thread: u32,
 }
 
 impl Ui {
     /// Starts the window thread. The preview window opens only if asked.
-    pub fn start(preview: bool) -> Ui {
+    /// An error if a window couldn't be made.
+    pub fn start(preview: bool) -> Result<Ui, String> {
         let (tx, rx) = channel();
         let (id_tx, id_rx) = channel();
-        std::thread::spawn(move || ui_thread(rx, preview, id_tx));
-        let thread = id_rx.recv().expect("ui thread started");
-        Ui { tx, thread }
+        let latest: Latest = Arc::new(Mutex::new(None));
+        let l = latest.clone();
+        std::thread::spawn(move || ui_thread(rx, l, preview, id_tx));
+        let thread = id_rx
+            .recv()
+            .map_err(|_| "the window thread ended before it started".to_string())??;
+        Ok(Ui { tx, latest, thread })
+    }
+
+    fn wake(&self) {
+        // SAFETY: a plain message to our own thread's queue.
+        let _ = unsafe { PostThreadMessageW(self.thread, WM_APP_CMDS, WPARAM(0), LPARAM(0)) };
     }
 
     pub fn send(&self, c: Cmd) {
         if self.tx.send(c).is_ok() {
-            // SAFETY: a plain message to our own thread's queue.
-            let _ = unsafe { PostThreadMessageW(self.thread, WM_APP_CMDS, WPARAM(0), LPARAM(0)) };
+            self.wake();
         }
+    }
+
+    /// Hands a frame to the preview, dropping any older one not yet drawn.
+    pub fn preview(&self, p: Preview) {
+        if let Ok(mut g) = self.latest.lock() {
+            *g = Some(p);
+        }
+        self.wake();
+    }
+
+    /// Shows the dot, and gives the time it was on screen (QPC µs): painted,
+    /// and the desktop composed. An error if the window thread didn't say
+    /// so within `timeout`.
+    pub fn show_dot(&self, x: i32, y: i32, timeout: Duration) -> Result<i64, String> {
+        let (atx, arx) = channel();
+        self.send(Cmd::Dot(x, y, atx));
+        arx.recv_timeout(timeout).map_err(|_| {
+            format!(
+                "the dot at {x}, {y} wasn't shown within {} ms",
+                timeout.as_millis()
+            )
+        })
     }
 }
 
@@ -276,10 +315,21 @@ fn font(height: i32, weight: i32) -> HFONT {
     }
 }
 
-fn ui_thread(rx: Receiver<Cmd>, preview: bool, id_tx: Sender<u32>) {
+fn ui_thread(rx: Receiver<Cmd>, latest: Latest, preview: bool, id_tx: Sender<Result<u32, String>>) {
+    if let Err(e) = ui_thread_inner(&rx, &latest, preview, &id_tx) {
+        let _ = id_tx.send(Err(e));
+    }
+}
+
+fn ui_thread_inner(
+    rx: &Receiver<Cmd>,
+    latest: &Latest,
+    preview: bool,
+    id_tx: &Sender<Result<u32, String>>,
+) -> Result<(), String> {
     // SAFETY: Win32 calls on this thread's own windows.
     unsafe {
-        let module = GetModuleHandleW(PCWSTR::null()).expect("module");
+        let module = GetModuleHandleW(PCWSTR::null()).map_err(|e| format!("module: {e}"))?;
         let class = WNDCLASSW {
             lpfnWndProc: Some(proc_),
             hInstance: module.into(),
@@ -303,7 +353,7 @@ fn ui_thread(rx: Receiver<Cmd>, preview: bool, id_tx: Sender<u32>) {
             Some(module.into()),
             None,
         )
-        .expect("dot window");
+        .map_err(|e| format!("dot window: {e}"))?;
         let rgn = CreateEllipticRgn(0, 0, DOT + 1, DOT + 1);
         SetWindowRgn(dot, Some(rgn), false);
         let banner = CreateWindowExW(
@@ -320,7 +370,7 @@ fn ui_thread(rx: Receiver<Cmd>, preview: bool, id_tx: Sender<u32>) {
             Some(module.into()),
             None,
         )
-        .expect("banner window");
+        .map_err(|e| format!("banner window: {e}"))?;
         let pv = if preview {
             CreateWindowExW(
                 Default::default(),
@@ -336,7 +386,7 @@ fn ui_thread(rx: Receiver<Cmd>, preview: bool, id_tx: Sender<u32>) {
                 Some(module.into()),
                 None,
             )
-            .expect("preview window")
+            .map_err(|e| format!("preview window: {e}"))?
         } else {
             HWND::default()
         };
@@ -347,12 +397,15 @@ fn ui_thread(rx: Receiver<Cmd>, preview: bool, id_tx: Sender<u32>) {
             s.big = font(44, FW_BOLD.0 as i32);
             s.small = font(18, FW_NORMAL.0 as i32);
         });
-        let _ = id_tx.send(GetCurrentThreadId());
+        let _ = id_tx.send(Ok(GetCurrentThreadId()));
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             if msg.hwnd.is_invalid() && msg.message == WM_APP_CMDS {
                 while let Ok(c) = rx.try_recv() {
                     apply(c);
+                }
+                if let Some(p) = latest.lock().ok().and_then(|mut g| g.take()) {
+                    show_preview(p);
                 }
                 continue;
             }
@@ -360,6 +413,17 @@ fn ui_thread(rx: Receiver<Cmd>, preview: bool, id_tx: Sender<u32>) {
             DispatchMessageW(&msg);
         }
     }
+    Ok(())
+}
+
+fn show_preview(p: Preview) {
+    STATE.with_borrow_mut(|s| {
+        if !s.preview.is_invalid() {
+            s.frame = Some(p);
+            // SAFETY: our own window, on its thread.
+            let _ = unsafe { InvalidateRect(Some(s.preview), None, false) };
+        }
+    });
 }
 
 fn apply(c: Cmd) {
@@ -368,7 +432,7 @@ fn apply(c: Cmd) {
         // SAFETY: our own windows, on their thread.
         unsafe {
             match c {
-                Cmd::Dot(x, y) => {
+                Cmd::Dot(x, y, shown) => {
                     let _ = SetWindowPos(
                         s.dot,
                         Some(HWND_TOPMOST),
@@ -380,6 +444,11 @@ fn apply(c: Cmd) {
                     );
                     let _ = ShowWindow(s.dot, SW_SHOWNOACTIVATE);
                     let _ = InvalidateRect(Some(s.dot), None, true);
+                    // Paint now, then wait for the desktop's next composition:
+                    // the dot is on screen at the next refresh.
+                    let _ = UpdateWindow(s.dot);
+                    let _ = DwmFlush();
+                    let _ = shown.send(crate::cycles::now_us());
                 }
                 Cmd::HideDot => {
                     let _ = ShowWindow(s.dot, SW_HIDE);
@@ -395,12 +464,6 @@ fn apply(c: Cmd) {
                 }
                 Cmd::HideBanner => {
                     let _ = ShowWindow(s.banner, SW_HIDE);
-                }
-                Cmd::Preview(p) => {
-                    if !s.preview.is_invalid() {
-                        s.frame = Some(p);
-                        let _ = InvalidateRect(Some(s.preview), None, false);
-                    }
                 }
             }
         }

@@ -15,13 +15,13 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
 - **Measurements:** Spike N, 2026-12-10 and 12-11, the i7-12700H with the C920 on the middle monitor. Three passes of 45 dots in three postures, about 1,350 sample frames each.
   - **Faces found:** 100% in every monitor and posture for YuNet 320, Qualcomm and the pairs (n = 148–152 frames per cell). MediaPipe lost the face leaning in towards the right monitor: 62–86% found. YuNet's 5 points failed the plausibility check on up to 47% of frames leaning in at 640×480.
   - **Right monitor, calibrated as you sit on one pass and tested on all of another,** mean of the 6 ordered pairs of passes, yaw and pitch, % of frames. All dots / the monitors' middle column / the side edges:
-    - Qualcomm's landmarks with our PnP: 86.9 / 95.0 / 74.7. The 3DMM's own angles: 87.1 / 96.6 / 72.9.
+    - Pooled over the three monitors. Qualcomm's landmarks with our PnP: 86.9 / 95.0 / 74.7. The 3DMM's own angles: 87.1 / 96.6 / 72.9.
     - MediaPipe: 83.3 / 92.2 / 69.4.
     - YuNet 320: 80.5 / 86.7 / 71.2.
   - **The pairs** ran only in pass 3. There, with a posture left out of the calibration, they were 2–4 points below Qualcomm's own detector and 2–4 above MediaPipe: 87.2% for the following pair, 89.0 for Qualcomm and 84.5 for MediaPipe.
   - **Steadiness,** the yaw's spread within a dot, median: 0.67–1.12° for Qualcomm, 0.73–1.13° for MediaPipe, 0.82° for the following pair, and 1.52–1.98° for YuNet 320.
   - **Cost,** ms of one core per frame: YuNet 320 1.8, YuNet 640 6.2, BlazeFace 1.2, MediaPipe's landmarker 5.4, Face-Det-Lite 22.9, the 3DMM 3.7 (p50). The following pair averages 4.05 ms with YuNet on 1 frame in 10. Its whole process took 6.17% of a core at 10 fps and 3.08% at 5 fps, with the spike's full-frame conversion and a log line per frame. YuNet 320 alone took 4.62% at 10 fps.
-  - **Delay:** 0.8–0.93 s from a dot appearing to a settled estimate at p50, at both rates, most of it the person. 5 fps added 0–100 ms at p50 after the head turned.
+  - **Delay:** 0.8–0.93 s from a dot appearing to a settled estimate at p50, at both rates, most of it the person. 5 fps, replayed as every other frame of the 10 fps pass, added 0–100 ms at p50 after the head turned.
   - **Features:** the nose's line on the camera's plane did 0.4–1.9 points better than yaw and pitch on average, but worse in some pairs of passes. The head's x and y helped within some passes, and dropped to 63–75% when calibrated as you sit.
   - **A hand over the mouth** (n = 1 trial, 90 frames): Qualcomm 100% right, YuNet 320 95.6, MediaPipe 85.6.
   - **A second person** was in view during pass 2's first posture. The detectors saw two faces on 105–877 of its 1,350 sample frames. The pose used the largest face, most likely the user's: 100% found and posed, and that posture left out of the calibration was right as often as leaning in.

@@ -27,7 +27,13 @@ pub struct YuNet {
 impl YuNet {
     /// `scale` 1.0 runs it on 640×480, 0.5 on 320×240 padded to 320×256.
     pub fn load(dir: &Path, name: &'static str, scale: f64) -> Result<Self, String> {
-        let net = Net::load(&dir.join("yunet_2026may.onnx"), name)?;
+        // The zoo's file name, or the shorter one the spike used at first.
+        let file = ["face_detection_yunet_2026may.onnx", "yunet_2026may.onnx"]
+            .iter()
+            .map(|f| dir.join(f))
+            .find(|p| p.exists())
+            .unwrap_or_else(|| dir.join("face_detection_yunet_2026may.onnx"));
+        let net = Net::load(&file, name)?;
         let pad = |v: f64| (v / 32.0).ceil() as usize * 32;
         Ok(Self {
             name,
@@ -88,10 +94,17 @@ fn decode(outs: &[Out], w: usize, h: usize, thresh: f32) -> Result<Vec<Det>, Str
         let cols = w / s;
         let rows = h / s;
         let n = rows * cols;
-        if cls.data.len() < n || bbox.data.len() < 4 * n || kps.data.len() < 10 * n {
+        if cls.data.len() < n
+            || obj.data.len() < n
+            || bbox.data.len() < 4 * n
+            || kps.data.len() < 10 * n
+        {
             return Err(format!(
-                "yunet: stride {s} has {} cells, want {n}",
-                cls.data.len()
+                "yunet: stride {s} has {} cls, {} obj, {} bbox, {} kps values; want {n} cells",
+                cls.data.len(),
+                obj.data.len(),
+                bbox.data.len(),
+                kps.data.len()
             ));
         }
         let sf = s as f32;
