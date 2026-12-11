@@ -28,7 +28,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hootkey_a11y::win::{
-    Composed, Config as A11yConfig, WalkReport, WinA11y, foreground_exe, window_at,
+    Composed, Config as A11yConfig, WalkReport, WinA11y, foreground_exe, foreground_window,
+    window_at,
 };
 use hootkey_capture::Capture;
 use hootkey_capture::win::{ReadDevice, WinCapture};
@@ -132,6 +133,9 @@ struct Pending {
     stats: InvokeStats,
     composed: Option<Arc<Composed>>,
     exe: String,
+    /// The top-level window in front at the hotkey. Another one coming to
+    /// the front ends the hints (D-064).
+    front: Option<i64>,
     unix_ms: u64,
     keys: u32,
     /// Where the hint acted on came from.
@@ -531,6 +535,11 @@ impl App {
         let Some(r) = self.running.as_mut() else {
             return;
         };
+        // Before the invoke, so that another window coming to the front
+        // while it runs ends its hints too.
+        let front = matches!(e, HookEvent::Hotkey { .. })
+            .then(foreground_window)
+            .flatten();
         let result = r.engine.handle(e);
         let now = Timestamp::now();
         match result {
@@ -545,6 +554,7 @@ impl App {
                         stats,
                         composed: r.a11y.last_composed(),
                         exe: foreground_exe().unwrap_or_else(|| "?".into()),
+                        front,
                         unix_ms,
                         keys: 0,
                         source: None,
@@ -564,7 +574,16 @@ impl App {
                 }
                 self.finish_invoke(action_name(action), now, target);
             }
+            Ok(Outcome::Stale { at }) => {
+                // Where the click would have gone, and what is there now.
+                let target = target(r.engine.monitors(), at);
+                if let Some(p) = &mut self.pending {
+                    p.keys += 1;
+                }
+                self.finish_invoke("stale", now, target);
+            }
             Ok(Outcome::Cancelled) => self.finish_invoke("cancel", now, Target::default()),
+            Ok(Outcome::Mouse) => self.finish_invoke("mouse", now, Target::default()),
             Ok(Outcome::NothingToHint) => tracing::info!("hotkey: nothing to hint"),
             Ok(Outcome::Ignored) => {}
             Err(e) => {
@@ -633,6 +652,7 @@ impl App {
             vision_ms: vision_on.then(|| ms_between(s.snapshots, s.vision)),
             labels_ms: ms_between(s.vision, s.labelled),
             show_ms: ms_between(s.labelled, s.shown),
+            mark_ms: Some(ms_between(s.shown, s.marked)),
             t1_ms: t1.map(|t| ms_between(s.at, t)),
             t2_ms: t2.map(|t| ms_between(s.at, t)),
             list_ms: c.map(|c| c.list_time.as_secs_f64() * 1000.0),
@@ -793,9 +813,25 @@ impl App {
     /// overlays with it (D-023). Its place in the z-order changes only after
     /// this, so the overlays are raised half a second later.
     fn foreground_changed(&mut self) {
+        self.end_on_another_front();
         self.check_fullscreen();
         self.apply_power(false);
         self.window.set_timer(TIMER_RAISE, 500);
+    }
+
+    /// Hints up sit on a screen that changed once another top-level window
+    /// is in front than when they showed, so they go (D-064). One that comes
+    /// to the front again, as some apps do, changes nothing.
+    fn end_on_another_front(&mut self) {
+        let Some(r) = &mut self.running else {
+            return;
+        };
+        let then = self.pending.as_ref().map(|p| p.front);
+        if !r.engine.is_showing() || then.is_none_or(|f| f == foreground_window()) {
+            return;
+        }
+        r.engine.cancel();
+        self.finish_invoke("app", Timestamp::now(), Target::default());
     }
 
     /// Off the hotkey path, so that the next show needn't raise them.

@@ -37,9 +37,10 @@
 //! - Carbon's keyboard calls abort the process off the main thread (Spike
 //!   I), so [`MacKeyboard::new`] and [`MacLayout`] check that they're on it.
 //!
-//! [`ClickWatch`] is a second, listen-only tap, for the mouse buttons only:
-//! it reports whether the clicks [`MacInjector`] sends reach an app, for
-//! the invoke log.
+//! [`ClickWatch`] is a second, listen-only tap, for the mouse buttons and
+//! the wheel: it reports whether the clicks [`MacInjector`] sends reach an
+//! app, for the invoke log, and the user's own button-downs and scrolls
+//! while the keyboard is grabbed, which end the hints (D-064).
 //!
 //! With secure input on (a password field has the keyboard), macOS shows a
 //! tap almost no keys, so the hotkey can't work; [`secure_input`] says when.
@@ -405,6 +406,8 @@ struct TapContext {
 pub struct MacKeyboard {
     grabbed: Arc<AtomicBool>,
     waker: Option<Waker>,
+    /// Where the tap reports, once started, for [`MacKeyboard::mouse_report`].
+    events: Option<Sender<HookEvent>>,
     kinds: Arc<KindTable>,
     status: Arc<Status>,
     thread: Option<(RunLoopRef, JoinHandle<()>)>,
@@ -433,6 +436,7 @@ impl MacKeyboard {
         Ok(Self {
             grabbed: Arc::new(AtomicBool::new(false)),
             waker: None,
+            events: None,
             kinds: Arc::new(KindTable::new(kind_of)),
             status: Arc::new(Status::new()),
             thread: None,
@@ -480,6 +484,50 @@ impl MacKeyboard {
     pub fn grab_release(&self) -> GrabRelease {
         GrabRelease(self.grabbed.clone())
     }
+
+    /// For a [`ClickWatch`] to report the user's mouse to the engine, with
+    /// the keys, while this keyboard is grabbed. `None` until started.
+    pub fn mouse_report(&self) -> Option<MouseReport> {
+        Some(MouseReport {
+            grab: self.grab_release(),
+            events: self.events.clone()?,
+            waker: self.waker.clone(),
+        })
+    }
+}
+
+/// Where a [`ClickWatch`] reports the user's mouse while the keyboard is
+/// grabbed: into the keyboard's channel, waking its reader as a key does.
+#[derive(Clone)]
+pub struct MouseReport {
+    grab: GrabRelease,
+    events: Sender<HookEvent>,
+    waker: Option<Waker>,
+}
+
+impl std::fmt::Debug for MouseReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MouseReport")
+            .field("grabbed", &self.grab.is_grabbed())
+            .finish_non_exhaustive()
+    }
+}
+
+impl MouseReport {
+    /// Reports a mouse event of the user's, if the keyboard is grabbed.
+    /// `at` is when the event came, read before the grab is: a hotkey
+    /// after the check, with hints of its own, then comes after it too, and
+    /// the engine leaves those hints up.
+    fn user_mouse(&self, at: Timestamp) {
+        if !self.grab.is_grabbed() {
+            return;
+        }
+        // A closed channel means nobody listens any more.
+        let _ = self.events.send(HookEvent::Mouse { at });
+        if let Some(wake) = &self.waker {
+            wake();
+        }
+    }
 }
 
 /// Ends a [`MacKeyboard`]'s grab from any thread, as `set_grabbed(false)`
@@ -515,6 +563,7 @@ impl KeyboardGrab for MacKeyboard {
             return Err(InputError::NotAllowed);
         }
         self.status.stop.store(false, Ordering::Release);
+        self.events = Some(events.clone());
         let grab = GrabState::new(hotkey, self.grabbed.clone());
         let waker = self.waker.clone();
         let kinds = self.kinds.clone();
@@ -1062,9 +1111,10 @@ pub struct ClickSeen {
 }
 
 /// Reports whether each of Hootkey's clicks reached an app: a listen-only
-/// tap for the mouse buttons, on a thread of its own, at the annotated
-/// session level, where each event says which process it goes to. Only the
-/// events [`MacInjector`] sent are reported; the user's own clicks pass
+/// tap for the mouse buttons and the wheel, on a thread of its own, at the
+/// annotated session level, where each event says which process it goes
+/// to. The user's own button-downs, and scrolls that move something, go to
+/// a [`MouseReport`] while the keyboard is grabbed (D-064); the rest pass
 /// unread. It never holds an event up, and it sees no mouse moves.
 pub struct ClickWatch {
     stop: Arc<AtomicBool>,
@@ -1082,13 +1132,15 @@ impl std::fmt::Debug for ClickWatch {
 /// What the watch's callback works with. It lives on the watch's thread.
 struct WatchContext {
     seen: Sender<ClickSeen>,
+    user: Option<MouseReport>,
     me: i64,
     port: OnceCell<CFRetained<CFMachPort>>,
 }
 
 impl ClickWatch {
-    /// Needs Accessibility, as the keyboard's tap does.
-    pub fn start(seen: Sender<ClickSeen>) -> Result<Self, InputError> {
+    /// Needs Accessibility, as the keyboard's tap does. Without `user`, the
+    /// user's own mouse isn't reported.
+    pub fn start(seen: Sender<ClickSeen>, user: Option<MouseReport>) -> Result<Self, InputError> {
         if !accessibility_trusted() {
             return Err(InputError::NotAllowed);
         }
@@ -1100,6 +1152,7 @@ impl ClickWatch {
             .spawn(move || {
                 let ctx = WatchContext {
                     seen,
+                    user,
                     me: i64::from(std::process::id()),
                     port: OnceCell::new(),
                 };
@@ -1145,6 +1198,7 @@ fn run_watch(
         CGEventType::RightMouseUp,
         CGEventType::OtherMouseDown,
         CGEventType::OtherMouseUp,
+        CGEventType::ScrollWheel,
     ]
     .iter()
     .fold(0, |m, t| m | (1 << t.0));
@@ -1199,10 +1253,23 @@ unsafe extern "C-unwind" fn watch_callback(
     // SAFETY: `info` is the WatchContext the tap was made with. It is alive
     // until the tap is gone, and only this thread uses it.
     let ctx = unsafe { &*info.cast::<WatchContext>() };
+    let at = Timestamp::now();
     let pass = event.as_ptr();
     if kind == CGEventType::TapDisabledByTimeout || kind == CGEventType::TapDisabledByUserInput {
         if let Some(port) = ctx.port.get() {
             CGEvent::tap_enable(port, true);
+        }
+        return pass;
+    }
+    // SAFETY: the event is valid for the length of the call.
+    let e = Some(unsafe { event.as_ref() });
+    let field = |f| CGEvent::integer_value_field(e, f);
+    if kind == CGEventType::ScrollWheel {
+        let deltas = SCROLL_DELTAS.map(field);
+        if scroll_moves(deltas)
+            && let Some(user) = &ctx.user
+        {
+            user.user_mouse(at);
         }
         return pass;
     }
@@ -1215,28 +1282,52 @@ unsafe extern "C-unwind" fn watch_callback(
         CGEventType::OtherMouseUp => (false, MouseButton::Middle),
         _ => return pass,
     };
-    // SAFETY: the event is valid for the length of the call.
-    let e = Some(unsafe { event.as_ref() });
-    let field = |f| CGEvent::integer_value_field(e, f);
     let ours = field(CGEventField::EventSourceUserData) == CLICK_MARKER
         || field(CGEventField::EventSourceUnixProcessID) == ctx.me;
-    if ours {
-        let p = CGEvent::location(e);
-        let _ = ctx.seen.send(ClickSeen {
-            at: Timestamp::now(),
-            down,
-            button,
-            point: GlobalPoint::new(p.x, p.y),
-            count: field(CGEventField::MouseEventClickState),
-            to_pid: i32::try_from(field(CGEventField::EventTargetUnixProcessID)).unwrap_or(0),
-        });
+    if !ours {
+        if down && let Some(user) = &ctx.user {
+            user.user_mouse(at);
+        }
+        return pass;
     }
+    let p = CGEvent::location(e);
+    let _ = ctx.seen.send(ClickSeen {
+        at,
+        down,
+        button,
+        point: GlobalPoint::new(p.x, p.y),
+        count: field(CGEventField::MouseEventClickState),
+        to_pid: i32::try_from(field(CGEventField::EventTargetUnixProcessID)).unwrap_or(0),
+    });
     pass
+}
+
+/// A scroll's distances, in lines and in points, on both axes.
+const SCROLL_DELTAS: [CGEventField; 4] = [
+    CGEventField::ScrollWheelEventDeltaAxis1,
+    CGEventField::ScrollWheelEventDeltaAxis2,
+    CGEventField::ScrollWheelEventPointDeltaAxis1,
+    CGEventField::ScrollWheelEventPointDeltaAxis2,
+];
+
+/// Whether a scroll moves anything. Two fingers put on the trackpad send
+/// scroll events that move nothing, to stop a scroll's momentum; those
+/// don't end the hints.
+fn scroll_moves(deltas: [i64; 4]) -> bool {
+    deltas.iter().any(|&d| d != 0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_scroll_that_moves_counts() {
+        assert!(!scroll_moves([0; 4]), "fingers put down, or lifted");
+        assert!(scroll_moves([0, 0, -3, 0]), "a few points up");
+        assert!(scroll_moves([1, 0, 0, 0]), "a wheel's line");
+        assert!(scroll_moves([0, 0, 0, 12]), "sideways");
+    }
 
     #[test]
     fn an_events_age_is_read_in_nanoseconds_or_in_ticks() {

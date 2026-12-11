@@ -126,6 +126,26 @@ impl MockKeyboard {
         }));
         true
     }
+
+    /// Simulates the user's mouse: a button going down, or the wheel. True
+    /// if it was reported, which it is only while the keyboard is grabbed.
+    pub fn mouse(&self) -> bool {
+        let started = self
+            .shared
+            .started
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some((_, tx)) = started.as_ref() else {
+            return false;
+        };
+        if !self.is_grabbed() {
+            return false;
+        }
+        let _ = tx.send(HookEvent::Mouse {
+            at: Timestamp::now(),
+        });
+        true
+    }
 }
 
 impl KeyboardGrab for MockKeyboard {

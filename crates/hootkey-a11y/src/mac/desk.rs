@@ -273,11 +273,14 @@ pub fn list() -> Vec<Listed> {
 
 /// [`list`], and where Mission Control is up.
 pub fn listing() -> Listing {
+    try_listing().unwrap_or_default()
+}
+
+/// [`listing`], or `None` if the window server gave no list.
+pub fn try_listing() -> Option<Listing> {
     let option =
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
-    let Some(list) = CGWindowListCopyWindowInfo(option, 0) else {
-        return Listing::default();
-    };
+    let list = CGWindowListCopyWindowInfo(option, 0)?;
     // SAFETY: the call documents an array of dictionaries with CFString
     // keys.
     let list: CFRetained<CFArray<CFDictionary<CFString, CFType>>> =
@@ -319,7 +322,7 @@ pub fn listing() -> Listing {
             what,
         });
     }
-    out
+    Some(out)
 }
 
 /// Whether a window is Mission Control's backdrop. It is still left out

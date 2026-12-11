@@ -558,7 +558,8 @@ unsafe extern "C-unwind" fn callback(
                         shared.grabbed.store(false, Ordering::Release);
                     }
                 }
-                None => {}
+                // The grab reports no mouse; the tap's mouse watch would.
+                Some(HookEvent::Mouse { .. }) | None => {}
             }
             // M1 holds back a hotkey's Alt or Windows release and injects a
             // harmless key first, against Windows' menus and Start. Nothing
@@ -574,6 +575,7 @@ unsafe extern "C-unwind" fn callback(
                 let what = match (&first.report, kind) {
                     (Some(HookEvent::Hotkey { .. }), _) => "HOTKEY",
                     (Some(HookEvent::Key(_)), _) => "label key down",
+                    (Some(HookEvent::Mouse { .. }), _) => "mouse",
                     (None, _) if caps => "caps lock switched, no hotkey",
                     (None, CGEventType::KeyDown) if repeat => "repeat",
                     (None, CGEventType::KeyDown) => "key down",

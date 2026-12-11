@@ -35,14 +35,14 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use hootkey_core::{Monitor, MonitorId, Rect, Role, Timestamp};
+use hootkey_core::{GlobalPoint, Monitor, MonitorId, Rect, Role, Timestamp};
 
 use crate::clickable::Item;
 use crate::compose::{Composition, MonitorArea, WindowNow, WindowSnapshot, compose};
 use crate::geom::ScreenRect;
 use crate::schedule::{Policy, Reason};
 use crate::visibility::visible_pieces;
-use crate::{A11yError, A11yEvent, A11ySnapshot, AccessibilityProvider};
+use crate::{A11yError, A11yEvent, A11ySnapshot, AccessibilityProvider, Under};
 use desk::{Listed, Listing, NORMAL_LAYER, OVERVIEW_LAYER};
 pub use desk::{What, process_cycles};
 use observe::{Listener, Notice};
@@ -497,6 +497,16 @@ fn topmost_at(listed: &[Listed], dock_area: Option<ScreenRect>, x: i32, y: i32) 
     })
 }
 
+/// What is on top at a point in global points, rounded as a click there
+/// is: the window, by its number and frame, as [`topmost_at`] finds it.
+fn under_at(listed: &[Listed], dock_area: Option<ScreenRect>, p: GlobalPoint) -> Under {
+    let (x, y) = (p.x.round() as i32, p.y.round() as i32);
+    topmost_at(listed, dock_area, x, y).map_or(Under::Nothing, |l| Under::Window {
+        id: i64::from(l.id),
+        frame: l.rect,
+    })
+}
+
 /// The front window: the topmost normal one. Menus and other windows above
 /// the normal layer never are.
 fn front(listed: &[Listed]) -> Option<&Listed> {
@@ -915,6 +925,19 @@ impl AccessibilityProvider for MacA11y {
         rx
     }
 
+    /// One window listing, as the hotkey path's, and a lookup per point.
+    /// `None` without a listing: no list isn't no windows.
+    fn under(&self, points: &[GlobalPoint]) -> Option<Vec<Under>> {
+        let listed = desk::try_listing()?.windows;
+        let dock_area = lock(&self.shared.state).dock_area;
+        Some(
+            points
+                .iter()
+                .map(|&p| under_at(&listed, dock_area, p))
+                .collect(),
+        )
+    }
+
     fn gaps(&self, monitor: MonitorId) -> Option<Arc<[Rect]>> {
         let mut background = lock(&self.background);
         let now = Timestamp::now();
@@ -988,6 +1011,29 @@ mod tests {
         assert_eq!(at(800, 600, dock), None, "on the desktop");
         assert_eq!(at(500, 10, dock), Some(1), "on the menu bar");
         assert_eq!(at(500, 760, None), None, "the Dock not walked yet");
+    }
+
+    #[test]
+    fn what_is_under_a_point_is_the_topmost_window_with_its_frame() {
+        let window = ScreenRect::new(10, 30, 500, 500);
+        let list = [
+            listed(1, 24, What::MenuBar, ScreenRect::new(0, 0, 1000, 24)),
+            listed(2, 20, What::Dock, ScreenRect::new(0, 0, 1000, 800)),
+            listed(3, 0, What::Window, window),
+        ];
+        let dock = Some(ScreenRect::new(300, 740, 700, 800));
+        let under = |x, y| under_at(&list, dock, GlobalPoint::new(x, y));
+        assert_eq!(
+            under(100.4, 99.6),
+            Under::Window {
+                id: 3,
+                frame: window
+            }
+        );
+        assert_eq!(under(800.0, 600.0), Under::Nothing, "the desktop");
+        // Rounded as the click is: 9.5 goes to 10, inside the window.
+        assert_eq!(under(9.5, 100.0), under(10.0, 100.0));
+        assert_eq!(under(9.4, 100.0), Under::Nothing);
     }
 
     #[test]

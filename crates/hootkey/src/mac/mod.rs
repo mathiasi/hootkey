@@ -6,6 +6,7 @@ mod access;
 mod app;
 mod clicks;
 mod displays;
+mod front;
 mod hint_dump;
 mod measure;
 mod menu;

@@ -616,7 +616,8 @@ fn crate_grab(seconds: u64) -> Result<(), String> {
                     timeline.push((t, "released".into()));
                 }
             }
-            Err(RecvTimeoutError::Timeout) => {}
+            // Nothing here reports the mouse.
+            Ok(HookEvent::Mouse { .. }) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
         if mac::secure_input() != secure {

@@ -2,6 +2,11 @@
 //! Windows backends: the `WH_KEYBOARD_LL` hook around [`GrabState`],
 //! keyboard layouts through `ToUnicodeEx`, and mouse input through enigo
 //! (D-012).
+//!
+//! While the keyboard is grabbed, the hook's thread also holds a
+//! `WH_MOUSE_LL` hook, which reports the user's button-downs and wheel
+//! (D-064). Windows passes every mouse event through such a hook and waits
+//! for it, moves too, so it is there only while hints can be up.
 
 #![allow(
     unsafe_code,
@@ -26,8 +31,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
-    HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP, MSG, PostThreadMessageW, SetWindowsHookExW,
-    TranslateMessage, WH_KEYBOARD_LL, WM_QUIT,
+    HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
+    SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOWS_HOOK_ID, WM_APP,
+    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
+    WM_XBUTTONDOWN,
 };
 use windows::core::{Owned, PCWSTR};
 
@@ -39,11 +46,22 @@ use crate::{
 
 /// Marks the keys we inject, so the hook lets them pass untouched.
 const MASK_MARKER: usize = 0x484B_4D4B; // "HKMK"
+/// Marks the clicks we inject, so the mouse hook never takes one for the
+/// user's: one that comes after the next hotkey would end its hints.
+const CLICK_MARKER: usize = 0x484B_434B; // "HKCK"
 /// The key injected before a disguised Alt or Windows release. 0xE8 is an
 /// unassigned virtual key (AutoHotkey's default); see [`WinKeyboard::set_mask_key`].
 static MASK_VK: AtomicU16 = AtomicU16::new(0xE8);
 
 type Waker = Arc<dyn Fn() + Send + Sync>;
+
+/// Thread messages to the hook's thread: the mouse hook goes in when the
+/// keyboard is grabbed, and comes out when it is released.
+const MOUSE_ON: u32 = WM_APP + 1;
+const MOUSE_OFF: u32 = WM_APP + 2;
+
+/// A hook procedure, as `SetWindowsHookExW` takes it.
+type HookProc = unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT;
 
 struct HookContext {
     state: GrabState,
@@ -122,7 +140,7 @@ impl KeyboardGrab for WinKeyboard {
             .name("hootkey-keys".into())
             .spawn(move || {
                 // Removed when the loop, which keeps it running, ends.
-                let _hook = match install_hook() {
+                let _hook = match install_hook(WH_KEYBOARD_LL, hook_proc) {
                     Ok(h) => h,
                     Err(e) => {
                         let _ = ready_tx.send(Err(e.to_string()));
@@ -157,12 +175,15 @@ impl KeyboardGrab for WinKeyboard {
 
     fn set_grabbed(&self, grabbed: bool) {
         self.grabbed.store(grabbed, Ordering::Release);
+        if let Some((tid, _)) = &self.thread {
+            post(*tid, if grabbed { MOUSE_ON } else { MOUSE_OFF });
+        }
     }
 
     fn stop(&mut self) {
         if let Some((tid, handle)) = self.thread.take() {
-            // The hook goes with it.
-            post_quit(tid);
+            // The hooks go with it.
+            post(tid, WM_QUIT);
             let _ = handle.join();
         }
         clear_hook();
@@ -180,23 +201,45 @@ fn clear_hook() {
     *HOOK.lock().unwrap_or_else(PoisonError::into_inner) = None;
 }
 
-/// Installs the hook until it is dropped. It runs on this thread, which has
-/// to run a message loop.
-fn install_hook() -> windows::core::Result<Owned<HHOOK>> {
+/// Whether the keyboard is grabbed now, as the hook sees it.
+fn is_grabbed() -> bool {
+    HOOK.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(|ctx| ctx.state.is_grabbed())
+}
+
+/// Installs a low-level hook until it is dropped. It runs on this thread,
+/// which has to run a message loop.
+fn install_hook(id: WINDOWS_HOOK_ID, proc: HookProc) -> windows::core::Result<Owned<HHOOK>> {
     // SAFETY: plain query for this program's own module.
     let module = unsafe { GetModuleHandleW(PCWSTR::null()) }.ok();
     let module = module.map(Into::into);
-    // SAFETY: `hook_proc` is a low-level keyboard procedure in this module.
-    let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), module, 0) }?;
+    // SAFETY: `proc` is a low-level hook procedure of the kind `id` names, in
+    // this module.
+    let hook = unsafe { SetWindowsHookExW(id, Some(proc), module, 0) }?;
     // SAFETY: the hook just installed, which nothing else removes.
     Ok(unsafe { Owned::new(hook) })
 }
 
-/// This thread's message loop, until `WM_QUIT`.
+/// This thread's message loop, until `WM_QUIT`. At [`MOUSE_ON`] or
+/// [`MOUSE_OFF`] the mouse hook is put in or taken out as the grab is now,
+/// whichever came: a release's `MOUSE_OFF` can come after the next hotkey's
+/// `MOUSE_ON`.
 fn message_loop() {
+    let mut mouse: Option<Owned<HHOOK>> = None;
     let mut msg = MSG::default();
     // SAFETY: a valid out-pointer.
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+        if matches!(msg.message, MOUSE_ON | MOUSE_OFF) {
+            if !is_grabbed() {
+                mouse = None;
+            } else if mouse.is_none() {
+                // Without it, hints just aren't ended by the mouse.
+                mouse = install_hook(WH_MOUSE_LL, mouse_proc).ok();
+            }
+            continue;
+        }
         // SAFETY: the message GetMessageW just gave.
         let _ = unsafe { TranslateMessage(&msg) };
         // SAFETY: as above.
@@ -209,10 +252,10 @@ fn thread_id() -> u32 {
     unsafe { GetCurrentThreadId() }
 }
 
-/// Ends that thread's message loop.
-fn post_quit(tid: u32) {
+/// Posts a message to that thread: [`WM_QUIT`] ends its message loop.
+fn post(tid: u32, message: u32) {
     // SAFETY: plain call, which fails if the thread is gone.
-    let _ = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
+    let _ = unsafe { PostThreadMessageW(tid, message, WPARAM(0), LPARAM(0)) };
 }
 
 /// A virtual key's scan code, or the other way round. 0 if there is none.
@@ -252,6 +295,12 @@ fn handle(k: &KBDLLHOOKSTRUCT) -> bool {
     };
     let decision = ctx.state.on_key(RawKey { scan, down, at }, is_down);
     if let Some(event) = decision.report {
+        if matches!(event, HookEvent::Hotkey { .. }) {
+            // The hotkey grabbed the keyboard: the mouse hook goes in once
+            // this returns. Asked before the engine hears of it, so that its
+            // release, which takes the hook out, comes after.
+            post(thread_id(), MOUSE_ON);
+        }
         // A closed channel means nobody listens any more; the key is still ours.
         let _ = ctx.events.send(event);
         if let Some(wake) = &ctx.waker {
@@ -263,6 +312,56 @@ fn handle(k: &KBDLLHOOKSTRUCT) -> bool {
         disguised_release(k);
     }
     decision.swallow
+}
+
+unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 {
+        let at = Timestamp::now();
+        // SAFETY: for WH_MOUSE_LL with code >= 0, lparam points to an
+        // MSLLHOOKSTRUCT for the length of the call.
+        let m = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+        if m.dwExtraInfo != CLICK_MARKER {
+            on_mouse(wparam.0 as u32, at);
+        }
+    }
+    // SAFETY: passing the event on unchanged.
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+/// Whether a low-level mouse message ends the hints: a button going down,
+/// or the wheel. Moves and releases don't.
+fn ends_hints(message: u32) -> bool {
+    matches!(
+        message,
+        WM_LBUTTONDOWN
+            | WM_RBUTTONDOWN
+            | WM_MBUTTONDOWN
+            | WM_XBUTTONDOWN
+            | WM_MOUSEWHEEL
+            | WM_MOUSEHWHEEL
+    )
+}
+
+/// Reports the user's button-downs and wheel while the keyboard is
+/// grabbed. Once it isn't, the mouse hook asks to come out, in case nothing
+/// else did. `at` is when the event came, read before the grab is.
+fn on_mouse(message: u32, at: Timestamp) {
+    let hook = HOOK.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(ctx) = hook.as_ref() else {
+        return;
+    };
+    if !ctx.state.is_grabbed() {
+        post(thread_id(), MOUSE_OFF);
+        return;
+    }
+    if !ends_hints(message) {
+        return;
+    }
+    // A closed channel means nobody listens any more.
+    let _ = ctx.events.send(HookEvent::Mouse { at });
+    if let Some(wake) = &ctx.waker {
+        wake();
+    }
 }
 
 /// Whether Windows itself sees a modifier as down. It also knows about the
@@ -383,7 +482,11 @@ fn input_error<E: std::fmt::Display>(e: E) -> InputError {
 
 impl WinInjector {
     pub fn new() -> Result<Self, InputError> {
-        let enigo = Enigo::new(&Settings::default()).map_err(input_error)?;
+        let settings = Settings {
+            windows_dw_extra_info: Some(CLICK_MARKER),
+            ..Settings::default()
+        };
+        let enigo = Enigo::new(&settings).map_err(input_error)?;
         Ok(Self { enigo })
     }
 }
@@ -413,5 +516,31 @@ impl InputInjector for WinInjector {
                 .map_err(input_error)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_XBUTTONUP,
+    };
+
+    use super::*;
+
+    #[test]
+    fn button_downs_and_the_wheel_end_the_hints_but_moves_and_releases_dont() {
+        for m in [
+            WM_LBUTTONDOWN,
+            WM_RBUTTONDOWN,
+            WM_MBUTTONDOWN,
+            WM_XBUTTONDOWN,
+            WM_MOUSEWHEEL,
+            WM_MOUSEHWHEEL,
+        ] {
+            assert!(ends_hints(m), "{m:#x}");
+        }
+        for m in [WM_MOUSEMOVE, WM_LBUTTONUP, WM_RBUTTONUP, WM_XBUTTONUP] {
+            assert!(!ends_hints(m), "{m:#x}");
+        }
     }
 }

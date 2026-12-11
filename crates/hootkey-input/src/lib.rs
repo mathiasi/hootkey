@@ -76,8 +76,15 @@ impl Hotkey {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HookEvent {
-    Hotkey { at: Timestamp },
+    Hotkey {
+        at: Timestamp,
+    },
     Key(KeyEvent),
+    /// A mouse button went down or the wheel turned, by the user, while the
+    /// keyboard was grabbed (D-064). It reaches the app as usual.
+    Mouse {
+        at: Timestamp,
+    },
 }
 
 pub trait KeyboardGrab: Send {

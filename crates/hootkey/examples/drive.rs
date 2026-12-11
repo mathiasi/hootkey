@@ -6,6 +6,7 @@
 //!   drive check                 Accessibility, the lock, the displays, Hootkey
 //!   drive tree APP [DEPTH]      roles and frames in APP's windows, no text
 //!   drive run [options]         the run (see `run`'s options below)
+//!   drive ends [--out FILE]     what ends a hint session (D-064)
 //!
 //! A process started from a shell gets the shell's app's permissions, and
 //! Claude Code's has no Accessibility, so this is built as an app of its
@@ -56,13 +57,13 @@ mod mac {
     };
     use objc2_core_graphics::{
         CGEvent, CGEventFlags, CGEventTapInformation, CGEventTapLocation, CGEventTapOptions,
-        CGEventType, CGGetEventTapList, CGMouseButton, CGSessionCopyCurrentDictionary,
-        CGWindowListCopyWindowInfo, CGWindowListOption, kCGWindowAlpha, kCGWindowBounds,
-        kCGWindowLayer, kCGWindowOwnerPID,
+        CGEventType, CGGetEventTapList, CGMouseButton, CGScrollEventUnit,
+        CGSessionCopyCurrentDictionary, CGWindowListCopyWindowInfo, CGWindowListOption,
+        kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer, kCGWindowOwnerPID,
     };
     use serde_json::{Value, json};
 
-    const USAGE: &str = "usage: drive check | tree APP [DEPTH] | run [--minutes M] [--apps finder,chrome,claude] [--displays 2,1] [--latency N] [--pages DIR] [--reporter FILE] [--out FILE]";
+    const USAGE: &str = "usage: drive check | tree APP [DEPTH] | run [--minutes M] [--apps finder,chrome,claude] [--displays 2,1] [--latency N] [--pages DIR] [--reporter FILE] [--out FILE] | ends [--out FILE]";
 
     pub fn main() -> ExitCode {
         let args: Vec<String> = std::env::args().skip(1).collect();
@@ -70,6 +71,7 @@ mod mac {
             Some("check") => check(),
             Some("tree") => tree(&args[1..]),
             Some("run") => run(&args[1..]),
+            Some("ends") => ends(&args[1..]),
             _ => Err(USAGE.to_string()),
         };
         // Whatever happened, no modifier stays down.
@@ -2319,5 +2321,429 @@ mod mac {
                 r["why"].as_str().unwrap_or("")
             );
         }
+    }
+
+    // --- ends: what ends a hint session (D-064) -----------------------------
+
+    const TAB: u16 = 0x30;
+    /// From the hotkey until the hints are up.
+    const HINTS_UP_MS: u64 = 450;
+
+    /// A left click where the cursor is, as the user's.
+    fn click_here() {
+        let (x, y) = cursor();
+        for t in [CGEventType::LeftMouseDown, CGEventType::LeftMouseUp] {
+            if let Some(e) =
+                CGEvent::new_mouse_event(None, t, CGPoint { x, y }, CGMouseButton::Left)
+            {
+                post(&e);
+            }
+            sleep(ms(30));
+        }
+    }
+
+    /// A scroll where the cursor is, by `pixels`. Zero is what two fingers
+    /// resting on a trackpad send.
+    fn scroll(pixels: i32) {
+        if let Some(e) =
+            CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Pixel, 1, pixels, 0, 0)
+        {
+            post(&e);
+        }
+    }
+
+    /// ⌘Tab, with ⌘ held 300 ms after Tab, as a user's quick switch.
+    fn command_tab() {
+        let c = command();
+        modifier_event(c, true, c.flags);
+        settle(c, true);
+        sleep(ms(15));
+        key_event(TAB, true, c.flags);
+        sleep(ms(25));
+        key_event(TAB, false, c.flags);
+        sleep(ms(300));
+        modifier_event(c, false, 0);
+        settle(c, false);
+    }
+
+    /// Mission Control's key, through its app: it opens or closes.
+    fn toggle_mission_control() -> Result<(), String> {
+        Command::new("/usr/bin/open")
+            .args(["-a", "Mission Control"])
+            .status()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn mission_control_up() -> bool {
+        windows()
+            .iter()
+            .any(|w| w.layer == 19 && exe(w.pid) == "WindowManager")
+    }
+
+    /// Where `invoke` puts the cursor for a target: label a goes to it.
+    fn near(target: Frame) -> (f64, f64) {
+        let (cx, cy) = target.centre();
+        (
+            (cx + (target.w / 4.0).floor().min(3.0)).round(),
+            (cy + (target.h / 4.0).floor().min(2.0)).round(),
+        )
+    }
+
+    /// The hotkey with the cursor at `at`, then a wait for the hints. The
+    /// log's length before it.
+    fn hints_up(at: (f64, f64)) -> Result<u64, String> {
+        safe_to_press()?;
+        move_cursor(at);
+        sleep(ms(150));
+        let from = log_len();
+        hotkey();
+        sleep(ms(HINTS_UP_MS));
+        Ok(from)
+    }
+
+    /// The first label, a, aa or aaa, with ⌥ so that at most the cursor
+    /// moves: a key at a time, while Hootkey's tap is on (otherwise the key
+    /// would reach the app in front), until the invoke after `from` ends.
+    fn type_label_a_move(from: u64) -> Result<Option<Value>, String> {
+        for _ in 0..3 {
+            safe_to_press()?;
+            let pid = hootkey_pid().ok_or("Hootkey is no longer running")?;
+            wait_for(ms(500), || hootkey_tap(pid).filter(|t| t.0).map(|_| ()))
+                .ok_or("Hootkey's keyboard tap is off; not typing a label")?;
+            press(KEY_A, Action::Move.held());
+            if let Some(line) = line_within(from, ms(400)) {
+                return Ok(Some(line));
+            }
+        }
+        Ok(line_within(from, ms(1100)))
+    }
+
+    /// Whether an invoke ended because the screen changed under it.
+    fn ends_by_change(line: Option<&Value>) -> bool {
+        matches!(
+            line.and_then(|l| l["outcome"].as_str()),
+            Some("app" | "space" | "stale")
+        )
+    }
+
+    fn line_within(from: u64, limit: Duration) -> Option<Value> {
+        wait_for(limit, || log_since(from).pop())
+    }
+
+    /// Hints still up after `from` taken down by the hotkey, and its line.
+    fn end_with_hotkey(from: u64) -> Result<Value, String> {
+        safe_to_press()?;
+        hotkey();
+        line_within(from, ms(1500)).ok_or_else(|| "no line after the hotkey".to_string())
+    }
+
+    fn ends(args: &[String]) -> Result<(), String> {
+        let mut out = std::env::temp_dir().join("hootkey-ends.jsonl");
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
+            match a.as_str() {
+                "--out" => out = PathBuf::from(it.next().ok_or("--out needs a value")?),
+                other => return Err(format!("unknown option {other}\n{USAGE}")),
+            }
+        }
+        if !trusted() {
+            ask_for_trust();
+            return Err("drive.app isn't allowed under Accessibility".into());
+        }
+        if locked() {
+            return Err("the screen is locked".into());
+        }
+        let hootkey = hootkey_pid().ok_or("Hootkey isn't running (no panels)")?;
+        let d = displays()?.into_iter().next().ok_or("no display")?;
+        if let Some(w) = above_apps(d.frame).first() {
+            return Err(format!(
+                "a window of {} at layer {} covers the main display",
+                exe(w.pid),
+                w.layer
+            ));
+        }
+        let other = windows()
+            .iter()
+            .find(|w| w.layer == 0 && exe(w.pid) == "Claude" && w.frame.w >= 400.0)
+            .map(|w| w.pid)
+            .ok_or("Claude has no window on screen, to switch to")?;
+        println!("Hootkey pid {hootkey}; results to {}", out.display());
+        let work = std::env::temp_dir().join(format!("hootkey-drive-{}", std::process::id()));
+        fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+        let mut file = fs::File::create(&out).map_err(|e| e.to_string())?;
+        let front_before = front_pid();
+        let cursor_before = cursor();
+        let finder = Finder::new(&work, 1)?;
+        let window = finder.window(&d)?;
+        let placed = Instant::now();
+        sleep(ms(2000));
+        let (took, tries, right) = finder.fresh(&window, placed, FRESH_LIMIT)?;
+        println!("Finder's window: hints right {right} after {took:.1} s, {tries} moves");
+        if let Some(wait) = FIRST_SETTLE.checked_sub(placed.elapsed()) {
+            sleep(wait);
+        }
+        let mut rows = Vec::new();
+        let result = (|| -> Result<(), String> {
+            let app = El::app(finder.pid);
+            let home = window.frame().ok_or("our window has no frame")?;
+            let aim = |name: &str| -> Result<Frame, String> {
+                let row = Finder::row(&window, name).ok_or(format!("no row {name}"))?;
+                Finder::aim(&row).ok_or_else(|| "no cell".to_string())
+            };
+            // Clear of the rows and the status bar: a click there selects
+            // nothing.
+            let empty = (home.x + home.w * 0.6, home.y + home.h - 140.0);
+            let mut add =
+                |case: &str, expected: &str, line: Option<&Value>, ok: bool, note: &str| {
+                    let outcome = line.and_then(|l| l["outcome"].as_str()).unwrap_or("none");
+                    let row = json!({
+                        "case": case,
+                        "expected": expected,
+                        "outcome": outcome,
+                        "ok": ok,
+                        "note": note,
+                        "hints": line.map(|l| l["hints"].clone()),
+                        "mark_ms": line.map(|l| l["mark_ms"].clone()),
+                        "show_ms": line.map(|l| l["show_ms"].clone()),
+                        "total_ms": line.map(|l| l["total_ms"].clone()),
+                    });
+                    println!(
+                        "{:<28} expected {:<14} got {:<8} {}{}",
+                        case,
+                        expected,
+                        outcome,
+                        if ok { "ok" } else { "NOT OK" },
+                        if note.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({note})")
+                        }
+                    );
+                    let _ = writeln!(file, "{row}");
+                    rows.push(row);
+                };
+            let settle_front = || {
+                raise(&app, &window);
+                sleep(ms(800));
+            };
+
+            // A pick, with nothing changed: it acts.
+            settle_front();
+            let c1 = aim("c1")?;
+            let a = invoke(c1, Action::Click)?;
+            let line = a.record.as_ref();
+            let selected = Finder::row(&window, "c1").is_some_and(|r| Finder::selected(&r));
+            let got = line.and_then(|l| l["outcome"].as_str()) == Some("click");
+            add(
+                "pick, nothing changed",
+                "click",
+                line,
+                got && selected,
+                if selected { "" } else { "not selected" },
+            );
+            sleep(ms(600));
+            let m1 = aim("m1")?;
+            let a = invoke(m1, Action::Move)?;
+            let (cx, cy) = m1.centre();
+            let landed = (a.landed.0 - cx).abs() <= 1.0 && (a.landed.1 - cy).abs() <= 1.0;
+            let line = a.record.as_ref();
+            let got = line.and_then(|l| l["outcome"].as_str()) == Some("move");
+            add(
+                "move, nothing changed",
+                "move",
+                line,
+                got && landed,
+                if landed { "" } else { "not landed" },
+            );
+            sleep(ms(600));
+
+            // The user's mouse.
+            let from = hints_up(empty)?;
+            if let Some(l) = log_since(from).pop() {
+                add("click", "mouse", Some(&l), false, "ended before the click");
+            } else {
+                click_here();
+                let line = line_within(from, ms(1500));
+                let ok = line.as_ref().and_then(|l| l["outcome"].as_str()) == Some("mouse");
+                add("click", "mouse", line.as_ref(), ok, "");
+                if line.is_none() {
+                    end_with_hotkey(from)?;
+                }
+            }
+            sleep(ms(600));
+            let from = hints_up(empty)?;
+            scroll(-40);
+            let line = line_within(from, ms(1500));
+            let ok = line.as_ref().and_then(|l| l["outcome"].as_str()) == Some("mouse");
+            add("scroll", "mouse", line.as_ref(), ok, "");
+            if line.is_none() {
+                end_with_hotkey(from)?;
+            }
+            sleep(ms(600));
+
+            // A scroll that moves nothing, then 1.5 s of nothing: the hints
+            // stay up, so showing them changed no app.
+            let from = hints_up(empty)?;
+            scroll(0);
+            sleep(ms(1500));
+            let early = log_since(from).pop();
+            let line = match &early {
+                Some(l) => l.clone(),
+                None => end_with_hotkey(from)?,
+            };
+            let ok = early.is_none() && line["outcome"].as_str() == Some("cancel");
+            add(
+                "still scroll, then 1.5 s",
+                "cancel",
+                Some(&line),
+                ok,
+                if early.is_some() {
+                    "ended by itself"
+                } else {
+                    ""
+                },
+            );
+            sleep(ms(600));
+
+            // Another app in front, without a key.
+            settle_front();
+            let from = hints_up(near(c1))?;
+            El::app(other).set_bool("AXFrontmost", true);
+            let line = line_within(from, ms(1500));
+            let ok = line.as_ref().and_then(|l| l["outcome"].as_str()) == Some("app");
+            add("another app in front", "app", line.as_ref(), ok, "");
+            if line.is_none() {
+                end_with_hotkey(from)?;
+            }
+            settle_front();
+
+            // ⌘Tab with hints up: the grab takes it, or it gets through.
+            let from = hints_up(near(c1))?;
+            command_tab();
+            let line = line_within(from, ms(1200));
+            let note = match line.as_ref().and_then(|l| l["outcome"].as_str()) {
+                Some("app") => "got past the grab",
+                None => "taken by the grab",
+                Some(_) => "",
+            };
+            let line = match line {
+                Some(l) => l,
+                None => end_with_hotkey(from)?,
+            };
+            let ok = matches!(line["outcome"].as_str(), Some("app" | "cancel"));
+            add("cmd-tab", "app or cancel", Some(&line), ok, note);
+            settle_front();
+
+            // The window under the label moved before it was typed.
+            let from = hints_up(near(c1))?;
+            let start = cursor();
+            window.set_frame(Frame {
+                x: home.x + 300.0,
+                ..home
+            });
+            sleep(ms(500));
+            let line = type_label_a_move(from)?;
+            let still = (cursor().0 - start.0).abs() <= 0.5 && (cursor().1 - start.1).abs() <= 0.5;
+            let ok = line.as_ref().and_then(|l| l["outcome"].as_str()) == Some("stale") && still;
+            add(
+                "window moved, label typed",
+                "stale",
+                line.as_ref(),
+                ok,
+                if still { "" } else { "the cursor moved" },
+            );
+            if line.is_none() {
+                end_with_hotkey(from)?;
+            }
+            window.set_frame(home);
+            settle_front();
+            sleep(ms(2000));
+
+            // Mission Control opened with hints up.
+            let from = hints_up(near(c1))?;
+            toggle_mission_control()?;
+            let opened = wait_for(ms(2000), || mission_control_up().then_some(())).is_some();
+            sleep(ms(600));
+            let line = match log_since(from).pop() {
+                Some(l) => Some(l),
+                None => type_label_a_move(from)?,
+            };
+            let note = if opened {
+                ""
+            } else {
+                "Mission Control not seen"
+            };
+            add(
+                "Mission Control opened",
+                "app, space or stale",
+                line.as_ref(),
+                opened && ends_by_change(line.as_ref()),
+                note,
+            );
+            if line.is_none() {
+                end_with_hotkey(from)?;
+            }
+            if mission_control_up() {
+                toggle_mission_control()?;
+                let _ = wait_for(ms(2000), || (!mission_control_up()).then_some(()));
+            }
+            sleep(ms(1000));
+
+            // Hints in Mission Control (D-062), then it closed: the case
+            // CodeRabbit found.
+            settle_front();
+            toggle_mission_control()?;
+            if wait_for(ms(2000), || mission_control_up().then_some(())).is_none() {
+                return Err("Mission Control didn't open".into());
+            }
+            sleep(ms(1200));
+            let from = hints_up(d.frame.centre())?;
+            toggle_mission_control()?;
+            let closed = wait_for(ms(2000), || (!mission_control_up()).then_some(())).is_some();
+            sleep(ms(800));
+            let line = match log_since(from).pop() {
+                Some(l) => Some(l),
+                None => type_label_a_move(from)?,
+            };
+            let note = if closed {
+                ""
+            } else {
+                "Mission Control still up"
+            };
+            add(
+                "Mission Control closed",
+                "app, space or stale",
+                line.as_ref(),
+                closed && ends_by_change(line.as_ref()),
+                note,
+            );
+            if line.is_none() {
+                end_with_hotkey(from)?;
+            }
+            if mission_control_up() {
+                toggle_mission_control()?;
+            }
+            Ok(())
+        })();
+        if mission_control_up() {
+            let _ = toggle_mission_control();
+            sleep(ms(1000));
+        }
+        if let Err(e) = close_window(&window) {
+            eprintln!("drive: {e}");
+        }
+        release_modifiers();
+        move_cursor(cursor_before);
+        if let Some(pid) = front_before {
+            El::app(pid).set_bool("AXFrontmost", true);
+        }
+        let _ = fs::remove_dir_all(&work);
+        let bad = rows
+            .iter()
+            .filter(|r| !r["ok"].as_bool().unwrap_or(false))
+            .count();
+        println!("{} cases, {bad} not as expected", rows.len());
+        result
     }
 }

@@ -37,6 +37,10 @@ pub struct InvokeRecord {
     pub labels_ms: f64,
     /// Handing the hints to the overlays.
     pub show_ms: f64,
+    /// After the show, reading what is on top at each hint's click point,
+    /// to check before a click (D-064). `None` before that.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mark_ms: Option<f64>,
     /// Hotkey to the cursor monitor's frame reaching the compositor (t1).
     pub t1_ms: Option<f64>,
     /// Hotkey to the first hint seen on screen (t2): `--measure` only.
@@ -55,7 +59,11 @@ pub struct InvokeRecord {
     /// What vision's refresh of the cursor's monitor did at the hotkey.
     #[serde(flatten)]
     pub refresh: RefreshRecord,
-    /// How it ended: click, right_click, double_click, move, cancel or error.
+    /// How it ended: click, right_click, double_click, move, cancel, error
+    /// or released; since D-064, also `mouse` (the user's mouse took the
+    /// hints down), `app` or `space` (another app or Space came to the
+    /// front), and `stale` (a label typed, but its window had changed, so
+    /// nothing was clicked).
     pub outcome: String,
     /// Where the hint acted on came from: `a11y` or `vision`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -182,7 +190,7 @@ impl InvokeRecord {
 
 type Get = fn(&InvokeRecord) -> Option<f64>;
 
-const STEPS: [(&str, Get); 12] = [
+const STEPS: [(&str, Get); 13] = [
     ("hotkey to engine", |r| Some(r.queue_ms)),
     ("snapshots", |r| Some(r.snapshot_ms)),
     ("  listing windows", |r| r.list_ms),
@@ -195,6 +203,7 @@ const STEPS: [(&str, Get); 12] = [
     ("  hotkey to its end", |r| r.refresh.refresh_end_ms),
     ("merge and labels", |r| Some(r.labels_ms)),
     ("show calls", |r| Some(r.show_ms)),
+    ("windows under the hints", |r| r.mark_ms),
 ];
 
 const T1: (&str, Get) = ("hotkey to compositor (t1)", |r| r.t1_ms);

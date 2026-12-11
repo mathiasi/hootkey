@@ -2,6 +2,90 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-064 · 2026-12-11 · The mouse, or another app or Space in front, ends a hint session, and a label clicks only if its window is still under it
+
+- **Context:** each hint keeps its element's click point from the invoke, and typing its label clicks there (`act` in `hootkey-engine/src/lib.rs`). If the screen changes while the hints are up, the label clicks whatever is at that point now. CodeRabbit found it on PR #64, where a Mission Control thumbnail can go before its label is typed (D-062). But any hint goes stale when the scene changes, and the walked windows' labels already did in Mission Control before D-062.
+  - **What ends a session today:** the hotkey again, Esc, Backspace with nothing typed, a pick, nothing to hint, an error, and the grab ending without the engine: the Mac's watchdog, or Accessibility going (`released` in `mac/app.rs`). Pausing, a reload and a display change stop the hints, and so does Windows' lock.
+  - **The keyboard is grabbed, the mouse isn't.** While hints are up, every key-down is swallowed, modifiers too (`grab.rs`), so ⌘Tab, Alt+Tab and Win+Tab don't reach the system, if the hook sees them first. The overlays let the mouse through: the Mac's panels ignore it (`setIgnoresMouseEvents(true)` in `hootkey-overlay/src/mac.rs`), and Windows' are `WS_EX_TRANSPARENT`. Clicks, the wheel, trackpad swipes and hot corners all reach the system.
+  - **Nothing ends a session when something changes.** Neither `mac/app.rs` nor `win/mod.rs` does on a click, an app switch, a Space change or Mission Control closing.
+    - Windows already hears when another app comes to the front (`sys::watch_foreground`), but only to check for a full-screen app, set vision's power and raise the overlays.
+    - The Mac's `ClickWatch`, a listen-only tap for the mouse buttons, sees every click but reports only Hootkey's own, for the invoke line.
+  - **Mission Control goes** on a click on a thumbnail or the desktop, a trackpad swipe, a hot corner, the Mission Control key, or Ctrl+↑. Esc goes to Hootkey first.
+- **Options:** what each catches, costs and breaks.
+  - **A. A mouse button ends the session.** The click still goes on to the app.
+    - Mac: `ClickWatch` already sees every button event, and tells Hootkey's own apart. It would also report a button-down of the user's while the keyboard is grabbed, and wake the main queue as the keys do. No new tap. Hootkey's own click comes after the engine has released the grab, so it never ends its own session.
+    - Windows: a `WH_MOUSE_LL` hook on the keyboard hook's thread. Windows sends every mouse event through such a hook, moves too, and waits for it, so it is there only while the keyboard is grabbed: installed when the hotkey grabs it, removed when the engine releases it.
+    - Catches: a click on a thumbnail or the desktop in Mission Control, on another window, the Dock or the taskbar, or on a link in the same window, and the start of a drag.
+    - Breaks: a click or a drag with hints up takes them down. No hint workflow uses the mouse. A trackpad brushed into a tap-to-click ends the session too.
+  - **B. The wheel ends it too.** Scrolling moves what is under the labels without changing any window, so within one window only this sees it.
+    - Mac: scroll events in `ClickWatch` too. It then sees every scroll all day, and returns at once while nothing is grabbed. Windows: `WM_MOUSEWHEEL` and `WM_MOUSEHWHEEL` in A's hook.
+    - Breaks: after a trackpad flick, macOS keeps scrolling for about a second (momentum). Hints shown then come down at the next momentum event. They would sit on moving content otherwise.
+  - **C. Another app or Space in front ends it.**
+    - Mac: NSWorkspace's `didActivateApplication` and `activeSpaceDidChange` notifications, on the main thread, as `displays.rs` watches the screens.
+    - Windows: the foreground hook that is already there, when the top-level window in front isn't the one that was at the invoke.
+    - Catches: an app that comes to the front by itself, such as a dialog or a clicked notification, a Space or desktop switched by a swipe, and ⌘Tab if it gets past the tap.
+    - Misses: Mission Control opening and closing, which as far as is known changes neither; and changes within one app.
+    - Breaks: nothing known. The Mac's panels and Windows' overlays never activate, so showing the hints shouldn't set it off; to be checked in the app.
+  - **D. The click is checked first.** When the hints show, the app notes the window on top at each hint's click point, and its frame. Before a pick's click it looks again. If another window is there, or the same one at another place or size, nothing is clicked, the session ends, and the invoke line says `stale`.
+    - Mac: one window listing after the hints show and one before the click, the call the hotkey path already makes, plus a lookup per hint. The panels are flushed at show, so the listing after it doesn't hold the hints back. Windows: `WindowFromPoint` per hint after the show, and once before the click.
+    - Catches: any change that puts another window under a label, whatever made it: Mission Control closing by a swipe, a hot corner or its key, a window that moved or closed, another Space.
+    - Misses: changes within one window, such as scrolling or a page loading. The stale labels stay up until one is typed.
+    - Breaks: a hint under a window that was there at the invoke and has gone since, such as a tooltip, is refused though its element is still there.
+  - **E. D's check every 100 ms while hints are up,** so stale hints come down by themselves, such as after Mission Control closes by a swipe.
+    - Mac: a listing on the main thread each time, which handles the keys too: 1.6 ms at p50, 6.8 ms at p99 (Measurements), about 8 times in a pick's 0.8 s at p50. Windows: the lookups each time.
+  - **F. The mouse is taken too.** The buttons and the wheel are swallowed while hints are up, and end the session. Nothing the mouse does can change the screen, but the user's click is lost and has to be made again. Swipes and hot corners still get through.
+- **Decision:** A, B, C and D, on both platforms. A, B and C take the hints down as soon as you do something else, and D keeps a stale label from clicking whatever is there now, whatever changed the screen. Not E: D already stops the click, and E would only take the labels down sooner, for a listing on the main thread every 100 ms. Not F: it loses your click.
+  - **The engine** (`hootkey-engine`):
+    - A new `HookEvent::Mouse` while hints are up takes them down and releases the keyboard: `Outcome::Mouse`, and `mouse` on the invoke line. Its time is read before the hook checks the grab, so one stamped before the session's hotkey was seen while the hints before were up. It leaves the new hints up.
+    - Once the hints are shown, the engine asks the provider what is on top at each click point: `AccessibilityProvider::under`, new, whose default can't tell. Before a pick's move and click, it asks again at that point. If something else is there, nothing is moved or clicked: `Outcome::Stale`, and `stale` on the invoke line, with the app now at the point. Where the provider can't tell, at the invoke or at the pick, it clicks as before. A provider that can't read a window list or a frame says it can't tell, rather than answer with an empty one.
+    - The invoke line's new `mark_ms` is that read, after the show.
+    - **What the check can't see:** a window that moved during the invoke, between the snapshot the hints came from and that read. Its labels were drawn in the wrong place already, as before D-064. Reading before the show would hold the hints back by about 1 ms and still miss a move before it, since the snapshot and vision come earlier. Only each element's own window and frame, from its walk, would close the gap. CodeRabbit raised it on #67; it was left as it is.
+    - **A mouse report later than a label key (the Mac):** the click watch and the keyboard tap are taps of their own, on threads of their own, so a scroll's report could in principle come after the label key typed next. The label would then act on scrolled content in the same window and frame, as before D-064. The watch would have to fall behind by more than the time between a scroll and the next key. Only one tap for both, the active keyboard tap taking the mouse too, would keep them in order, and every click and scroll would then wait on it. CodeRabbit raised it on #67; it was left as it is.
+  - **The Mac:**
+    - `ClickWatch` takes the wheel too. While the keyboard is grabbed, a button-down that isn't Hootkey's, or a scroll that moves something, goes into the keyboard's channel and wakes the main queue, as a key does (`MacKeyboard::mouse_report`). The scroll events that two fingers put on the trackpad send move nothing, and don't count.
+    - `mac/front.rs` watches NSWorkspace's app and Space notifications. Hints up then go, with `app` or `space` on the invoke line. Only hints from an invoke that started before macOS said so: a hotkey handled in between already saw the new screen.
+    - `under`: one window listing (`desk::try_listing`), and per point the topmost window there (`topmost_at`), by its number and frame. The Dock counts only where its items are, as for the click's log line.
+  - **Windows:**
+    - While the keyboard is grabbed, the hook's thread also holds a `WH_MOUSE_LL` hook, which reports button-downs and both wheels. Hootkey's own clicks carry a marker of their own (enigo's `dwExtraInfo`), and the hook skips them: one injected after the next hotkey would otherwise end that hotkey's hints. The keyboard hook asks for it when the hotkey grabs, `set_grabbed(false)` asks for it to go, and it asks to go if it finds the grab gone. Each ask is done as the grab is when it comes, since a release's can come after the next hotkey's.
+    - `foreground_changed` ends the hints when the top-level window in front isn't the one that was at the hotkey, read before the invoke: `app` on the invoke line.
+    - `under`: per point, `WindowFromPoint`'s top-level window, as composing does for each element, and its frame from DWM only. `GetWindowRect`, the fallback elsewhere, includes the invisible resize borders, so a read of each kind would differ for a window that didn't change.
+
+  Accepted by the user on 2026-12-11.
+- **Measurements:**
+  - Before, from the Mac's `invokes.jsonl`: 2,440 invokes from 2026-12-03 to 12-10, many of them driven runs.
+    - The window listing on the hotkey path (`list_ms`): 1.62 ms p50, 2.88 ms p90, 6.76 ms p99, 17.05 ms at most.
+    - How long hints are up: until a pick, 0.81 s p50 and 1.84 s p90 (n = 1,447); until a cancel, 0.52 s p50 (n = 992).
+  - **A driven run on the Mac, 2026-12-11, with your OK** (`drive ends`, `crates/hootkey/examples/drive.rs`). This branch's release build ran from the internal disk, with injected events and a Finder window of the driver's own on the main display. Hints were 435–495 a session, 52 in Mission Control. Ten cases, twice; the second time all ten went as expected:
+    - A pick with nothing changed clicked, and a move only moved, onto the target.
+    - A click, and a scroll, with hints up: `mouse`.
+    - A scroll that moves nothing, then 1.5 s idle: the hints stayed up until the hotkey (`cancel`). No session in either run ended by itself, so showing the hints posts no app change.
+    - Another app brought to the front through Accessibility: `app`.
+    - ⌘Tab: the grab took it, and the hints stayed up until the hotkey.
+    - Our window moved 300 pt, then its label typed: `stale`, and the cursor didn't move.
+    - Mission Control opened with hints up: no `app` or `space`; the label then typed: `stale`. In Mission Control the window list has another window at the point.
+    - Hints in Mission Control, then Mission Control closed: no `app` or `space`; the label then typed: `stale`. That is the case CodeRabbit found.
+    - The first run's two misses were the driver's: it typed one key of a two-key label.
+    - `mark_ms`: 1.03 ms p50, 0.57 to 2.97 ms (n = 22).
+    - **Again after CodeRabbit's fixes, on the build merged with main** (#65's changes): all ten as expected, and no warning or error in Hootkey's log. `mark_ms`: 1.02 ms p50, 4.66 ms at most (n = 11).
+  - **A driven run on Windows, 2026-12-11, with your OK.** This branch's release build at `933649d`, the default one, built on the Windows PC with its MSVC toolchain, ran in place of the `uiAccess` build. A PowerShell driver, since added as `scripts/ends-run.ps1`, injected the keys with `keybd_event` and the mouse with `SendInput`, against three WinForms windows of its own on the primary display. Hints were 590–598 a session, with vision on. All 14 cases went as expected, and Hootkey's log had no warning or error:
+    - A click with no hints up, twice: no invoke line, and the click reached the window.
+    - A pick with nothing changed clicked its button, and a move only moved, to within 1 px of the button's centre. A pick after all the other cases clicked too.
+    - A label's last key and the hotkey back to back, 15 ms apart: `click`, and the new hints stayed up until Esc (`cancel`). The pick's own click didn't end them.
+    - A click with hints up: `mouse`, and the click reached the window. The wheel, and the horizontal wheel: `mouse`.
+    - Six mouse moves, then 0.8 s idle: the hints stayed up until Esc (`cancel`).
+    - Another window of the same app brought to the front: `app`. No session ended by itself, so showing the hints changes no window in front.
+    - The window moved 100 px, then its label typed: `stale`, and the cursor didn't move.
+    - Another window put above the label's point without activating it: `stale`, with the first one still in front.
+    - The label's window closed, not the one in front: `stale`.
+    - `mark_ms`: 3.10 ms p50, 2.55 to 8.38 ms (n = 13). That is about three times the Mac's, for a fifth more hints: about 5 µs a hint for `WindowFromPoint` and its DWM frame.
+    - `cargo test --workspace --all-features` passes there too, 492 tests, the new Windows one among them, and so do `cargo fmt --check` and clippy with `-D warnings`.
+- **Not measured:**
+  - Windows: the `uiAccess` build, displays other than the primary, apps running as administrator, a virtual desktop switch, and real hands: the run's keys and mouse were injected.
+  - A Space or desktop switch with hints up: each display here has one Space.
+  - Whether Ctrl+←, Ctrl+→ and Ctrl+↑ get past the Mac's tap while the keyboard is grabbed, as ⌘Tab doesn't. The Mission Control key comes as a system-defined event, which the tap doesn't ask for.
+  - Whether trackpad swipes reach a session tap as events that A or B could see, on the Mac or on Windows.
+  - Real hands on the Mac: the run's keys, clicks and scrolls were injected at the HID tap, where the system's own go through.
+
 ## D-063 · 2026-12-10 · Gaze reads the C920 through Media Foundation, with exclusive use, at 640×480 YUY2 and 10 fps; calls need the tray pause
 
 - **Context:** M4's gaze keeps the camera warm while its toggle is on ([M4.md](plans/M4.md)). Step 1, Spike M ([M-webcam.md](spikes/M-webcam.md)), was to pick the API and the size. It was also to find out whether a video call can still use the C920 while Hootkey reads it (M4.md, Risks: "an always-warm Hootkey would block calls").

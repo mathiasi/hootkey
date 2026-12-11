@@ -12,6 +12,11 @@
 //! boxes are taken at `vision_budget` from the hotkey, merged with
 //! accessibility's elements per monitor ([`hootkey_core::merge`]), and
 //! ranked with them. Hints never change once shown.
+//!
+//! The screen can change under them, though (D-064). The user's mouse ends
+//! the hints ([`HookEvent::Mouse`]). When they show, the engine notes what
+//! is on top at each click point, and a typed label whose point has
+//! something else there now clicks nothing ([`Outcome::Stale`]).
 
 #![forbid(unsafe_code)]
 
@@ -22,7 +27,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use hootkey_a11y::AccessibilityProvider;
+use hootkey_a11y::{AccessibilityProvider, Under};
 use hootkey_core::labels::{self, LabelError, Narrowed};
 use hootkey_core::merge::{MergeRules, keep_vision};
 use hootkey_core::{
@@ -146,6 +151,9 @@ pub struct InvokeStats {
     pub labelled: Timestamp,
     /// After the last show call returned.
     pub shown: Timestamp,
+    /// After what is on top at each click point was read, to check before
+    /// a click (D-064).
+    pub marked: Timestamp,
     pub hints: usize,
     /// Of `hints`, those on vision's boxes.
     pub vision_hints: usize,
@@ -196,6 +204,14 @@ pub enum Outcome {
         source: Source,
     },
     Cancelled,
+    /// The user's mouse was used while hints were up, so they were taken
+    /// down and the keyboard released (D-064).
+    Mouse,
+    /// A label was typed, but what is on top at its click point `at` isn't
+    /// what was there when the hints showed, so nothing was done (D-064).
+    Stale {
+        at: GlobalPoint,
+    },
 }
 
 enum State {
@@ -205,6 +221,9 @@ enum State {
         labels: Vec<Label>,
         elements: Vec<Element>,
         typed: Vec<PhysicalKey>,
+        /// What was on top at `elements[i]`'s click point once the hints
+        /// showed; `None` if the provider can't tell.
+        under: Option<Vec<Under>>,
         /// What each alphabet key printed when they were drawn.
         printed: Vec<(PhysicalKey, char)>,
     },
@@ -306,6 +325,7 @@ where
             elements,
             typed,
             printed,
+            ..
         } = &self.state
         else {
             return Vec::new();
@@ -333,6 +353,7 @@ where
             HookEvent::Hotkey { at } => self.invoke(at),
             HookEvent::Key(k) if k.down => self.key(k.key, k.modifiers),
             HookEvent::Key(_) => Ok(Outcome::Ignored),
+            HookEvent::Mouse { at } => Ok(self.mouse(at)),
         };
         // A failed invoke must never leave the keyboard swallowing keys.
         if result.is_err() {
@@ -467,13 +488,22 @@ where
             .iter()
             .filter(|e| e.source == Source::Vision)
             .count();
+        let shown = Timestamp::now();
+        // After the show, so it doesn't hold the hints back.
+        let under = elements
+            .iter()
+            .map(|e| self.click_at(e).ok())
+            .collect::<Option<Vec<GlobalPoint>>>()
+            .and_then(|points| self.parts.a11y.under(&points))
+            .filter(|u| u.len() == elements.len());
+        let marked = Timestamp::now();
         self.state = State::Showing {
             labels,
             elements,
             typed: Vec::new(),
+            under,
             printed,
         };
-        let shown = Timestamp::now();
         self.last_invoke = Some(InvokeStats {
             at,
             started,
@@ -481,6 +511,7 @@ where
             vision,
             labelled,
             shown,
+            marked,
             hints,
             vision_hints,
             vision_boxes,
@@ -519,11 +550,24 @@ where
             .ok_or(EngineError::NoMonitors)
     }
 
+    /// The user's mouse at `at`: what it does may change what is under the
+    /// hints, so they go. Not hints from a hotkey after it: the report was
+    /// on its way from the hints before.
+    fn mouse(&mut self, at: Timestamp) -> Outcome {
+        let before = self.last_invoke.as_ref().is_some_and(|s| at < s.at);
+        if !self.is_showing() || before {
+            return Outcome::Ignored;
+        }
+        self.finish();
+        Outcome::Mouse
+    }
+
     fn key(&mut self, key: PhysicalKey, modifiers: Modifiers) -> Result<Outcome, EngineError> {
         let State::Showing {
             labels,
             elements,
             typed,
+            under,
             ..
         } = &mut self.state
         else {
@@ -550,8 +594,9 @@ where
         let remaining = match labels::narrow(labels, typed) {
             Narrowed::Exact(i) => {
                 let element = elements[i];
+                let then = under.as_ref().and_then(|u| u.get(i).copied());
                 let action = self.config.actions.pick(modifiers);
-                return self.act(element, action);
+                return self.act(element, action, then);
             }
             Narrowed::Nothing => {
                 // Drop the key; what was typed before still matches.
@@ -564,16 +609,35 @@ where
         Ok(Outcome::Narrowed { remaining })
     }
 
-    fn act(&mut self, element: Element, action: Action) -> Result<Outcome, EngineError> {
+    /// Where a click on `e` goes, in global coordinates.
+    fn click_at(&self, e: &Element) -> Result<GlobalPoint, EngineError> {
+        self.monitors
+            .iter()
+            .find(|m| m.id == e.monitor)
+            .map(|m| m.to_global(e.click_point))
+            .ok_or(EngineError::UnknownMonitor(e.monitor))
+    }
+
+    /// Does `action` on `element`, unless something else is on top at its
+    /// click point than `then`, what was there when the hints showed.
+    fn act(
+        &mut self,
+        element: Element,
+        action: Action,
+        then: Option<Under>,
+    ) -> Result<Outcome, EngineError> {
         self.last_target = Some(element);
         // Hide first so the target app sees its own window, not ours.
         self.finish();
-        let monitor = self
-            .monitors
-            .iter()
-            .find(|m| m.id == element.monitor)
-            .ok_or(EngineError::UnknownMonitor(element.monitor))?;
-        let at = monitor.to_global(element.click_point);
+        let at = self.click_at(&element)?;
+        // Another window there, or the same one moved: the click would go to
+        // whatever is there now.
+        if let Some(then) = then
+            && let Some(now) = self.parts.a11y.under(&[at])
+            && now.first() != Some(&then)
+        {
+            return Ok(Outcome::Stale { at });
+        }
         let back = (self.config.actions.restore_cursor && action != Action::Move)
             .then(|| self.parts.injector.cursor().ok())
             .flatten();

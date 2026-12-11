@@ -198,6 +198,7 @@ mod live {
                     let at = match event {
                         HookEvent::Hotkey { at } => at,
                         HookEvent::Key(k) => k.at,
+                        HookEvent::Mouse { at } => at,
                     };
                     while presented_rx.try_recv().is_ok() {}
                     let outcome = engine.handle(event);
@@ -215,6 +216,10 @@ mod live {
                         Ok(Outcome::Narrowed { remaining }) => println!("  {remaining} left"),
                         Ok(Outcome::NoMatch) => println!("  no label goes on like that"),
                         Ok(Outcome::Cancelled) => println!("  cancelled"),
+                        Ok(Outcome::Mouse) => println!("  the mouse took the hints down"),
+                        Ok(Outcome::Stale { .. }) => {
+                            println!("  another window is under that label now; nothing done");
+                        }
                         Ok(Outcome::NothingToHint) => println!("hotkey: nothing to hint"),
                         Ok(Outcome::Ignored) => {}
                         Err(e) => println!("engine: {e}"),
@@ -911,6 +916,7 @@ mod live {
                     let at = match event {
                         HookEvent::Hotkey { at } => at,
                         HookEvent::Key(k) => k.at,
+                        HookEvent::Mouse { at } => at,
                     };
                     while presented_rx.try_recv().is_ok() {}
                     let outcome = engine.handle(event);
@@ -929,6 +935,10 @@ mod live {
                         Ok(Outcome::Narrowed { remaining }) => println!("  {remaining} left"),
                         Ok(Outcome::NoMatch) => println!("  no label goes on like that"),
                         Ok(Outcome::Cancelled) => println!("  cancelled"),
+                        Ok(Outcome::Mouse) => println!("  the mouse took the hints down"),
+                        Ok(Outcome::Stale { .. }) => {
+                            println!("  another window is under that label now; nothing done");
+                        }
                         Ok(Outcome::NothingToHint) => println!("hotkey: nothing to hint"),
                         Ok(Outcome::Ignored) => {}
                         Err(e) => println!("engine: {e}"),

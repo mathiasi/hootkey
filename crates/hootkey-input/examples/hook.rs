@@ -122,7 +122,8 @@ fn main() {
                     grabbed_at = None;
                 }
             }
-            Err(RecvTimeoutError::Timeout) => {}
+            // Nothing here reports the mouse.
+            Ok(HookEvent::Mouse { .. }) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
         if grabbed_at.is_some_and(|t| t.elapsed() > Duration::from_secs(10)) {
@@ -223,7 +224,8 @@ fn main() {
                     grabbed_at = None;
                 }
             }
-            Err(RecvTimeoutError::Timeout) => {}
+            // Nothing here reports the mouse.
+            Ok(HookEvent::Mouse { .. }) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
         if grabbed_at.is_some_and(|t| t.elapsed() > Duration::from_secs(10)) {
