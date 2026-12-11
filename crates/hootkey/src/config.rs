@@ -6,7 +6,7 @@
 use std::fs;
 use std::path::Path;
 
-use hootkey_core::{Modifiers, PhysicalKey};
+use hootkey_core::{DEFAULT_ALPHABET, Modifiers, PhysicalKey};
 use hootkey_engine::power::VisionMode;
 use hootkey_engine::{ActionModifier, Actions};
 use hootkey_input::Hotkey;
@@ -416,7 +416,12 @@ pub fn resolve(file: &File) -> (Settings, Vec<String>) {
     let n = &mut notes;
 
     let hotkey = or_default(n, "hotkey", parse_hotkey(&file.hotkey), Hotkey::DEFAULT);
-    let fallback = parse_alphabet(&d.alphabet, &hotkey).unwrap_or_default();
+    // The default, less the hotkey's key if it is one of them, such as A in
+    // Ctrl+A: a label key can't be the hotkey too.
+    let fallback: Vec<PhysicalKey> = DEFAULT_ALPHABET
+        .into_iter()
+        .filter(|&k| k != hotkey.key)
+        .collect();
     let alphabet = or_default(
         n,
         "alphabet",
@@ -542,8 +547,9 @@ pub fn log_notes(notes: &[String]) {
 }
 
 /// What the owl's tooltip says about the config's notes, in at most `max`
-/// characters: the first one's first line, shortened if need be, and how
-/// many more the log has. `None` without notes.
+/// UTF-16 units, as Windows stores a tooltip: the first one's first line,
+/// shortened if need be, and how many more the log has. `None` without
+/// notes.
 #[cfg_attr(
     not(windows),
     allow(dead_code, reason = "the Mac's tooltip is fixed text (D-065)")
@@ -556,14 +562,33 @@ pub fn summary(notes: &[String], max: usize) -> Option<String> {
         0 => String::new(),
         n => format!(" (and {n} more in the log)"),
     };
-    let room = max.saturating_sub(head.chars().count() + tail.chars().count());
-    let first: String = if first.chars().count() <= room {
+    let room = max.saturating_sub(utf16_len(head) + utf16_len(&tail));
+    let first = if utf16_len(first) <= room {
         first.into()
     } else {
-        let kept = first.chars().take(room.saturating_sub(1));
-        kept.chain(['…']).collect()
+        // "…" is one unit.
+        let mut kept = utf16_prefix(first, room.saturating_sub(1));
+        kept.push('…');
+        kept
     };
     Some(format!("{head}{first}{tail}"))
+}
+
+/// How many UTF-16 units `s` takes: two for an emoji, one for most else.
+pub fn utf16_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+/// The longest start of `s` that fits in `max` UTF-16 units, cut between
+/// characters.
+pub fn utf16_prefix(s: &str, max: usize) -> String {
+    let mut used = 0;
+    s.chars()
+        .take_while(|c| {
+            used += c.len_utf16();
+            used <= max
+        })
+        .collect()
 }
 
 /// Parses the text of a config file.
@@ -613,7 +638,6 @@ pub fn load(path: &Path) -> (Settings, Vec<String>) {
 
 #[cfg(test)]
 mod tests {
-    use hootkey_core::DEFAULT_ALPHABET;
     use hootkey_engine::Action;
 
     use super::*;
@@ -762,6 +786,19 @@ mod tests {
     }
 
     #[test]
+    fn the_summary_counts_utf_16_units_as_the_tray_does() {
+        // Each emoji is two units: counted as characters, the count would
+        // be cut off.
+        let emoji = format!("hotkey = \"{}\"\nvision = \"sometimes\"\n", "😀".repeat(40));
+        let (_, problems) = parse(&emoji);
+        let s = summary(&problems, 60).unwrap();
+        assert!(utf16_len(&s) <= 60, "{s:?}");
+        assert!(s.ends_with("… (and 1 more in the log)"), "{s:?}");
+        assert_eq!(utf16_prefix("a😀b", 2), "a");
+        assert_eq!(utf16_prefix("a😀b", 3), "a😀");
+    }
+
+    #[test]
     fn a_bad_log_filter_gets_a_note_and_info() {
         let (settings, problems) = parse("log = \"info,hootkey=debug\"\n");
         assert!(problems.is_empty(), "{problems:?}");
@@ -836,6 +873,25 @@ mod tests {
             parse_alphabet(&names(&["KeyQ", "KeyW"]), &hotkey),
             Ok(vec![PhysicalKey::KeyQ, PhysicalKey::KeyW])
         );
+    }
+
+    #[test]
+    fn the_fallback_alphabet_leaves_out_the_hotkeys_key() {
+        let without_a: Vec<PhysicalKey> = DEFAULT_ALPHABET
+            .into_iter()
+            .filter(|&k| k != PhysicalKey::KeyA)
+            .collect();
+        // A bad alphabet with A as the hotkey's key, and the default
+        // alphabet itself, which holds A: either way nine keys, not none.
+        for file in [
+            "hotkey = \"Ctrl+KeyA\"\nalphabet = [\"F1\", \"KeyQ\"]\n",
+            "hotkey = \"Ctrl+KeyA\"\n",
+        ] {
+            let (settings, problems) = parse(file);
+            assert_eq!(settings.engine.alphabet, without_a, "{file}");
+            assert_eq!(problems.len(), 1, "{problems:?}");
+        }
+        assert_eq!(parse("").0.engine.alphabet, DEFAULT_ALPHABET.to_vec());
     }
 
     #[test]

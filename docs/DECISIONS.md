@@ -20,14 +20,16 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
     - **No function key on a label.** F1 to F24 print nothing on any layout, so every label on one would read "?" and the labels couldn't be told apart. The alphabet refuses them, with `prints nothing, so it can't be on a label`. F1 to F12 were taken before, with the same "?".
     - **`log` is checked with the rest.** The config parses the filter as the log does (`Targets`), and a bad one gets a note and `info`, like any value. Before, only the start that fell back noted it, so reloading the same bad filter took the dot away.
     - **The notes reach the log whatever `log` says.** They are logged under `hootkey::config::notes`, which each app's filter lets through at warn (`config::with_notes`), so `log = "off"` doesn't hide what the dot points at.
-    - **The tooltip keeps the count.** `config::summary` fits the tray's 111 characters after `Hootkey: `, shortening a long first note with "…" so "(and N more in the log)" stays.
+    - **The tooltip keeps the count.** `config::summary` fits the tray's 111 UTF-16 units after `Hootkey: `, shortening a long first note with "…" so "(and N more in the log)" stays. Units, not characters, since Windows stores the tooltip as UTF-16 and an emoji takes two.
+    - **The fallback alphabet leaves out the hotkey's key.** It was the default alphabet, checked against the hotkey, and nothing when that failed: a hotkey on a label key, such as Ctrl+A, with a bad or default alphabet, left no label keys, and every hotkey failed. Now it is the default less that key. This was so before D-065, but refusing function keys made one more way to it.
+    - **Left as it is:** if the log file can't be opened at the start, nothing is logged, and the dot points at a log that isn't there. That was so before, for everything Hootkey logs. Windows' tooltip still names the first value.
 
   Accepted by the user on 2026-12-11.
 - **Measurements:**
   - `MapVirtualKeyExW(VK, MAPVK_VK_TO_VSC_EX)` on the Windows PC, 2026-12-11: F13 to F23 are 0x64 to 0x6E, and F24 is 0x76.
   - Before the change, `parse("hotkey = \"F24\"")` gave `hotkey: unknown key "F24"; using the default`: the reported bug, reproduced as a test.
   - **The hook with F24, on the Windows PC, 2026-12-11, with your OK:** `hook 12 F24` (`hootkey-input/examples/hook.rs`, which now takes a key name), with F24 injected by `keybd_event`. By virtual key alone, as macro tools send it: grabbed, 69 µs from the event to the example. With scan code 0x76, as a keyboard sends it: grabbed, 50 µs. F24 again released the grab both times.
-  - `cargo test --workspace --all-features` passes, 501 tests after the review's changes, and so do `cargo fmt --check` and clippy with `-D warnings`.
+  - `cargo test --workspace --all-features` passes, 503 tests after the review's changes, and so do `cargo fmt --check` and clippy with `-D warnings`.
 - **Not measured:**
   - The Mac by hand: no keyboard here has F13 to F20. Its unit tests run on CI's macOS runner.
   - The app itself with `hotkey = "F24"`, and the owl's dot: that would change the config of the Hootkey running here.
