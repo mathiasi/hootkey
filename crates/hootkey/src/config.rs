@@ -512,6 +512,10 @@ pub fn resolve(file: &File) -> (Settings, Vec<String>) {
 
 /// What the owl's tooltip says about the config's notes: the first one's
 /// first line, and how many more the log has. `None` without notes.
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "the Mac's tooltip is fixed text (D-065)")
+)]
 pub fn summary(notes: &[String]) -> Option<String> {
     let (first, rest) = notes.split_first()?;
     let first = first.lines().next().unwrap_or_default();
