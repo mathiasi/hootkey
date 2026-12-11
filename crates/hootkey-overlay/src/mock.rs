@@ -67,6 +67,9 @@ impl MockOverlay {
 impl OverlayRenderer for MockOverlay {
     fn prepare(&mut self, monitors: &[Monitor]) -> Result<(), OverlayError> {
         self.prepared = monitors.iter().map(|m| m.id).collect();
+        // New overlays show nothing yet, as the Windows backend's new
+        // render threads don't.
+        self.drawn.clear();
         Ok(())
     }
 
@@ -237,6 +240,10 @@ mod tests {
         assert_eq!(overlay.target_drawn(a, p), None);
         assert!(overlay.target_drawn(b, q).is_some());
         overlay.hide_all();
+        assert_eq!(overlay.target_drawn(b, q), None);
+        // Overlays made again show no dot yet.
+        overlay.show_target(b, q, "dot").unwrap();
+        overlay.prepare(&[monitor(1), monitor(2)]).unwrap();
         assert_eq!(overlay.target_drawn(b, q), None);
     }
 }
