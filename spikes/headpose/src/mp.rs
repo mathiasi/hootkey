@@ -260,7 +260,8 @@ impl Mp {
         let mut fallback = None;
         for ((centre, size, angle), tracked) in tries {
             let (all, presence) = self.landmarks(pyr, centre, size, angle, t)?;
-            if presence < self.presence_thresh {
+            // A NaN presence would pass a plain comparison.
+            if !presence.is_finite() || presence < self.presence_thresh {
                 continue;
             }
             let face = make(&all, presence, tracked);

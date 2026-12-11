@@ -749,6 +749,7 @@ pub fn pass(
                 &ui,
                 &log,
                 &mut ui_fault,
+                &mons,
                 x,
                 y,
                 settle_ms + sample_ms,
@@ -777,15 +778,26 @@ pub fn pass(
 /// Shows a dot and logs its step at the time it was on screen, and gives
 /// the ms left of `ms` from then. None, with the fault set and logged, if
 /// the dot wasn't shown.
+#[allow(clippy::too_many_arguments)]
 fn show(
     ui: &Ui,
     log: &Log,
     fault: &mut Option<String>,
+    mons: &[MonitorInfo],
     x: i32,
     y: i32,
     ms: u64,
     step: impl Fn() -> Value,
 ) -> Option<u64> {
+    // The run's monitor numbers are the start's layout: if Windows has
+    // moved the monitors since, a dot could land on another one.
+    let now = ui::monitors();
+    if now != mons {
+        let e = "the monitors changed during the run".to_string();
+        log.put(json!({"k": "monitors-changed", "t": now_us(), "monitors": now}));
+        *fault = Some(e);
+        return None;
+    }
     let queued = now_us();
     match ui.show_dot(x, y, Duration::from_secs(2)) {
         Ok(shown) => {
@@ -867,6 +879,7 @@ pub fn trial(
                     &ui,
                     &log,
                     &mut ui_fault,
+                    &mons,
                     x,
                     y,
                     dot_ms,

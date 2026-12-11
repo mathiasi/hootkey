@@ -43,8 +43,10 @@ pub const MODEL3D_KEPT: [V3; 10] = [
 /// The number of values a .npy header's shape declares: `(204,)` is 204,
 /// `(2, 3)` is 6, `()` is 1.
 fn npy_count(head: &str) -> Option<usize> {
-    let rest = &head[head.find("'shape':")? + 8..];
-    let inner = &rest[rest.find('(')? + 1..rest.find(')')?];
+    let rest = head.get(head.find("'shape':")? + 8..)?;
+    let open = rest.find('(')? + 1;
+    let close = open + rest.get(open..)?.find(')')?;
+    let inner = rest.get(open..close)?;
     inner
         .split(',')
         .map(str::trim)
@@ -212,11 +214,23 @@ impl Facemap {
             (w * 1.1).floor(),
             (h * 1.1).floor(),
         );
-        if bl >= 0.0 && bt >= 0.0 && bw - 1.0 + bl < iw && bh - 1.0 + bt < ih {
+        if bw >= 1.0
+            && bh >= 1.0
+            && bl >= 0.0
+            && bt >= 0.0
+            && bw - 1.0 + bl < iw
+            && bh - 1.0 + bt < ih
+        {
             l = bl;
             tp = bt;
             r = bw - 1.0 + bl;
             b = bh - 1.0 + bt;
+        }
+        // A box at the frame's edge can leave nothing: no crop, no landmarks.
+        if !(l.is_finite() && tp.is_finite() && r.is_finite() && b.is_finite()) || r < l || b < tp {
+            return Err(format!(
+                "facemap3dmm: empty crop {l}, {tp} to {r}, {b} from box {bbox:?}"
+            ));
         }
         let (cw, ch) = (f64::from(r - l + 1.0), f64::from(b - tp + 1.0));
         let m = Affine([
@@ -379,5 +393,8 @@ mod tests {
         assert_eq!(npy_count(h), Some(204 * 219));
         let h = "{'descr': '<f4', 'fortran_order': False, 'shape': (), }";
         assert_eq!(npy_count(h), Some(1));
+        // Reversed delimiters: no shape, not a panic.
+        let h = "{'descr': '<f4', 'fortran_order': False, 'shape': )(204, }";
+        assert_eq!(npy_count(h), None);
     }
 }

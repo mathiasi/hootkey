@@ -35,7 +35,7 @@ use windows::core::{BOOL, PCWSTR, w};
 const WM_APP_CMDS: u32 = WM_APP + 1;
 pub const DOT: i32 = 44;
 
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct MonitorInfo {
     /// Windows' display name, such as \\.\DISPLAY1.
     pub name: String,

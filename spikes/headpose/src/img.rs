@@ -167,7 +167,9 @@ pub struct Spec {
 pub fn tensor(pyr: &Pyramid, m: Affine, spec: &Spec, out: &mut Vec<f32>) {
     let s = m.scale();
     let mut l = 0;
-    while l + 1 < pyr.levels.len() && s >= f64::from(1u32 << (l + 1)) {
+    // A clipped input reads the full frame: a smaller level's pixels already
+    // average in pixels from outside the clip.
+    while spec.clip.is_none() && l + 1 < pyr.levels.len() && s >= f64::from(1u32 << (l + 1)) {
         l += 1;
     }
     let src = &pyr.levels[l];
@@ -189,8 +191,9 @@ pub fn tensor(pyr: &Pyramid, m: Affine, spec: &Spec, out: &mut Vec<f32>) {
             let mut u = (mm[0] * xc + mm[1] * yc + mm[2]) as f32;
             let mut v = (mm[3] * xc + mm[4] * yc + mm[5]) as f32;
             if let Some([l, t, r, b]) = lim {
-                u = u.clamp(l, r);
-                v = v.clamp(t, b);
+                // max then min: an empty clip can't panic here.
+                u = u.max(l).min(r);
+                v = v.max(t).min(b);
             }
             let p = src.sample(u, v);
             let p = match spec.order {
@@ -320,6 +323,37 @@ mod tests {
             ..spec
         };
         tensor(&pyr, m, &clipped, &mut out);
+        assert!(out.iter().all(|v| *v == 0.0), "{out:?}");
+    }
+
+    #[test]
+    fn a_clip_isnt_undone_by_a_smaller_level() {
+        // Black, white in column 8, just left of a crop from column 9. At
+        // half size, column 4 averages columns 8 and 9: a clip read at that
+        // level can't keep column 8 out.
+        let (w, h) = (64, 32);
+        let mut px = vec![0u8; w * h * 3];
+        for y in 0..h {
+            px[(y * w + 8) * 3..(y * w + 8) * 3 + 3].copy_from_slice(&[255; 3]);
+        }
+        let mut pyr = Pyramid {
+            levels: vec![Rgb { w, h, px }],
+        };
+        pyr.build(3);
+        // Columns 9 to 24, rows 0 to 15, down to 8×8: a scale of 2, which
+        // would pick the half-size level.
+        let m = Affine([2.0, 0.0, 9.0, 0.0, 2.0, 0.0]);
+        let spec = Spec {
+            w: 8,
+            h: 8,
+            nchw: false,
+            order: Order::Rgb,
+            scale: 1.0,
+            offset: 0.0,
+            clip: Some([9.0, 0.0, 24.0, 15.0]),
+        };
+        let mut out = Vec::new();
+        tensor(&pyr, m, &spec, &mut out);
         assert!(out.iter().all(|v| *v == 0.0), "{out:?}");
     }
 }
