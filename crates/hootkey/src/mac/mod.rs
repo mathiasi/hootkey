@@ -7,6 +7,7 @@ mod app;
 mod clicks;
 mod displays;
 mod front;
+pub mod guard;
 mod hint_dump;
 mod measure;
 mod menu;

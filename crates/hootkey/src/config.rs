@@ -13,8 +13,8 @@ use hootkey_input::Hotkey;
 use serde::Deserialize;
 use tracing_subscriber::filter::{LevelFilter, Targets};
 
-/// What the default file says differently on the Mac: its hotkey (D-032),
-/// its menu, and the Mac's names for the modifiers.
+/// What the default file says differently on the Mac: what Caps Lock does
+/// there (D-069), its menu, and the Mac's names for the modifiers.
 #[cfg(target_os = "macos")]
 macro_rules! by_platform {
     (title) => {
@@ -24,10 +24,8 @@ macro_rules! by_platform {
     (hotkey_help) => {
         "# The hotkey: a key, with modifiers (Cmd, Ctrl, Option, Shift) joined by \"+\"\n\
          # if you want them, such as \"Ctrl+Option+Space\". Keys go by their W3C names:\n\
-         # KeyA, Digit1, Semicolon, Space, F1 to F20 and so on."
-    };
-    (hotkey) => {
-        "Cmd+Shift+Space"
+         # KeyA, Digit1, Semicolon, Space, F1 to F20 and so on. With CapsLock, Hootkey\n\
+         # maps Caps Lock to F18 while it runs, and Shift + Caps Lock switches caps lock."
     };
     (modifiers_help) => {
         "# The modifier held on a label's last key: \"Shift\", \"Ctrl\", \"Option\", \"Cmd\",\n\
@@ -48,9 +46,6 @@ macro_rules! by_platform {
          # \"Ctrl+Alt+Space\". Keys go by their W3C names: KeyA, Digit1, Semicolon,\n\
          # Space, F1 to F24 and so on."
     };
-    (hotkey) => {
-        "CapsLock"
-    };
     (modifiers_help) => {
         "# The modifier held on a label's last key: \"Shift\", \"Ctrl\", \"Alt\", \"Win\",\n\
          # or \"\" to turn the action off."
@@ -65,9 +60,7 @@ pub const DEFAULT_FILE: &str = concat!(
     by_platform!(title),
     "\n\n",
     by_platform!(hotkey_help),
-    "\nhotkey = \"",
-    by_platform!(hotkey),
-    "\"\n",
+    "\nhotkey = \"CapsLock\"\n",
     r##"
 # The label keys, by position: "Semicolon" is the key right of L on any
 # layout (Æ on a Danish keyboard). The first keys go to the elements nearest
@@ -143,7 +136,7 @@ pub struct File {
 impl Default for File {
     fn default() -> Self {
         Self {
-            hotkey: by_platform!(hotkey).into(),
+            hotkey: "CapsLock".into(),
             alphabet: [
                 "KeyA",
                 "KeyS",
@@ -841,19 +834,21 @@ mod tests {
     }
 
     #[test]
-    fn the_default_hotkey_is_this_platforms() {
+    fn the_default_hotkey_is_caps_lock_on_every_platform() {
         let file: File = toml::from_str(DEFAULT_FILE).unwrap();
-        if cfg!(target_os = "macos") {
-            // D-032: a tap can't make Caps Lock a hotkey on the Mac.
-            assert_eq!(file.hotkey, "Cmd+Shift+Space");
-            assert_eq!(file.actions.move_only, "Option");
-            assert_eq!(Hotkey::DEFAULT, Hotkey::CMD_SHIFT_SPACE);
-        } else {
-            assert_eq!(file.hotkey, "CapsLock");
-            assert_eq!(file.actions.move_only, "Alt");
-            assert_eq!(Hotkey::DEFAULT, Hotkey::CAPS_LOCK);
-        }
+        // D-014, and on the Mac D-069, through the remap to F18.
+        assert_eq!(file.hotkey, "CapsLock");
+        assert_eq!(Hotkey::DEFAULT, Hotkey::CAPS_LOCK);
         assert_eq!(parse_hotkey(&file.hotkey), Ok(Hotkey::DEFAULT));
+        let alt = if cfg!(target_os = "macos") {
+            "Option"
+        } else {
+            "Alt"
+        };
+        assert_eq!(file.actions.move_only, alt);
+        // Users of 0.2 on the Mac have the old default in their file, which
+        // still works.
+        assert_eq!(parse_hotkey("Cmd+Shift+Space"), Ok(Hotkey::CMD_SHIFT_SPACE));
     }
 
     #[test]

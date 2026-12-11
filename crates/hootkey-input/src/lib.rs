@@ -8,7 +8,10 @@ use hootkey_core::{GlobalPoint, Modifiers, PhysicalKey, Timestamp};
 pub mod grab;
 #[cfg(target_os = "macos")]
 pub mod mac;
+#[cfg(target_os = "macos")]
+pub mod machid;
 pub mod mackeys;
+pub mod macremap;
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
 pub mod scancode;
@@ -45,18 +48,20 @@ pub struct Hotkey {
 }
 
 impl Hotkey {
-    /// Caps Lock alone, the default on Windows (D-014). A hotkey with Alt
-    /// makes apps such as Notepad show their menu access keys. Shift + Caps
-    /// Lock still toggles caps lock, because the hotkey matches only with no
-    /// modifier held.
+    /// Caps Lock alone, the default (D-014, and D-069 on the Mac). A hotkey
+    /// with Alt makes apps such as Notepad show their menu access keys.
+    /// Shift + Caps Lock still toggles caps lock, because the hotkey matches
+    /// only with no modifier held. On the Mac, where Caps Lock is F18 while
+    /// the tap runs, the tap switches caps lock by hand.
     pub const CAPS_LOCK: Self = Self {
         modifiers: Modifiers::NONE,
         key: PhysicalKey::CapsLock,
     };
 
-    /// ⌘⇧Space, the default on the Mac (D-032). An event tap can't make
-    /// Caps Lock a hotkey there: macOS switches caps lock on even when its
-    /// events are dropped.
+    /// ⌘⇧Space, the Mac's default until D-069 (D-032). An event tap alone
+    /// can't make Caps Lock a hotkey there: macOS switches caps lock on even
+    /// when its events are dropped. Caps Lock mapped to F18 below the tap
+    /// can ([`macremap`]).
     pub const CMD_SHIFT_SPACE: Self = Self {
         modifiers: Modifiers {
             shift: true,
@@ -66,11 +71,8 @@ impl Hotkey {
         key: PhysicalKey::Space,
     };
 
-    /// This platform's default.
-    #[cfg(target_os = "macos")]
-    pub const DEFAULT: Self = Self::CMD_SHIFT_SPACE;
-    /// This platform's default.
-    #[cfg(not(target_os = "macos"))]
+    /// The default on every platform (D-014). On the Mac, the tap maps
+    /// Caps Lock to F18 while it runs (D-069).
     pub const DEFAULT: Self = Self::CAPS_LOCK;
 }
 
@@ -116,6 +118,10 @@ pub enum InputError {
     NotAllowed,
     #[error("the keyboard hook is already running")]
     AlreadyStarted,
+    /// macOS: Caps Lock couldn't be mapped to F18, which a hotkey with Caps
+    /// Lock needs there (D-069).
+    #[error("couldn't map Caps Lock to F18 for the hotkey: {0}")]
+    Remap(String),
     #[error("input failed: {0}")]
     Os(String),
 }

@@ -614,8 +614,36 @@ mod mac {
         });
     }
 
-    /// ⌘⇧Space, Hootkey's default hotkey.
+    /// Caps Lock while Hootkey has it as F18 (D-069). An injected key never
+    /// passes through the remap, but Hootkey's tap takes F18 for Caps Lock
+    /// all the same.
+    const F18: u16 = hootkey_input::macremap::KVK_F18;
+
+    /// Whether Hootkey's config has Caps Lock as the hotkey, its default
+    /// since D-069, rather than ⌘⇧Space, the default before. Read once.
+    fn hotkey_is_caps_lock() -> bool {
+        static CAPS_LOCK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *CAPS_LOCK.get_or_init(|| {
+            let home = std::env::var_os("HOME").unwrap_or_default();
+            let config = Path::new(&home).join("Library/Application Support/Hootkey/config.toml");
+            let text = fs::read_to_string(config).unwrap_or_default();
+            let hotkey = text.lines().find_map(|line| {
+                let rest = line.trim().strip_prefix("hotkey")?.trim_start();
+                Some(rest.strip_prefix('=')?.trim().trim_matches('"').to_string())
+            });
+            // No file, or no line: the default.
+            hotkey.is_none_or(|h| h == "CapsLock")
+        })
+    }
+
+    /// Hootkey's hotkey: Caps Lock, as F18, or ⌘⇧Space, by its config.
     fn hotkey() {
+        if hotkey_is_caps_lock() {
+            key_event(F18, true, 0);
+            sleep(ms(25));
+            key_event(F18, false, 0);
+            return;
+        }
         let (c, s) = (command(), shift());
         modifier_event(c, true, c.flags);
         settle(c, true);

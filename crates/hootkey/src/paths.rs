@@ -47,7 +47,48 @@ impl Paths {
     pub fn instance(&self) -> PathBuf {
         self.config.with_file_name("hootkey.pid")
     }
+
+    /// Where this run's Caps Lock remap saves the original mapping, beside
+    /// the config file, until it's put back (D-069). A file for each run,
+    /// so that a run's guard only ever puts back its own.
+    #[cfg(target_os = "macos")]
+    pub fn caps_lock_remap(&self) -> PathBuf {
+        self.config
+            .with_file_name(format!("{CAPS_LOCK_REMAP}{}.json", std::process::id()))
+    }
+
+    /// The other runs' restore files that are there. No folder means none;
+    /// a folder or an entry that can't be read is an error, since a file in
+    /// it may hold an original.
+    #[cfg(target_os = "macos")]
+    pub fn caps_lock_leftovers(&self) -> std::io::Result<Vec<PathBuf>> {
+        let mine = self.caps_lock_remap();
+        let Some(dir) = self.config.parent() else {
+            return Ok(Vec::new());
+        };
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut files = Vec::new();
+        for entry in entries {
+            let path = entry?.path();
+            let ours = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(CAPS_LOCK_REMAP) && n.ends_with(".json"));
+            if ours && path != mine {
+                files.push(path);
+            }
+        }
+        files.sort();
+        Ok(files)
+    }
 }
+
+#[cfg(target_os = "macos")]
+const CAPS_LOCK_REMAP: &str = "caps-lock-remap-";
 
 /// Hootkey's own folder for the config, and the log folder.
 #[cfg(windows)]

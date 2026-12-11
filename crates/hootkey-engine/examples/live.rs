@@ -7,8 +7,8 @@
 //!                                           on the Mac (default 300, at most 1800)
 //!
 //! Runs the engine with the real accessibility provider, overlay, keyboard
-//! hook and layout. Press the hotkey (Caps Lock on Windows, ⌘⇧Space on the
-//! Mac): hints appear on the clickable elements of every window you can
+//! hook and layout. Press the hotkey, Caps Lock (on the Mac it is F18 while
+//! the example runs, D-069): hints appear on the clickable elements of every window you can
 //! see. Type a label and the mouse cursor moves to that element's click
 //! point; nothing is clicked. Esc, or the hotkey again, cancels.
 //!
@@ -900,7 +900,7 @@ mod live {
             .is_ok()
         {}
         println!(
-            "running for {seconds} s. ⌘⇧Space shows hints; typing a label moves the cursor \
+            "running for {seconds} s. Caps Lock shows hints; typing a label moves the cursor \
              there without clicking; Esc cancels."
         );
 

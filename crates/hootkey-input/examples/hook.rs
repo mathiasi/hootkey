@@ -22,7 +22,9 @@
 //!
 //!   hook [seconds]   (default 30, at most 55)
 //!
-//! The same, with ⌘⇧Space and without tones. The tap ends after `seconds`,
+//! The same, without tones; Caps Lock is F18 while it runs (D-069), and is
+//! put back when it ends; if it is killed, `hidutil property --set
+//! '{"UserKeyMapping":[]}'` puts it back. The tap ends after `seconds`,
 //! and a shell started first kills the example 5 s after that if it hasn't
 //! ended. Never change Accessibility while it runs: input is reported to
 //! freeze system-wide when it is revoked from an active tap.
@@ -86,7 +88,7 @@ fn main() {
             return;
         }
     };
-    println!("tap running for {seconds} s; press ⌘⇧Space");
+    println!("tap running for {seconds} s; press Caps Lock");
 
     let release = |keyboard: &MacKeyboard, why: &str| {
         keyboard.set_grabbed(false);

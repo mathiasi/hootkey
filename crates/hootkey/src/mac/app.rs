@@ -39,7 +39,7 @@ use hootkey_input::mac::{
     ClickSeen, ClickWatch, GrabRelease, MacInjector, MacKeyboard, MacLayout, TapState,
     accessibility_trusted, secure_input,
 };
-use hootkey_input::{HookEvent, KeyboardGrab, KeyboardLayout};
+use hootkey_input::{HookEvent, InputError, KeyboardGrab, KeyboardLayout, macremap};
 use hootkey_overlay::mac::{MacOverlay, monitors};
 use hootkey_overlay::{LabelFont, Presented, Style, label_texts};
 use objc2::MainThreadMarker;
@@ -56,6 +56,7 @@ use super::access::AccessWindow;
 use super::clicks::{self, Checks};
 use super::displays::{self, SETTLE, Settle, Watch};
 use super::front::{self, Front};
+use super::guard::{self, Guard};
 use super::hint_dump;
 use super::measure::{self, MarkerSeen, Measure};
 use super::menu::{Command, MenuBar, State};
@@ -190,6 +191,9 @@ struct App {
     watchdog: Option<Thread>,
     /// Providers being ended.
     stopping: Vec<JoinHandle<()>>,
+    /// Puts Caps Lock back if Hootkey ends without doing so (D-069).
+    /// Started with the first remap.
+    caps_guard: Option<Guard>,
 }
 
 fn action_name(a: Action) -> &'static str {
@@ -263,6 +267,14 @@ impl App {
             }
             return;
         }
+        if macremap::needs_remap(self.settings.hotkey) && self.caps_guard.is_none() {
+            match Guard::spawn(&self.paths.caps_lock_remap()) {
+                Ok(guard) => self.caps_guard = Some(guard),
+                Err(e) => tracing::warn!(
+                    "couldn't start the Caps Lock guard, so a crash would leave Caps Lock as F18 until the next start: {e}"
+                ),
+            }
+        }
         let monitors = monitors(self.mtm);
         let a11y = match kept {
             Some(a11y) => {
@@ -305,9 +317,15 @@ impl App {
             }
         };
         let mut keyboard = MacKeyboard::with_waker(waker).map_err(|e| format!("keyboard: {e}"))?;
+        keyboard.set_restore_file(self.paths.caps_lock_remap());
         keyboard
             .start(self.settings.hotkey, self.hook_tx.clone())
-            .map_err(|e| format!("keyboard tap: {e}"))?;
+            .map_err(|e| match e {
+                InputError::Remap(_) => format!(
+                    "keyboard tap: {e}; hotkey = \"Cmd+Shift+Space\" in the config needs no remap"
+                ),
+                e => format!("keyboard tap: {e}"),
+            })?;
         let layout = MacLayout::new(keyboard.last_keyboard())
             .map_err(|e| format!("keyboard layout: {e}"))?;
         let glyphs: Vec<char> = self
@@ -1071,6 +1089,16 @@ pub fn run(measure: bool) -> ExitCode {
     // Only for the one instance that runs: these files are its record.
     exits::install_panic_hook(paths.exits());
     let run_file = begin_run(&paths);
+    // Before anything maps Caps Lock: remaps that runs, and their guards,
+    // ended without putting back.
+    for done in guard::restore_leftovers(&paths) {
+        match done {
+            Ok(what) => tracing::warn!("a remap of Caps Lock was left over: {what}"),
+            Err(e) => {
+                tracing::error!("a remap of Caps Lock was left over and couldn't be put back: {e}");
+            }
+        }
+    }
     if measure && !measure::allowed() {
         // Lists Hootkey under Screen Recording, switched off.
         measure::ask();
@@ -1133,6 +1161,7 @@ pub fn run(measure: bool) -> ExitCode {
         watched,
         watchdog,
         stopping: Vec::new(),
+        caps_guard: None,
     };
     APP.with(|a| *a.borrow_mut() = Some(app));
 
@@ -1167,6 +1196,9 @@ pub fn run(measure: bool) -> ExitCode {
         // The tap and the panels go, then the item in the menu bar.
         app.shut();
         app.join_stopping();
+        if let Some(guard) = app.caps_guard.take() {
+            guard.end();
+        }
         app.log_walks();
         drop(app.menu.take());
         app.access.hide();

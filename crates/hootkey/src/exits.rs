@@ -114,7 +114,8 @@ impl RunFile {
 pub struct ExitLine {
     pub unix_ms: u64,
     pub pid: u32,
-    /// `panic`, `stuck` or `unstuck`.
+    /// `panic`, `stuck`, `unstuck`, or on the Mac `caps-lock`: the guard put
+    /// Caps Lock back after Hootkey ended without doing so (D-069).
     pub kind: String,
     pub thread: String,
     /// `file:line:column`, for a panic.

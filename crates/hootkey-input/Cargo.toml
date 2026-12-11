@@ -28,6 +28,7 @@ windows = { workspace = true, features = [
 enigo.workspace = true
 objc2-application-services = { workspace = true, features = ["AXUIElement"] }
 objc2-core-foundation = { workspace = true, features = [
+    "CFArray",
     "CFBase",
     "CFCGTypes",
     "CFDate",
@@ -43,6 +44,7 @@ objc2-core-graphics = { workspace = true, features = [
     "CGEventTypes",
     "CGRemoteOperation",
 ] }
+tracing.workspace = true
 
 # The `hook` example beeps when the grab starts and ends.
 [target.'cfg(windows)'.dev-dependencies]
