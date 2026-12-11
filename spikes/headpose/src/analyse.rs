@@ -1,0 +1,1106 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The analysis of the passes' and trials' logs, printed as Markdown
+//! tables. Platform-free: it reads numbers only.
+//!
+//! - **Sources:** each candidate's pose from our PnP, and Qualcomm's 3DMM's
+//!   own angles as one more ("qualcomm-3dmm").
+//! - **Features:** yaw and pitch; yaw, pitch and the head's x and y; or
+//!   where the nose's line meets the camera's plane ("hit").
+//! - **Frames used:** a dot's sample window, after its settle time. A
+//!   frame counts as a face when the candidate found one, the landmarks
+//!   passed the plausibility check, and the pose solved.
+//! - **Calibration** uses the centre and both side edges of each monitor,
+//!   as M4's calibration will. The test uses all five points.
+//! - **Delay:** frames at 10 fps, or every other one for 5 fps, through a
+//!   One Euro filter and the classifier with hysteresis. The estimate is
+//!   settled when it is the dot's monitor and stays so until the dot moves.
+//!   It is timed from the dot's appearing, and from the head starting to
+//!   turn: the first frame at 10 fps whose raw yaw is 5° or more from where
+//!   it was before the dot moved.
+
+use std::collections::{BTreeMap, HashMap};
+
+use serde_json::Value;
+
+use crate::classify::{Model, Sticky};
+use crate::euro::{OneEuro, Params};
+
+#[derive(Clone, Debug)]
+struct Pose {
+    yaw: f64,
+    pitch: f64,
+    t: [f64; 3],
+    hit: Option<[f64; 2]>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Cand {
+    ok: bool,
+    pl: bool,
+    nf: u32,
+    pose: Option<Pose>,
+    dp: Option<[f64; 3]>,
+    /// (model, wall ms, cpu ms)
+    tm: Vec<(String, f64, f64)>,
+    pnp_ms: f64,
+    /// The box followed the last frame's landmarks.
+    tr: bool,
+    /// On a detector frame after following: the followed box's overlap
+    /// with the detector's.
+    ti: Option<f64>,
+    /// The eyes' spacing across, over the box's width; and up and down,
+    /// over the spacing across: what the plausibility check reads.
+    eyes: Option<(f64, f64)>,
+}
+
+#[derive(Clone, Debug)]
+struct Frame {
+    t: i64,
+    seq: u64,
+    /// The frame's conversion to RGB and the pyramid, ms.
+    conv_ms: f64,
+    c: HashMap<String, Cand>,
+}
+
+#[derive(Clone, Debug)]
+struct Step {
+    t: i64,
+    posture: String,
+    mon: usize,
+    pt: String,
+}
+
+struct Log {
+    name: String,
+    kind: String,
+    n_mon: usize,
+    settle_us: i64,
+    sample_us: i64,
+    steps: Vec<Step>,
+    frames: Vec<Frame>,
+    cands: Vec<String>,
+    /// Each candidate's image-left and image-right eye in its points.
+    eyes: HashMap<String, (usize, usize)>,
+    fps: f64,
+    /// From the end line: the whole process's share of a core, and seconds.
+    core_pct: Option<f64>,
+    secs: f64,
+}
+
+fn f(v: &Value) -> f64 {
+    v.as_f64().unwrap_or(f64::NAN)
+}
+
+fn load(path: &str) -> Result<Log, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut log = Log {
+        name: path.to_string(),
+        kind: String::new(),
+        n_mon: 0,
+        settle_us: 0,
+        sample_us: 3_000_000,
+        steps: Vec::new(),
+        frames: Vec::new(),
+        cands: Vec::new(),
+        eyes: HashMap::new(),
+        fps: 0.0,
+        core_pct: None,
+        secs: 0.0,
+    };
+    for line in text.lines() {
+        let v: Value = serde_json::from_str(line).map_err(|e| format!("{path}: {e}"))?;
+        match v["k"].as_str() {
+            Some("head") => {
+                log.kind = v["kind"].as_str().unwrap_or("").to_string();
+                log.n_mon = v["monitors"].as_array().map_or(0, Vec::len);
+                log.cands = v["cands"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|c| c["n"].as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                log.fps = f(&v["fps"]);
+                for c in v["cands"].as_array().into_iter().flatten() {
+                    if let (Some(n), Some(a), Some(b)) = (
+                        c["n"].as_str(),
+                        c["eyes"][0].as_u64(),
+                        c["eyes"][1].as_u64(),
+                    ) {
+                        log.eyes.insert(n.to_string(), (a as usize, b as usize));
+                    }
+                }
+                let x = &v["extra"];
+                if let Some(s) = x["settle_ms"].as_i64() {
+                    log.settle_us = s * 1000;
+                }
+                if let Some(s) = x["sample_ms"].as_i64() {
+                    log.sample_us = s * 1000;
+                }
+                if let Some(s) = x["dot_ms"].as_i64() {
+                    // Trials: the first 1.5 s settle, the rest is sampled.
+                    log.settle_us = 1_500_000;
+                    log.sample_us = s * 1000 - 1_500_000;
+                }
+            }
+            Some("step") => log.steps.push(Step {
+                t: v["t"].as_i64().unwrap_or(0),
+                posture: v["posture"].as_str().unwrap_or("").to_string(),
+                mon: v["mon"].as_u64().unwrap_or(0) as usize,
+                pt: v["pt"].as_str().unwrap_or("").to_string(),
+            }),
+            Some("end") => {
+                log.core_pct = v["summary"]["process_core_pct"].as_f64();
+                log.secs = f(&v["summary"]["secs"]);
+            }
+            Some("f") => {
+                let mut c = HashMap::new();
+                for x in v["c"].as_array().into_iter().flatten() {
+                    let name = x["n"].as_str().unwrap_or("");
+                    let eyes = log.eyes.get(name).and_then(|&(a, b)| {
+                        let l = x["l"].as_array()?;
+                        let (p, q) = (l.get(a)?, l.get(b)?);
+                        let dx = f(&q[0]) - f(&p[0]);
+                        let dy = (f(&q[1]) - f(&p[1])).abs();
+                        Some((dx, dy / dx.max(1e-6)))
+                    });
+                    let pose = x.get("pose").map(|p| Pose {
+                        yaw: f(&p["yaw"]),
+                        pitch: f(&p["pitch"]),
+                        t: [f(&p["t"][0]), f(&p["t"][1]), f(&p["t"][2])],
+                        hit: p["hit"].as_array().map(|h| [f(&h[0]), f(&h[1])]),
+                    });
+                    c.insert(
+                        x["n"].as_str().unwrap_or("").to_string(),
+                        Cand {
+                            ok: x["ok"].as_bool().unwrap_or(false),
+                            pl: x["pl"].as_bool().unwrap_or(false),
+                            nf: x["nf"].as_u64().unwrap_or(0) as u32,
+                            pose,
+                            dp: x["dp"].as_array().map(|d| [f(&d[0]), f(&d[1]), f(&d[2])]),
+                            tm: x["tm"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .map(|t| {
+                                    (t[0].as_str().unwrap_or("").to_string(), f(&t[1]), f(&t[2]))
+                                })
+                                .collect(),
+                            pnp_ms: x["pnp_ms"].as_f64().unwrap_or(0.0),
+                            tr: x["tr"].as_bool().unwrap_or(false),
+                            ti: x["ti"].as_f64(),
+                            eyes,
+                        },
+                    );
+                }
+                log.frames.push(Frame {
+                    t: v["t"].as_i64().unwrap_or(0),
+                    seq: v["seq"].as_u64().unwrap_or(0),
+                    conv_ms: v["rgb_ms"].as_f64().unwrap_or(0.0)
+                        + v["pyr_ms"].as_f64().unwrap_or(0.0),
+                    c,
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(log)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Feat {
+    Angles,
+    AnglesPos,
+    Hit,
+}
+
+impl Feat {
+    const ALL: [Feat; 3] = [Feat::Angles, Feat::AnglesPos, Feat::Hit];
+
+    fn name(self) -> &'static str {
+        match self {
+            Feat::Angles => "yaw, pitch",
+            Feat::AnglesPos => "yaw, pitch, x, y",
+            Feat::Hit => "hit",
+        }
+    }
+
+    /// The floors, as standard deviations: GazeSwitch's 1° and 5° for the
+    /// angles, 10 mm for position, and for the hit the angles' floors at
+    /// 650 mm: 11 mm and 57 mm.
+    fn floors(self) -> &'static [f64] {
+        match self {
+            Feat::Angles => &[1.0, 5.0],
+            Feat::AnglesPos => &[1.0, 5.0, 10.0, 10.0],
+            Feat::Hit => &[11.0, 57.0],
+        }
+    }
+
+    /// The One Euro filter's beta per feature: per degree, or per mm.
+    fn betas(self) -> &'static [f64] {
+        match self {
+            Feat::Angles => &[0.3, 0.3],
+            Feat::AnglesPos => &[0.3, 0.3, 0.03, 0.03],
+            Feat::Hit => &[0.03, 0.03],
+        }
+    }
+}
+
+/// A pose source's features for a frame, if it has a usable face.
+fn features(src: &str, fr: &Frame, feat: Feat) -> Option<Vec<f64>> {
+    let (cand, direct) = match src.strip_suffix("-3dmm") {
+        Some(c) => (c, true),
+        None => (src, false),
+    };
+    let c = fr.c.get(cand)?;
+    if !(c.ok && c.pl) {
+        return None;
+    }
+    if direct {
+        let d = c.dp?;
+        return match feat {
+            Feat::Angles => Some(vec![d[1], d[0]]),
+            _ => None,
+        };
+    }
+    let p = c.pose.as_ref()?;
+    match feat {
+        Feat::Angles => Some(vec![p.yaw, p.pitch]),
+        Feat::AnglesPos => Some(vec![p.yaw, p.pitch, p.t[0], p.t[1]]),
+        Feat::Hit => p.hit.map(|h| vec![h[0], h[1]]),
+    }
+}
+
+/// The candidates whose landmark model gives its own angles too.
+const DIRECT: [&str; 3] = ["qualcomm", "pair", "pair-track"];
+
+fn sources(log: &Log) -> Vec<String> {
+    let mut v = log.cands.clone();
+    for c in &log.cands {
+        if DIRECT.contains(&c.as_str()) {
+            v.push(format!("{c}-3dmm"));
+        }
+    }
+    v
+}
+
+/// The step a time falls in, and whether it is in the sample window.
+fn step_at(log: &Log, t: i64) -> Option<(usize, bool)> {
+    let i = log.steps.partition_point(|s| s.t <= t).checked_sub(1)?;
+    let s = &log.steps[i];
+    let end = s.t + log.settle_us + log.sample_us;
+    if t >= end {
+        return None;
+    }
+    Some((i, t >= s.t + log.settle_us))
+}
+
+struct Sample<'a> {
+    step: &'a Step,
+    frame: &'a Frame,
+}
+
+fn samples(log: &Log) -> Vec<Sample<'_>> {
+    log.frames
+        .iter()
+        .filter_map(|fr| {
+            let (i, in_sample) = step_at(log, fr.t)?;
+            in_sample.then(|| Sample {
+                step: &log.steps[i],
+                frame: fr,
+            })
+        })
+        .collect()
+}
+
+const CALIB_POINTS: [&str; 3] = ["centre", "left", "right"];
+
+fn pct(n: usize, d: usize) -> String {
+    if d == 0 {
+        "–".into()
+    } else {
+        format!("{:.1}", 100.0 * n as f64 / d as f64)
+    }
+}
+
+fn quantile(v: &mut [f64], p: f64) -> f64 {
+    if v.is_empty() {
+        return f64::NAN;
+    }
+    v.sort_by(f64::total_cmp);
+    v[((v.len() - 1) as f64 * p).round() as usize]
+}
+
+/// Neighbours: monitors next to each other in Windows' arrangement, which
+/// matches the desk here (left to right).
+fn neighbours(n: usize) -> Vec<(u32, u32)> {
+    (1..n as u32).map(|i| (i - 1, i)).collect()
+}
+
+fn fit(set: &[&Sample], src: &str, feat: Feat, postures: &[&str]) -> Option<Model> {
+    let data: Vec<(u32, Vec<f64>)> = set
+        .iter()
+        .filter(|s| {
+            postures.contains(&s.step.posture.as_str())
+                && CALIB_POINTS.contains(&s.step.pt.as_str())
+        })
+        .filter_map(|s| Some((s.step.mon as u32, features(src, s.frame, feat)?)))
+        .collect();
+    Model::fit(&data, feat.floors())
+}
+
+/// Share right of the test frames that have a face, and how many.
+fn score(
+    model: &Model,
+    set: &[&Sample],
+    src: &str,
+    feat: Feat,
+    postures: &[&str],
+) -> (usize, usize) {
+    let mut right = 0;
+    let mut n = 0;
+    for s in set
+        .iter()
+        .filter(|s| postures.contains(&s.step.posture.as_str()))
+    {
+        if let Some(x) = features(src, s.frame, feat) {
+            n += 1;
+            if model.rank(&x)[0].0 == s.step.mon as u32 {
+                right += 1;
+            }
+        }
+    }
+    (right, n)
+}
+
+pub fn main(files: &[String], _flags: &HashMap<String, String>) -> Result<(), String> {
+    let logs: Vec<Log> = files.iter().map(|p| load(p)).collect::<Result<_, _>>()?;
+    let passes: Vec<&Log> = logs.iter().filter(|l| l.kind == "pass").collect();
+    let trials: Vec<&Log> = logs.iter().filter(|l| l.kind == "trial").collect();
+    let lives: Vec<&Log> = logs.iter().filter(|l| l.kind == "live").collect();
+    for log in &passes {
+        report_pass(log);
+    }
+    if passes.len() > 1 {
+        across(&passes);
+    }
+    for t in &trials {
+        report_trial(t, passes.first().copied());
+    }
+    if !lives.is_empty() {
+        report_live(&lives);
+    }
+    Ok(())
+}
+
+fn report_pass(log: &Log) {
+    let all = samples(log);
+    let set: Vec<&Sample> = all.iter().collect();
+    let srcs = sources(log);
+    let postures: Vec<String> = {
+        let mut v: Vec<String> = Vec::new();
+        for s in &log.steps {
+            if !v.contains(&s.posture) {
+                v.push(s.posture.clone());
+            }
+        }
+        v
+    };
+    println!("\n# {}\n", log.name);
+    println!(
+        "{} frames, {} steps, {} sample frames. Monitors 0 to {}, left to right.\n",
+        log.frames.len(),
+        log.steps.len(),
+        set.len(),
+        log.n_mon.saturating_sub(1)
+    );
+
+    println!("## Faces found, % of sample frames (found / plausible and posed)\n");
+    let mut head = "| Candidate | Posture |".to_string();
+    for m in 0..log.n_mon {
+        head += &format!(" Monitor {m} |");
+    }
+    println!("{head}");
+    println!("|{}", " --- |".repeat(2 + log.n_mon));
+    for c in &log.cands {
+        for p in &postures {
+            let mut row = format!("| {c} | {p} |");
+            for m in 0..log.n_mon {
+                let fs: Vec<&&Sample> = set
+                    .iter()
+                    .filter(|s| &s.step.posture == p && s.step.mon == m)
+                    .collect();
+                let found = fs
+                    .iter()
+                    .filter(|s| s.frame.c.get(c).is_some_and(|x| x.ok))
+                    .count();
+                let good = fs
+                    .iter()
+                    .filter(|s| features(c, s.frame, Feat::Angles).is_some())
+                    .count();
+                row += &format!(
+                    " {} / {} (n {}) |",
+                    pct(found, fs.len()),
+                    pct(good, fs.len()),
+                    fs.len()
+                );
+            }
+            println!("{row}");
+        }
+    }
+
+    println!("\n## Second faces: sample frames where the detector found more than one\n");
+    for c in &log.cands {
+        let n = set
+            .iter()
+            .filter(|s| s.frame.c.get(c).is_some_and(|x| x.nf > 1))
+            .count();
+        println!("- {c}: {n} of {}", set.len());
+    }
+
+    let pr: Vec<&str> = postures.iter().map(String::as_str).collect();
+    println!("\n## Separation of neighbouring monitors, Mahalanobis, the smallest pair\n");
+    println!(
+        "Calibrated on centre, left and right edge points, all postures; and as you sit only.\n"
+    );
+    println!("| Source | Features | All postures | Sit only |");
+    println!("| --- | --- | --- | --- |");
+    for src in &srcs {
+        for feat in Feat::ALL {
+            if src.ends_with("-3dmm") && feat != Feat::Angles {
+                continue;
+            }
+            let sep = |ps: &[&str]| {
+                fit(&set, src, feat, ps).map_or("–".to_string(), |m| {
+                    let v: Vec<(String, f64)> = neighbours(log.n_mon)
+                        .iter()
+                        .filter_map(|&(a, b)| Some((format!("{a}–{b}"), m.separation(a, b)?)))
+                        .collect();
+                    v.iter()
+                        .min_by(|a, b| a.1.total_cmp(&b.1))
+                        .map_or("–".into(), |(k, d)| format!("{d:.2} ({k})"))
+                })
+            };
+            println!(
+                "| {src} | {} | {} | {} |",
+                feat.name(),
+                sep(&pr),
+                sep(&["sit"])
+            );
+        }
+    }
+
+    println!("\n## On the right monitor, % of test frames with a face\n");
+    println!(
+        "Left out: calibrated on the other two postures, tested on all five points of the one left out. Sit only: calibrated as you sit, tested on leaning back and in.\n"
+    );
+    let mut head = "| Source | Features |".to_string();
+    for p in &postures {
+        head += &format!(" {p} left out |");
+    }
+    head += " Mean left out | Sit only → back, in |";
+    println!("{head}");
+    println!("|{}", " --- |".repeat(4 + postures.len()));
+    for src in &srcs {
+        for feat in Feat::ALL {
+            if src.ends_with("-3dmm") && feat != Feat::Angles {
+                continue;
+            }
+            let mut row = format!("| {src} | {} |", feat.name());
+            let mut shares = Vec::new();
+            for p in &postures {
+                let train: Vec<&str> = pr.iter().copied().filter(|q| q != p).collect();
+                match fit(&set, src, feat, &train) {
+                    Some(m) => {
+                        let (r, n) = score(&m, &set, src, feat, &[p.as_str()]);
+                        shares.push(100.0 * r as f64 / n.max(1) as f64);
+                        row += &format!(" {} (n {n}) |", pct(r, n));
+                    }
+                    None => row += " – |",
+                }
+            }
+            let mean = shares.iter().sum::<f64>() / shares.len().max(1) as f64;
+            row += &format!(" {mean:.1} |");
+            match fit(&set, src, feat, &["sit"]) {
+                Some(m) => {
+                    let (r, n) = score(&m, &set, src, feat, &["back", "in"]);
+                    row += &format!(" {} (n {n}) |", pct(r, n));
+                }
+                None => row += " – |",
+            }
+            println!("{row}");
+        }
+    }
+
+    println!("\n## Where the misses go: sit only → back, in, yaw and pitch, by the dot's point\n");
+    for src in &srcs {
+        let Some(m) = fit(&set, src, Feat::Angles, &["sit"]) else {
+            continue;
+        };
+        let mut row = format!("- {src}:");
+        for pt in ["centre", "left", "right", "top", "bottom"] {
+            let mut r = 0;
+            let mut n = 0;
+            for s in set
+                .iter()
+                .filter(|s| s.step.posture != "sit" && s.step.pt == pt)
+            {
+                if let Some(x) = features(src, s.frame, Feat::Angles) {
+                    n += 1;
+                    if m.rank(&x)[0].0 == s.step.mon as u32 {
+                        r += 1;
+                    }
+                }
+            }
+            row += &format!(" {pt} {}%,", pct(r, n));
+        }
+        println!("{}", row.trim_end_matches(','));
+    }
+
+    println!(
+        "\n## Steadiness: the yaw's spread within one dot's sample window, degrees, median over windows\n"
+    );
+    for src in &srcs {
+        let mut sds = Vec::new();
+        for (i, _) in log.steps.iter().enumerate() {
+            let ys: Vec<f64> = set
+                .iter()
+                .filter(|s| std::ptr::eq(s.step, &log.steps[i]))
+                .filter_map(|s| features(src, s.frame, Feat::Angles).map(|x| x[0]))
+                .collect();
+            if ys.len() >= 5 {
+                let m = ys.iter().sum::<f64>() / ys.len() as f64;
+                sds.push(
+                    (ys.iter().map(|y| (y - m).powi(2)).sum::<f64>() / ys.len() as f64).sqrt(),
+                );
+            }
+        }
+        println!(
+            "- {src}: {:.2} (n {} windows)",
+            quantile(&mut sds, 0.5),
+            sds.len()
+        );
+    }
+
+    println!("\n## The plausibility check's margins, frames with a face\n");
+    println!(
+        "It wants the eyes' spacing across over 0.2 of the box's width, and up and down under 0.7 of that spacing.\n"
+    );
+    println!("| Candidate | n | Failed | Across: p1 / p50 | Up and down: p50 / p99 |");
+    println!("| --- | --- | --- | --- | --- |");
+    for c in &log.cands {
+        let xs: Vec<&Cand> = log
+            .frames
+            .iter()
+            .filter_map(|fr| fr.c.get(c))
+            .filter(|x| x.ok)
+            .collect();
+        let failed = xs.iter().filter(|x| !x.pl).count();
+        let mut across: Vec<f64> = xs.iter().filter_map(|x| x.eyes.map(|e| e.0)).collect();
+        let mut updown: Vec<f64> = xs.iter().filter_map(|x| x.eyes.map(|e| e.1)).collect();
+        println!(
+            "| {c} | {} | {} | {:.2} / {:.2} | {:.2} / {:.2} |",
+            xs.len(),
+            failed,
+            quantile(&mut across, 0.01),
+            quantile(&mut across, 0.5),
+            quantile(&mut updown, 0.5),
+            quantile(&mut updown, 0.99)
+        );
+    }
+
+    println!("\n## Shared edges: mean yaw at the dots on each side, as you sit, degrees\n");
+    println!("Monitor a's right edge and monitor b's left edge are a bezel apart.\n");
+    println!("| Source | a–b | a's right edge | b's left edge | b's centre |");
+    println!("| --- | --- | --- | --- | --- |");
+    for src in &srcs {
+        for (a, b) in neighbours(log.n_mon) {
+            let mean_yaw = |mon: u32, pt: &str| {
+                let v: Vec<f64> = set
+                    .iter()
+                    .filter(|s| {
+                        s.step.posture == "sit" && s.step.mon as u32 == mon && s.step.pt == pt
+                    })
+                    .filter_map(|s| features(src, s.frame, Feat::Angles).map(|x| x[0]))
+                    .collect();
+                if v.is_empty() {
+                    "–".to_string()
+                } else {
+                    format!("{:.1}", v.iter().sum::<f64>() / v.len() as f64)
+                }
+            };
+            println!(
+                "| {src} | {a}–{b} | {} | {} | {} |",
+                mean_yaw(a, "right"),
+                mean_yaw(b, "left"),
+                mean_yaw(b, "centre")
+            );
+        }
+    }
+
+    println!("\n## Time per model, ms of one core's cycles, all frames\n");
+    println!("| Model | n | p50 | p95 | % of a core at 10 fps (p50) |");
+    println!("| --- | --- | --- | --- | --- |");
+    let mut by_model: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    let mut pnp: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    for fr in &log.frames {
+        for (cn, c) in &fr.c {
+            for (m, _, cpu) in &c.tm {
+                by_model.entry(m.clone()).or_default().push(*cpu);
+            }
+            if c.pose.is_some() {
+                pnp.entry(cn.clone()).or_default().push(c.pnp_ms);
+            }
+        }
+    }
+    for (m, v) in &mut by_model {
+        let n = v.len();
+        let p50 = quantile(v, 0.5);
+        let p95 = quantile(v, 0.95);
+        println!(
+            "| {m} | {n} | {p50:.2} | {p95:.2} | {:.1} |",
+            p50 * 10.0 / 10.0
+        );
+    }
+    for (c, v) in &mut pnp {
+        println!(
+            "- PnP for {c}: p50 {:.3} ms, p95 {:.3} ms (n {})",
+            quantile(v, 0.5),
+            quantile(v, 0.95),
+            v.len()
+        );
+    }
+
+    println!("\n## Time per candidate, all its models per frame, ms of one core's cycles\n");
+    println!(
+        "The mean counts a detector that runs only on some frames at its share. Not counted: the frame's conversion and the pyramid, which all share.\n"
+    );
+    println!("| Candidate | n | mean | p50 | p95 | % of a core at 10 fps (mean) | at 5 fps |");
+    println!("| --- | --- | --- | --- | --- | --- | --- |");
+    for c in &log.cands {
+        let mut v: Vec<f64> = log
+            .frames
+            .iter()
+            .filter_map(|fr| fr.c.get(c))
+            .map(|x| x.tm.iter().map(|t| t.2).sum::<f64>() + x.pnp_ms)
+            .collect();
+        let mean = v.iter().sum::<f64>() / v.len().max(1) as f64;
+        let n = v.len();
+        println!(
+            "| {c} | {n} | {mean:.2} | {:.2} | {:.2} | {:.1} | {:.1} |",
+            quantile(&mut v, 0.5),
+            quantile(&mut v, 0.95),
+            mean,
+            mean / 2.0
+        );
+    }
+    for c in &log.cands {
+        let xs: Vec<&Cand> = log
+            .frames
+            .iter()
+            .filter_map(|fr| fr.c.get(c))
+            .filter(|x| x.ok)
+            .collect();
+        let tracked = xs.iter().filter(|x| x.tr).count();
+        let mut ti: Vec<f64> = xs.iter().filter_map(|x| x.ti).collect();
+        if tracked > 0 || !ti.is_empty() {
+            println!(
+                "- {c}: the box followed the landmarks on {} of {} frames with a face. On the detector's frames after following, the overlap with the detector's box: p10 {:.2}, p50 {:.2} (n {}).",
+                tracked,
+                xs.len(),
+                quantile(&mut ti, 0.1),
+                quantile(&mut ti, 0.5),
+                ti.len()
+            );
+        }
+    }
+
+    println!("\n## Delay to a settled estimate, ms, p50 / p90 (settled of moves)\n");
+    println!(
+        "Calibrated on the other two postures (as in \"left out\"), yaw and pitch. One Euro: 1 Hz when still, beta 0.3 per °/s. Hysteresis: 0.5.\n"
+    );
+    println!(
+        "| Source | fps | Filter | From the dot | From the head turning | Settled | Head turned 5°+ |"
+    );
+    println!("| --- | --- | --- | --- | --- | --- | --- |");
+    for src in &srcs {
+        for fps in [10u32, 5] {
+            for filter in [true, false] {
+                let r = delays(log, &set, src, Feat::Angles, &pr, fps, filter, 0.5);
+                println!(
+                    "| {src} | {fps} | {} | {} | {} | {} of {} | {} |",
+                    if filter { "on" } else { "off" },
+                    r.dot,
+                    r.head,
+                    r.settled,
+                    r.moves,
+                    r.turned
+                );
+            }
+        }
+    }
+}
+
+struct Delays {
+    dot: String,
+    head: String,
+    settled: usize,
+    moves: usize,
+    turned: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn delays(
+    log: &Log,
+    set: &[&Sample],
+    src: &str,
+    feat: Feat,
+    postures: &[&str],
+    fps: u32,
+    filter: bool,
+    margin: f64,
+) -> Delays {
+    let mut from_dot = Vec::new();
+    let mut from_head = Vec::new();
+    let (mut moves, mut settled, mut turned) = (0, 0, 0);
+    for p in postures {
+        let train: Vec<&str> = postures.iter().copied().filter(|q| q != p).collect();
+        let Some(model) = fit(set, src, feat, &train) else {
+            continue;
+        };
+        // Run the estimator over the posture's frames in order.
+        let steps: Vec<(usize, &Step)> = log
+            .steps
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| &s.posture == p)
+            .collect();
+        let Some(first) = steps.first() else { continue };
+        let last = steps.last().unwrap();
+        let t0 = first.1.t;
+        let t1 = last.1.t + log.settle_us + log.sample_us;
+        let mut filters: Vec<OneEuro> = feat
+            .betas()
+            .iter()
+            .map(|&beta| {
+                OneEuro::new(Params {
+                    min_cutoff: 1.0,
+                    beta,
+                    d_cutoff: 1.0,
+                })
+            })
+            .collect();
+        let mut sticky = Sticky::default();
+        let mut last_t: Option<i64> = None;
+        // (time the estimate is ready, estimate)
+        let mut est: Vec<(i64, Option<u32>)> = Vec::new();
+        for fr in log.frames.iter().filter(|f| f.t >= t0 && f.t < t1) {
+            if fps == 5 && fr.seq % 2 == 1 {
+                continue;
+            }
+            let ready = fr.t
+                + fr.c.get(src.trim_end_matches("-3dmm")).map_or(0.0, |c| {
+                    (c.tm.iter().map(|t| t.1).sum::<f64>() + c.pnp_ms) * 1000.0
+                }) as i64;
+            let Some(x) = features(src, fr, feat) else {
+                est.push((ready, None));
+                continue;
+            };
+            if last_t.is_some_and(|lt| fr.t - lt > 500_000) {
+                for fl in &mut filters {
+                    fl.reset();
+                }
+            }
+            last_t = Some(fr.t);
+            let secs = fr.t as f64 / 1e6;
+            let xs: Vec<f64> = if filter {
+                x.iter()
+                    .zip(&mut filters)
+                    .map(|(v, fl)| fl.filter(secs, *v))
+                    .collect()
+            } else {
+                x
+            };
+            est.push((ready, sticky.update(&model.rank(&xs), margin)));
+        }
+        for w in steps.windows(2) {
+            let (prev, s) = (w[0].1, w[1].1);
+            if prev.mon == s.mon {
+                continue;
+            }
+            moves += 1;
+            let end = s.t + log.settle_us + log.sample_us;
+            let win: Vec<&(i64, Option<u32>)> =
+                est.iter().filter(|e| e.0 >= s.t && e.0 < end).collect();
+            let target = Some(s.mon as u32);
+            let Some(lastbad) = win
+                .iter()
+                .rposition(|e| e.1 != target)
+                .map_or(Some(None), |i| {
+                    if i + 1 < win.len() {
+                        Some(Some(i))
+                    } else {
+                        None
+                    }
+                })
+            else {
+                continue;
+            };
+            let at = match lastbad {
+                None => win.first().map(|e| e.0),
+                Some(i) => Some(win[i + 1].0),
+            };
+            let Some(at) = at else { continue };
+            settled += 1;
+            from_dot.push((at - s.t) as f64 / 1000.0);
+            // The head's turn, from the raw yaw at 10 fps.
+            let yaw = |fr: &Frame| features(src, fr, Feat::Angles).map(|x| x[0]);
+            let mut before: Vec<f64> = log
+                .frames
+                .iter()
+                .filter(|fr| fr.t >= s.t - 300_000 && fr.t < s.t)
+                .filter_map(yaw)
+                .collect();
+            if before.is_empty() {
+                continue;
+            }
+            let y0 = quantile(&mut before, 0.5);
+            if let Some(fr) = log
+                .frames
+                .iter()
+                .filter(|fr| fr.t >= s.t && fr.t < end)
+                .find(|fr| yaw(fr).is_some_and(|y| (y - y0).abs() >= 5.0))
+            {
+                turned += 1;
+                from_head.push(((at - fr.t) as f64 / 1000.0).max(0.0));
+            }
+        }
+    }
+    let q = |v: &mut Vec<f64>| {
+        if v.is_empty() {
+            "–".to_string()
+        } else {
+            format!("{:.0} / {:.0}", quantile(v, 0.5), quantile(v, 0.9))
+        }
+    };
+    Delays {
+        dot: q(&mut from_dot),
+        head: q(&mut from_head),
+        settled,
+        moves,
+        turned,
+    }
+}
+
+/// The confidence gate tried across passes: the second nearest monitor must
+/// be this much farther than the nearest, in Mahalanobis units.
+const GAP: f64 = 1.0;
+
+/// A log's file name without its folder.
+fn short(name: &str) -> &str {
+    name.rsplit(['/', '\\']).next().unwrap_or(name)
+}
+
+/// Right and total, over the test frames that have a face, split by the
+/// dot's point: all five, the inner three, and the two side edges. Also
+/// the frames the gate keeps, and the right ones among them.
+struct Split {
+    all: (usize, usize),
+    inner: (usize, usize),
+    edges: (usize, usize),
+    kept: (usize, usize),
+}
+
+fn split(model: &Model, set: &[&Sample], src: &str, feat: Feat) -> Split {
+    let mut s = Split {
+        all: (0, 0),
+        inner: (0, 0),
+        edges: (0, 0),
+        kept: (0, 0),
+    };
+    for x in set {
+        let Some(v) = features(src, x.frame, feat) else {
+            continue;
+        };
+        let r = model.rank(&v);
+        let ok = r[0].0 == x.step.mon as u32;
+        let part = if x.step.pt == "left" || x.step.pt == "right" {
+            &mut s.edges
+        } else {
+            &mut s.inner
+        };
+        for c in [&mut s.all, part] {
+            c.1 += 1;
+            c.0 += ok as usize;
+        }
+        if r.len() < 2 || r[1].1 - r[0].1 >= GAP {
+            s.kept.1 += 1;
+            s.kept.0 += ok as usize;
+        }
+    }
+    s
+}
+
+/// One pass's calibration applied to another's frames: posture drift
+/// across sessions. Calibrated on all three postures, and as M4's
+/// calibration will be: as you sit, on each monitor's centre and edges.
+fn across(passes: &[&Log]) {
+    println!("\n# Across passes: calibrated on one pass, tested on all of another\n");
+    println!(
+        "Right, % of test frames with a face. Inner: the centre, top and bottom dots. Edges: the left and right dots. Gate: frames whose second nearest monitor is {GAP:.1} or more farther than the nearest; kept, and right among them.\n"
+    );
+    println!(
+        "| Source | Features | Calibrated on | Calibration | All points | Inner | Edges | Gate: kept / right |"
+    );
+    println!("| --- | --- | --- | --- | --- | --- | --- | --- |");
+    let ps = ["sit", "back", "in"];
+    // (source, features, calibration) → each ordered pair's shares: all, inner, edges.
+    let mut sum: BTreeMap<(String, &str, &str), Vec<[f64; 3]>> = BTreeMap::new();
+    let share = |c: (usize, usize)| 100.0 * c.0 as f64 / c.1.max(1) as f64;
+    for a in passes {
+        for b in passes {
+            if std::ptr::eq(*a, *b) {
+                continue;
+            }
+            let sa = samples(a);
+            let sb = samples(b);
+            let seta: Vec<&Sample> = sa.iter().collect();
+            let setb: Vec<&Sample> = sb.iter().collect();
+            for src in sources(a) {
+                for feat in [Feat::Angles, Feat::Hit] {
+                    if src.ends_with("-3dmm") && feat != Feat::Angles {
+                        continue;
+                    }
+                    for (calib, cps) in [("all postures", &ps[..]), ("sit", &ps[..1])] {
+                        let Some(m) = fit(&seta, &src, feat, cps) else {
+                            continue;
+                        };
+                        let s = split(&m, &setb, &src, feat);
+                        if s.all.1 == 0 {
+                            continue;
+                        }
+                        sum.entry((src.clone(), feat.name(), calib))
+                            .or_default()
+                            .push([share(s.all), share(s.inner), share(s.edges)]);
+                        println!(
+                            "| {src} | {} | {} | {calib} | {} (n {}) | {} | {} | {} / {} |",
+                            feat.name(),
+                            short(&a.name),
+                            pct(s.all.0, s.all.1),
+                            s.all.1,
+                            pct(s.inner.0, s.inner.1),
+                            pct(s.edges.0, s.edges.1),
+                            pct(s.kept.1, s.all.1),
+                            pct(s.kept.0, s.kept.1),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    println!("\n## Across passes, over every ordered pair of passes: mean (lowest)\n");
+    println!("| Source | Features | Calibration | Pairs | All points | Inner | Edges |");
+    println!("| --- | --- | --- | --- | --- | --- | --- |");
+    for ((src, feat, calib), v) in &sum {
+        let col = |i: usize| {
+            let mean = v.iter().map(|x| x[i]).sum::<f64>() / v.len() as f64;
+            let min = v.iter().map(|x| x[i]).fold(f64::INFINITY, f64::min);
+            format!("{mean:.1} ({min:.1})")
+        };
+        println!(
+            "| {src} | {feat} | {calib} | {} | {} | {} | {} |",
+            v.len(),
+            col(0),
+            col(1),
+            col(2)
+        );
+    }
+}
+
+fn report_trial(t: &Log, calib: Option<&Log>) {
+    let all = samples(t);
+    let set: Vec<&Sample> = all.iter().collect();
+    println!("\n# {} (trial)\n", t.name);
+    let phases: Vec<String> = {
+        let mut v: Vec<String> = Vec::new();
+        for s in &t.steps {
+            if !v.contains(&s.posture) {
+                v.push(s.posture.clone());
+            }
+        }
+        v
+    };
+    let cal = calib.map(|c| (samples(c), c));
+    println!(
+        "| Source | Phase | Found | Plausible and posed | More than one face | On the right monitor (pass calibration) |"
+    );
+    println!("| --- | --- | --- | --- | --- | --- |");
+    for src in sources(t) {
+        let cand = src.trim_end_matches("-3dmm").to_string();
+        let model = cal.as_ref().and_then(|(s, _)| {
+            let v: Vec<&Sample> = s.iter().collect();
+            fit(&v, &src, Feat::Angles, &["sit", "back", "in"])
+        });
+        for p in &phases {
+            let fs: Vec<&&Sample> = set.iter().filter(|s| &s.step.posture == p).collect();
+            let found = fs
+                .iter()
+                .filter(|s| s.frame.c.get(&cand).is_some_and(|x| x.ok))
+                .count();
+            let good: Vec<(&&&Sample, Vec<f64>)> = fs
+                .iter()
+                .filter_map(|s| features(&src, s.frame, Feat::Angles).map(|x| (s, x)))
+                .collect();
+            let multi = fs
+                .iter()
+                .filter(|s| s.frame.c.get(&cand).is_some_and(|x| x.nf > 1))
+                .count();
+            let right = model.as_ref().map_or("–".to_string(), |m| {
+                let r = good
+                    .iter()
+                    .filter(|(s, x)| m.rank(x)[0].0 == s.step.mon as u32)
+                    .count();
+                format!("{} (n {})", pct(r, good.len()), good.len())
+            });
+            println!(
+                "| {src} | {p} | {} | {} | {} | {right} |",
+                pct(found, fs.len()),
+                pct(good.len(), fs.len()),
+                multi
+            );
+        }
+    }
+}
+
+/// The cost runs: one candidate alone, no preview, a face in view.
+fn report_live(lives: &[&Log]) {
+    println!("\n# Cost runs: one candidate alone, no preview, no dots\n");
+    println!(
+        "The process's share of a core covers everything: reading the camera, the conversion, the models and writing the log.\n"
+    );
+    println!(
+        "| Log | Candidates | fps | Frames | Seconds | Process, % of a core | Models, mean ms per frame | Conversion, mean ms per frame |"
+    );
+    println!("| --- | --- | --- | --- | --- | --- | --- | --- |");
+    for l in lives {
+        let n = l.frames.len().max(1) as f64;
+        let models: f64 = l
+            .frames
+            .iter()
+            .flat_map(|fr| fr.c.values())
+            .map(|x| x.tm.iter().map(|t| t.2).sum::<f64>() + x.pnp_ms)
+            .sum::<f64>()
+            / n;
+        let conv = l.frames.iter().map(|fr| fr.conv_ms).sum::<f64>() / n;
+        println!(
+            "| {} | {} | {} | {} | {:.1} | {} | {models:.2} | {conv:.2} |",
+            short(&l.name),
+            l.cands.join(", "),
+            l.fps,
+            l.frames.len(),
+            l.secs,
+            l.core_pct.map_or("–".into(), |p| format!("{p:.2}")),
+        );
+    }
+}
