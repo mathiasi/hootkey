@@ -22,6 +22,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use hootkey_core::Monitor;
 use serde::{Deserialize, Serialize};
@@ -318,17 +319,22 @@ impl Calibration {
     /// two Hootkeys sharing the folder, from two Windows sessions of one
     /// user, each rename only the calibration they checked. The last
     /// rename wins, and either is a whole calibration.
+    ///
+    /// The samples go nowhere else: a staging file whose write or rename
+    /// fails is removed at once, and one left by a Hootkey stopped between
+    /// the two is removed by the next save, once it is a minute old.
     pub fn save(&self, path: &Path) -> Result<(), FileError> {
         let text = self.to_json()?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
+        remove_abandoned(path);
         let part = staging(path);
-        std::fs::write(&part, text)?;
-        std::fs::rename(&part, path).inspect_err(|_| {
+        let saved = std::fs::write(&part, text).and_then(|()| std::fs::rename(&part, path));
+        if saved.is_err() {
             let _ = std::fs::remove_file(&part);
-        })?;
-        Ok(())
+        }
+        Ok(saved?)
     }
 
     /// The file's text, pretty-printed JSON.
@@ -451,6 +457,47 @@ impl PointReport {
     /// read: the head was likely turned too far for the camera.
     pub fn weak(&self) -> bool {
         u64::from(self.found) * 10 < u64::from(self.frames) * 4 || self.frames == 0
+    }
+}
+
+/// How old a staging file must be before a save takes it for one left by a
+/// Hootkey stopped mid-save. A save renames its file right after writing
+/// it, so another session's save under way is far younger.
+const ABANDONED: Duration = Duration::from_secs(60);
+
+/// Removes the staging files beside `path` that are [`ABANDONED`] old,
+/// as [`staging`] names them: no other file. Best effort.
+fn remove_abandoned(path: &Path) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let prefix = format!("{}.", name.to_string_lossy());
+    let is_ours = |file: &str| {
+        let Some(middle) = file
+            .strip_prefix(&prefix)
+            .and_then(|f| f.strip_suffix(".part"))
+        else {
+            return false;
+        };
+        middle.split_once('-').is_some_and(|(pid, n)| {
+            [pid, n]
+                .iter()
+                .all(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+        })
+    };
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|m| SystemTime::now().duration_since(m).ok())
+            .is_some_and(|age| age >= ABANDONED);
+        if old && is_ours(&entry.file_name().to_string_lossy()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -813,6 +860,21 @@ mod tests {
         let theirs = dir.0.join("gaze.json.4-0.part");
         std::fs::create_dir_all(&dir.0).unwrap();
         std::fs::write(&theirs, "theirs").unwrap();
+        // One left by a Hootkey stopped mid-save is removed; other files
+        // aren't, however old.
+        let old = |name: &str| {
+            let p = dir.0.join(name);
+            std::fs::write(&p, "old").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(SystemTime::now() - ABANDONED - Duration::from_secs(1))
+                .unwrap();
+            p
+        };
+        let abandoned = old("gaze.json.7-3.part");
+        let others = [old("gaze.json.notes.part"), old("gaze.json.7-.part")];
         let cal = calibration();
         cal.save(&path).unwrap();
         let back = Calibration::load(&path).unwrap().unwrap();
@@ -821,7 +883,9 @@ mod tests {
             (cal.made_unix_ms, cal.camera)
         );
         assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "theirs");
-        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 2);
+        assert!(!abandoned.exists());
+        assert!(others.iter().all(|p| p.exists()));
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 4);
     }
 
     #[test]
