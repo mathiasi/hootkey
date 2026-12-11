@@ -90,9 +90,13 @@ fn main() {
     // process dies without doing so.
     let restore =
         std::env::temp_dir().join(format!("hootkey-hook-caps-{}.json", std::process::id()));
-    let guard = machid::Guard::spawn(&restore)
-        .inspect_err(|e| eprintln!("no Caps Lock guard, so a kill leaves Caps Lock as F18: {e}"))
-        .ok();
+    let guard = match machid::Guard::spawn(&restore) {
+        Ok(guard) => guard,
+        Err(e) => {
+            eprintln!("no Caps Lock guard, so Caps Lock isn't remapped: {e}");
+            return;
+        }
+    };
     keyboard.set_restore_file(restore);
     let (tx, rx) = channel();
     if let Err(e) = keyboard.start(Hotkey::DEFAULT, tx) {
@@ -158,9 +162,7 @@ fn main() {
     }
     let state = keyboard.state();
     keyboard.stop();
-    if let Some(guard) = guard {
-        guard.end();
-    }
+    guard.end();
     std::thread::sleep(Duration::from_millis(200));
     println!(
         "tap stopped ({state:?} before stopping, switched on again {} times); keys still down: {:?}",

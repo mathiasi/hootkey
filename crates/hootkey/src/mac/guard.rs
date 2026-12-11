@@ -25,6 +25,7 @@ use hootkey_input::machid;
 use crate::exits::ExitLine;
 use crate::paths::Paths;
 
+use machid::GuardFailed;
 pub use machid::{GUARD_ARG as ARG, Guard};
 
 /// How long a new run waits for an earlier run's guard to finish putting
@@ -68,17 +69,16 @@ pub fn run(file: Option<&String>) -> ExitCode {
     let Some(file) = file else {
         return ExitCode::from(2);
     };
+    let ended = "Hootkey ended without putting Caps Lock back";
     let (message, code) = match machid::guard(Path::new(file)) {
         Ok(None) => return ExitCode::SUCCESS,
-        Ok(Some(what)) => (what, ExitCode::SUCCESS),
-        Err(e) => (format!("couldn't put it back: {e}"), ExitCode::FAILURE),
+        Ok(Some(what)) => (format!("{ended}: {what}"), ExitCode::SUCCESS),
+        // Hootkey still runs: it refuses this guard and says so.
+        Err(e @ GuardFailed::NoLock(_)) => (format!("Caps Lock: {e}"), ExitCode::FAILURE),
+        Err(e @ GuardFailed::Restore(_)) => (format!("{ended}: {e}"), ExitCode::FAILURE),
     };
     if let Some(paths) = Paths::new() {
-        let line = ExitLine::new(
-            "caps-lock",
-            format!("Hootkey ended without putting Caps Lock back: {message}"),
-        );
-        let _ = line.append(&paths.exits());
+        let _ = ExitLine::new("caps-lock", message).append(&paths.exits());
     }
     code
 }

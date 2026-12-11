@@ -185,9 +185,15 @@ pub fn replaced(keyboards: &[Mapping]) -> Result<Option<i64>, String> {
 /// - With no keyboard mapping Caps Lock to F18, what Caps Lock goes to now
 ///   is the one, saved afresh: an older file of this run's is out of date.
 /// - With one that does, only this run's own file says where Caps Lock went
-///   before. Without one, or with one that can't be read, it is refused:
-///   the F18 was left by a run whose remap wasn't put back, and saving it
-///   as the original would keep Caps Lock F18 for good.
+///   before, and only if every keyboard without F18 agrees with it: one
+///   saved destination stands for every keyboard, so one that went
+///   elsewhere meanwhile would be put back to the wrong key. Without a
+///   file, or with one that can't be read, it is refused: the F18 was left
+///   by a run whose remap wasn't put back, and saving it as the original
+///   would keep Caps Lock F18 for good.
+///
+/// Run on the very mappings a write is built from, and again on those of a
+/// second try, so that what is saved is what the write replaces.
 pub fn plan(
     keyboards: &[Mapping],
     saved: Option<Result<Option<i64>, String>>,
@@ -201,7 +207,18 @@ pub fn plan(
         return Ok((replaced(keyboards)?, true));
     }
     match saved {
-        Some(Ok(before)) => Ok((before, false)),
+        Some(Ok(before)) => match keyboards
+            .iter()
+            .find(|m| !m.has_remap() && m.caps() != before)
+        {
+            None => Ok((before, false)),
+            Some(m) => Err(format!(
+                "Caps Lock is F18 on some keyboards, and goes to {} on another rather than to {}, \
+                 where the saved entry says it went",
+                describe(m.caps()),
+                describe(before)
+            )),
+        },
         Some(Err(e)) => Err(format!(
             "Caps Lock is F18 already, and this run's saved entry can't be read ({e})"
         )),
@@ -211,6 +228,18 @@ pub fn plan(
                 .into(),
         ),
     }
+}
+
+/// Whether a lift that changed some keyboards only must be finished before
+/// the remap is planned again: some keyboard still has Caps Lock as F18,
+/// owed `before`, while one put back now sends it elsewhere. Planned as it
+/// is, that one's new destination would be refused, or, saved, taken for
+/// the others' too.
+pub fn owed_first(keyboards: &[Mapping], before: Option<i64>) -> bool {
+    keyboards.iter().any(Mapping::has_remap)
+        && keyboards
+            .iter()
+            .any(|m| !m.has_remap() && m.caps() != before)
 }
 
 /// What a run that ended without putting Caps Lock back left in its file.
@@ -387,11 +416,32 @@ mod tests {
             plan(&[remapped(), escape()], Some(Ok(Some(ESCAPE)))),
             Ok((Some(ESCAPE), false))
         );
+        assert_eq!(
+            plan(&[remapped(), remapped()], Some(Ok(Some(ESCAPE)))),
+            Ok((Some(ESCAPE), false))
+        );
+        // A keyboard without F18 that went elsewhere meanwhile: the saved
+        // entry isn't its, so it's refused rather than put back wrong.
+        let right_ctrl = || Mapping(vec![(CAPS_LOCK_USAGE, RIGHT_CTRL)]);
+        assert!(plan(&[remapped(), right_ctrl()], Some(Ok(Some(ESCAPE)))).is_err());
         assert!(plan(&[remapped()], None).is_err());
         assert!(plan(&[remapped()], Some(Err("bad".into()))).is_err());
         // Another key going to F18.
         assert!(plan(&[Mapping(vec![(RIGHT_CTRL, F18_USAGE)])], None).is_err());
         assert!(replaced(&[remapped()]).is_err());
+    }
+
+    #[test]
+    fn a_partial_lift_is_finished_before_a_new_destination_counts() {
+        let escape = || Mapping(vec![(CAPS_LOCK_USAGE, ESCAPE)]);
+        let remapped = || Mapping::default().merged();
+        // Keyboard B was put back and then set to Escape; A is still F18,
+        // owed "itself".
+        assert!(owed_first(&[remapped(), escape()], None));
+        // B agrees with what A is owed, or every keyboard is one way.
+        assert!(!owed_first(&[remapped(), escape()], Some(ESCAPE)));
+        assert!(!owed_first(&[escape(), escape()], None));
+        assert!(!owed_first(&[remapped(), remapped()], None));
     }
 
     #[test]

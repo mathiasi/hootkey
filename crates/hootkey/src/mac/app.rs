@@ -197,6 +197,10 @@ struct App {
     /// A remap an earlier run left couldn't be put back: until it is, Caps
     /// Lock isn't remapped, since saving where it goes now would save F18.
     caps_unresolved: Cell<bool>,
+    /// Whether this run holds the instance lock. Without it another Hootkey
+    /// may be running, whose remap a leftover scan could take for an ended
+    /// run's, so neither the scan nor a remap is done.
+    instance_held: bool,
 }
 
 /// Logs what was done with each remap of Caps Lock left over. Says whether
@@ -342,6 +346,13 @@ impl App {
     /// has neither a file nor a guard, so one with its process ID is an
     /// earlier run's. A hotkey without Caps Lock doesn't come here.
     fn resolve_leftovers(&self) -> Result<(), String> {
+        if !self.instance_held {
+            return Err(
+                "keyboard tap: without the instance lock, another Hootkey may be remapping Caps Lock, \
+                 so this one doesn't; hotkey = \"Cmd+Shift+Space\" in the config needs no remap"
+                    .into(),
+            );
+        }
         if !self.caps_unresolved.get() {
             return Ok(());
         }
@@ -1141,7 +1152,10 @@ pub fn run(measure: bool) -> ExitCode {
     let run_file = begin_run(&paths);
     // Before anything maps Caps Lock: remaps that runs, and their guards,
     // ended without putting back.
-    let caps_unresolved = log_leftovers(guard::restore_leftovers(&paths));
+    // Only with the instance lock: without it, a running Hootkey's remap
+    // could be taken for one left over.
+    let instance_held = _instance.is_some();
+    let caps_unresolved = instance_held && log_leftovers(guard::restore_leftovers(&paths));
     if measure && !measure::allowed() {
         // Lists Hootkey under Screen Recording, switched off.
         measure::ask();
@@ -1206,6 +1220,7 @@ pub fn run(measure: bool) -> ExitCode {
         stopping: Vec::new(),
         caps_guard: None,
         caps_unresolved: Cell::new(caps_unresolved),
+        instance_held,
     };
     APP.with(|a| *a.borrow_mut() = Some(app));
 

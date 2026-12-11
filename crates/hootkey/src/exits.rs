@@ -116,8 +116,9 @@ pub struct ExitLine {
     pub pid: u32,
     /// `panic`, `stuck`, `unstuck`, or on the Mac `caps-lock`: Hootkey ended
     /// without putting Caps Lock back, and the guard checked the remap it
-    /// left (D-072). `message` says what came of that: put back, nothing to
-    /// put back, or couldn't put it back.
+    /// left (D-072), or a guard didn't start because another process held
+    /// its lock. `message` says which, and what came of it: put back,
+    /// nothing to put back, or couldn't put it back.
     pub kind: String,
     pub thread: String,
     /// `file:line:column`, for a panic.
