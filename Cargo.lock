@@ -415,6 +415,9 @@ version = "0.2.1"
 dependencies = [
  "hootkey-core",
  "ort",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

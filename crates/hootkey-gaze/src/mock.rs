@@ -1,29 +1,54 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Returns whatever estimate the test set.
+//! Returns whatever estimate and status the test set.
 
 use std::sync::{Mutex, PoisonError};
 
-use crate::{GazeEstimate, GazeSource};
+use crate::{GazeEstimate, GazeSource, GazeStatus};
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct MockGaze {
-    estimate: Mutex<Option<GazeEstimate>>,
+    state: Mutex<(Option<GazeEstimate>, GazeStatus)>,
+}
+
+fn status_of(estimate: Option<&GazeEstimate>) -> GazeStatus {
+    if estimate.is_some() {
+        GazeStatus::Tracking
+    } else {
+        GazeStatus::NoFace
+    }
 }
 
 impl MockGaze {
+    /// Tracking with an estimate, NoFace without.
     pub fn new(estimate: Option<GazeEstimate>) -> Self {
         Self {
-            estimate: Mutex::new(estimate),
+            state: Mutex::new((estimate, status_of(estimate.as_ref()))),
         }
     }
 
+    /// Sets the estimate, and the status as [`MockGaze::new`] does.
     pub fn set(&self, estimate: Option<GazeEstimate>) {
-        *self.estimate.lock().unwrap_or_else(PoisonError::into_inner) = estimate;
+        *self.state.lock().unwrap_or_else(PoisonError::into_inner) =
+            (estimate, status_of(estimate.as_ref()));
+    }
+
+    pub fn set_status(&self, status: GazeStatus) {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).1 = status;
+    }
+}
+
+impl Default for MockGaze {
+    fn default() -> Self {
+        Self::new(None)
     }
 }
 
 impl GazeSource for MockGaze {
     fn current(&self) -> Option<GazeEstimate> {
-        *self.estimate.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).0
+    }
+
+    fn status(&self) -> GazeStatus {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).1
     }
 }

@@ -12,6 +12,9 @@ mock = []
 
 [dependencies]
 hootkey-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
 
 # Not used yet: M4's step 5, the Windows source, runs the face models with it.
 # Here now so that cargo-deny and Cargo.lock check it.
