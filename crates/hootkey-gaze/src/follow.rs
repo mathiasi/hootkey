@@ -106,7 +106,8 @@ impl Follower {
         Self::default()
     }
 
-    /// Whether YuNet ran on the last frame, even if the 3DMM then failed.
+    /// Whether YuNet was run on the last frame, even if it or the 3DMM
+    /// then failed.
     pub fn detected(&self) -> bool {
         self.detected
     }
@@ -155,8 +156,9 @@ impl Follower {
         let (face_box, detected) = match followed {
             Some(b) => (b, false),
             None => {
-                let found = models.detect(frame)?;
+                // A run that fails, or whose outputs don't decode, is a run.
                 self.detected = true;
+                let found = models.detect(frame)?;
                 let Some(d) = largest(&found) else {
                     return Ok(None);
                 };
@@ -201,6 +203,7 @@ mod tests {
         /// Frames on which the points fail the plausibility check.
         implausible: Vec<u32>,
         fail_fit: bool,
+        fail_detect: bool,
     }
 
     impl Fake {
@@ -235,6 +238,9 @@ mod tests {
     impl FaceModels for Fake {
         fn detect(&mut self, _: &Frame<'_>) -> Result<Vec<Detection>, ModelError> {
             self.detects.push(self.frame);
+            if self.fail_detect {
+                return Err(ModelError("YuNet's outputs".into()));
+            }
             if self.gone_from.is_some_and(|f| self.frame >= f) {
                 return Ok(vec![]);
             }
@@ -332,6 +338,12 @@ mod tests {
         m.fail_fit = false;
         m.frame = 15;
         assert!(f.next(&frame(), &mut m).unwrap().unwrap().detected);
+        // YuNet itself fails: it was still run.
+        m.fail_detect = true;
+        f.reset();
+        m.frame = 16;
+        assert!(f.next(&frame(), &mut m).is_err());
+        assert!(f.detected());
     }
 
     #[test]
