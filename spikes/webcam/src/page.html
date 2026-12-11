@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Spike M: a call's camera in Chrome, on the C920. Served by `webcam serve`
+     on 127.0.0.1. Shows no video: frames are counted and closed, and only
+     numbers and error names are reported back. ?setup=1 only unlocks device
+     labels, so the real run can ask for the C920 by its id. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Spike M camera page</title>
+<style>body { font: 16px system-ui, sans-serif; margin: 2em; } #s { white-space: pre; }</style>
+</head>
+<body>
+<h1>Spike M: camera page</h1>
+<div id="s">starting</div>
+<script>
+const q = new URLSearchParams(location.search);
+const shown = document.getElementById('s');
+const t0 = performance.now();
+const ms = () => Math.round(performance.now() - t0);
+function report(o) {
+  const body = JSON.stringify({ case: q.get('case'), ms: ms(), ...o });
+  shown.textContent = body;
+  return fetch('/report', { method: 'POST', body }).catch(() => {});
+}
+(async () => {
+  try {
+    let cams = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
+    if (!cams.some(d => d.label)) {
+      const s = await navigator.mediaDevices.getUserMedia({ video: true });
+      s.getTracks().forEach(t => t.stop());
+      cams = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
+      await report({ phase: 'labels unlocked' });
+    }
+    const c920 = cams.find(d => /c920/i.test(d.label));
+    await report({ phase: 'devices', cameras: cams.length, c920: !!c920 });
+    if (q.get('setup')) { await report({ phase: 'setup done' }); return; }
+    if (!c920) { await report({ phase: 'error', name: 'NoC920' }); return; }
+    const asked = ms();
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { deviceId: { exact: c920.deviceId }, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } },
+    });
+    const track = stream.getVideoTracks()[0];
+    const st = track.getSettings();
+    await report({ phase: 'opened', open_ms: ms() - asked, width: st.width, height: st.height, frameRate: st.frameRate });
+    track.onmute = () => report({ phase: 'muted' });
+    track.onunmute = () => report({ phase: 'unmuted' });
+    track.onended = () => report({ phase: 'ended' });
+    let frames = 0;
+    let first = null;
+    setInterval(() => report({ phase: 'status', frames, muted: track.muted, state: track.readyState }), 1000);
+    const reader = new MediaStreamTrackProcessor({ track }).readable.getReader();
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) { await report({ phase: 'done', frames }); break; }
+      value.close();
+      frames++;
+      if (first === null) { first = ms() - asked; await report({ phase: 'first frame', first_ms: first }); }
+    }
+  } catch (e) {
+    await report({ phase: 'error', name: e.name, message: String(e.message).slice(0, 200) });
+  }
+})();
+</script>
+</body>
+</html>

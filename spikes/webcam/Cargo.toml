@@ -1,0 +1,40 @@
+[package]
+name = "webcam"
+description = "Spike M: the camera on Windows. nokhwa, Media Foundation or MediaCapture: what each costs, and whether a call can still use the camera."
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+# A throwaway spike: its own workspace, not built in CI (DECISIONS.md D-003).
+[workspace]
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+# Only the Media Foundation backend; no MJPEG decoder (mozjpeg).
+nokhwa = { version = "=0.10.11", default-features = false, features = ["input-msmf"] }
+windows = { version = "0.62.2", features = [
+    "Devices_Enumeration",
+    "Foundation",
+    "Foundation_Collections",
+    "Graphics_Imaging",
+    "Media_Capture",
+    "Media_Capture_Frames",
+    "Media_Devices",
+    "Media_MediaProperties",
+    "Wdk_System_SystemInformation",
+    "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Performance",
+    "Win32_System_Power",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+    "Win32_System_WinRT",
+    "Win32_System_WindowsProgramming",
+] }
+windows-collections = "0.3.2"
+windows-future = "0.3.2"

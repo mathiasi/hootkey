@@ -13,6 +13,11 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use super::sys;
 use crate::icons::{self, Look};
 
+/// The message Explorer sends tray-icon's window for clicks on the icon:
+/// `WM_USER_TRAYICON` in tray-icon 0.26's Windows code, which doesn't
+/// export it. Check it again when tray-icon is upgraded.
+const TRAY_CALLBACK: u32 = 6002;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     /// The pause item was clicked; its check mark says which way.
@@ -92,6 +97,13 @@ impl Tray {
             vision,
             look: Cell::new(Look::On),
         })
+    }
+
+    /// Lets Explorer's clicks on the icon through, for a Hootkey above
+    /// medium integrity (D-048): Explorer runs at medium, so Windows would
+    /// drop them (UIPI). tray-icon already lets `TaskbarCreated` through.
+    pub fn let_clicks_through(&self) -> Result<(), String> {
+        sys::let_through(self.icon.window_handle() as isize, TRAY_CALLBACK)
     }
 
     /// Shows whether vision is paused. With `vision = "off"` in the config

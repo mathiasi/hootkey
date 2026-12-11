@@ -21,6 +21,7 @@ The name is "hotkey" plus an owl's hoot. Owls hunt mice.
 Download the zip for your system from [Releases](https://github.com/mathiasi/hootkey/releases). Windows and macOS on Apple silicon have builds; Linux comes later.
 
 - **Windows:** unzip it anywhere and run `hootkey.exe`. Hootkey isn't code-signed yet, so the first time, SmartScreen may say "Windows protected your PC": choose **More info**, then **Run anyway**.
+  - **Apps running as administrator** get no hints from this build, and the hotkey does nothing while one is in front. Windows keeps normal programs out of them. A second build that you sign yourself gets them, and [CONTRIBUTING.md](CONTRIBUTING.md#the-uiaccess-build-on-windows) shows how.
 - **macOS:** unzip it and move `Hootkey.app` to Applications. Hootkey isn't notarised yet, so the first time you open it, macOS refuses. Then go to System Settings → Privacy & Security, choose **Open Anyway**, and open it again. Hootkey then asks for Accessibility. An update keeps the permission you gave the version before.
 
 `SHA256SUMS.txt` on each release lists the zips' checksums.

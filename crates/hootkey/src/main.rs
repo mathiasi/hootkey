@@ -87,11 +87,18 @@ fn report(file: Option<&String>) -> ExitCode {
 
 #[cfg(windows)]
 fn quit() -> ExitCode {
-    if win::quit_running() {
-        ExitCode::SUCCESS
-    } else {
-        out("Hootkey isn't running.");
-        ExitCode::FAILURE
+    match win::quit_running() {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => {
+            out("Hootkey isn't running.");
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            out(&format!(
+                "Hootkey is running, but didn't take the message: {e}"
+            ));
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -165,5 +172,17 @@ fn main() -> ExitCode {
             out(&format!("unknown argument {other:?}\n{USAGE}"));
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The `uiAccess` build's manifest is this one with `uiAccess="true"`
+    /// (build.rs, D-048), which needs `uiAccess="false"` here exactly once.
+    #[test]
+    fn the_manifest_says_uiaccess_false_once() {
+        let manifest = include_str!("../hootkey.exe.manifest");
+        assert_eq!(manifest.matches(r#"uiAccess="false""#).count(), 1);
+        assert!(!manifest.contains(r#"uiAccess="true""#));
     }
 }

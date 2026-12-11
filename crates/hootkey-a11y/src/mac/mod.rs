@@ -35,14 +35,15 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use hootkey_core::{Monitor, MonitorId, Rect, Timestamp};
+use hootkey_core::{Monitor, MonitorId, Rect, Role, Timestamp};
 
+use crate::clickable::Item;
 use crate::compose::{Composition, MonitorArea, WindowNow, WindowSnapshot, compose};
 use crate::geom::ScreenRect;
 use crate::schedule::{Policy, Reason};
 use crate::visibility::visible_pieces;
 use crate::{A11yError, A11yEvent, A11ySnapshot, AccessibilityProvider};
-use desk::{Listed, NORMAL_LAYER};
+use desk::{Listed, Listing, NORMAL_LAYER, OVERVIEW_LAYER};
 pub use desk::{What, process_cycles};
 use observe::{Listener, Notice};
 pub use walk::{Limits, Visit, Woke};
@@ -192,6 +193,8 @@ pub struct Composed {
     /// Open menus listed, and those of them with a walk.
     pub menus: usize,
     pub menus_walked: usize,
+    /// Windows shown as Mission Control's thumbnails, one hint each.
+    pub thumbnails: usize,
     pub list_time: Duration,
     pub compose_time: Duration,
 }
@@ -421,6 +424,51 @@ fn windows_now(listed: &[Listed], dock_area: Option<ScreenRect>) -> Vec<WindowNo
         .collect()
 }
 
+/// Mission Control's thumbnails (D-062), each as a snapshot of one button
+/// over its frame: a click anywhere on a thumbnail picks its window. The
+/// window list gives a thumbnail's frame as the window's, and its walks
+/// fail. A window counts while Mission Control's backdrop is up where its
+/// centre is, and it is below the backdrop. It must also have no walk, or
+/// show smaller than its walk both ways, so that a window at its full size
+/// keeps its elements whatever else shows at the backdrop's layer.
+fn thumbnails(
+    listed: &[Listed],
+    overviews: &[ScreenRect],
+    snapshots: &HashMap<u32, Arc<WindowSnapshot>>,
+    at: Timestamp,
+) -> Vec<(u32, Arc<WindowSnapshot>)> {
+    if overviews.is_empty() {
+        return Vec::new();
+    }
+    listed
+        .iter()
+        .filter(|l| l.what == What::Window && l.layer < OVERVIEW_LAYER)
+        .filter(|l| {
+            let (x, y) = l.rect.center();
+            overviews.iter().any(|o| o.contains(x, y))
+        })
+        .filter(|l| {
+            snapshots.get(&l.id).is_none_or(|s| {
+                l.rect.width() < s.rect.width() && l.rect.height() < s.rect.height()
+            })
+        })
+        .map(|l| {
+            let snapshot = WindowSnapshot {
+                rect: l.rect,
+                items: vec![Item {
+                    bounds: l.rect,
+                    role: Role::Button,
+                    own_action: false,
+                }],
+                known: vec![l.rect],
+                taken_at: at,
+                complete: true,
+            };
+            (l.id, Arc::new(snapshot))
+        })
+        .collect()
+}
+
 /// Whether the Dock's window shows: some of it on a monitor and not under
 /// the windows above it. The Dock is walked by this, never by where its
 /// last walk found its items. That walk can find them hidden, and then no
@@ -584,11 +632,12 @@ impl MacA11y {
     /// calling thread, without waiting for a walk.
     pub fn compose_now(&self) -> Composed {
         let t = Instant::now();
-        let listed = desk::list();
-        self.compose_listed(&listed, t, t.elapsed())
+        let listing = desk::listing();
+        self.compose_listed(&listing, t, t.elapsed())
     }
 
-    fn compose_listed(&self, listed: &[Listed], t: Instant, list_time: Duration) -> Composed {
+    fn compose_listed(&self, listing: &Listing, t: Instant, list_time: Duration) -> Composed {
+        let listed = &listing.windows;
         // A menu's window can show another menu, as when sliding along the
         // menu bar ([`walk::same_menu`]).
         let menus_at: HashMap<u32, ScreenRect> = listed
@@ -596,7 +645,7 @@ impl MacA11y {
             .filter(|l| l.what == What::Menu)
             .map(|l| (l.id, l.rect))
             .collect();
-        let (windows, snapshots, monitors, generation) = {
+        let (windows, mut snapshots, monitors, generation) = {
             let state = lock(&self.shared.state);
             let windows = windows_now(listed, state.dock_area);
             let snapshots: HashMap<u32, Arc<WindowSnapshot>> = windows
@@ -617,6 +666,12 @@ impl MacA11y {
             .map(|l| l.id)
             .collect();
         let menus_walked = menus.iter().filter(|id| snapshots.contains_key(id)).count();
+        let now = Timestamp::now();
+        let thumbnails = thumbnails(listed, &listing.overviews, &snapshots, now);
+        let thumbnail_count = thumbnails.len();
+        snapshots.extend(thumbnails);
+        // The front window's snapshot as compose takes it: in Mission
+        // Control, its thumbnail's.
         let front = front(listed).map(|f| FrontWindow {
             id: f.id,
             stored: snapshots.get(&f.id).map(|s| StoredWalk::of(s)),
@@ -630,7 +685,7 @@ impl MacA11y {
             &snapshots,
             &monitors,
             generation,
-            Timestamp::now(),
+            now,
             |_, _, _| true,
         );
         Composed {
@@ -643,6 +698,7 @@ impl MacA11y {
             unwalked,
             menus: menus.len(),
             menus_walked,
+            thumbnails: thumbnail_count,
             list_time,
             compose_time: t.elapsed().saturating_sub(list_time),
         }
@@ -828,10 +884,10 @@ impl AccessibilityProvider for MacA11y {
             Some(c) => c,
             None => {
                 let t = Instant::now();
-                let listed = desk::list();
+                let listing = desk::listing();
                 let list_time = t.elapsed();
-                self.wait_for_walks(&listed, deadline);
-                let c = Arc::new(self.compose_listed(&listed, t, list_time));
+                self.wait_for_walks(&listing.windows, deadline);
+                let c = Arc::new(self.compose_listed(&listing, t, list_time));
                 if c.menus_walked < c.menus {
                     // Walked for the next press, not this one (D-013).
                     let _ = self.tx.send(Msg::Relist);
@@ -978,5 +1034,149 @@ mod tests {
             listed(4, 0, What::Window, r),
         ];
         assert_eq!(front(&list).map(|l| l.id), Some(4));
+    }
+
+    fn walked(rect: ScreenRect, items: &[ScreenRect]) -> Arc<WindowSnapshot> {
+        Arc::new(WindowSnapshot {
+            rect,
+            items: items
+                .iter()
+                .map(|&bounds| Item {
+                    bounds,
+                    role: Role::Link,
+                    own_action: false,
+                })
+                .collect(),
+            known: Vec::new(),
+            taken_at: Timestamp::now(),
+            complete: true,
+        })
+    }
+
+    /// The Dell in Mission Control on 2026-12-09, in points: Chrome's
+    /// window, walked at 3008×1574, shown at 949×497; Notes', never walked,
+    /// at 591×294.
+    struct MissionControl {
+        display: ScreenRect,
+        dock: ScreenRect,
+        list: Vec<Listed>,
+        snapshots: HashMap<u32, Arc<WindowSnapshot>>,
+        chrome: ScreenRect,
+        notes: ScreenRect,
+    }
+
+    fn mission_control() -> MissionControl {
+        let display = ScreenRect::new(0, 0, 3008, 1692);
+        let menu_bar = ScreenRect::new(0, 0, 3008, 30);
+        let dock = ScreenRect::new(800, 1610, 2200, 1692);
+        let full = ScreenRect::new(0, 30, 3008, 1604);
+        let chrome = ScreenRect::new(1571, 1094, 2520, 1591);
+        let notes = ScreenRect::new(2349, 103, 2940, 397);
+        let list = vec![
+            listed(1, 24, What::MenuBar, menu_bar),
+            listed(2, 20, What::Dock, display),
+            listed(3, 0, What::Window, chrome),
+            listed(4, 0, What::Window, notes),
+        ];
+        // One of Chrome's links lies where its thumbnail now is.
+        let link = ScreenRect::new(1600, 1200, 1700, 1230);
+        let snapshots = HashMap::from([
+            (1, walked(menu_bar, &[])),
+            (2, walked(dock, &[])),
+            (3, walked(full, &[link])),
+        ]);
+        MissionControl {
+            display,
+            dock,
+            list,
+            snapshots,
+            chrome,
+            notes,
+        }
+    }
+
+    #[test]
+    fn mission_controls_windows_are_thumbnails() {
+        let mc = mission_control();
+        let at = Timestamp::now();
+        let keys = |overviews: &[ScreenRect]| -> Vec<u32> {
+            thumbnails(&mc.list, overviews, &mc.snapshots, at)
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect()
+        };
+        assert_eq!(keys(&[mc.display]), [3, 4]);
+        assert!(keys(&[]).is_empty(), "Mission Control isn't up");
+        let other = ScreenRect::new(3008, 642, 4688, 1692);
+        assert!(keys(&[other]).is_empty(), "up on another display");
+
+        let (_, chrome) = &thumbnails(&mc.list, &[mc.display], &mc.snapshots, at)[0];
+        assert_eq!(chrome.rect, mc.chrome);
+        assert_eq!(chrome.items.len(), 1);
+        assert_eq!(chrome.items[0].bounds, mc.chrome);
+        assert!(chrome.complete);
+    }
+
+    #[test]
+    fn a_window_as_large_as_its_walk_keeps_its_elements() {
+        let mut mc = mission_control();
+        mc.snapshots.insert(4, walked(mc.notes, &[]));
+        let keys: Vec<u32> = thumbnails(&mc.list, &[mc.display], &mc.snapshots, Timestamp::now())
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(keys, [3], "Notes is at the size it was walked at");
+    }
+
+    #[test]
+    fn a_thumbnail_gets_one_hint_at_its_centre() {
+        let mc = mission_control();
+        let monitor = MonitorArea {
+            id: MonitorId(2),
+            rect: mc.display,
+            cell_px: 16,
+            px_per_unit: 2,
+        };
+        let windows = windows_now(&mc.list, Some(mc.dock));
+        let compose_with = |snapshots: &HashMap<u32, Arc<WindowSnapshot>>| {
+            compose(
+                &windows,
+                snapshots,
+                &[monitor],
+                1,
+                Timestamp::now(),
+                |_, _, _| true,
+            )
+        };
+
+        // As before: Chrome's link at its old place, cut to the thumbnail,
+        // and Notes unwalked.
+        let before = compose_with(&mc.snapshots);
+        assert_eq!(before.unwalked, 1);
+        assert_eq!(before.monitors[0].1.elements.len(), 1);
+        assert!(!before.monitors[0].1.complete);
+
+        let mut snapshots = mc.snapshots.clone();
+        snapshots.extend(thumbnails(
+            &mc.list,
+            &[mc.display],
+            &snapshots,
+            Timestamp::now(),
+        ));
+        let after = compose_with(&snapshots);
+        assert_eq!(after.unwalked, 0);
+        let s = &after.monitors[0].1;
+        assert!(s.complete);
+        let clicks: Vec<(i32, i32)> = s
+            .elements
+            .iter()
+            .map(|e| (e.click_point.x, e.click_point.y))
+            .collect();
+        let local = |r: ScreenRect| {
+            let (x, y) = r.center();
+            (x * 2, y * 2)
+        };
+        assert_eq!(clicks, [local(mc.chrome), local(mc.notes)]);
+        assert!(s.elements.iter().all(|e| e.role == Role::Button));
     }
 }

@@ -85,6 +85,33 @@ It copies each `.exe` to `out/windows/`.
 
 The first cargo-xwin build downloads Microsoft's MSVC runtime and Windows SDK. Running it means you accept [Microsoft's licence](https://go.microsoft.com/fwlink/?LinkId=2086102) for them.
 
+### The uiAccess build on Windows
+
+The default build can't see apps that run as administrator. Windows keeps a normal program from reading their windows, sending them clicks, or even seeing a key typed while one is in front, so the hotkey does nothing over them. Windows' own popups, such as Start and notifications, are drawn above its hints.
+
+A second build fixes both ([D-048](docs/DECISIONS.md)). It is the same code with `uiAccess` in its manifest. Windows starts such a program only when a certificate it trusts signed it, and when it runs from Program Files. So you sign it with a key of your own, on the Windows host, with the MSVC toolchain installed:
+
+```powershell
+.\scripts\win-uiaccess.ps1 -NewCertificate
+```
+
+- **The build:** it builds `hootkey.exe` with `HOOTKEY_UIACCESS=1` in `target\uiaccess`, then signs it to `out\windows\uiaccess\`.
+- **The key:** `-NewCertificate` is only needed the first time. It makes "CN=Hootkey local signing" in your own certificate store, with a key that can't be exported, valid for 5 years (`-Years`). The script's header says what that certificate can do.
+- **No network:** nothing is sent anywhere, not even to a timestamp server, so the signature stops counting when the certificate expires.
+
+Then, from an administrator's PowerShell:
+
+```powershell
+.\scripts\win-uiaccess-install.ps1
+```
+
+It puts the certificate in `LocalMachine\Root` the first time, after asking you. Then it copies the signed build to `C:\Program Files\Hootkey\`, checking the signature on the copy there. If any step fails, the old build stays, and a certificate it just trusted is taken out again. Start it from a normal PowerShell or from Explorer, not from the administrator's shell. Only one Hootkey runs at a time, so quit the default build first.
+
+- **What it runs as:** High integrity, but not as administrator.
+- **Clicks on the tray icon** come from Explorer, a normal program, and so does the default build's `hootkey quit`. The build lets both messages through.
+- **While the session is locked,** nothing runs, in either build.
+- **Starting it:** scripts that start it with `std::process::Command` (`CreateProcess`) get error 740; it needs `ShellExecute`, which Explorer uses. PowerShell falls back to it, so its own `hootkey quit` runs with `uiAccess` too. It doesn't fall back when the output is captured, as in `$out = & hootkey.exe quit`.
+
 ## Checks
 
 CI runs these on Windows, macOS and Linux. Run them before you push:

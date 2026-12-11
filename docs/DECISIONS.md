@@ -2,6 +2,96 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-063 · 2026-12-10 · Gaze reads the C920 through Media Foundation, with exclusive use, at 640×480 YUY2 and 10 fps; calls need the tray pause
+
+- **Context:** M4's gaze keeps the camera warm while its toggle is on ([M4.md](plans/M4.md)). Step 1, Spike M ([M-webcam.md](spikes/M-webcam.md)), was to pick the API and the size. It was also to find out whether a video call can still use the C920 while Hootkey reads it (M4.md, Risks: "an always-warm Hootkey would block calls").
+- **Options:**
+  - nokhwa 0.10.11, over its Media Foundation backend
+  - Media Foundation's source reader, through our `windows` crate
+  - WinRT's `MediaCapture` with a frame reader, with exclusive control
+  - `MediaCapture` in shared, read-only mode, which another app can take the camera from
+  - 320×240 or 640×480
+- **Measurements:** Spike M, 2026-12-09 and 12-10, the i7-12700H with the C920:
+  - **Cost** at 10 fps, % of one core, p50 of 3 runs, at 320×240 and 640×480:
+    - Media Foundation: 0.39 and 0.69.
+    - nokhwa: 0.49 and 0.93. It reads through the same reader, then copies each frame.
+    - `MediaCapture` exclusive: 0.55 and 0.74.
+    - Shared mode: 1.84 and 1.80. It can't set the format, so it got the camera's YUY2 640×480 at 15.6 fps and converted every frame.
+    - Windows' camera service, FrameServer, adds 0.38–0.43, and 0.60–0.62 for shared mode.
+  - **Opening and closing:**
+    - From the start of an open to the first frame: 577–706 ms cold at p50 for the exclusive readers, mostly the camera starting; 469–497 ms in shared mode.
+    - Closing: 343–375 ms for Media Foundation, 540–584 ms for `MediaCapture`.
+    - Another app got the camera at its first try after every close (n = 24).
+  - **Two apps on the C920,** with the spike's own readers and with Chrome and the Windows Camera app, n = 1–2 per order:
+    - **Exclusive use can't be shared.** Whoever opens second opens without an error, but gets no frame (0xC00D3704). In every run the first wasn't disturbed or told. Chrome's `getUserMedia` fails with `NotReadableError`. The Camera app silently switches to the laptop's built-in camera, and keeps it.
+    - **Shared mode yields.** A call opening after it takes the camera; Chrome opened in 985 ms, against 663–738 ms for a free camera. Hootkey gets `Failed` with 0xC00D3EA2, and no frames afterwards, even once the call ends.
+    - **But a shared open while another app streams stops that app's video.** The open fails with 0x80070020, and the other app's frames stop: Chrome's (n = 1), the Camera app's (n = 1, the camera then released), and the spike's readers (n = 6; Media Foundation's and nokhwa's hung in a read). Neither app showed an error.
+    - **A Media Foundation open is a safe busy check.** While another app streams, its first read fails with 0xC00D3704 at once, and that app keeps streaming: Chrome, 210 frames in 14 s; the Camera app, FrameServer's load unchanged.
+- **Decision:**
+  - **Media Foundation's source reader,** through the `windows` crate: synchronous, with converters off, on the gaze thread. Not nokhwa: the same reader at 0.1–0.25 points more, and its close doesn't shut the source down. Not `MediaCapture`: it costs more and closes slower, with the same exclusive behaviour.
+  - **640×480 YUY2 at 10 fps,** asked of the camera, so no frames are dropped. That's 0.3 points more than 320×240, for twice the pixels across a face. Spike N may take it down to 320×240 if its model doesn't need them.
+  - **Exclusive use.** Hootkey didn't disturb a call that was already running: Chrome and the Camera app, n = 1 each, which both read exclusively. A call app that reads in shared mode would lose its video when Hootkey opens; none was tried. While a call streams, Hootkey's open succeeds, but its first read fails with 0xC00D3704. Hootkey then treats the camera as busy, closes it, gives no estimate, so the hotkey uses the cursor's monitor, and tries again later. How often is step 5's, with losing the camera. A call that starts while Hootkey reads can't have the C920: you pause Hootkey from the tray first, as the plan's fallback has it.
+  - **Not shared mode.** It costs about 1.1 points more in our process, of the 3% that M4 allows. And its failure is silent: when Hootkey opens second, a running call's video stops with no error. A busy check first leaves a gap between the check and the open that it can't close.
+
+  Accepted by the user on 2026-12-10.
+- **Not measured:** unplugging the camera; other call apps, such as Teams, Zoom and Slack; a way to see a call coming while Hootkey holds the camera (the microphone's audio sessions are one idea, not tried); whether the C920's light goes off within 1 s; the face model's cost and needs (Spike N).
+
+## D-062 · 2026-12-09 · The Mac leaves ⌘⇧5's screenshot UI out of the window list, and gives each of Mission Control's thumbnails one hint
+
+- **Context:** on 2026-12-09 you tried to screenshot hints in Chrome on the Dell with ⌘⇧5's 5 s timer, and the hints went wrong. The shot was taken with `screencapture -T` instead.
+  - **The invoke lines:** 8 invokes from 20:04:42 to 20:05:56 had 1 or 154 hints, against 467–470 on the same page minutes before and after. Each was incomplete, with 1 or 2 windows unwalked. 6 of the 8 had no t1.
+  - **No t1 means no hints on the Dell.** The overlay sends its frame only for a display that has hints, and the Dell is the cursor's display that t1 is for. The 154 were the Claude window's, on the built-in display.
+  - **Seen with a throwaway probe,** which listed the windows as `desk::list` does every 100 ms: executable names, layers and frames, never titles. You repeated it at 21:43 with the probe running:
+    - **With ⌘⇧5's toolbar up:** `screencapture` showed 3 windows at layer 1498, above our panels at 1000: one over both displays and one over each display. `screencaptureui` showed its toolbar, 800×90 pt at layer 1499, and a window over the whole Dell at layer 24. A hotkey 1.7 s after ⌘⇧5 found nothing to hint.
+    - **During the timer, after Capture:** the window over both displays went. The two over each display and the toolbar stayed until the shot, 5 s later. A hotkey then got 1 hint, the toolbar's, with 2 windows unwalked.
+    - **After Esc, or after the shot:** `screencaptureui`'s window over the Dell stayed for 5 s and 11 s.
+  - **The cause:** Hootkey listed the screenshot UI's windows as app windows. Those over whole displays are see-through, and covered every hint under them:
+    - `screencapture` isn't an app, and every accessibility call to it fails at once with `CannotComplete`. Its walks "gave up" in under 4 ms, 8 times in the minute of the repro, so its windows never had a walk.
+    - `compose` counts a window without a walk as covering its whole frame. That is right for a system alert (M3 plan, step 7).
+    - `screencaptureui`'s walks gave up 2–3 times a minute, never for a timeout; its toolbar was walked. Walked or not, its window over the Dell covers the whole display.
+
+    The earlier 154-hint invokes, with one window unwalked and nothing hinted on the Dell, most likely came while `screencaptureui`'s window stayed after a shot.
+  - **Mission Control, found alongside.** From 21:38 to 21:39, and in the repro at 21:43, invokes with Mission Control up had 158–165 hints, incomplete, with 8 windows unwalked.
+    - **What the probe showed:** in Mission Control the window list gives each app window its thumbnail's frame. Chrome's 3008×1574 pt windows became 949×497 in five places, and Claude's 1680×932 became 1108×616. Mission Control's own windows are WindowManager's, which are already left out: one over each display at layer 19, and a 96 pt strip at the top of each at layer 14.
+    - **So each window kept its last walk's elements where they were,** since its size had changed, and clipped them to its thumbnail. The saved hints at 21:39 put Claude's 57 inside its thumbnail's frame. The 8 unwalked windows were among the 10 that normally sit under Chrome's and Claude's windows, where nothing walks them.
+    - **Walks in Mission Control fail:** in the minute to 20:39:10Z, Chrome's window walks gave up 12 times, with 12,425 notices, and Finder's, Notes', TextEdit's, FluidVoice's and System Settings' all gave up.
+- **Options for the screenshot UI:**
+  - **Leave both owners out of the window list (chosen),** as Stage Manager's windows and notification banners are: never walked, and never covering anything. Hints show as if the screenshot UI weren't there, so a timed shot has them, and the toolbar draws over the hints under it. The toolbar's own buttons, 1–9 of them, get no hints.
+  - **Leave out `screencapture` only.** The toolbar keeps its hints, but `screencaptureui`'s window would still empty the Dell for 5–11 s after each shot. Keeping the toolbar without that window would need a rule by layer or size on top of the owner's name.
+  - **Let windows without a walk cover nothing.** That would also show hints under a system alert, which steals the click.
+- **Options for Mission Control:**
+  - **One hint per thumbnail (your choice, 2026-12-09).** A click anywhere on a thumbnail picks its window, so one label each is all Mission Control needs.
+  - No hints but the Dock's while Mission Control is up.
+  - Leave the old elements clipped to each thumbnail. Each hint should still pick its window, but the labels match nothing on screen.
+- **Decision:**
+  - **The screenshot UI:** the first option, in `crates/hootkey-a11y/src/mac/desk.rs`. `SKIPPED` gets `screencapture` and `screencaptureui`. The rule that decides what a listed window is moves into `what_of`, so tests can check it without the window server.
+  - **Mission Control:** one hint per thumbnail, in `crates/hootkey-a11y/src/mac/`.
+    - **Mission Control is up** on a display while a window of WindowManager's at layer 19 is listed there (`desk::OVERVIEW_LAYER`). `desk::listing` reports those frames and still leaves the windows out.
+    - **A window is a thumbnail** when it is below that layer, its centre is on such a display, and it has no walk or shows smaller than its walk both ways. The size check keeps a full-size window's elements, whatever else shows at layer 19. Nothing records what Stage Manager shows there.
+    - **Its stand-in snapshot** (`thumbnails` in `mac/mod.rs`) is one button over the thumbnail's frame, complete, with the frame as known area. `compose` then gives it one hint and the click at the centre of what shows of it, and counts it neither as unwalked nor as making its display incomplete.
+    - **Only at the hotkey.** The worker still walks those windows, and the walks fail as before. Gaps from the background loop don't change; vision doesn't run on the Mac yet.
+    - **The invoke log line** says `thumbnails=` when there were any.
+
+  Windows doesn't change.
+
+  Accepted by the user on 2026-12-10, after a try with this build.
+- **Measurements:** on 2026-12-09, this branch on main (50da09f).
+  - **The repro's windows,** above. The probe ran from a shell, and Hootkey was the build from `claude/mac-hint-dump`, with main's window list and compose.
+  - **Tests:** 6 new.
+    - In `desk.rs`: the screenshot UI's windows, by the layers seen, are left out, while a system alert, an app's window, a menu and the menu bar are kept. Only the first Dock window is the Dock. Only WindowManager's layer-19 window says Mission Control is up.
+    - In `mac/mod.rs`, on the repro's Dell: Chrome's window, walked full size, and Notes', never walked, are thumbnails, but not without a backdrop or with it on the other display. A window as large as its walk keeps its elements. Through `compose`, Chrome's old link inside its thumbnail gives way to one button at each thumbnail's centre, and the snapshot is complete with nothing unwalked.
+  - `hootkey-a11y`'s 141 tests and `hootkey`'s 67 pass on the Mac. `cargo fmt` and `cargo clippy` for the Mac pass.
+  - **In the app, 2026-12-10:** you tried this branch's release build (5f55a90), run from the internal disk, with Chrome in front on the Dell.
+    - **⌘⇧5:** 6 invokes, with the toolbar up, during the 5 s timer and just after the shot. Each had 287–303 hints, complete and with nothing unwalked, and a t1, so the Dell had hints each time. Before, these gave 0, 1 and 154. No walk of `screencapture` or `screencaptureui` shows in the day's log.
+    - **Mission Control:** 3 invokes had 54 hints, 12 of them thumbnails, complete and with nothing unwalked. The rest are most likely the Dock's 24 and Chrome's 18 in the menu bar.
+    - **Picking a thumbnail:** you picked two by their labels, and it worked. Each click went once to WindowManager, at the centre of one of Chrome's thumbnails.
+- **Not measured:**
+  - A timed shot with hints in it: Esc took them down before the shot.
+  - Whether a click goes through `screencapture`'s windows during the timer. With the toolbar up they take the mouse for choosing what to shoot, so a hint clicked then acts on the screenshot UI.
+  - ⌘⇧3 and ⌘⇧4, and other apps that run `screencapture`.
+  - What Stage Manager shows at layer 19, and Mission Control with Spaces shared across displays.
+  - Whether the menu bar shows in Mission Control. Its hints stay as they were, and showed in the try.
+
 ## D-061 · 2026-12-09 · The public repository: rules on main, GitHub's security features, and pull requests from collaborators only until the CLA
 
 - **Context:** the repository has been public since about 2026-12-04 (PR #34), and GitHub warned that main wasn't protected.
@@ -58,12 +148,19 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
     - Actions, JavaScript and TypeScript, and Python passed.
     - Swift failed: its autobuild found nothing to build.
     - The setup API rejects `rust` in a list of languages, even though it detects Rust. So Swift couldn't be left out there without losing Rust.
+  - **Default setup's Swift configuration** stayed on CodeQL's tool status page with its 3 errors, as the only configuration left under default setup. The other 4 languages' categories moved to the workflow, whose newer analyses took them over. On 2026-12-10 its one analysis, with no results, was deleted with `gh`, at your request, and the page now lists only the workflow.
   - **CodeQL's advanced setup**, on PR #58: all 4 languages passed, under the SHA pinning rule. Rust took 11 minutes, the others under a minute.
   - **CodeQL's first run on main**, on #58's merge commit `8c5cdfc`: each of the 4 languages uploaded its results, with CodeQL 2.27.6. If `codeql.yml` is ever removed, nothing turns default setup back on.
     - Actions, Python and Rust found nothing.
     - JavaScript found 2 alerts, both on one line of a spike, `spikes/mac-capture/pages/scenes.html:73`: it sets a `<video>`'s source from the page's query string (`js/xss` and `js/client-side-unvalidated-url-redirection`). Both were dismissed as false positives, at your request: browsers run no script from a media source, and setting one doesn't navigate. The page is opened only by the spike's own measuring tool.
   - **Dependabot's first Actions pull request,** #60, was titled `ci(deps): bump the actions group with 2 updates`, which passed the PR title check. Each pin stayed a commit SHA.
     - Its 2 updates changed no version. The pins for `Swatinem/rust-cache` v2.9.3 and `EmbarkStudios/cargo-deny-action` v2.1.1 were the SHAs of annotated tag objects, not of commits. Dependabot moved each to the commit its tag points to, so the code and the `# v…` comments stayed the same.
+  - **Dependabot's first alert,** #1, raised when alerts were turned on: `glib` 0.18.5 in `spikes/overlay-tauri/Cargo.lock`, below 0.20.0, which fixes an unsound `VariantStrIter` ([GHSA-wrw7-89jp-8q8g](https://github.com/advisories/GHSA-wrw7-89jp-8q8g), moderate). It was dismissed as not used on 2026-12-10, at your request:
+    - glib comes in only through Tauri 2.12.5's GTK stack (gtk 0.18), on Linux. For Windows, `cargo tree` finds no glib.
+    - The spike is a Windows binary that nothing builds on Linux or in CI (D-003), and Spike A is decided.
+    - None of the spike, Tauri, wry, tao, muda, webkit2gtk or the gtk-rs 0.18 crates calls `VariantStrIter`.
+    - The workspace, which ships, has no glib.
+    - Dependabot couldn't fix it: the spike pins Tauri to `=2.12.5`, measured in Spike A. Tauri 2.13.0 moves to gtk 0.19 and glib 0.22, so `app/` in M1 should start there.
 - **Not measured:**
   - **Whether the policy stops release-please.** It opens its PR with Actions' own token. #55 already exists, so the first test is the release PR after 0.1.0. If release-please can't open it, switch the policy back to everyone until issue #3 is done.
   - **Whether Dependabot titles a Cargo security update** as configured, and whether `/spikes/*` matches a spike's security update. #57 was opened before `dependabot.yml` existed, and was retitled by hand.
@@ -620,6 +717,39 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
 
   Accepted by the user on 2026-12-03.
 - **Not measured:** vision on the preview; the tray click; the default build's walk over an elevated window; the lock screen on purpose; starting from the Run key, the Startup folder or Task Scheduler; Hootkey's DirectComposition overlay in band 2; other monitors, apps and Windows versions; idle cost. The spike's report lists them.
+- **Built on 2026-12-10,** after you found no hints on Lenovo System Update. Its `Tvsukernel.exe` asks for `requireAdministrator`.
+  - **With the held build:** `invokes.jsonl` had no invoke with it in front, ever. Every walk of its two windows found 0 clickable, in 1–82 ms. This answers "the default build's walk over an elevated window" above.
+  - **How it is built:**
+    - With `HOOTKEY_UIACCESS=1`, `build.rs` embeds the default manifest with `uiAccess="true"`. CI and tests never set it.
+    - `scripts/win-uiaccess.ps1` builds it in `target\uiaccess` and signs it. The certificate is "CN=Hootkey local signing", made in your `CurrentUser\My` with a non-exportable RSA 3072 key. It lasts 5 years, and signing uses no timestamp. It says it isn't a CA (`CA=0`, critical), so it can't sign other certificates. The script reuses only such a certificate, and the install script trusts no other.
+    - As administrator, `scripts/win-uiaccess-install.ps1` trusts the certificate in `LocalMachine\Root` and copies the build to `C:\Program Files\Hootkey\`.
+      - It reads the certificate once, and trusts that copy, not the file.
+      - It checks the build's signature on a copy inside the install folder, where only administrators can change it, before moving it into place.
+      - A failed run leaves the old build as it was, and takes out a root it added. The new build takes the old one's place by renames alone. `Move-Item -Force` deletes the old file first, and keeps it deleted if the move then fails, as it did here with the new file held open.
+      - If a failed run left the old build only as `hootkey.exe.old`, the next run puts it back before anything else, so it is back even if that run stops early: with no build to install, or at the certificate's question.
+      - The script asks a Hootkey running from the install folder to quit itself: it posts `quit`'s message (`WM_APP + 2`) to Hootkey's window, if that window is in its session and belongs to the installed exe. It runs no Hootkey. Run as administrator, any exe signed by the local key would get more than the `uiAccess` this decision grants it, and any program running as you can sign with that key. A Hootkey in another user's session, or one that doesn't quit in 10 s, is stopped.
+      - One install runs at a time (a mutex, `Global\Hootkey.UiAccessInstall`). Two would share the copy and the backup, so one run could put in place a copy the other checked.
+      - CodeRabbit found these: the certificate and the build were read again after they were checked; `Move-Item -Force` could lose the old build, a retry could delete the backup, or stop before putting it back; the quit could reach the wrong session or fail to start, and sent from the new copy, ran it as administrator; two runs at once could mix their copies; a reused certificate wasn't checked for `CA=0`, and the install script would have trusted a CA.
+  - **The macOS release certificate can't sign it.** rcodesign's certificate has two Apple extensions marked critical, which Windows doesn't know, so its chain fails with `HasNotSupportedCriticalExtension`. Built in memory with itself as the only trusted root, Spike K's certificate and the new one had no errors.
+  - **What the build adds, as decided:**
+    - Above medium integrity, `ChangeWindowMessageFilterEx` lets two messages through: `hootkey quit`'s, and tray-icon's click message (6002). tray-icon already lets `TaskbarCreated` through.
+    - Nothing runs while the session is locked, in either build. A lock stops hints as a pause does, and an unlock starts them again, as after a display change.
+      - Hootkey registers for the lock's notifications before hints first start, then reads whether the session is locked now (`WTSSessionInfoEx`). So it never starts on a locked session.
+      - Windows can refuse the registration early at sign-in, before Remote Desktop Services is up. Then Hootkey tries again each second, and reads the lock state each second until it works. The read can also find the state unknown. Hootkey goes on reading it each second until a read or a reported change gives it, so an unlock missed before the registration can't leave hints off. Until then, a session never seen locked is taken as unlocked.
+      - A lock reported while the app is busy, such as with the tray menu open, is applied before the key presses that came in meanwhile, or at the next second's tick. Hints have stopped by then, so those presses are dropped, and none shows hints on the lock screen. CodeRabbit found that they could.
+      - Stopping hints also drops the key presses the stopped hook sent that weren't handled yet, so none reaches the hints started after an unlock, a pause or a display change. CodeRabbit raised it.
+  - **Checked, with the installed build (n = 1 each):**
+    - It ran at High integrity, with `uiAccess`.
+    - **With System Update in front:** 3 invokes, at 4.9–7.9 ms to t1. Both clicks were on accessibility hints, and both landed in System Update's windows. Its walks found 8 and 4 clickable, in 60 and 28 ms.
+    - **A second Hootkey quits:** the default build, started beside it, quit. The single-instance mutex opens from medium as "already exists".
+    - **Its files stay writable:** the `run.json` it wrote from scratch has no integrity label, so medium programs can still write it.
+    - **With the lock fixes, reinstalled:**
+      - At start it logged `watching the session's lock locked=Some(false) failed_tries=0`, then started hints.
+      - **A lock and unlock:** the lock was noticed 0.1 s after screen capture lost access, and hints stopped. Hints were ready again 0.82 s after the unlock.
+      - **`hootkey quit` from a normal PowerShell,** with the installed exe, quit it. That doesn't check the message filter, though. Windows refuses to start a `uiAccess` exe from a normal process with `CreateProcess` (740), and PowerShell then starts it through `ShellExecute`. So the quit command itself ran with `uiAccess`.
+      - **A quit sent from medium:** the default build's `hootkey quit`, run from a shell at medium integrity (S-1-16-8192), exited 0. Hootkey logged "asked by `hootkey quit`" 0.12 s later and quit. So the message filter lets it through.
+      - **The tray:** a right-click on its icon opened the menu. Explorer sends those clicks from medium, so that filter works too.
+  - **Not checked:** other elevated apps and Windows' popups with this build; idle cost.
 
 ## D-047 · 2026-12-03 · A pane with no action is a gap, and a page's elements are cut to the page
 
