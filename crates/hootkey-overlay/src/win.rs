@@ -13,8 +13,10 @@
 //! window.
 //!
 //! Calibration (M4) draws on the same windows: a dot with a caption under
-//! it, or a note at the middle of the monitor, in the labels' colours and
-//! font. Its text is laid out only when one is first shown.
+//! it, or a note at the middle of the monitor, in the labels' font and
+//! colours, made opaque, with their keyline if they have one: a style with
+//! faint labels can't hide the dot. Its text and brushes are made only
+//! when one is first shown.
 //!
 //! The process must be per-monitor DPI aware (v2) before [`monitors`] or
 //! [`WinOverlay::prepare`] runs, so all sizes are physical pixels.
@@ -397,6 +399,13 @@ const DOT_RADIUS: f32 = 14.0;
 /// The dark middle of the dot, for the eye to rest on.
 const DOT_PUPIL: f32 = 3.0;
 
+/// Calibration's brushes: the labels' fill, border and ink, opaque.
+struct Solid {
+    fill: Brush,
+    border: Brush,
+    ink: Brush,
+}
+
 /// How a render thread draws, and where it says which dot it drew.
 struct Options {
     style: Style,
@@ -451,8 +460,9 @@ struct Renderer {
     /// Rings of the shadow, the widest first.
     shadow: Option<[Brush; SHADOW_RINGS]>,
     text: Text,
-    /// Calibration's text, made when it is first needed.
+    /// Calibration's text and brushes, made when they are first needed.
     captions: Option<Text>,
+    solid: Option<Solid>,
     hints: Vec<Hint>,
     typed: Vec<PhysicalKey>,
     /// Calibration's dot, if any, and its caption, or a note.
@@ -514,6 +524,7 @@ impl Renderer {
             scale,
             style,
             captions: None,
+            solid: None,
             hints: Vec::new(),
             typed: Vec::new(),
             target: None,
@@ -761,12 +772,22 @@ impl Renderer {
     /// Calibration's dot at `at`, if any, with `text` in a panel under it,
     /// or above it near the monitor's bottom; without a dot, the panel at
     /// the monitor's middle. In the labels' colours, so it reads on light
-    /// and dark screens alike.
+    /// and dark screens alike, made opaque, with the labels' keyline round
+    /// it if they have one.
     fn render_target(&mut self, at: Option<Point>, text: &str) -> Result<(), OverlayError> {
         let s = self.scale;
         if self.captions.is_none() {
             self.captions = Some(Text::new(CAPTION_SIZE * s, self.style.font)?);
         }
+        if self.solid.is_none() {
+            let opaque = |[r, g, b, _]: [f32; 4]| [r, g, b, 1.0];
+            self.solid = Some(Solid {
+                fill: self.canvas.brush(opaque(self.style.fill))?,
+                border: self.canvas.brush(opaque(self.style.border))?,
+                ink: self.canvas.brush(opaque(self.style.ink))?,
+            });
+        }
+        let keyline_w = self.style.keyline_width() * s;
         let (mw, mh) = (self.size.0 as f32, self.size.1 as f32);
         let layout = self
             .captions
@@ -815,9 +836,14 @@ impl Renderer {
                     radiusX: r,
                     radiusY: r,
                 };
-                frame.fill_rounded(&circle(dot_r + border_w), &self.border);
-                frame.fill_rounded(&circle(dot_r), &self.fill);
-                frame.fill_rounded(&circle(DOT_PUPIL * s), &self.ink);
+                if let Some(keyline) = &self.keyline {
+                    frame.fill_rounded(&circle(dot_r + border_w + keyline_w), keyline);
+                }
+                if let Some(solid) = &self.solid {
+                    frame.fill_rounded(&circle(dot_r + border_w), &solid.border);
+                    frame.fill_rounded(&circle(dot_r), &solid.fill);
+                    frame.fill_rounded(&circle(DOT_PUPIL * s), &solid.ink);
+                }
             }
             if let (Some(layout), Some((w, h)), Some(o)) = (&layout, panel, origin) {
                 let rect = D2D_RECT_F {
@@ -831,13 +857,19 @@ impl Renderer {
                     radiusX: radius,
                     radiusY: radius,
                 };
-                frame.fill_rounded(&rounded, &self.fill);
-                frame.stroke_rounded(&rounded, &self.border, border_w);
+                if let Some(keyline) = &self.keyline {
+                    let edge = border_w / 2.0 + keyline_w;
+                    frame.fill_rounded(&grown(&rounded, edge, 0.0), keyline);
+                }
                 let text_at = Vector2 {
                     X: rect.left + pad,
                     Y: rect.top + pad,
                 };
-                frame.text(text_at, layout, &self.ink);
+                if let Some(solid) = &self.solid {
+                    frame.fill_rounded(&rounded, &solid.fill);
+                    frame.stroke_rounded(&rounded, &solid.border, border_w);
+                    frame.text(text_at, layout, &solid.ink);
+                }
             }
         })
     }

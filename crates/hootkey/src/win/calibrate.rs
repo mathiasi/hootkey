@@ -77,7 +77,7 @@ pub fn tone(s: Sound) -> (u32, u32) {
 /// one: after the words "Hootkey: " in its tooltip.
 pub fn ask_again(check: &Check) -> Option<String> {
     let why = match check {
-        Check::Missing | Check::Fits => return None,
+        Check::Missing | Check::Fits | Check::Unchecked(_) => return None,
         Check::Changed(Change::Monitors) => "the monitors changed",
         Check::Changed(Change::Camera) => "it's another camera",
         Check::Unusable(_) => "gaze.json can't be used",
@@ -299,7 +299,9 @@ impl App {
     }
 
     /// Shows `text` on the primary monitor, with the keyboard grabbed so
-    /// that any key closes it, for [`NOTE_FOR_MS`] at most.
+    /// that any key closes it, for [`NOTE_FOR_MS`] at most. A note the
+    /// overlay refuses lets the keyboard go: a key would close a note that
+    /// isn't there.
     fn show_calibration_note(&mut self, text: &str) {
         let Some(r) = self.running.as_mut() else {
             self.calibrate = None;
@@ -314,8 +316,16 @@ impl App {
             .map(|m| m.id);
         let overlay = &mut r.engine.parts_mut().overlay;
         overlay.hide_all();
-        if let Some(Err(e)) = primary.map(|m| overlay.show_note(m, text)) {
+        let shown = primary.map_or_else(
+            || Err("there is no monitor".to_owned()),
+            |m| overlay.show_note(m, text).map_err(|e| e.to_string()),
+        );
+        if let Err(e) = shown {
             tracing::warn!("gaze: the calibration's note: {e}");
+            self.calibrate = None;
+            self.grab(false);
+            self.show_state();
+            return;
         }
         self.grab(true);
         self.calibrate = Some(Calibrate::Note);
@@ -393,7 +403,9 @@ impl App {
     pub(super) fn check_calibration(&mut self) {
         let path = self.paths.gaze();
         self.checks += 1;
-        if !path.is_file() {
+        // Only a file that isn't there is missing: one that can't be read,
+        // or a folder in its place, is the check's to call unusable.
+        if matches!(path.try_exists(), Ok(false)) {
             self.apply_check(self.checks, Check::Missing);
             return;
         }
@@ -420,6 +432,9 @@ impl App {
     pub(super) fn apply_check(&mut self, n: u64, check: Check) {
         if n != self.checks {
             return;
+        }
+        if let Check::Unchecked(why) = &check {
+            tracing::warn!("gaze: the calibration's camera wasn't checked: {why}");
         }
         let ask = ask_again(&check);
         if ask == self.gaze_ask {
@@ -559,6 +574,7 @@ mod tests {
     fn the_tray_asks_again_only_when_something_changed() {
         assert_eq!(ask_again(&Check::Missing), None);
         assert_eq!(ask_again(&Check::Fits), None);
+        assert_eq!(ask_again(&Check::Unchecked("COM failed".into())), None);
         assert_eq!(
             ask_again(&Check::Changed(Change::Monitors)).as_deref(),
             Some("calibrate the camera again: the monitors changed")
