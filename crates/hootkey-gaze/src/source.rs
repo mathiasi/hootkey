@@ -997,10 +997,10 @@ impl<P: Platform> Worker<P> {
         let mut failing_since: Option<Instant> = None;
         let stall = self.timing.stall;
         let _reading = Reading::new(&self.shared, camera.waker());
-        // The generation the frame on its way was asked for in, if one is.
-        // A read that gives no frame leaves it on its way, to come to a
-        // later read (D-071).
-        let mut asked_in: Option<u64> = None;
+        // The generation and activation the frame on its way was asked for
+        // in, if one is. A read that gives no frame leaves it on its way, to
+        // come to a later read (D-071).
+        let mut asked_in: Option<(u64, u64)> = None;
         loop {
             if self.shared.generation() != generation {
                 let snap = self.shared.snapshot();
@@ -1034,7 +1034,9 @@ impl<P: Platform> Worker<P> {
             let timeout = stall.saturating_sub(last_frame.elapsed());
             // The frame this read gets was asked for before the control
             // last changed: it sets nothing (D-071).
-            let stale = *asked_in.get_or_insert(generation) != generation;
+            let (asked_generation, asked_activation) =
+                *asked_in.get_or_insert((generation, self.activation));
+            let stale = asked_generation != generation;
             let read = camera.read(timeout, &mut |frame: &Frame<'_>| {
                 delivered = true;
                 if frame.check().is_err() {
@@ -1093,6 +1095,10 @@ impl<P: Platform> Worker<P> {
                 outcome = Some(o);
             });
             if let Err(e) = read {
+                // A frame asked for before an off and on, or a pause and
+                // resume, failed: the failure is that activation's, and the
+                // one now opens the camera again with no back-off (D-071).
+                self.activation = asked_activation;
                 // No estimate while the camera closes.
                 self.shared.slot.clear();
                 let why = match e {

@@ -47,6 +47,8 @@ struct World {
     stuck: AtomicBool,
     /// A read is waiting in `stuck`.
     waiting: AtomicBool,
+    /// A read in `stuck`, once its wait has ended, waits while it is set.
+    wake_gate: AtomicBool,
     /// Reads in `stuck` that a wake ended.
     woken: AtomicU32,
     /// A close is waiting on `close_gate`.
@@ -164,6 +166,9 @@ impl Camera for FakeCamera {
         if self.world.stuck.load(Ordering::SeqCst) {
             self.world.waiting.store(true, Ordering::SeqCst);
             let waited = self.frames.wait(timeout);
+            while self.world.wake_gate.load(Ordering::SeqCst) {
+                sleep(Duration::from_millis(2));
+            }
             self.world.waiting.store(false, Ordering::SeqCst);
             if waited == Waited::Woken {
                 self.world.woken.fetch_add(1, Ordering::SeqCst);
@@ -1100,6 +1105,39 @@ fn a_refused_frame_asked_for_before_a_change_sets_nothing() {
     until("the new number", || {
         gaze.current().is_some_and(|e| e.monitor == MonitorId(16))
     });
+}
+
+#[test]
+fn a_failed_frame_asked_for_before_an_off_and_on_doesnt_delay_the_open() {
+    let timing = Timing {
+        retry_first: Duration::from_secs(60),
+        retry_max: Duration::from_secs(60),
+        ..NO_STALL
+    };
+    let (gaze, control, world, _file) = start_timed("stuck-failed", timing);
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    stick(&world);
+    // Off and on, which the thread sees together: the read stays after
+    // the wake has ended its wait.
+    world.wake_gate.store(true, Ordering::SeqCst);
+    control.set_on(false);
+    control.set_on(true);
+    // The frame asked for before the off fails; the next open waits.
+    world.stuck.store(false, Ordering::SeqCst);
+    world.failing.store(true, Ordering::SeqCst);
+    world.open_gate.store(true, Ordering::SeqCst);
+    world.wake_gate.store(false, Ordering::SeqCst);
+    // The failure was the old activation's: the camera opens again at
+    // once, not after the minute's back-off, and this one isn't Lost
+    // (D-071).
+    until("the next open", || world.opening.load(Ordering::SeqCst));
+    assert_eq!(world.closes.load(Ordering::SeqCst), 1);
+    assert_ne!(gaze.status(), GazeStatus::Lost);
+    world.failing.store(false, Ordering::SeqCst);
+    world.open_gate.store(false, Ordering::SeqCst);
+    until("tracking again", || tracking(&gaze));
+    assert_eq!(world.opens.load(Ordering::SeqCst), 2);
 }
 
 #[test]
