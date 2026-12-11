@@ -14,6 +14,10 @@ pub const WIDTH: u32 = 640;
 pub const HEIGHT: u32 = 480;
 /// The rate it asks for (D-066).
 pub const FPS: u32 = 5;
+/// The slowest rate it takes. A pause waits for the frame being read, and
+/// closing took 469 ms (D-068): at 2 fps, the camera is still released
+/// within M4's 1 s.
+pub const MIN_FPS: f64 = 2.0;
 
 /// A camera the system lists.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -53,7 +57,8 @@ pub struct Format {
 }
 
 /// The format to read: [`WIDTH`]×[`HEIGHT`] in YUY2, else NV12; at
-/// [`FPS`] if offered, else the slowest rate above it, else the fastest.
+/// [`FPS`] if offered, else the slowest rate above it, else the fastest of
+/// at least [`MIN_FPS`].
 /// At a faster rate the gaze thread drops frames without running the
 /// models on them.
 pub fn pick_format(formats: &[Format]) -> Option<usize> {
@@ -62,7 +67,11 @@ pub fn pick_format(formats: &[Format]) -> Option<usize> {
         let sized: Vec<usize> = (0..formats.len())
             .filter(|&i| {
                 let f = &formats[i];
-                f.pixels == pixels && f.width == WIDTH && f.height == HEIGHT && f.fps.is_finite()
+                f.pixels == pixels
+                    && f.width == WIDTH
+                    && f.height == HEIGHT
+                    && f.fps.is_finite()
+                    && f.fps >= MIN_FPS
             })
             .collect();
         let rate = |i: &usize| formats[*i].fps;
@@ -108,7 +117,7 @@ impl fmt::Display for CameraError {
             Self::Busy => write!(f, "another app is using the camera"),
             Self::NoFormat => write!(
                 f,
-                "the camera offers no {WIDTH}×{HEIGHT} YUY2 or NV12 format"
+                "the camera offers no {WIDTH}×{HEIGHT} YUY2 or NV12 format at {MIN_FPS} fps or more"
             ),
             Self::Failed {
                 step,
@@ -125,6 +134,11 @@ pub trait Camera {
     /// gave no frame. After an error the camera is dropped, not read
     /// again.
     fn read(&mut self, f: &mut dyn FnMut(&Frame<'_>)) -> Result<bool, CameraError>;
+
+    /// The rate the camera was set to, frames a second, if known.
+    fn frame_rate(&self) -> Option<f64> {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -190,6 +204,12 @@ mod tests {
         assert_eq!(pick_format(&formats[1..3]), Some(0));
         assert_eq!(pick_format(&[f(Yuy2, 1280, 5.0)]), None);
         assert_eq!(pick_format(&[f(Yuy2, 640, f64::NAN)]), None);
+        // Under 2 fps a pause could hold the camera past 1 s.
+        assert_eq!(
+            pick_format(&[f(Yuy2, 640, 1.0), f(Yuy2, 640, 2.0)]),
+            Some(1)
+        );
+        assert_eq!(pick_format(&[f(Yuy2, 640, 1.0)]), None);
     }
 
     #[test]
@@ -206,7 +226,7 @@ mod tests {
         );
         assert_eq!(
             CameraError::NoFormat.to_string(),
-            "the camera offers no 640×480 YUY2 or NV12 format"
+            "the camera offers no 640×480 YUY2 or NV12 format at 2 fps or more"
         );
     }
 }
