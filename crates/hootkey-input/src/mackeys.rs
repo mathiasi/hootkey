@@ -149,6 +149,15 @@ const TABLE: &[(PhysicalKey, u16)] = {
         (F10, 0x6D),
         (F11, 0x67),
         (F12, 0x6F),
+        // `Events.h` stops at F20: the Mac has no F21 to F24.
+        (F13, 0x69),
+        (F14, 0x6B),
+        (F15, 0x71),
+        (F16, 0x6A),
+        (F17, 0x40),
+        (F18, 0x4F),
+        (F19, 0x50),
+        (F20, 0x5A),
     ]
 };
 
@@ -429,11 +438,27 @@ mod tests {
 
     #[test]
     fn unnamed_codes_stay_apart_from_pc_scan_codes() {
-        // kVK_LeftArrow and kVK_F13 have no PhysicalKey name.
-        for code in [0x7B, 0x69] {
+        // kVK_LeftArrow and kVK_Home have no PhysicalKey name.
+        for code in [0x7B, 0x73] {
             let key = to_physical(code, Iso);
             assert_eq!(key, PhysicalKey::Other(OTHER | u32::from(code)));
             assert_eq!(code_of(key, Iso), Some(code));
+        }
+    }
+
+    #[test]
+    fn the_mac_has_f13_to_f20_but_not_f21_to_f24() {
+        assert_eq!(to_physical(0x69, Ansi), PhysicalKey::F13);
+        assert_eq!(code_of(PhysicalKey::F20, Iso), Some(0x5A));
+        for key in [
+            PhysicalKey::F21,
+            PhysicalKey::F22,
+            PhysicalKey::F23,
+            PhysicalKey::F24,
+        ] {
+            for kind in KINDS {
+                assert_eq!(code_of(key, kind), None, "{key:?} on {kind:?}");
+            }
         }
     }
 

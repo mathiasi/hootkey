@@ -6,11 +6,12 @@
 use std::fs;
 use std::path::Path;
 
-use hootkey_core::{Modifiers, PhysicalKey};
+use hootkey_core::{DEFAULT_ALPHABET, Modifiers, PhysicalKey};
 use hootkey_engine::power::VisionMode;
 use hootkey_engine::{ActionModifier, Actions};
 use hootkey_input::Hotkey;
 use serde::Deserialize;
+use tracing_subscriber::filter::{LevelFilter, Targets};
 
 /// What the default file says differently on the Mac: its hotkey (D-032),
 /// its menu, and the Mac's names for the modifiers.
@@ -23,7 +24,7 @@ macro_rules! by_platform {
     (hotkey_help) => {
         "# The hotkey: a key, with modifiers (Cmd, Ctrl, Option, Shift) joined by \"+\"\n\
          # if you want them, such as \"Ctrl+Option+Space\". Keys go by their W3C names:\n\
-         # KeyA, Digit1, Semicolon, Space, F5 and so on."
+         # KeyA, Digit1, Semicolon, Space, F1 to F20 and so on."
     };
     (hotkey) => {
         "Cmd+Shift+Space"
@@ -45,7 +46,7 @@ macro_rules! by_platform {
     (hotkey_help) => {
         "# The hotkey: a key, with modifiers joined by \"+\" if you want them, such as\n\
          # \"Ctrl+Alt+Space\". Keys go by their W3C names: KeyA, Digit1, Semicolon,\n\
-         # Space, F5 and so on."
+         # Space, F1 to F24 and so on."
     };
     (hotkey) => {
         "CapsLock"
@@ -279,6 +280,7 @@ pub fn parse_hotkey(s: &str) -> Result<Hotkey, String> {
     let key_name = parts.pop().unwrap_or_default();
     let key =
         PhysicalKey::from_name(key_name).ok_or_else(|| format!("unknown key {key_name:?}"))?;
+    usable_here(key)?;
     let mut modifiers = Modifiers::NONE;
     for m in parts {
         match parse_modifier(m)? {
@@ -290,6 +292,22 @@ pub fn parse_hotkey(s: &str) -> Result<Hotkey, String> {
         }
     }
     Ok(Hotkey { modifiers, key })
+}
+
+/// Whether this platform's keyboards have `key`.
+fn usable_here(key: PhysicalKey) -> Result<(), String> {
+    usable_on(key, cfg!(target_os = "macos"))
+}
+
+/// The Mac has no F21 to F24: macOS has no key codes for them.
+fn usable_on(key: PhysicalKey, mac: bool) -> Result<(), String> {
+    use hootkey_input::mackeys::{KeyboardKind, code_of};
+    let on_a_mac = || code_of(key, KeyboardKind::Iso).or(code_of(key, KeyboardKind::Ansi));
+    if mac && on_a_mac().is_none() {
+        let name = key.name().unwrap_or("that key");
+        return Err(format!("{name} has no key on the Mac"));
+    }
+    Ok(())
 }
 
 /// A modifier's name, ignoring case. The Mac's names are taken on every
@@ -341,12 +359,25 @@ fn parse_vision(s: &str) -> Result<VisionMode, String> {
     }
 }
 
+/// A `tracing` filter, checked as the log reads it, so a bad one gets a
+/// note at every reload and not only at the start that falls back.
+fn parse_log(s: &str) -> Result<String, String> {
+    s.parse::<Targets>()
+        .map(|_| s.to_string())
+        .map_err(|e| e.to_string())
+}
+
 fn parse_alphabet(names: &[String], hotkey: &Hotkey) -> Result<Vec<PhysicalKey>, String> {
     let mut keys = Vec::new();
     for name in names {
         let key = PhysicalKey::from_name(name).ok_or_else(|| format!("unknown key {name:?}"))?;
+        usable_here(key)?;
         if matches!(key, PhysicalKey::Escape | PhysicalKey::Backspace) {
             return Err(format!("{name} is needed to cancel and to take back a key"));
+        }
+        // Every label on one would read "?", so labels couldn't be told apart.
+        if key.is_function_key() {
+            return Err(format!("{name} prints nothing, so it can't be on a label"));
         }
         if key == hotkey.key {
             return Err(format!("{name} is the hotkey"));
@@ -385,7 +416,12 @@ pub fn resolve(file: &File) -> (Settings, Vec<String>) {
     let n = &mut notes;
 
     let hotkey = or_default(n, "hotkey", parse_hotkey(&file.hotkey), Hotkey::DEFAULT);
-    let fallback = parse_alphabet(&d.alphabet, &hotkey).unwrap_or_default();
+    // The default, less the hotkey's key if it is one of them, such as A in
+    // Ctrl+A: a label key can't be the hotkey too.
+    let fallback: Vec<PhysicalKey> = DEFAULT_ALPHABET
+        .into_iter()
+        .filter(|&k| k != hotkey.key)
+        .collect();
     let alphabet = or_default(
         n,
         "alphabet",
@@ -475,6 +511,7 @@ pub fn resolve(file: &File) -> (Settings, Vec<String>) {
         Err(format!("{} is over 100", file.vision_budget_ms))
     };
     let vision_budget_ms = or_default(n, "vision_budget_ms", vision_budget, d.vision_budget_ms);
+    let log = or_default(n, "log", parse_log(&file.log), d.log.clone());
 
     let settings = Settings {
         hotkey,
@@ -487,9 +524,71 @@ pub fn resolve(file: &File) -> (Settings, Vec<String>) {
         },
         style,
         vision,
-        log: file.log.clone(),
+        log,
     };
     (settings, notes)
+}
+
+/// The target the config's notes are logged under. Each app's log lets it
+/// through whatever `log` says, since the owl's dot sends you to the log.
+pub const NOTES_TARGET: &str = "hootkey::config::notes";
+
+/// `filter` letting the config's notes through, whatever it says: the
+/// owl's dot sends you to the log for them (D-065).
+pub fn with_notes(filter: Targets) -> Targets {
+    filter.with_target(NOTES_TARGET, LevelFilter::WARN)
+}
+
+/// Logs each note as a warning, under [`NOTES_TARGET`].
+pub fn log_notes(notes: &[String]) {
+    for n in notes {
+        tracing::warn!(target: NOTES_TARGET, "config: {n}");
+    }
+}
+
+/// What the owl's tooltip says about the config's notes, in at most `max`
+/// UTF-16 units, as Windows stores a tooltip: the first one's first line,
+/// shortened if need be, and how many more the log has. `None` without
+/// notes.
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "the Mac's tooltip is fixed text (D-065)")
+)]
+pub fn summary(notes: &[String], max: usize) -> Option<String> {
+    let (first, rest) = notes.split_first()?;
+    let first = first.lines().next().unwrap_or_default();
+    let head = "config.toml: ";
+    let tail = match rest.len() {
+        0 => String::new(),
+        n => format!(" (and {n} more in the log)"),
+    };
+    let room = max.saturating_sub(utf16_len(head) + utf16_len(&tail));
+    let first = if utf16_len(first) <= room {
+        first.into()
+    } else {
+        // "…" is one unit.
+        let mut kept = utf16_prefix(first, room.saturating_sub(1));
+        kept.push('…');
+        kept
+    };
+    Some(format!("{head}{first}{tail}"))
+}
+
+/// How many UTF-16 units `s` takes: two for an emoji, one for most else.
+pub fn utf16_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+/// The longest start of `s` that fits in `max` UTF-16 units, cut between
+/// characters.
+pub fn utf16_prefix(s: &str, max: usize) -> String {
+    let mut used = 0;
+    s.chars()
+        .take_while(|c| {
+            used += c.len_utf16();
+            used <= max
+        })
+        .collect()
 }
 
 /// Parses the text of a config file.
@@ -539,7 +638,6 @@ pub fn load(path: &Path) -> (Settings, Vec<String>) {
 
 #[cfg(test)]
 mod tests {
-    use hootkey_core::DEFAULT_ALPHABET;
     use hootkey_engine::Action;
 
     use super::*;
@@ -589,6 +687,128 @@ mod tests {
         assert_eq!(h.key, PhysicalKey::Space);
         assert!(parse_hotkey("Hyper+Space").is_err());
         assert!(parse_hotkey("Ctrl+").is_err());
+    }
+
+    #[test]
+    fn f13_to_f24_can_be_the_hotkey() {
+        // A bug report: `hotkey = "F24"` did nothing, because the names
+        // stopped at F12 and the hotkey fell back to the default.
+        // The Mac has no F21 to F24 (the test below), so it takes F20.
+        let top = if cfg!(target_os = "macos") {
+            "F20"
+        } else {
+            "F24"
+        };
+        let (settings, problems) = parse(&format!("hotkey = \"{top}\"\n"));
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(settings.hotkey.key.name(), Some(top));
+        assert_eq!(settings.hotkey.modifiers, Modifiers::NONE);
+        let h = parse_hotkey("Ctrl+F13").unwrap();
+        assert!(h.modifiers.ctrl && !h.modifiers.alt);
+        assert_eq!(h.key.name(), Some("F13"));
+    }
+
+    #[test]
+    fn the_mac_takes_f13_to_f20_but_not_f21_to_f24() {
+        for key in [PhysicalKey::CapsLock, PhysicalKey::F13, PhysicalKey::F20] {
+            assert_eq!(usable_on(key, true), Ok(()), "{key:?}");
+        }
+        assert_eq!(
+            usable_on(PhysicalKey::F24, true),
+            Err("F24 has no key on the Mac".into())
+        );
+        assert_eq!(usable_on(PhysicalKey::F24, false), Ok(()));
+        let (settings, problems) = parse("hotkey = \"F21\"\n");
+        if cfg!(target_os = "macos") {
+            assert_eq!(settings.hotkey, Hotkey::DEFAULT);
+            assert_eq!(
+                problems,
+                ["hotkey: F21 has no key on the Mac; using the default"]
+            );
+        } else {
+            assert!(problems.is_empty(), "{problems:?}");
+        }
+    }
+
+    #[test]
+    fn the_summary_is_the_first_notes_first_line_and_a_count() {
+        assert_eq!(summary(&[], 100), None);
+        let (_, problems) = parse("hotkey = \"F99\"\n");
+        assert_eq!(
+            summary(&problems, 100).as_deref(),
+            Some("config.toml: hotkey: unknown key \"F99\"; using the default")
+        );
+        let (_, problems) = parse("hotkey = \"F99\"\nvision = \"sometimes\"\n");
+        assert_eq!(
+            summary(&problems, 100).as_deref(),
+            Some(
+                "config.toml: hotkey: unknown key \"F99\"; using the default (and 1 more in the log)"
+            )
+        );
+        // TOML's errors run over several lines, with the file's text.
+        let (_, problems) = parse("hotkey = ");
+        let s = summary(&problems, 100).unwrap();
+        assert!(!s.contains('\n'), "{s:?}");
+        assert!(
+            s.starts_with("config.toml: the file doesn't parse"),
+            "{s:?}"
+        );
+    }
+
+    #[test]
+    fn a_long_first_note_is_shortened_and_the_count_kept() {
+        let long = format!("hotkey = \"{}\"\nvision = \"sometimes\"\n", "X".repeat(80));
+        let (_, problems) = parse(&long);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        let s = summary(&problems, 60).unwrap();
+        assert_eq!(s.chars().count(), 60, "{s:?}");
+        assert!(s.starts_with("config.toml: hotkey: unknown key"), "{s:?}");
+        assert!(s.ends_with("… (and 1 more in the log)"), "{s:?}");
+    }
+
+    #[test]
+    fn the_notes_get_through_whatever_the_log_filter() {
+        use tracing::Level;
+        for log in [
+            "off",
+            "error",
+            "info",
+            "hootkey=off",
+            "info,hootkey::config=off",
+        ] {
+            let filter = with_notes(log.parse().unwrap());
+            assert!(filter.would_enable(NOTES_TARGET, &Level::WARN), "{log}");
+        }
+        // Only the notes: the rest of a filter that is off stays off.
+        let off = with_notes("off".parse().unwrap());
+        assert!(!off.would_enable("hootkey::config", &Level::WARN));
+        assert!(!off.would_enable("hootkey::win", &Level::ERROR));
+    }
+
+    #[test]
+    fn the_summary_counts_utf_16_units_as_the_tray_does() {
+        // Each emoji is two units: counted as characters, the count would
+        // be cut off.
+        let emoji = format!("hotkey = \"{}\"\nvision = \"sometimes\"\n", "😀".repeat(40));
+        let (_, problems) = parse(&emoji);
+        let s = summary(&problems, 60).unwrap();
+        assert!(utf16_len(&s) <= 60, "{s:?}");
+        assert!(s.ends_with("… (and 1 more in the log)"), "{s:?}");
+        assert_eq!(utf16_prefix("a😀b", 2), "a");
+        assert_eq!(utf16_prefix("a😀b", 3), "a😀");
+    }
+
+    #[test]
+    fn a_bad_log_filter_gets_a_note_and_info() {
+        let (settings, problems) = parse("log = \"info,hootkey=debug\"\n");
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(settings.log, "info,hootkey=debug");
+        assert!(parse("log = \"off\"\n").1.is_empty());
+        // So a reload of the same bad filter keeps the dot.
+        let (settings, problems) = parse("log = \"info,hootkey=not-a-level\"\n");
+        assert_eq!(settings.log, "info");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].starts_with("log: "), "{problems:?}");
     }
 
     #[test]
@@ -645,9 +865,33 @@ mod tests {
         assert!(parse_alphabet(&names(&["KeyA", "KeyA"]), &hotkey).is_err());
         assert!(parse_alphabet(&names(&["KeyA"]), &hotkey).is_err());
         assert_eq!(
+            parse_alphabet(&names(&["KeyA", "KeyS", "F13"]), &hotkey),
+            Err("F13 prints nothing, so it can't be on a label".into())
+        );
+        assert!(parse_alphabet(&names(&["F1", "KeyA"]), &hotkey).is_err());
+        assert_eq!(
             parse_alphabet(&names(&["KeyQ", "KeyW"]), &hotkey),
             Ok(vec![PhysicalKey::KeyQ, PhysicalKey::KeyW])
         );
+    }
+
+    #[test]
+    fn the_fallback_alphabet_leaves_out_the_hotkeys_key() {
+        let without_a: Vec<PhysicalKey> = DEFAULT_ALPHABET
+            .into_iter()
+            .filter(|&k| k != PhysicalKey::KeyA)
+            .collect();
+        // A bad alphabet with A as the hotkey's key, and the default
+        // alphabet itself, which holds A: either way nine keys, not none.
+        for file in [
+            "hotkey = \"Ctrl+KeyA\"\nalphabet = [\"F1\", \"KeyQ\"]\n",
+            "hotkey = \"Ctrl+KeyA\"\n",
+        ] {
+            let (settings, problems) = parse(file);
+            assert_eq!(settings.engine.alphabet, without_a, "{file}");
+            assert_eq!(problems.len(), 1, "{problems:?}");
+        }
+        assert_eq!(parse("").0.engine.alphabet, DEFAULT_ALPHABET.to_vec());
     }
 
     #[test]

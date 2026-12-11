@@ -851,9 +851,8 @@ impl App {
             Command::OpenConfig => open(&self.paths.config, true),
             Command::ReloadConfig => {
                 let (settings, notes) = config::load(&self.paths.config);
-                for n in &notes {
-                    tracing::warn!("config: {n}");
-                }
+                config::log_notes(&notes);
+                let bad_config = !notes.is_empty();
                 if settings.log != self.settings.log {
                     tracing::info!("the log setting applies from the next start");
                 }
@@ -861,6 +860,7 @@ impl App {
                 tracing::info!("config reloaded");
                 self.set_state(State {
                     failed: false,
+                    bad_config,
                     ..self.state
                 });
                 self.restart();
@@ -1000,6 +1000,7 @@ fn init_logging(dir: &Path, filter: &str) -> (Option<WorkerGuard>, Option<String
             Some(format!("log: {e}; using \"info\"")),
         ),
     };
+    let targets = config::with_notes(targets);
     let appender = RollingFileAppender::builder()
         .rotation(Rotation::DAILY)
         .filename_prefix("hootkey")
@@ -1052,9 +1053,9 @@ pub fn run(measure: bool) -> ExitCode {
     let (settings, notes) = config::load(&paths.config);
     let (log_guard, log_note) = init_logging(&paths.logs, &settings.log);
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "Hootkey starting");
-    for n in notes.iter().chain(log_note.iter()) {
-        tracing::warn!("config: {n}");
-    }
+    let notes: Vec<String> = notes.into_iter().chain(log_note).collect();
+    config::log_notes(&notes);
+    let bad_config = !notes.is_empty();
 
     let _instance = match instance::take(&paths.instance()) {
         Ok(Some(instance)) => Some(instance),
@@ -1085,6 +1086,7 @@ pub fn run(measure: bool) -> ExitCode {
         trusted: accessibility_trusted(),
         secure_input: secure_input(),
         failed: false,
+        bad_config,
         showing: false,
     };
     tracing::info!(on = state.trusted, "Accessibility");
