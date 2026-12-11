@@ -1,5 +1,6 @@
-# Rust
+# Rust; each spike is a workspace of its own
 /target/
+/spikes/*/target/
 **/*.rs.bk
 
 # Windows binaries copied out of the devcontainer, and spike logs

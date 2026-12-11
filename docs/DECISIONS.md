@@ -2,6 +2,40 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-066 · 2026-12-11 · Gaze finds the face with YuNet and fits it with Qualcomm's 3DMM, and reads yaw and pitch at 5 fps
+
+- **Context:** M4's gaze turns camera frames into a monitor ([M4.md](plans/M4.md)): a face detector, landmarks, our PnP, then the nearest calibrated monitor. Step 2, Spike N ([N-headpose.md](spikes/N-headpose.md)), was to pick the models, the features and the frame rate, with the user at the desk. M4 allows Hootkey 3% of a core at 10 fps with a face in view (open question 4), and wants the gazed monitor on 95% of invokes.
+- **Options:**
+  - YuNet's box and 5 points alone (OpenCV's zoo, MIT), at 640×480 or 320×240
+  - MediaPipe's BlazeFace with its Face Landmarker (Apache-2.0), converted to ONNX by us
+  - Qualcomm's Face-Det-Lite with facemap_3dmm, a 3D face model with 68 points (BSD-3-Clause, ai-hub-models v0.68.0)
+  - A pair, added after two passes: YuNet at 320×240 for the box, then the 3DMM; with YuNet on every frame, or on every 10th, with the box following the last frame's points in between
+  - As features: yaw and pitch; those and the head's x and y; or where the nose's line meets the camera's plane
+  - 10 or 5 fps
+- **Measurements:** Spike N, 2026-12-10 and 12-11, the i7-12700H with the C920 on the middle monitor. Three passes of 45 dots in three postures, about 1,350 sample frames each.
+  - **Faces found:** 100% in every monitor and posture for YuNet 320, Qualcomm and the pairs (n = 148–152 frames per cell). MediaPipe lost the face leaning in towards the right monitor: 62–86% found. YuNet's 5 points failed the plausibility check on up to 47% of frames leaning in at 640×480.
+  - **Right monitor, calibrated as you sit on one pass and tested on all of another,** mean of the 6 ordered pairs of passes, yaw and pitch, % of frames. All dots / the monitors' middle column / the side edges:
+    - Pooled over the three monitors. Qualcomm's landmarks with our PnP: 86.9 / 95.0 / 74.7. The 3DMM's own angles: 87.1 / 96.6 / 72.9.
+    - MediaPipe: 83.3 / 92.2 / 69.4.
+    - YuNet 320: 80.5 / 86.7 / 71.2.
+  - **The pairs** ran only in pass 3. There, with a posture left out of the calibration, they were 2–4 points below Qualcomm's own detector and 2–4 above MediaPipe: 87.2% for the following pair, 89.0 for Qualcomm and 84.5 for MediaPipe.
+  - **Steadiness,** the yaw's spread within a dot, median: 0.67–1.12° for Qualcomm, 0.73–1.13° for MediaPipe, 0.82° for the following pair, and 1.52–1.98° for YuNet 320.
+  - **Cost,** ms of one core per frame: YuNet 320 1.8, YuNet 640 6.2, BlazeFace 1.2, MediaPipe's landmarker 5.4, Face-Det-Lite 22.9, the 3DMM 3.7 (p50). The following pair averages 4.05 ms with YuNet on 1 frame in 10. Its whole process took 6.17% of a core at 10 fps and 3.08% at 5 fps, with the spike's full-frame conversion and a log line per frame. YuNet 320 alone took 4.62% at 10 fps.
+  - **Delay:** 0.8–0.93 s from a dot being sent to its window to a settled estimate at p50, at both rates, most of it the person. 5 fps, replayed as every other frame of the 10 fps pass, added 0–100 ms at p50 after the head turned.
+  - **Features:** the nose's line on the camera's plane did 0.4–1.9 points better than yaw and pitch on average, but worse in some pairs of passes. The head's x and y helped within some passes, and dropped to 63–75% when calibrated as you sit.
+  - **A hand over the mouth** (n = 1 trial, 90 frames): Qualcomm 100% right, YuNet 320 95.6, MediaPipe 85.6.
+  - **A second person** was in view during pass 2's first posture. The detectors saw two faces on 105–877 of its 1,350 sample frames. The pose used the largest face, most likely the user's: 100% found and posed, and that posture left out of the calibration was right as often as leaning in.
+- **Decision:**
+  - **YuNet at 320×240 finds the face,** every 10th frame, and at once when no plausible face came. **Qualcomm's facemap_3dmm fits it** on every frame, on YuNet's box, which is Face-Det-Lite's within a few percent. Between detections, the box follows the last frame's 68 points. Our PnP takes 10 of them. Not MediaPipe: it lost the face leaning in, its landmarker costs 1.5 times the 3DMM, and it was 3.6 points lower across passes. Not Face-Det-Lite: 23 ms a frame. Not YuNet's points alone: twice as noisy, and the lowest across passes.
+  - **Yaw and pitch are the features,** as M4 planned. Not the head's position: it hurt when calibrated as you sit. The calibration still saves it, for tuning later.
+  - **5 fps.** The camera is asked for 640×480 YUY2 at 5 fps, which it kept (298 frames in 60 s); D-063's API and size stay. M4's cost bar becomes 3% of a core at 5 fps. The pair took 3.08% in the spike, which also converted every whole frame to RGB and wrote a log line per frame; Hootkey won't. At 10 fps it would need about twice that.
+  - **The plausibility check keeps M4's starting limits:** the eyes' spacing across, divided by the box's width, over 0.2; and up and down, divided by the box's height, under 0.7 times that. The landmark models failed it on 0–29 frames of about 2,200 per pass.
+  - **The 95% bar is at risk near shared edges.** Head pose alone got 95–97% of frames right at the monitors' middle column, but 73–75% at their side edges. Step 8's check, with buttons anywhere, measures what that means for invokes. Eye signals stay the known next step.
+  - **The training data isn't permissive:** WIDER FACE and the 5 points' labels in YuNet's are non-commercial, and Qualcomm's dataset isn't released. M4 keeps M0's answer 5: permissive weights are enough for the free edition, and `MODELS.md` records the terms.
+
+  Accepted by the user on 2026-12-11.
+- **Not measured:** the pair across passes, at 5 fps in a dot pass, or with a hand over the mouth; Hootkey's own cost at 5 fps, and FrameServer's; 320×240 for the 3DMM's crop; the camera's real field of view; glasses, another person's face as the user, other light; a second face larger than the user's.
+
 ## D-065 · 2026-12-11 · F13 to F24 can be the hotkey (F13 to F20 on the Mac), and a config value Hootkey can't use puts the dot on the owl
 
 - **Context:** a bug report said F24 didn't trigger Hootkey. The hook was never the problem.
