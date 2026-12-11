@@ -4,7 +4,8 @@
 //! a typo never stops the app.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use hootkey_core::{DEFAULT_ALPHABET, Modifiers, PhysicalKey};
 use hootkey_engine::power::VisionMode;
@@ -647,7 +648,8 @@ pub fn set_top_level(text: &str, key: &str, value: &str) -> Result<String, Strin
 
 /// Sets `gaze` in the config file at `path` (see [`set_top_level`]), by
 /// writing a whole new file and renaming it over the old one, so a failed
-/// write never leaves half a file.
+/// write never leaves half a file. Each write stages in a file of its own
+/// (see [`staging`]).
 #[cfg_attr(
     not(windows),
     allow(dead_code, reason = "gaze comes to the Mac in M4's Part B")
@@ -660,13 +662,28 @@ pub fn write_gaze(path: &Path, on: bool) -> Result<(), String> {
     };
     let value = if on { "\"on\"" } else { "\"off\"" };
     let out = set_top_level(&text, "gaze", value)?;
-    let part = path.with_extension("toml.part");
+    let part = staging(path);
     fs::write(&part, out)
         .and_then(|()| fs::rename(&part, path))
         .map_err(|e| {
             let _ = fs::remove_file(&part);
             e.to_string()
         })
+}
+
+/// A staging file beside `path` for one write: this process's and this
+/// write's own. Each Windows session can run a Hootkey, and they share the
+/// config's folder.
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "gaze comes to the Mac in M4's Part B")
+)]
+fn staging(path: &Path) -> PathBuf {
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    let n = WRITES.fetch_add(1, Ordering::Relaxed);
+    let mut part = path.as_os_str().to_owned();
+    part.push(format!(".{}-{n}.part", std::process::id()));
+    PathBuf::from(part)
 }
 
 /// The target the config's notes are logged under. Each app's log lets it
@@ -927,7 +944,28 @@ mod tests {
         fs::write(&path, "hotkey = ").unwrap();
         assert!(write_gaze(&path, true).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "hotkey = ");
-        assert!(!dir.join("config.toml.part").exists());
+        // Nothing staged is left behind.
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn each_gaze_write_stages_in_a_file_of_its_own() {
+        let dir = std::env::temp_dir().join(format!("hootkey-gaze-staging-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        assert_ne!(staging(&path), staging(&path));
+        assert_eq!(staging(&path).parent(), Some(dir.as_path()));
+        // Another Hootkey's write, staged and not yet renamed, isn't
+        // touched by a write or by a refused one.
+        let theirs = dir.join("config.toml.4-0.part");
+        fs::write(&theirs, "theirs").unwrap();
+        write_gaze(&path, true).unwrap();
+        fs::write(&path, "hotkey = ").unwrap();
+        assert!(write_gaze(&path, false).is_err());
+        assert_eq!(fs::read_to_string(&theirs).unwrap(), "theirs");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
         let _ = fs::remove_dir_all(&dir);
     }
 
