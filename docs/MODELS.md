@@ -39,5 +39,6 @@ models\
 - **A zip gives only the entries the script names,** each checked against its own SHA-256 before it's placed. The `.onnx` and `.data` of facemap_3dmm sit side by side, as the `.onnx` reads its weights from the `.data` beside it.
 - **A second run** downloads only what's missing or doesn't match.
 - **To verify:** `scripts/fetch-models.ps1 -Check` checks each placed file against its SHA-256, downloads nothing, and exits with 1 if any is missing or wrong. `-Dest` puts the files elsewhere.
-- **Where Hootkey finds them** at run time is M4's step 5. Spike N's tool reads them with `--models models --ort models\onnxruntime\onnxruntime.dll`.
+- **Where Hootkey finds them** at run time is M4's step 5.
 - **The sums are the ones in the tables above.** A new version of a model or of ONNX Runtime changes both the script and this file.
+- **Run once on 2026-12-11,** on the Windows machine: all 6 downloads, 103,566,760 bytes, matched their size and SHA-256, and all 9 files were placed. `-Check` then passed. Spike N's tool loaded the runtime and both models from them, with `headpose models --cands pair-track --models models --ort models\onnxruntime\onnxruntime.dll`. Not run from them: inference, and Windows PowerShell 5.1.
