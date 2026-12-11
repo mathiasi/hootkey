@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Records what would have been drawn.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use hootkey_core::{Monitor, MonitorId, PhysicalKey, Point, Timestamp};
@@ -49,8 +50,8 @@ impl OverlayLog {
 pub struct MockOverlay {
     prepared: Vec<MonitorId>,
     log: OverlayLog,
-    /// The dot on screen, and when it was drawn: at once, here.
-    drawn: Option<(MonitorId, Point, Timestamp)>,
+    /// Each monitor's dot, and when it was drawn: at once, here.
+    drawn: HashMap<MonitorId, (Point, Timestamp)>,
 }
 
 impl MockOverlay {
@@ -77,6 +78,7 @@ impl OverlayRenderer for MockOverlay {
             monitor,
             hints: hints.to_vec(),
         });
+        self.drawn.remove(&monitor);
         Ok(())
     }
 
@@ -87,7 +89,7 @@ impl OverlayRenderer for MockOverlay {
 
     fn hide_all(&mut self) {
         self.log.push(OverlayCall::HideAll);
-        self.drawn = None;
+        self.drawn.clear();
     }
 
     fn show_target(
@@ -104,8 +106,8 @@ impl OverlayRenderer for MockOverlay {
             at,
             caption: caption.to_owned(),
         });
-        if !self.drawn.is_some_and(|(m, p, _)| (m, p) == (monitor, at)) {
-            self.drawn = Some((monitor, at, Timestamp::now()));
+        if self.drawn.get(&monitor).is_none_or(|&(p, _)| p != at) {
+            self.drawn.insert(monitor, (at, Timestamp::now()));
         }
         Ok(())
     }
@@ -118,16 +120,15 @@ impl OverlayRenderer for MockOverlay {
             monitor,
             text: text.to_owned(),
         });
-        if self.drawn.is_some_and(|(m, ..)| m == monitor) {
-            self.drawn = None;
-        }
+        self.drawn.remove(&monitor);
         Ok(())
     }
 
     fn target_drawn(&self, monitor: MonitorId, at: Point) -> Option<Timestamp> {
         self.drawn
-            .filter(|&(m, p, _)| (m, p) == (monitor, at))
-            .map(|(.., t)| t)
+            .get(&monitor)
+            .filter(|&&(p, _)| p == at)
+            .map(|&(_, t)| t)
     }
 }
 
@@ -208,5 +209,34 @@ mod tests {
                 OverlayCall::HideAll,
             ]
         );
+    }
+
+    #[test]
+    fn each_monitors_dot_is_its_own() {
+        let monitor = |id: u32| Monitor {
+            id: MonitorId(id),
+            name: "mock".into(),
+            size_px: (800, 600),
+            scale: 1.0,
+            origin: GlobalPoint::new(f64::from(id) * 800.0, 0.0),
+            px_per_global: 1.0,
+            primary: id == 1,
+        };
+        let (a, b) = (MonitorId(1), MonitorId(2));
+        let (p, q) = (Point::new(400, 300), Point::new(40, 300));
+        let mut overlay = MockOverlay::new();
+        overlay.prepare(&[monitor(1), monitor(2)]).unwrap();
+        overlay.show_target(a, p, "dot").unwrap();
+        overlay.show_target(b, q, "dot").unwrap();
+        assert!(overlay.target_drawn(a, p).is_some());
+        assert!(overlay.target_drawn(b, q).is_some());
+        // A refused show changes nothing; hints in its place take it down.
+        assert!(overlay.show(MonitorId(3), &[]).is_err());
+        assert!(overlay.target_drawn(a, p).is_some());
+        overlay.show(a, &[]).unwrap();
+        assert_eq!(overlay.target_drawn(a, p), None);
+        assert!(overlay.target_drawn(b, q).is_some());
+        overlay.hide_all();
+        assert_eq!(overlay.target_drawn(b, q), None);
     }
 }

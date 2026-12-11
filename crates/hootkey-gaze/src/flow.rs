@@ -216,9 +216,14 @@ impl Flow {
 
     /// The dot the last tick showed has been on screen since `at`, as the
     /// overlay says. A time from before it was asked for is an earlier
-    /// dot's, and changes nothing.
+    /// dot's, and changes nothing. Nor does one past
+    /// [`FlowTiming::draw`]: the dot came too late, however soon the app
+    /// asked, and the next tick fails.
     pub fn drawn(&mut self, at: Timestamp) {
-        if self.drawn.is_none() && at >= self.asked {
+        if self.drawn.is_none()
+            && at >= self.asked
+            && at.duration_since(self.asked) <= self.timing.draw
+        {
             self.drawn = Some(at);
         }
     }
@@ -951,13 +956,19 @@ mod tests {
     }
 
     #[test]
-    fn a_dot_never_drawn_fails() {
+    fn a_dot_not_drawn_in_3_s_fails() {
+        let failed = View::Failed("the dot wasn't drawn in 3 s".into());
         let mut f = Flow::new(&desk(), t(0), FlowTiming::DEFAULT).unwrap();
         assert!(matches!(f.tick(t(3000)).view, View::Dot { .. }));
-        assert_eq!(
-            f.tick(t(3001)).view,
-            View::Failed("the dot wasn't drawn in 3 s".into())
-        );
+        assert_eq!(f.tick(t(3001)).view, failed);
+        // Drawn too late, though the app hears of it before its tick.
+        let mut f = Flow::new(&desk(), t(0), FlowTiming::DEFAULT).unwrap();
+        f.drawn(t(3001));
+        assert_eq!(f.tick(t(3050)).view, failed);
+        // Drawn in time, though the app hears of it late.
+        let mut f = Flow::new(&desk(), t(0), FlowTiming::DEFAULT).unwrap();
+        f.drawn(t(3000));
+        assert!(matches!(f.tick(t(3050)).view, View::Dot { .. }));
     }
 
     #[test]

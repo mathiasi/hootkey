@@ -149,6 +149,14 @@ impl App {
             self.show_calibration_note(&stopped_note(&e));
             return;
         }
+        // Only the timer moves the dots on and ends them: without it, the
+        // camera and the keyboard would stay taken until Esc.
+        if let Err(e) = self.window.try_set_timer(TIMER_CALIBRATE, TICK_MS) {
+            let why = format!("its timer couldn't start: {e}");
+            tracing::warn!("gaze: can't calibrate: {why}");
+            self.show_calibration_note(&stopped_note(&why));
+            return;
+        }
         let (tx, events) = channel();
         if let Some(g) = &self.gaze {
             g.control().calibrate(tx);
@@ -162,7 +170,6 @@ impl App {
             events,
             sent: None,
         })));
-        self.window.set_timer(TIMER_CALIBRATE, TICK_MS);
         self.calibration_tick();
         self.show_state();
     }
