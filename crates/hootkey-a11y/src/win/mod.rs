@@ -426,8 +426,9 @@ impl AccessibilityProvider for WinA11y {
 
     /// The top-level window at each point (`WindowFromPoint`, as composing
     /// does for each element), and its frame.
-    /// `None` if a window's frame can't be read: a frame made up would
-    /// refuse a pick, or let one through, on what wasn't seen.
+    /// `None` if a window's frame can't be read from DWM: a frame made up,
+    /// or one of another kind, would refuse a pick, or let one through, on
+    /// what wasn't seen.
     fn under(&self, points: &[GlobalPoint]) -> Option<Vec<Under>> {
         let under = |p: &GlobalPoint| {
             let k = desk::root_at(p.x.round() as i32, p.y.round() as i32);
@@ -436,7 +437,7 @@ impl AccessibilityProvider for WinA11y {
             }
             Some(Under::Window {
                 id: k as i64,
-                frame: desk::window_rect(k)?,
+                frame: desk::dwm_frame(k)?,
             })
         };
         points.iter().map(under).collect()

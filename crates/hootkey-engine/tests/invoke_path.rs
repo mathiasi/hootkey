@@ -415,6 +415,23 @@ fn a_mouse_event_without_hints_up_is_ignored() {
     );
 }
 
+#[test]
+fn a_mouse_event_from_before_the_hotkey_leaves_its_hints_up() {
+    let mut rig = rig(3, 2, None);
+    let before = Timestamp::now();
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    rig.hotkey();
+
+    // Seen while the hints before were up, and reported after this hotkey.
+    assert_eq!(
+        rig.engine.handle(HookEvent::Mouse { at: before }).unwrap(),
+        Outcome::Ignored
+    );
+    assert!(rig.engine.is_showing());
+    assert!(rig.keyboard.is_grabbed());
+    assert_eq!(rig.mouse(), Some(Outcome::Mouse));
+}
+
 const WINDOW: Under = Under::Window {
     id: 7,
     frame: ScreenRect::new(0, 0, 1280, 800),

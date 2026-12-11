@@ -353,7 +353,7 @@ where
             HookEvent::Hotkey { at } => self.invoke(at),
             HookEvent::Key(k) if k.down => self.key(k.key, k.modifiers),
             HookEvent::Key(_) => Ok(Outcome::Ignored),
-            HookEvent::Mouse { .. } => Ok(self.mouse()),
+            HookEvent::Mouse { at } => Ok(self.mouse(at)),
         };
         // A failed invoke must never leave the keyboard swallowing keys.
         if result.is_err() {
@@ -550,10 +550,12 @@ where
             .ok_or(EngineError::NoMonitors)
     }
 
-    /// The user's mouse: what it does may change what is under the hints,
-    /// so they go.
-    fn mouse(&mut self) -> Outcome {
-        if !self.is_showing() {
+    /// The user's mouse at `at`: what it does may change what is under the
+    /// hints, so they go. Not hints from a hotkey after it: the report was
+    /// on its way from the hints before.
+    fn mouse(&mut self, at: Timestamp) -> Outcome {
+        let before = self.last_invoke.as_ref().is_some_and(|s| at < s.at);
+        if !self.is_showing() || before {
             return Outcome::Ignored;
         }
         self.finish();

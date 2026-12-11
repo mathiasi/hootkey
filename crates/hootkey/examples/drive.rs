@@ -2419,6 +2419,14 @@ mod mac {
         Ok(line_within(from, ms(1100)))
     }
 
+    /// Whether an invoke ended because the screen changed under it.
+    fn ends_by_change(line: Option<&Value>) -> bool {
+        matches!(
+            line.and_then(|l| l["outcome"].as_str()),
+            Some("app" | "space" | "stale")
+        )
+    }
+
     fn line_within(from: u64, limit: Duration) -> Option<Value> {
         wait_for(limit, || log_since(from).pop())
     }
@@ -2623,7 +2631,8 @@ mod mac {
                 Some(l) => l,
                 None => end_with_hotkey(from)?,
             };
-            add("cmd-tab", "app or cancel", Some(&line), true, note);
+            let ok = matches!(line["outcome"].as_str(), Some("app" | "cancel"));
+            add("cmd-tab", "app or cancel", Some(&line), ok, note);
             settle_front();
 
             // The window under the label moved before it was typed.
@@ -2669,9 +2678,7 @@ mod mac {
                 "Mission Control opened",
                 "app, space or stale",
                 line.as_ref(),
-                line.as_ref()
-                    .and_then(|l| l["outcome"].as_str())
-                    .is_some_and(|o| o != "move"),
+                opened && ends_by_change(line.as_ref()),
                 note,
             );
             if line.is_none() {
@@ -2708,9 +2715,7 @@ mod mac {
                 "Mission Control closed",
                 "app, space or stale",
                 line.as_ref(),
-                line.as_ref()
-                    .and_then(|l| l["outcome"].as_str())
-                    .is_some_and(|o| o != "move"),
+                closed && ends_by_change(line.as_ref()),
                 note,
             );
             if line.is_none() {

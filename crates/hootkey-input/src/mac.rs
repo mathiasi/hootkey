@@ -515,14 +515,15 @@ impl std::fmt::Debug for MouseReport {
 
 impl MouseReport {
     /// Reports a mouse event of the user's, if the keyboard is grabbed.
-    fn user_mouse(&self) {
+    /// `at` is when the event came, read before the grab is: a hotkey
+    /// after the check, with hints of its own, then comes after it too, and
+    /// the engine leaves those hints up.
+    fn user_mouse(&self, at: Timestamp) {
         if !self.grab.is_grabbed() {
             return;
         }
         // A closed channel means nobody listens any more.
-        let _ = self.events.send(HookEvent::Mouse {
-            at: Timestamp::now(),
-        });
+        let _ = self.events.send(HookEvent::Mouse { at });
         if let Some(wake) = &self.waker {
             wake();
         }
@@ -1252,6 +1253,7 @@ unsafe extern "C-unwind" fn watch_callback(
     // SAFETY: `info` is the WatchContext the tap was made with. It is alive
     // until the tap is gone, and only this thread uses it.
     let ctx = unsafe { &*info.cast::<WatchContext>() };
+    let at = Timestamp::now();
     let pass = event.as_ptr();
     if kind == CGEventType::TapDisabledByTimeout || kind == CGEventType::TapDisabledByUserInput {
         if let Some(port) = ctx.port.get() {
@@ -1267,7 +1269,7 @@ unsafe extern "C-unwind" fn watch_callback(
         if scroll_moves(deltas)
             && let Some(user) = &ctx.user
         {
-            user.user_mouse();
+            user.user_mouse(at);
         }
         return pass;
     }
@@ -1284,13 +1286,13 @@ unsafe extern "C-unwind" fn watch_callback(
         || field(CGEventField::EventSourceUnixProcessID) == ctx.me;
     if !ours {
         if down && let Some(user) = &ctx.user {
-            user.user_mouse();
+            user.user_mouse(at);
         }
         return pass;
     }
     let p = CGEvent::location(e);
     let _ = ctx.seen.send(ClickSeen {
-        at: Timestamp::now(),
+        at,
         down,
         button,
         point: GlobalPoint::new(p.x, p.y),

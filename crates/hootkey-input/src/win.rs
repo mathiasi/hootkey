@@ -31,9 +31,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
-    HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP, MSG, PostThreadMessageW, SetWindowsHookExW,
-    TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOWS_HOOK_ID, WM_APP, WM_LBUTTONDOWN,
-    WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_XBUTTONDOWN,
+    HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
+    SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOWS_HOOK_ID, WM_APP,
+    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
+    WM_XBUTTONDOWN,
 };
 use windows::core::{Owned, PCWSTR};
 
@@ -45,6 +46,9 @@ use crate::{
 
 /// Marks the keys we inject, so the hook lets them pass untouched.
 const MASK_MARKER: usize = 0x484B_4D4B; // "HKMK"
+/// Marks the clicks we inject, so the mouse hook never takes one for the
+/// user's: one that comes after the next hotkey would end its hints.
+const CLICK_MARKER: usize = 0x484B_434B; // "HKCK"
 /// The key injected before a disguised Alt or Windows release. 0xE8 is an
 /// unassigned virtual key (AutoHotkey's default); see [`WinKeyboard::set_mask_key`].
 static MASK_VK: AtomicU16 = AtomicU16::new(0xE8);
@@ -312,7 +316,13 @@ fn handle(k: &KBDLLHOOKSTRUCT) -> bool {
 
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
-        on_mouse(wparam.0 as u32);
+        let at = Timestamp::now();
+        // SAFETY: for WH_MOUSE_LL with code >= 0, lparam points to an
+        // MSLLHOOKSTRUCT for the length of the call.
+        let m = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+        if m.dwExtraInfo != CLICK_MARKER {
+            on_mouse(wparam.0 as u32, at);
+        }
     }
     // SAFETY: passing the event on unchanged.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
@@ -334,8 +344,8 @@ fn ends_hints(message: u32) -> bool {
 
 /// Reports the user's button-downs and wheel while the keyboard is
 /// grabbed. Once it isn't, the mouse hook asks to come out, in case nothing
-/// else did.
-fn on_mouse(message: u32) {
+/// else did. `at` is when the event came, read before the grab is.
+fn on_mouse(message: u32, at: Timestamp) {
     let hook = HOOK.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(ctx) = hook.as_ref() else {
         return;
@@ -348,9 +358,7 @@ fn on_mouse(message: u32) {
         return;
     }
     // A closed channel means nobody listens any more.
-    let _ = ctx.events.send(HookEvent::Mouse {
-        at: Timestamp::now(),
-    });
+    let _ = ctx.events.send(HookEvent::Mouse { at });
     if let Some(wake) = &ctx.waker {
         wake();
     }
@@ -474,7 +482,11 @@ fn input_error<E: std::fmt::Display>(e: E) -> InputError {
 
 impl WinInjector {
     pub fn new() -> Result<Self, InputError> {
-        let enigo = Enigo::new(&Settings::default()).map_err(input_error)?;
+        let settings = Settings {
+            windows_dw_extra_info: Some(CLICK_MARKER),
+            ..Settings::default()
+        };
+        let enigo = Enigo::new(&settings).map_err(input_error)?;
         Ok(Self { enigo })
     }
 }

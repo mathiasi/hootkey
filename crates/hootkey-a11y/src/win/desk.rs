@@ -66,6 +66,26 @@ pub fn window_rect(k: Key) -> Option<ScreenRect> {
     frame(hwnd(k))
 }
 
+/// A window's frame from DWM only, without [`frame`]'s fallback to
+/// `GetWindowRect`, whose invisible resize borders make it another size:
+/// two reads compared must be of one kind.
+pub fn dwm_frame(k: Key) -> Option<ScreenRect> {
+    let mut r = RECT::default();
+    let size = size_of_val(&r) as u32;
+    // SAFETY: a RECT out-value of the size passed.
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd(k),
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&raw mut r).cast(),
+            size,
+        )
+    }
+    .ok()?;
+    let rect = ScreenRect::new(r.left, r.top, r.right, r.bottom);
+    (!rect.is_empty()).then_some(rect)
+}
+
 fn is_shown(h: HWND) -> bool {
     // SAFETY: plain query; a window that is gone answers false.
     unsafe { IsWindowVisible(h) }.as_bool()
