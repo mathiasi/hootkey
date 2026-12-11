@@ -456,7 +456,8 @@ fn remap(seconds: u64) -> Result<(), String> {
     }
     let _only_run = hid::RunLock::take()?;
     let (put_back, running) =
-        hid::restore_abandoned(|pid| i32::try_from(pid).is_ok_and(tap::is_spike));
+        hid::restore_abandoned(|pid| i32::try_from(pid).is_ok_and(tap::is_spike))
+            .map_err(|e| format!("couldn't look for originals to put back: {e}"))?;
     for what in put_back {
         eprintln!("an earlier run left a mapping behind; {what}");
     }

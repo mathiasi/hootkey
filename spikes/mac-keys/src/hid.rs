@@ -84,21 +84,33 @@ pub fn restore_file(pid: u32) -> PathBuf {
     support_dir().join(format!("{RESTORE_PREFIX}{pid}.json"))
 }
 
-/// The restore files there are, with their runs' process IDs.
-pub fn restore_files() -> Vec<(u32, PathBuf)> {
-    let Ok(entries) = fs::read_dir(support_dir()) else {
-        return Vec::new();
+/// The restore files there are, with their runs' process IDs. No folder
+/// means none; a folder or an entry that can't be read is an error, since a
+/// file in it may hold an original.
+pub fn restore_files() -> Result<Vec<(u32, PathBuf)>, String> {
+    let dir = support_dir();
+    let at = |e: std::io::Error| format!("{}: {e}", dir.display());
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(at(e)),
     };
-    let mut files: Vec<(u32, PathBuf)> = entries
-        .filter_map(Result::ok)
-        .filter_map(|e| {
-            let name = e.file_name().into_string().ok()?;
-            let pid = name.strip_prefix(RESTORE_PREFIX)?.strip_suffix(".json")?;
-            Some((pid.parse().ok()?, e.path()))
-        })
-        .collect();
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(at)?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if let Some(pid) = name
+            .strip_prefix(RESTORE_PREFIX)
+            .and_then(|n| n.strip_suffix(".json"))
+            .and_then(|p| p.parse().ok())
+        {
+            files.push((pid, entry.path()));
+        }
+    }
     files.sort();
-    files
+    Ok(files)
 }
 
 pub fn watchdog_log() -> PathBuf {
@@ -505,11 +517,12 @@ pub fn restore_run(pid: u32) -> Result<Option<String>, String> {
 /// Puts back the originals of runs that are gone, for `remap` before it
 /// starts and for `unmap`. A run that `alive` says still runs keeps its
 /// file, and is returned. A gone run's watchdog gets a second to put its
-/// own back first.
-pub fn restore_abandoned(alive: impl Fn(u32) -> bool) -> (Vec<String>, Vec<u32>) {
+/// own back first. Fails, having put nothing back, when the restore files
+/// can't be listed.
+pub fn restore_abandoned(alive: impl Fn(u32) -> bool) -> Result<(Vec<String>, Vec<u32>), String> {
     let mut done = Vec::new();
     let mut running = Vec::new();
-    for (pid, path) in restore_files() {
+    for (pid, path) in restore_files()? {
         if alive(pid) {
             running.push(pid);
             continue;
@@ -524,7 +537,7 @@ pub fn restore_abandoned(alive: impl Fn(u32) -> bool) -> (Vec<String>, Vec<u32>)
             Err(e) => done.push(format!("run {pid}: couldn't put it back: {e}")),
         }
     }
-    (done, running)
+    Ok((done, running))
 }
 
 /// Puts this run's original back when dropped, if [`Remapped::restore`]

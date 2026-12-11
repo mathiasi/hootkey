@@ -137,7 +137,13 @@ fn main() -> ExitCode {
     // These two only talk to the HID system.
     if o.command == "unmap" {
         let (done, running) =
-            hid::restore_abandoned(|pid| i32::try_from(pid).is_ok_and(tap::is_spike));
+            match hid::restore_abandoned(|pid| i32::try_from(pid).is_ok_and(tap::is_spike)) {
+                Ok(found) => found,
+                Err(e) => {
+                    eprintln!("couldn't look for originals to put back: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
         for what in &done {
             println!("{what}");
         }
@@ -157,13 +163,21 @@ fn main() -> ExitCode {
         return match hid::describe() {
             Ok(text) => {
                 print!("{text}");
-                for (pid, file) in hid::restore_files() {
-                    println!(
-                        "run {pid}'s original waits to be put back in {}",
-                        file.display()
-                    );
+                match hid::restore_files() {
+                    Ok(files) => {
+                        for (pid, file) in files {
+                            println!(
+                                "run {pid}'s original waits to be put back in {}",
+                                file.display()
+                            );
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("couldn't look for originals to put back: {e}");
+                        ExitCode::FAILURE
+                    }
                 }
-                ExitCode::SUCCESS
             }
             Err(e) => {
                 eprintln!("{e}");
