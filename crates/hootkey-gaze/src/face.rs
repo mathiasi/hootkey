@@ -92,13 +92,14 @@ impl FaceShape {
     /// Points already in the pose's axes, in [`POSE_LANDMARKS`]' order, mm.
     /// They are moved so the nose tip is the origin, as for the mean face.
     pub fn new(points: [Vec3; POSE_LANDMARKS.len()]) -> Result<Self, ShapeError> {
+        let nose = points[NOSE_TIP_POINT];
+        let points = points.map(|p| [p[0] - nose[0], p[1] - nose[1], p[2] - nose[2]]);
+        // Checked after the move: a point that isn't finite stays so, and
+        // two finite points far enough apart can overflow.
         if !points.iter().flatten().all(|v| v.is_finite()) {
             return Err(ShapeError::NotFinite);
         }
-        let nose = points[NOSE_TIP_POINT];
-        Ok(Self {
-            points: points.map(|p| [p[0] - nose[0], p[1] - nose[1], p[2] - nose[2]]),
-        })
+        Ok(Self { points })
     }
 
     pub fn points(&self) -> &[Vec3] {
@@ -192,6 +193,11 @@ mod tests {
         // A shape given off its nose tip is moved onto it.
         let shifted = FACE.map(|p| [p[0] + 10.0, p[1] - 5.0, p[2] + 600.0]);
         assert_eq!(FaceShape::new(shifted).unwrap(), FaceShape::GENERIC);
+        // Finite points so far from the nose tip that the move overflows.
+        let mut far = FACE;
+        far[0][0] = f64::MAX;
+        far[NOSE_TIP_POINT][0] = -f64::MAX;
+        assert_eq!(FaceShape::new(far), Err(ShapeError::NotFinite));
     }
 
     #[test]
