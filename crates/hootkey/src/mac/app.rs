@@ -520,11 +520,15 @@ impl App {
 
     /// Another app or Space came to the front: hints up sit on a screen
     /// that changed, so they go (D-064).
-    fn front_changed(&mut self, front: Front) {
+    ///
+    /// `at` is when macOS said so. An invoke that started after it, from a
+    /// hotkey handled before this, already saw the new screen.
+    fn front_changed(&mut self, front: Front, at: Timestamp) {
         let Some(r) = &mut self.running else {
             return;
         };
-        if !r.engine.is_showing() {
+        let after = self.pending.as_ref().is_some_and(|p| p.stats.started > at);
+        if !r.engine.is_showing() || after {
             return;
         }
         r.engine.cancel();
@@ -888,8 +892,9 @@ fn on_screens_changed() {
 /// From the front watch, inside NSWorkspace's notification: on to the app
 /// once that is done.
 fn on_front_changed(front: Front) {
+    let at = Timestamp::now();
     DispatchQueue::main().exec_async(move || {
-        with_app(|app| app.front_changed(front));
+        with_app(|app| app.front_changed(front, at));
     });
 }
 

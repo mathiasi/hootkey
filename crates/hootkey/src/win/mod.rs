@@ -133,8 +133,8 @@ struct Pending {
     stats: InvokeStats,
     composed: Option<Arc<Composed>>,
     exe: String,
-    /// The top-level window in front when the hints showed. Another one
-    /// coming to the front ends them (D-064).
+    /// The top-level window in front at the hotkey. Another one coming to
+    /// the front ends the hints (D-064).
     front: Option<i64>,
     unix_ms: u64,
     keys: u32,
@@ -535,6 +535,11 @@ impl App {
         let Some(r) = self.running.as_mut() else {
             return;
         };
+        // Before the invoke, so that another window coming to the front
+        // while it runs ends its hints too.
+        let front = matches!(e, HookEvent::Hotkey { .. })
+            .then(foreground_window)
+            .flatten();
         let result = r.engine.handle(e);
         let now = Timestamp::now();
         match result {
@@ -549,7 +554,7 @@ impl App {
                         stats,
                         composed: r.a11y.last_composed(),
                         exe: foreground_exe().unwrap_or_else(|| "?".into()),
-                        front: foreground_window(),
+                        front,
                         unix_ms,
                         keys: 0,
                         source: None,

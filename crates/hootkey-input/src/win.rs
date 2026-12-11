@@ -197,6 +197,14 @@ fn clear_hook() {
     *HOOK.lock().unwrap_or_else(PoisonError::into_inner) = None;
 }
 
+/// Whether the keyboard is grabbed now, as the hook sees it.
+fn is_grabbed() -> bool {
+    HOOK.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(|ctx| ctx.state.is_grabbed())
+}
+
 /// Installs a low-level hook until it is dropped. It runs on this thread,
 /// which has to run a message loop.
 fn install_hook(id: WINDOWS_HOOK_ID, proc: HookProc) -> windows::core::Result<Owned<HHOOK>> {
@@ -210,26 +218,23 @@ fn install_hook(id: WINDOWS_HOOK_ID, proc: HookProc) -> windows::core::Result<Ow
     Ok(unsafe { Owned::new(hook) })
 }
 
-/// This thread's message loop, until `WM_QUIT`. It puts the mouse hook in
-/// and takes it out as [`MOUSE_ON`] and [`MOUSE_OFF`] say.
+/// This thread's message loop, until `WM_QUIT`. At [`MOUSE_ON`] or
+/// [`MOUSE_OFF`] the mouse hook is put in or taken out as the grab is now,
+/// whichever came: a release's `MOUSE_OFF` can come after the next hotkey's
+/// `MOUSE_ON`.
 fn message_loop() {
     let mut mouse: Option<Owned<HHOOK>> = None;
     let mut msg = MSG::default();
     // SAFETY: a valid out-pointer.
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
-        match msg.message {
-            MOUSE_ON => {
-                if mouse.is_none() {
-                    // Without it, hints just aren't ended by the mouse.
-                    mouse = install_hook(WH_MOUSE_LL, mouse_proc).ok();
-                }
-                continue;
-            }
-            MOUSE_OFF => {
+        if matches!(msg.message, MOUSE_ON | MOUSE_OFF) {
+            if !is_grabbed() {
                 mouse = None;
-                continue;
+            } else if mouse.is_none() {
+                // Without it, hints just aren't ended by the mouse.
+                mouse = install_hook(WH_MOUSE_LL, mouse_proc).ok();
             }
-            _ => {}
+            continue;
         }
         // SAFETY: the message GetMessageW just gave.
         let _ = unsafe { TranslateMessage(&msg) };

@@ -30,7 +30,7 @@ Download the zip for your system from [Releases](https://github.com/mathiasi/hoo
 
 1. Press the **hotkey**.
 2. Type a label to click it. Hold **Shift** on its last key for a right click, **Ctrl** for a double click, or **Alt** (**Option** on macOS) to only move the cursor there.
-3. **Esc** cancels. So does clicking or scrolling, or another app, Space or desktop coming to the front. If the window under a label has moved or gone since the hints showed, typing the label clicks nothing.
+3. **Esc** cancels. So does clicking or scrolling, or another app, Space or desktop coming to the front. Just after the hints show, Hootkey notes the window under each label. If that window has since moved or gone, or another is over it, typing the label clicks nothing.
 
 Hootkey writes its settings to `config.toml` on first start: `%APPDATA%\Hootkey\config.toml` on Windows, `~/Library/Application Support/Hootkey/config.toml` on macOS. Change the hotkey, the label keys or the labels' look there, then choose "Reload config" in Hootkey's tray or menu-bar menu.
 

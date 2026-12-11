@@ -426,18 +426,20 @@ impl AccessibilityProvider for WinA11y {
 
     /// The top-level window at each point (`WindowFromPoint`, as composing
     /// does for each element), and its frame.
+    /// `None` if a window's frame can't be read: a frame made up would
+    /// refuse a pick, or let one through, on what wasn't seen.
     fn under(&self, points: &[GlobalPoint]) -> Option<Vec<Under>> {
         let under = |p: &GlobalPoint| {
             let k = desk::root_at(p.x.round() as i32, p.y.round() as i32);
             if k == 0 {
-                return Under::Nothing;
+                return Some(Under::Nothing);
             }
-            Under::Window {
+            Some(Under::Window {
                 id: k as i64,
-                frame: desk::window_rect(k).unwrap_or_default(),
-            }
+                frame: desk::window_rect(k)?,
+            })
         };
-        Some(points.iter().map(under).collect())
+        points.iter().map(under).collect()
     }
 
     fn gaps(&self, monitor: MonitorId) -> Option<Arc<[Rect]>> {

@@ -823,8 +823,9 @@ impl AccessibilityProvider for MacA11y {
     }
 
     /// One window listing, as the hotkey path's, and a lookup per point.
+    /// `None` without a listing: no list isn't no windows.
     fn under(&self, points: &[GlobalPoint]) -> Option<Vec<Under>> {
-        let listed = desk::list();
+        let listed = desk::try_listing()?.windows;
         let dock_area = lock(&self.shared.state).dock_area;
         Some(
             points
