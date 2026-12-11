@@ -628,9 +628,15 @@ mod tests {
     fn f13_to_f24_can_be_the_hotkey() {
         // A bug report: `hotkey = "F24"` did nothing, because the names
         // stopped at F12 and the hotkey fell back to the default.
-        let (settings, problems) = parse("hotkey = \"F24\"\n");
+        // The Mac has no F21 to F24 (the test below), so it takes F20.
+        let top = if cfg!(target_os = "macos") {
+            "F20"
+        } else {
+            "F24"
+        };
+        let (settings, problems) = parse(&format!("hotkey = \"{top}\"\n"));
         assert!(problems.is_empty(), "{problems:?}");
-        assert_eq!(settings.hotkey.key.name(), Some("F24"));
+        assert_eq!(settings.hotkey.key.name(), Some(top));
         assert_eq!(settings.hotkey.modifiers, Modifiers::NONE);
         let h = parse_hotkey("Ctrl+F13").unwrap();
         assert!(h.modifiers.ctrl && !h.modifiers.alt);
