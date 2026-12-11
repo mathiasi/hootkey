@@ -4,7 +4,8 @@
 //! process's memory only: they are drawn to the window and dropped with
 //! the next frame, never saved.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -27,8 +28,9 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW, HWND_TOPMOST,
     MSG, PostThreadMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_PAINT, WNDCLASSW, WS_CAPTION,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_DISPLAYCHANGE, WM_PAINT, WNDCLASSW,
+    WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU,
+    WS_VISIBLE,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -121,6 +123,17 @@ struct State {
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
+    /// Whether the dot's last paint drew it; None until it paints.
+    static PAINTED: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Set when Windows tells the windows that the displays changed.
+static DISPLAY_CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the displays changed since the windows started: a change that
+/// was undone before the next look at the monitors still counts.
+pub fn display_changed() -> bool {
+    DISPLAY_CHANGED.load(Ordering::SeqCst)
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -128,6 +141,9 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_DISPLAYCHANGE {
+        DISPLAY_CHANGED.store(true, Ordering::SeqCst);
+    }
     if msg == WM_PAINT {
         let mut ps = PAINTSTRUCT::default();
         // SAFETY: our own window, painted between Begin and End.
@@ -152,15 +168,24 @@ fn paint(s: &State, hwnd: HWND, hdc: HDC) {
     // SAFETY: GDI calls on this paint's DC; brushes are deleted after.
     unsafe {
         if hwnd == s.dot {
+            // present_dot reads whether each step drew.
             let red = CreateSolidBrush(COLORREF(0x0000_20E0));
-            FillRect(hdc, &r, red);
-            let _ = DeleteObject(HGDIOBJ(red.0));
+            let filled = !hdc.is_invalid() && !red.is_invalid() && FillRect(hdc, &r, red) != 0;
+            if !red.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(red.0));
+            }
             let white = CreateSolidBrush(COLORREF(0x00FF_FFFF));
-            let old = SelectObject(hdc, HGDIOBJ(white.0));
-            let c = DOT / 2;
-            let _ = Ellipse(hdc, c - 5, c - 5, c + 5, c + 5);
-            SelectObject(hdc, old);
-            let _ = DeleteObject(HGDIOBJ(white.0));
+            let mut centre = false;
+            if filled && !white.is_invalid() {
+                let old = SelectObject(hdc, HGDIOBJ(white.0));
+                let c = DOT / 2;
+                centre = Ellipse(hdc, c - 5, c - 5, c + 5, c + 5).as_bool();
+                SelectObject(hdc, old);
+            }
+            if !white.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(white.0));
+            }
+            PAINTED.set(Some(filled && centre));
         } else if hwnd == s.banner {
             let bg = CreateSolidBrush(COLORREF(0x0030_2020));
             FillRect(hdc, &r, bg);
@@ -278,9 +303,10 @@ impl Ui {
         self.wake();
     }
 
-    /// Shows the dot, and gives the time it was on screen (QPC µs): painted,
-    /// and the desktop composed. An error if the window thread didn't say
-    /// so within `timeout`.
+    /// Shows the dot, and gives the time DwmFlush returned after it was
+    /// painted (QPC µs). When the panel lit isn't measured. An error if the
+    /// paint or a call failed, or the window thread didn't answer within
+    /// `timeout`.
     pub fn show_dot(&self, x: i32, y: i32, timeout: Duration) -> Result<i64, String> {
         let (atx, arx) = channel();
         self.send(Cmd::Dot(x, y, atx));
@@ -461,9 +487,9 @@ fn apply(c: Cmd) {
     }
 }
 
-/// Moves and shows the dot, paints it now, and waits for the desktop's next
-/// composition: then it is on screen at the next refresh. The time after
-/// (QPC µs), or the call that failed. Call with no borrow of STATE held.
+/// Moves and shows the dot, paints it now, and waits in DwmFlush for the
+/// desktop's next composition. The time DwmFlush returned (QPC µs), or
+/// what failed. Call with no borrow of STATE held.
 fn present_dot(dot: HWND, x: i32, y: i32) -> Result<i64, String> {
     // SAFETY: our own window, on its thread.
     unsafe {
@@ -482,8 +508,15 @@ fn present_dot(dot: HWND, x: i32, y: i32) -> Result<i64, String> {
         if !InvalidateRect(Some(dot), None, true).as_bool() {
             return Err("InvalidateRect failed".into());
         }
+        // UpdateWindow sends WM_PAINT now, since the dot was just invalidated.
+        PAINTED.set(None);
         if !UpdateWindow(dot).as_bool() {
             return Err("UpdateWindow failed".into());
+        }
+        match PAINTED.take() {
+            Some(true) => {}
+            Some(false) => return Err("the dot's paint failed".into()),
+            None => return Err("the dot wasn't painted".into()),
         }
         DwmFlush().map_err(|e| format!("DwmFlush: {e}"))?;
     }

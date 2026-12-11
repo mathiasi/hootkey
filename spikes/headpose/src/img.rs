@@ -42,6 +42,12 @@ impl Rgb {
     /// Bilinear at a continuous point; black outside.
     #[inline]
     pub fn sample(&self, u: f32, v: f32) -> [f32; 3] {
+        // Outside these, no pixel of the frame is a neighbour; NaN fails too.
+        // Checked before the casts, which saturate on far-off points.
+        let (w, h) = (self.w as f32, self.h as f32);
+        if !(u > -0.5 && u < w + 0.5 && v > -0.5 && v < h + 0.5) {
+            return [0.0; 3];
+        }
         let x = u - 0.5;
         let y = v - 0.5;
         let x0 = x.floor();
@@ -324,6 +330,24 @@ mod tests {
         };
         tensor(&pyr, m, &clipped, &mut out);
         assert!(out.iter().all(|v| *v == 0.0), "{out:?}");
+    }
+
+    #[test]
+    fn far_and_nan_points_are_black() {
+        let px = vec![200u8; 4 * 4 * 3];
+        let f = Rgb { w: 4, h: 4, px };
+        for (u, v) in [
+            (f32::NAN, 1.0),
+            (1.0, f32::INFINITY),
+            (1e20, 1.0),
+            (1.0, -1e20),
+            (-0.5, 1.0),
+            (4.5, 1.0),
+        ] {
+            assert_eq!(f.sample(u, v), [0.0; 3], "{u}, {v}");
+        }
+        // Half a pixel past the edge still reads a quarter of the edge.
+        assert_eq!(f.sample(-0.25, 2.0), [50.0; 3]);
     }
 
     #[test]

@@ -135,6 +135,8 @@ struct RgbFrame {
 pub struct Counters {
     pub frames: AtomicU64,
     pub dropped: AtomicU64,
+    /// Buffers the camera returned that weren't a whole frame.
+    pub rejected: AtomicU64,
     pub errors: AtomicU64,
     pub processed: AtomicU64,
 }
@@ -183,8 +185,10 @@ fn reader(
     let mut seq = 0u64;
     while !stop.load(Ordering::SeqCst) {
         let mut out: Option<RgbFrame> = None;
+        let mut bad: Option<String> = None;
         let r = cam.read(&mut |f| {
-            if f.check().is_err() {
+            if let Err(e) = f.check() {
+                bad = Some(e);
                 return;
             }
             let t = now_us();
@@ -197,6 +201,11 @@ fn reader(
                 buf,
             });
         });
+        // Not a whole frame: counted and logged, and the next may be fine.
+        if let Some(e) = bad {
+            c.rejected.fetch_add(1, Ordering::Relaxed);
+            log.put(json!({"k": "frame-rejected", "t": now_us(), "err": e}));
+        }
         match r {
             Ok(Read::Frame) => {
                 if let Some(fr) = out {
@@ -261,6 +270,11 @@ const COLOURS: [[u8; 3]; 5] = [
 fn mark(bgr: &mut [u8], w: usize, h: usize, x: f32, y: f32, c: [u8; 3]) {
     // Mirrored, as a mirror shows you.
     let xm = w as f32 - 1.0 - x;
+    // Only a mark that can touch the frame; NaN fails too. Checked before
+    // the casts, which saturate on far-off points.
+    if !(xm > -2.0 && xm < w as f32 + 1.0 && y > -2.0 && y < h as f32 + 1.0) {
+        return;
+    }
     for dy in -1i32..=1 {
         for dx in -1i32..=1 {
             let (px, py) = (xm as i32 + dx, y as i32 + dy);
@@ -470,6 +484,7 @@ impl Pipeline {
         let counters = Arc::new(Counters {
             frames: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
+            rejected: AtomicU64::new(0),
             errors: AtomicU64::new(0),
             processed: AtomicU64::new(0),
         });
@@ -543,12 +558,17 @@ impl Pipeline {
                 set_fault(&self.fault, format!("the {what} thread panicked"));
             }
         }
+        // A run that reached the models with no frame measured nothing.
+        if self.counters.processed.load(Ordering::Relaxed) == 0 {
+            set_fault(&self.fault, "no frame reached the models".into());
+        }
         let fault = self.fault.lock().ok().and_then(|g| g.clone());
         let c = &self.counters;
         let summary = json!({
             "secs": r2(secs),
             "frames": c.frames.load(Ordering::Relaxed),
             "dropped": c.dropped.load(Ordering::Relaxed),
+            "rejected": c.rejected.load(Ordering::Relaxed),
             "processed": c.processed.load(Ordering::Relaxed),
             "read_errors": c.errors.load(Ordering::Relaxed),
             "process_core_pct": r2(cyc as f64 / self.hz / secs * 100.0),
@@ -766,6 +786,10 @@ pub fn pass(
         ui.send(Cmd::HideDot);
         log.put(json!({"k": "posture-end", "t": now_us(), "posture": pname}));
     }
+    // A change during the last dot came after its check.
+    if ok && !layout_kept(&log, &mut ui_fault, &mons) {
+        ok = false;
+    }
     ui.send(Cmd::HideDot);
     ui.send(Cmd::HideBanner);
     // No dot from here: frames the camera still returns belong to none.
@@ -775,9 +799,23 @@ pub fn pass(
     finish(log, writer, path, ok, summary, ui_fault.or(fault))
 }
 
-/// Shows a dot and logs its step at the time it was on screen, and gives
+/// The run's monitor numbers are the start's layout: if Windows has moved
+/// the monitors since, a dot could land on another one. True if they are
+/// where they were and no display change came; if not, logs the layout and
+/// sets the fault.
+fn layout_kept(log: &Log, fault: &mut Option<String>, mons: &[MonitorInfo]) -> bool {
+    let now = ui::monitors();
+    if now == mons && !ui::display_changed() {
+        return true;
+    }
+    log.put(json!({"k": "monitors-changed", "t": now_us(), "monitors": now}));
+    fault.get_or_insert_with(|| "the monitors changed during the run".into());
+    false
+}
+
+/// Shows a dot and logs its step at the time DwmFlush returned, and gives
 /// the ms left of `ms` from then. None, with the fault set and logged, if
-/// the dot wasn't shown.
+/// the dot wasn't shown or the monitors changed.
 #[allow(clippy::too_many_arguments)]
 fn show(
     ui: &Ui,
@@ -789,26 +827,22 @@ fn show(
     ms: u64,
     step: impl Fn() -> Value,
 ) -> Option<u64> {
-    // The run's monitor numbers are the start's layout: if Windows has
-    // moved the monitors since, a dot could land on another one.
-    let now = ui::monitors();
-    if now != mons {
-        let e = "the monitors changed during the run".to_string();
-        log.put(json!({"k": "monitors-changed", "t": now_us(), "monitors": now}));
-        *fault = Some(e);
+    if !layout_kept(log, fault, mons) {
         return None;
     }
     let queued = now_us();
     match ui.show_dot(x, y, Duration::from_secs(2)) {
-        Ok(shown) => {
+        // When DwmFlush returned, not when the panel lit: that wasn't
+        // measured. Logged as the step's `t`, as in the earlier logs.
+        Ok(flushed) => {
             let mut v = step();
             v["k"] = json!("step");
-            v["t"] = json!(shown);
+            v["t"] = json!(flushed);
             v["queued"] = json!(queued);
             v["x"] = json!(x);
             v["y"] = json!(y);
             log.put(v);
-            let gone = (now_us() - shown).max(0) as u64 / 1000;
+            let gone = (now_us() - flushed).max(0) as u64 / 1000;
             Some(ms.saturating_sub(gone))
         }
         Err(e) => {
@@ -891,6 +925,10 @@ pub fn trial(
             }
         }
         ui.send(Cmd::HideDot);
+    }
+    // A change during the last dot came after its check.
+    if ok && !layout_kept(&log, &mut ui_fault, &mons) {
+        ok = false;
     }
     ui.send(Cmd::HideDot);
     ui.send(Cmd::HideBanner);

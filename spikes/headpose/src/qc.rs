@@ -78,12 +78,14 @@ pub fn npy_f32(path: &Path) -> Result<Vec<f32>, String> {
     // The payload must be exactly what the shape declares: a truncated file
     // fails here instead of loading with a wrong stride.
     let n = npy_count(&head).ok_or_else(|| format!("{}: no shape in {head}", path.display()))?;
+    let want = n
+        .checked_mul(4)
+        .ok_or_else(|| format!("{}: the shape's {n} values overflow", path.display()))?;
     let have = b.len() - 10 - hlen;
-    if have != 4 * n {
+    if have != want {
         return Err(format!(
-            "{}: the shape wants {n} values ({} bytes), the file has {have} bytes",
-            path.display(),
-            4 * n
+            "{}: the shape wants {n} values ({want} bytes), the file has {have} bytes",
+            path.display()
         ));
     }
     Ok(b[10 + hlen..]
