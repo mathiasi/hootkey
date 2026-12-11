@@ -424,7 +424,11 @@ fn the_state_shows_before_the_camera_has_closed() {
     until("tracking again", || tracking(&gaze));
     world.close_gate.store(true, Ordering::SeqCst);
     world.failing.store(true, Ordering::SeqCst);
-    until("lost", || gaze.status() == GazeStatus::Lost);
+    // The thread's own state, not `status()`'s Lost after a stall.
+    until("lost, as the thread wrote it", || {
+        status_of(gaze.shared.status.load(Ordering::SeqCst)) == GazeStatus::Lost
+    });
+    assert_eq!(gaze.status(), GazeStatus::Lost);
     assert_eq!(world.closes.load(Ordering::SeqCst), 1, "still closing");
     world.failing.store(false, Ordering::SeqCst);
     world.close_gate.store(false, Ordering::SeqCst);
