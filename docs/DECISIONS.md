@@ -16,13 +16,18 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **Windows:** `scancode.rs` gives F13 to F23 0x64 to 0x6E, and F24 0x76, what `MapVirtualKeyExW` gives VK_F13 to VK_F24 (a test checks). The tray's tooltip is the first note's first line, prefixed `config.toml: `, and says how many more the log has (`config::summary`). Hints that couldn't start come first.
   - **The Mac:** `mackeys.rs` gives F13 to F20 their `kVK_` codes. The menu bar's `State` has `bad_config`, and its tooltip says "a value in config.toml is wrong; the log says which". Accessibility being off, and hints that couldn't start, come first.
   - The default file's help says F1 to F24 on Windows, and F1 to F20 on the Mac.
+  - **After CodeRabbit's review of #68:**
+    - **No function key on a label.** F1 to F24 print nothing on any layout, so every label on one would read "?" and the labels couldn't be told apart. The alphabet refuses them, with `prints nothing, so it can't be on a label`. F1 to F12 were taken before, with the same "?".
+    - **`log` is checked with the rest.** The config parses the filter as the log does (`Targets`), and a bad one gets a note and `info`, like any value. Before, only the start that fell back noted it, so reloading the same bad filter took the dot away.
+    - **The notes reach the log whatever `log` says.** They are logged under `hootkey::config::notes`, which each app's filter lets through at warn (`config::with_notes`), so `log = "off"` doesn't hide what the dot points at.
+    - **The tooltip keeps the count.** `config::summary` fits the tray's 111 characters after `Hootkey: `, shortening a long first note with "…" so "(and N more in the log)" stays.
 
   Accepted by the user on 2026-12-11.
 - **Measurements:**
   - `MapVirtualKeyExW(VK, MAPVK_VK_TO_VSC_EX)` on the Windows PC, 2026-12-11: F13 to F23 are 0x64 to 0x6E, and F24 is 0x76.
   - Before the change, `parse("hotkey = \"F24\"")` gave `hotkey: unknown key "F24"; using the default`: the reported bug, reproduced as a test.
   - **The hook with F24, on the Windows PC, 2026-12-11, with your OK:** `hook 12 F24` (`hootkey-input/examples/hook.rs`, which now takes a key name), with F24 injected by `keybd_event`. By virtual key alone, as macro tools send it: grabbed, 69 µs from the event to the example. With scan code 0x76, as a keyboard sends it: grabbed, 50 µs. F24 again released the grab both times.
-  - `cargo test --workspace --all-features` passes, 497 tests, and so do `cargo fmt --check` and clippy with `-D warnings`.
+  - `cargo test --workspace --all-features` passes, 501 tests after the review's changes, and so do `cargo fmt --check` and clippy with `-D warnings`.
 - **Not measured:**
   - The Mac by hand: no keyboard here has F13 to F20. Its unit tests run on CI's macOS runner.
   - The app itself with `hotkey = "F24"`, and the owl's dot: that would change the config of the Hootkey running here.

@@ -11,6 +11,7 @@ use hootkey_engine::power::VisionMode;
 use hootkey_engine::{ActionModifier, Actions};
 use hootkey_input::Hotkey;
 use serde::Deserialize;
+use tracing_subscriber::filter::{LevelFilter, Targets};
 
 /// What the default file says differently on the Mac: its hotkey (D-032),
 /// its menu, and the Mac's names for the modifiers.
@@ -358,6 +359,14 @@ fn parse_vision(s: &str) -> Result<VisionMode, String> {
     }
 }
 
+/// A `tracing` filter, checked as the log reads it, so a bad one gets a
+/// note at every reload and not only at the start that falls back.
+fn parse_log(s: &str) -> Result<String, String> {
+    s.parse::<Targets>()
+        .map(|_| s.to_string())
+        .map_err(|e| e.to_string())
+}
+
 fn parse_alphabet(names: &[String], hotkey: &Hotkey) -> Result<Vec<PhysicalKey>, String> {
     let mut keys = Vec::new();
     for name in names {
@@ -365,6 +374,10 @@ fn parse_alphabet(names: &[String], hotkey: &Hotkey) -> Result<Vec<PhysicalKey>,
         usable_here(key)?;
         if matches!(key, PhysicalKey::Escape | PhysicalKey::Backspace) {
             return Err(format!("{name} is needed to cancel and to take back a key"));
+        }
+        // Every label on one would read "?", so labels couldn't be told apart.
+        if key.is_function_key() {
+            return Err(format!("{name} prints nothing, so it can't be on a label"));
         }
         if key == hotkey.key {
             return Err(format!("{name} is the hotkey"));
@@ -493,6 +506,7 @@ pub fn resolve(file: &File) -> (Settings, Vec<String>) {
         Err(format!("{} is over 100", file.vision_budget_ms))
     };
     let vision_budget_ms = or_default(n, "vision_budget_ms", vision_budget, d.vision_budget_ms);
+    let log = or_default(n, "log", parse_log(&file.log), d.log.clone());
 
     let settings = Settings {
         hotkey,
@@ -505,24 +519,51 @@ pub fn resolve(file: &File) -> (Settings, Vec<String>) {
         },
         style,
         vision,
-        log: file.log.clone(),
+        log,
     };
     (settings, notes)
 }
 
-/// What the owl's tooltip says about the config's notes: the first one's
-/// first line, and how many more the log has. `None` without notes.
+/// The target the config's notes are logged under. Each app's log lets it
+/// through whatever `log` says, since the owl's dot sends you to the log.
+pub const NOTES_TARGET: &str = "hootkey::config::notes";
+
+/// `filter` letting the config's notes through, whatever it says: the
+/// owl's dot sends you to the log for them (D-065).
+pub fn with_notes(filter: Targets) -> Targets {
+    filter.with_target(NOTES_TARGET, LevelFilter::WARN)
+}
+
+/// Logs each note as a warning, under [`NOTES_TARGET`].
+pub fn log_notes(notes: &[String]) {
+    for n in notes {
+        tracing::warn!(target: NOTES_TARGET, "config: {n}");
+    }
+}
+
+/// What the owl's tooltip says about the config's notes, in at most `max`
+/// characters: the first one's first line, shortened if need be, and how
+/// many more the log has. `None` without notes.
 #[cfg_attr(
     not(windows),
     allow(dead_code, reason = "the Mac's tooltip is fixed text (D-065)")
 )]
-pub fn summary(notes: &[String]) -> Option<String> {
+pub fn summary(notes: &[String], max: usize) -> Option<String> {
     let (first, rest) = notes.split_first()?;
     let first = first.lines().next().unwrap_or_default();
-    Some(match rest.len() {
-        0 => format!("config.toml: {first}"),
-        n => format!("config.toml: {first} (and {n} more in the log)"),
-    })
+    let head = "config.toml: ";
+    let tail = match rest.len() {
+        0 => String::new(),
+        n => format!(" (and {n} more in the log)"),
+    };
+    let room = max.saturating_sub(head.chars().count() + tail.chars().count());
+    let first: String = if first.chars().count() <= room {
+        first.into()
+    } else {
+        let kept = first.chars().take(room.saturating_sub(1));
+        kept.chain(['…']).collect()
+    };
+    Some(format!("{head}{first}{tail}"))
 }
 
 /// Parses the text of a config file.
@@ -667,27 +708,70 @@ mod tests {
 
     #[test]
     fn the_summary_is_the_first_notes_first_line_and_a_count() {
-        assert_eq!(summary(&[]), None);
+        assert_eq!(summary(&[], 100), None);
         let (_, problems) = parse("hotkey = \"F99\"\n");
         assert_eq!(
-            summary(&problems).as_deref(),
+            summary(&problems, 100).as_deref(),
             Some("config.toml: hotkey: unknown key \"F99\"; using the default")
         );
         let (_, problems) = parse("hotkey = \"F99\"\nvision = \"sometimes\"\n");
         assert_eq!(
-            summary(&problems).as_deref(),
+            summary(&problems, 100).as_deref(),
             Some(
                 "config.toml: hotkey: unknown key \"F99\"; using the default (and 1 more in the log)"
             )
         );
         // TOML's errors run over several lines, with the file's text.
         let (_, problems) = parse("hotkey = ");
-        let s = summary(&problems).unwrap();
+        let s = summary(&problems, 100).unwrap();
         assert!(!s.contains('\n'), "{s:?}");
         assert!(
             s.starts_with("config.toml: the file doesn't parse"),
             "{s:?}"
         );
+    }
+
+    #[test]
+    fn a_long_first_note_is_shortened_and_the_count_kept() {
+        let long = format!("hotkey = \"{}\"\nvision = \"sometimes\"\n", "X".repeat(80));
+        let (_, problems) = parse(&long);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        let s = summary(&problems, 60).unwrap();
+        assert_eq!(s.chars().count(), 60, "{s:?}");
+        assert!(s.starts_with("config.toml: hotkey: unknown key"), "{s:?}");
+        assert!(s.ends_with("… (and 1 more in the log)"), "{s:?}");
+    }
+
+    #[test]
+    fn the_notes_get_through_whatever_the_log_filter() {
+        use tracing::Level;
+        for log in [
+            "off",
+            "error",
+            "info",
+            "hootkey=off",
+            "info,hootkey::config=off",
+        ] {
+            let filter = with_notes(log.parse().unwrap());
+            assert!(filter.would_enable(NOTES_TARGET, &Level::WARN), "{log}");
+        }
+        // Only the notes: the rest of a filter that is off stays off.
+        let off = with_notes("off".parse().unwrap());
+        assert!(!off.would_enable("hootkey::config", &Level::WARN));
+        assert!(!off.would_enable("hootkey::win", &Level::ERROR));
+    }
+
+    #[test]
+    fn a_bad_log_filter_gets_a_note_and_info() {
+        let (settings, problems) = parse("log = \"info,hootkey=debug\"\n");
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(settings.log, "info,hootkey=debug");
+        assert!(parse("log = \"off\"\n").1.is_empty());
+        // So a reload of the same bad filter keeps the dot.
+        let (settings, problems) = parse("log = \"info,hootkey=not-a-level\"\n");
+        assert_eq!(settings.log, "info");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].starts_with("log: "), "{problems:?}");
     }
 
     #[test]
@@ -743,6 +827,11 @@ mod tests {
         assert!(parse_alphabet(&names(&["KeyA", "Escape"]), &hotkey).is_err());
         assert!(parse_alphabet(&names(&["KeyA", "KeyA"]), &hotkey).is_err());
         assert!(parse_alphabet(&names(&["KeyA"]), &hotkey).is_err());
+        assert_eq!(
+            parse_alphabet(&names(&["KeyA", "KeyS", "F13"]), &hotkey),
+            Err("F13 prints nothing, so it can't be on a label".into())
+        );
+        assert!(parse_alphabet(&names(&["F1", "KeyA"]), &hotkey).is_err());
         assert_eq!(
             parse_alphabet(&names(&["KeyQ", "KeyW"]), &hotkey),
             Ok(vec![PhysicalKey::KeyQ, PhysicalKey::KeyW])

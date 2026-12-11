@@ -332,10 +332,8 @@ impl App {
             Command::OpenConfig => sys::open(&self.paths.config, true),
             Command::ReloadConfig => {
                 let (settings, notes) = config::load(&self.paths.config);
-                for n in &notes {
-                    tracing::warn!("config: {n}");
-                }
-                self.config_problem = config::summary(&notes);
+                config::log_notes(&notes);
+                self.config_problem = config::summary(&notes, tray::PROBLEM_MAX);
                 if settings.log != self.settings.log {
                     tracing::info!("the log setting applies from the next start");
                 }
@@ -1059,6 +1057,7 @@ fn init_logging(dir: &Path, filter: &str) -> (Option<WorkerGuard>, Option<String
             Some(format!("log: {e}; using \"info\"")),
         ),
     };
+    let targets = config::with_notes(targets);
     let appender = RollingFileAppender::builder()
         .rotation(Rotation::DAILY)
         .filename_prefix("hootkey")
@@ -1138,10 +1137,8 @@ pub fn run(measure: bool) -> ExitCode {
         tracing::warn!("can't read this process's token: {e}");
     }
     let notes: Vec<String> = notes.into_iter().chain(log_note).collect();
-    for n in &notes {
-        tracing::warn!("config: {n}");
-    }
-    let config_problem = config::summary(&notes);
+    config::log_notes(&notes);
+    let config_problem = config::summary(&notes, tray::PROBLEM_MAX);
     // Above medium, with `uiAccess` or as administrator, Windows drops what
     // medium processes send this one (UIPI): `hootkey quit`, and Explorer's
     // clicks on the tray icon (D-048).
