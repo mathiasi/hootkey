@@ -362,6 +362,11 @@ struct Control {
     /// reads it: each change the thread must see ends its wait for a frame
     /// (D-071).
     waker: Option<Arc<dyn crate::camera::Wake>>,
+    /// Called at the top of each pass of the read loop, before the thread
+    /// looks at the control: a test makes a change there, between two
+    /// reads.
+    #[cfg(test)]
+    between_reads: Option<Arc<dyn crate::camera::Wake>>,
     inputs: Inputs,
     monitors: Vec<Monitor>,
     stop: bool,
@@ -697,6 +702,17 @@ impl Drop for Reading {
     }
 }
 
+#[cfg(test)]
+impl Shared {
+    /// Runs a test's hook between two reads, outside the control's lock.
+    fn between_reads(&self) {
+        let hook = lock(&self.control).between_reads.clone();
+        if let Some(hook) = hook {
+            hook.wake();
+        }
+    }
+}
+
 /// One frame's outcome.
 #[derive(Clone, Copy, Debug, Default)]
 struct Outcome {
@@ -1002,6 +1018,8 @@ impl<P: Platform> Worker<P> {
         // come to a later read (D-071).
         let mut asked_in: Option<(u64, u64)> = None;
         loop {
+            #[cfg(test)]
+            self.shared.between_reads();
             if self.shared.generation() != generation {
                 let snap = self.shared.snapshot();
                 if snap.stop || snap.want != Want::Run {

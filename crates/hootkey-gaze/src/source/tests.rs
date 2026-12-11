@@ -1027,6 +1027,27 @@ fn new_monitors_during_a_read_that_never_returns_keep_the_camera() {
     });
 }
 
+/// At the top of the read loop, once a wake has ended a read after
+/// `woken`: the reads stop getting stuck, and the monitors change again.
+#[derive(Debug)]
+struct SecondChange {
+    world: Arc<World>,
+    control: GazeControl,
+    woken: u32,
+    done: AtomicBool,
+}
+
+impl Wake for SecondChange {
+    fn wake(&self) {
+        if self.world.woken.load(Ordering::SeqCst) > self.woken
+            && !self.done.swap(true, Ordering::SeqCst)
+        {
+            self.world.stuck.store(false, Ordering::SeqCst);
+            self.control.set_monitors(renumbered(20));
+        }
+    }
+}
+
 #[test]
 fn a_frame_asked_for_between_two_changes_gives_no_estimate() {
     let (gaze, control, world, _file) = start_timed("stuck-between", NO_STALL);
@@ -1037,24 +1058,21 @@ fn a_frame_asked_for_between_two_changes_gives_no_estimate() {
     until("a read held", || world.held.load(Ordering::SeqCst));
     control.set_monitors(renumbered(10));
     // That read gives its frame. The next asks for one for the new
-    // monitors, and the wake left ends it at once, with no frame.
+    // monitors, and the wake left ends it at once, with no frame. A second
+    // change comes then, between that read and the thread's next look at
+    // the control.
+    let second = Arc::new(SecondChange {
+        world: Arc::clone(&world),
+        control,
+        woken: world.woken.load(Ordering::SeqCst),
+        done: AtomicBool::new(false),
+    });
+    lock(&gaze.shared.control).between_reads = Some(second.clone());
     world.stuck.store(true, Ordering::SeqCst);
-    let woken = world.woken.load(Ordering::SeqCst);
     *lock(&world.passes) = 1;
-    until("the wake left", || {
-        world.woken.load(Ordering::SeqCst) > woken
-    });
-    until("the read after waiting", || {
-        world.waiting.load(Ordering::SeqCst)
-    });
-    // A second change: the frame that comes next was asked for before it,
-    // and gives no estimate (D-071).
-    world.stuck.store(false, Ordering::SeqCst);
-    let woken = world.woken.load(Ordering::SeqCst);
-    control.set_monitors(renumbered(20));
-    until("the wait ended", || {
-        world.woken.load(Ordering::SeqCst) > woken
-    });
+    until("the second change", || second.done.load(Ordering::SeqCst));
+    // The frame asked for before it comes to the next read, and gives no
+    // estimate (D-071).
     until("the next read held", || world.held.load(Ordering::SeqCst));
     let delivered = world.delivered.load(Ordering::SeqCst);
     *lock(&world.passes) = 1;
