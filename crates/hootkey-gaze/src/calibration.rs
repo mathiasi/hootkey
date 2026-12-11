@@ -20,7 +20,8 @@
 #![forbid(unsafe_code)]
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use hootkey_core::Monitor;
 use serde::{Deserialize, Serialize};
@@ -306,15 +307,16 @@ impl Calibration {
 
     /// Writes the file at `path`, and its folder if need be: to a file
     /// beside it first, then renamed over it, so the gaze thread never
-    /// reads half a file.
+    /// reads half a file. Each save has a file of its own to stage in, so
+    /// two Hootkeys sharing the folder, from two Windows sessions of one
+    /// user, each rename only the calibration they checked. The last
+    /// rename wins, and either is a whole calibration.
     pub fn save(&self, path: &Path) -> Result<(), FileError> {
         let text = self.to_json()?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let mut part = path.as_os_str().to_owned();
-        part.push(".part");
-        let part = std::path::PathBuf::from(part);
+        let part = staging(path);
         std::fs::write(&part, text)?;
         std::fs::rename(&part, path).inspect_err(|_| {
             let _ = std::fs::remove_file(&part);
@@ -443,6 +445,16 @@ impl PointReport {
     pub fn weak(&self) -> bool {
         u64::from(self.found) * 10 < u64::from(self.frames) * 4 || self.frames == 0
     }
+}
+
+/// A staging file beside `path` for one save: this process's and this
+/// save's own, as two processes may share the folder.
+fn staging(path: &Path) -> PathBuf {
+    static SAVES: AtomicU64 = AtomicU64::new(0);
+    let n = SAVES.fetch_add(1, Ordering::Relaxed);
+    let mut part = path.as_os_str().to_owned();
+    part.push(format!(".{}-{n}.part", std::process::id()));
+    PathBuf::from(part)
 }
 
 #[cfg(test)]
@@ -771,6 +783,26 @@ mod tests {
         cal.camera.clear();
         assert!(matches!(cal.save(&path), Err(FileError::Invalid(_))));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{");
+    }
+
+    #[test]
+    fn each_save_stages_in_a_file_of_its_own() {
+        let dir = Dir::new("save-staging");
+        let path = dir.0.join("gaze.json");
+        assert_ne!(staging(&path), staging(&path));
+        // Another Hootkey's save, staged and not yet renamed, isn't touched.
+        let theirs = dir.0.join("gaze.json.4-0.part");
+        std::fs::create_dir_all(&dir.0).unwrap();
+        std::fs::write(&theirs, "theirs").unwrap();
+        let cal = calibration();
+        cal.save(&path).unwrap();
+        let back = Calibration::load(&path).unwrap().unwrap();
+        assert_eq!(
+            (back.made_unix_ms, back.camera),
+            (cal.made_unix_ms, cal.camera)
+        );
+        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "theirs");
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 2);
     }
 
     #[test]
