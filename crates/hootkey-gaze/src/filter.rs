@@ -4,6 +4,8 @@
 //! the head is still and lags little when it turns. Tuned short, with no
 //! dwell (M4, "Face and pose").
 
+#![forbid(unsafe_code)]
+
 use std::time::Duration;
 
 use hootkey_core::Timestamp;

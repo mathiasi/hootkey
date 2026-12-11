@@ -4,6 +4,8 @@
 //! floor added to each feature's variance, and the nearest monitor by
 //! Mahalanobis distance. The features are yaw and pitch (D-066).
 
+#![forbid(unsafe_code)]
+
 use thiserror::Error;
 
 /// Yaw and pitch, degrees.

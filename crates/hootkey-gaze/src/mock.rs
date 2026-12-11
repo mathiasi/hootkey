@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Returns whatever estimate and status the test set.
 
+#![forbid(unsafe_code)]
+
 use std::sync::{Mutex, PoisonError};
 
 use crate::{GazeEstimate, GazeSource, GazeStatus};

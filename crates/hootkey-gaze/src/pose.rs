@@ -9,6 +9,8 @@
 //! into the camera: x to the image's right (the person's left), y down, z
 //! into the head. Units are millimetres.
 
+#![forbid(unsafe_code)]
+
 /// A point or direction in 3D, mm.
 pub type Vec3 = [f64; 3];
 type Mat3 = [[f64; 3]; 3];

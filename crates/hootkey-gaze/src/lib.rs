@@ -6,8 +6,14 @@
 //! plausibility check and our PnP), [`Tracker`] (the One Euro filter, the
 //! [`Classifier`], hysteresis, the confidence and the monitors' order), and
 //! the [`Calibration`] with its report and file.
-
-#![forbid(unsafe_code)]
+//!
+//! The source, on Windows (M4's step 5): [`Gaze`], the gaze thread that
+//! reads the camera and publishes the estimate, and `win`, the camera, the
+//! models and the monitors' IDs it runs on. Elsewhere the thread is only
+//! tested, with fakes.
+//!
+//! Every file forbids `unsafe` but the two in `win` that call Windows, which
+//! allow it with their reason (D-017).
 
 use std::fmt;
 use std::time::Duration;
@@ -20,6 +26,28 @@ mod face;
 mod filter;
 pub mod pose;
 mod track;
+
+// The source runs on Windows only in M4; elsewhere only its tests build.
+#[cfg(any(windows, test))]
+mod camera;
+#[cfg(any(windows, test))]
+mod detect;
+#[cfg(any(windows, test))]
+mod files;
+#[cfg(any(windows, test))]
+mod follow;
+#[cfg(any(windows, test))]
+mod frame;
+#[cfg(any(windows, test))]
+mod landmarks;
+#[cfg(any(windows, test))]
+mod slot;
+#[cfg(any(windows, test))]
+mod source;
+#[cfg(any(windows, test))]
+mod stats;
+#[cfg(windows)]
+pub mod win;
 
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
@@ -35,6 +63,11 @@ pub use face::{FaceBox, FaceShape, HeadPose, LANDMARKS, POSE_LANDMARKS, ShapeErr
 pub use filter::{AngleFilter, OneEuro, OneEuroParams};
 pub use pose::{Angles, Camera, Pose};
 pub use track::{Tracker, TrackerError, Tuning};
+
+#[cfg(any(windows, test))]
+pub use source::{
+    Gaze, GazeConfig, GazeControl, HFOV_DEG, Timing, calibrated_monitor, status_name,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GazeEstimate {

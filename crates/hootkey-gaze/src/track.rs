@@ -3,6 +3,8 @@
 //! the One Euro filter, the nearest monitor by the classifier, hysteresis,
 //! the confidence, and every monitor in order.
 
+#![forbid(unsafe_code)]
+
 use std::time::Duration;
 
 use hootkey_core::{MonitorId, Timestamp};
