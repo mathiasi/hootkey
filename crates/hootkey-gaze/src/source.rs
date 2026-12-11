@@ -42,7 +42,7 @@ use std::time::{Duration, Instant};
 use hootkey_core::{Monitor, MonitorId, Timestamp};
 
 use crate::calibration::{CalibratedMonitor, Calibration};
-use crate::camera::{Camera, CameraError, CameraInfo, Wake, pick_camera};
+use crate::camera::{Camera, CameraError, CameraInfo, pick_camera};
 use crate::face::{FaceShape, HeadPose};
 use crate::follow::{FaceModels, Follower, ModelError};
 use crate::frame::Frame;
@@ -384,9 +384,10 @@ struct Shared {
     /// When the thread last read a frame or started the camera,
     /// [`Timestamp`] nanoseconds.
     progress: AtomicU64,
-    /// The open camera's [`Wake`], while the thread reads it: each change
-    /// the thread must see ends its wait for a frame (D-071).
-    waker: Mutex<Option<Arc<dyn Wake>>>,
+    /// The open camera's [`Wake`](crate::camera::Wake), while the thread
+    /// reads it: each change the thread must see ends its wait for a frame
+    /// (D-071).
+    waker: Mutex<Option<Arc<dyn crate::camera::Wake>>>,
     slot: Slot,
     min_confidence: f32,
     idle_after: Duration,
@@ -679,13 +680,13 @@ enum Ended {
     ModelsFailed(String),
 }
 
-/// The camera's [`Wake`], in [`Shared`] while the thread reads it, so a
-/// change ends the read's wait at once (D-071). Taken out when the read
-/// ends, before the camera closes.
+/// The camera's [`Wake`](crate::camera::Wake), in [`Shared`] while the
+/// thread reads it, so a change ends the read's wait at once (D-071).
+/// Taken out when the read ends, before the camera closes.
 struct Reading(Arc<Shared>);
 
 impl Reading {
-    fn new(shared: &Arc<Shared>, wake: Arc<dyn Wake>) -> Self {
+    fn new(shared: &Arc<Shared>, wake: Arc<dyn crate::camera::Wake>) -> Self {
         *lock(&shared.waker) = Some(wake);
         Self(Arc::clone(shared))
     }

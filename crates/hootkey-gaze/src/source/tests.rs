@@ -13,7 +13,7 @@ use hootkey_core::GlobalPoint;
 
 use super::*;
 use crate::calibration::{CalibrationPoint, HeadSample, PointKind};
-use crate::camera::{Mailbox, Waited};
+use crate::camera::{Mailbox, Waited, Wake};
 use crate::detect::Detection;
 use crate::face::FaceBox;
 use crate::follow::Landmarks;
