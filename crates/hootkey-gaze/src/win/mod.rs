@@ -12,7 +12,8 @@ use hootkey_core::Monitor;
 use known_folders::{KnownFolder, get_known_folder_path};
 use thiserror::Error;
 
-use crate::camera::{CameraError, CameraInfo};
+use crate::calibration::{CalibratedMonitor, Calibration, Check, calibrated_monitor};
+use crate::camera::{CameraError, CameraInfo, pick_camera};
 use crate::files::{ModelFiles, NotFound, search_dirs};
 use crate::follow::ModelError;
 use crate::source::{Gaze, GazeConfig, Platform, Timing};
@@ -49,6 +50,38 @@ pub fn start(config: GazeConfig) -> Result<Gaze, StartError> {
         config,
         Timing::DEFAULT,
     )?)
+}
+
+/// The calibration file against the camera `config` names and these
+/// monitors, for asking the user to calibrate again when either changed
+/// (M4, "Calibration"). Without a file it does nothing more. Else it lists
+/// the cameras, opening none, on a thread of its own for COM; with the
+/// camera unplugged, only the monitors are compared. It waits for that
+/// list, so call it off the app's main thread.
+pub fn check(config: &GazeConfig, monitors: &[Monitor]) -> Check {
+    let calibration = match Calibration::load(&config.calibration) {
+        Ok(None) => return Check::Missing,
+        Ok(Some(c)) => c,
+        Err(e) => return Check::Unusable(e.to_string()),
+    };
+    let now: Vec<CalibratedMonitor> = monitors
+        .iter()
+        .filter_map(|m| Some(calibrated_monitor(monitor_device(&m.name)?, m)))
+        .collect();
+    let camera = std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .name("gaze-check".into())
+            .spawn_scoped(s, || {
+                let _com = Com::init().ok()?;
+                let cameras = camera::cameras().ok()?;
+                pick_camera(&cameras, &config.camera).map(|c| c.id.clone())
+            })
+            .ok()?
+            .join()
+            .ok()
+            .flatten()
+    });
+    calibration.check_setup(camera.as_deref(), &now)
 }
 
 /// The system, on the gaze thread.

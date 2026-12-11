@@ -18,6 +18,10 @@
 //! - **Uncalibrated:** no `gaze.json` for this camera and these monitors.
 //!   The camera isn't opened, so its light stays off, until a calibration
 //!   is there ([`GazeControl::reload_calibration`]).
+//! - **Calibrating** (M4's step 6): the camera is read without a
+//!   calibration, whether gaze is on or not, and each frame's pose goes to
+//!   the calibration's channel ([`GazeControl::calibrate`]). No estimate is
+//!   published. The session's lock and sleep still pause it.
 //! - **Lost:** no camera matches, it can't be opened, another app is
 //!   reading it (D-063), a read fails, or the models don't load. Tried
 //!   again after [`Timing::retry_first`], doubling up to
@@ -33,15 +37,17 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use hootkey_core::{Monitor, MonitorId, Timestamp};
 
-use crate::calibration::{CalibratedMonitor, Calibration};
+use crate::calibration::{CalibratedMonitor, Calibration, calibrated_monitor};
 use crate::camera::{Camera, CameraError, CameraInfo, pick_camera};
 use crate::face::{FaceShape, HeadPose};
+use crate::flow::CalibrationEvent;
 use crate::follow::{FaceModels, Follower, ModelError};
 use crate::frame::Frame;
 use crate::pose;
@@ -153,6 +159,7 @@ struct Inputs {
     locked: bool,
     asleep: bool,
     idle: bool,
+    calibrating: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,9 +167,22 @@ enum Want {
     Off,
     Paused(Pause),
     Run,
+    Calibrate,
 }
 
 fn want(i: &Inputs) -> Want {
+    // The user asked to calibrate: the camera is read whether gaze is on
+    // or not, through the tray's pause and the idle one. Not while the
+    // session is locked or the computer sleeps.
+    if i.calibrating {
+        return if i.locked {
+            Want::Paused(Pause::Locked)
+        } else if i.asleep {
+            Want::Paused(Pause::Asleep)
+        } else {
+            Want::Calibrate
+        };
+    }
     let pause = [
         (i.paused, Pause::Tray),
         (i.locked, Pause::Locked),
@@ -181,12 +201,14 @@ fn want(i: &Inputs) -> Want {
 const WANT_OFF: u8 = 0;
 const WANT_PAUSED: u8 = 1;
 const WANT_RUN: u8 = 2;
+const WANT_CALIBRATE: u8 = 3;
 
 fn want_code(w: Want) -> u8 {
     match w {
         Want::Off => WANT_OFF,
         Want::Paused(_) => WANT_PAUSED,
         Want::Run => WANT_RUN,
+        Want::Calibrate => WANT_CALIBRATE,
     }
 }
 
@@ -224,19 +246,6 @@ pub fn status_name(s: GazeStatus) -> &'static str {
         GazeStatus::NoFace => "no face",
         GazeStatus::Tracking => "tracking",
         GazeStatus::Lost => "lost",
-    }
-}
-
-/// A monitor as a calibration records it (D-067): its stable device ID and
-/// its rectangle in the desktop's pixels. Calibrating (step 6) and checking
-/// a calibration both make them here, so they match.
-pub fn calibrated_monitor(device: String, m: &Monitor) -> CalibratedMonitor {
-    CalibratedMonitor {
-        device,
-        x: m.origin.x.round() as i32,
-        y: m.origin.y.round() as i32,
-        width: m.size_px.0,
-        height: m.size_px.1,
     }
 }
 
@@ -311,10 +320,21 @@ impl Backoff {
     }
 }
 
+/// A calibration's channel, numbered so the thread can tell a new one
+/// from the one it is sending to.
+#[derive(Clone, Debug)]
+struct Calibrating {
+    number: u64,
+    events: Sender<CalibrationEvent>,
+}
+
 #[derive(Debug, Default)]
 struct Control {
     inputs: Inputs,
     monitors: Vec<Monitor>,
+    calibrating: Option<Calibrating>,
+    /// Calibrations started so far.
+    calibrations: u64,
     stop: bool,
 }
 
@@ -349,6 +369,7 @@ struct Snapshot {
     generation: u64,
     want: Want,
     monitors: Vec<Monitor>,
+    calibrating: Option<Calibrating>,
     stop: bool,
 }
 
@@ -373,6 +394,7 @@ impl Shared {
             generation: self.generation.load(Ordering::SeqCst),
             want: want(&c.inputs),
             monitors: c.monitors.clone(),
+            calibrating: c.calibrating.clone(),
             stop: c.stop,
         }
     }
@@ -463,6 +485,31 @@ impl GazeControl {
     pub fn reload_calibration(&self) {
         self.0.update(|_| true);
     }
+
+    /// Reads the camera for a calibration, whether gaze is on or not, and
+    /// sends `events` the camera's ID when it opens, then each frame's pose,
+    /// or why the camera can't be read. No estimate is published meanwhile.
+    /// A calibration already running is ended: its channel gets no more.
+    pub fn calibrate(&self, events: Sender<CalibrationEvent>) {
+        self.0.update(|c| {
+            c.calibrations += 1;
+            c.calibrating = Some(Calibrating {
+                number: c.calibrations,
+                events,
+            });
+            c.inputs.calibrating = true;
+            true
+        });
+    }
+
+    /// Ends the calibration: the camera is closed unless gaze is on.
+    pub fn end_calibration(&self) {
+        self.0.update(|c| {
+            let was = c.calibrating.take().is_some();
+            c.inputs.calibrating = false;
+            was
+        });
+    }
 }
 
 /// The source: [`GazeSource`] for the engine, and [`GazeControl`] for the
@@ -518,6 +565,7 @@ impl Gaze {
 }
 
 impl GazeSource for Gaze {
+    /// None while calibrating, too.
     fn current(&self) -> Option<GazeEstimate> {
         if self.shared.wanted.load(Ordering::Acquire) != WANT_RUN {
             return None;
@@ -576,6 +624,15 @@ impl Drop for Gaze {
     }
 }
 
+/// What the frames are for.
+enum Sink {
+    /// The estimate, from a calibration that fits. Boxed: a tracker is
+    /// ten times a calibration's channel.
+    Track(Box<Tracker>),
+    /// A calibration's samples.
+    Calibrate(Calibrating),
+}
+
 enum Ended {
     /// The control changed: look again.
     Changed,
@@ -606,6 +663,9 @@ struct Worker<P: Platform> {
     every: Every,
     /// The last state logged, and why, so each is said once.
     said: Option<(GazeStatus, String)>,
+    /// The newest calibration seen: a new one tries the camera at once,
+    /// whatever the back-off.
+    calibration: u64,
 }
 
 impl<P: Platform> Worker<P> {
@@ -620,6 +680,7 @@ impl<P: Platform> Worker<P> {
             minute: Minute::default(),
             every: Every::new(timing.log_every, Instant::now()),
             said: None,
+            calibration: 0,
         }
     }
 
@@ -641,12 +702,18 @@ impl<P: Platform> Worker<P> {
                     self.say(GazeStatus::Paused, why.words().into());
                     self.sleep(GazeStatus::Paused, snap.generation, None);
                 }
-                Want::Run => {
+                Want::Run | Want::Calibrate => {
+                    let number = snap.calibrating.as_ref().map_or(0, |c| c.number);
+                    if snap.want == Want::Calibrate && number != self.calibration {
+                        self.calibration = number;
+                        self.retry.reset();
+                    }
                     if let Some(wait) = self.retry.remaining(Instant::now()) {
                         self.sleep(GazeStatus::Lost, snap.generation, Some(wait));
                         continue;
                     }
-                    match self.attempt(snap.generation, &snap.monitors) {
+                    let calibrating = snap.calibrating.filter(|_| snap.want == Want::Calibrate);
+                    match self.attempt(snap.generation, &snap.monitors, calibrating.clone()) {
                         Ended::Changed => {}
                         Ended::Uncalibrated(generation) => {
                             self.sleep(GazeStatus::Uncalibrated, generation, None);
@@ -655,6 +722,9 @@ impl<P: Platform> Worker<P> {
                             let wait = self.retry.failed(Instant::now());
                             self.minute.error();
                             self.shared.set_status(GazeStatus::Lost);
+                            if let Some(c) = &calibrating {
+                                let _ = c.events.send(CalibrationEvent::Lost(why.clone()));
+                            }
                             self.say(
                                 GazeStatus::Lost,
                                 format!("{why}; trying again in {} s", wait.as_secs_f32()),
@@ -735,17 +805,16 @@ impl<P: Platform> Worker<P> {
     /// fits them.
     fn tracker(&mut self, camera: &CameraInfo, monitors: &[Monitor]) -> Result<Tracker, String> {
         let path = &self.config.calibration;
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        let calibration = match Calibration::load(path) {
+            Ok(Some(c)) => c,
+            Ok(None) => {
                 return Err(format!(
                     "no calibration yet ({} isn't there)",
                     path.display()
                 ));
             }
-            Err(e) => return Err(format!("can't read {}: {e}", path.display())),
+            Err(e) => return Err(e.to_string()),
         };
-        let calibration = Calibration::from_json(&text).map_err(|e| e.to_string())?;
         let now: Vec<(MonitorId, CalibratedMonitor)> = monitors
             .iter()
             .filter_map(|m| {
@@ -759,9 +828,14 @@ impl<P: Platform> Worker<P> {
             .map_err(|why| format!("the calibration doesn't fit: {why}"))
     }
 
-    /// Finds the camera and a calibration for it, then reads it until the
-    /// control changes or the camera is lost.
-    fn attempt(&mut self, generation: u64, monitors: &[Monitor]) -> Ended {
+    /// Finds the camera and, unless calibrating, a calibration for it,
+    /// then reads it until the control changes or the camera is lost.
+    fn attempt(
+        &mut self,
+        generation: u64,
+        monitors: &[Monitor],
+        calibrating: Option<Calibrating>,
+    ) -> Ended {
         let cameras = match self.platform.cameras() {
             Ok(c) => c,
             Err(e) => return Ended::Lost(format!("the cameras can't be listed: {e}")),
@@ -769,12 +843,18 @@ impl<P: Platform> Worker<P> {
         let Some(camera) = pick_camera(&cameras, &self.config.camera).cloned() else {
             return Ended::Lost(CameraError::NotFound(self.config.camera.clone()).to_string());
         };
-        let tracker = match self.tracker(&camera, monitors) {
-            Ok(t) => t,
-            Err(why) => {
-                self.say(GazeStatus::Uncalibrated, why);
-                return Ended::Uncalibrated(generation);
+        let sink = match calibrating {
+            Some(c) => {
+                self.shared.slot.publish(None);
+                Sink::Calibrate(c)
             }
+            None => match self.tracker(&camera, monitors) {
+                Ok(t) => Sink::Track(Box::new(t)),
+                Err(why) => {
+                    self.say(GazeStatus::Uncalibrated, why);
+                    return Ended::Uncalibrated(generation);
+                }
+            },
         };
         self.shared.set_status(GazeStatus::Starting);
         self.shared.progress();
@@ -788,8 +868,18 @@ impl<P: Platform> Worker<P> {
         let opened = Instant::now();
         let ended = match self.platform.open(&camera) {
             Ok(mut cam) => {
-                self.say(GazeStatus::Starting, format!("opening {}", camera.name));
-                let ended = self.read(&mut cam, &mut models, &camera, generation, tracker, opened);
+                let why = match &sink {
+                    Sink::Track(_) => format!("opening {}", camera.name),
+                    Sink::Calibrate(c) => {
+                        let _ = c.events.send(CalibrationEvent::Opened {
+                            camera: camera.id.clone(),
+                            name: camera.name.clone(),
+                        });
+                        format!("opening {} to calibrate", camera.name)
+                    }
+                };
+                self.say(GazeStatus::Starting, why);
+                let ended = self.read(&mut cam, &mut models, &camera, generation, sink, opened);
                 let closing = Instant::now();
                 drop(cam);
                 tracing::info!(
@@ -810,7 +900,7 @@ impl<P: Platform> Worker<P> {
         models: &mut P::Models,
         info: &CameraInfo,
         mut generation: u64,
-        mut tracker: Tracker,
+        mut sink: Sink,
         opened: Instant,
     ) -> Ended {
         let mut follower = Follower::new();
@@ -821,15 +911,21 @@ impl<P: Platform> Worker<P> {
         loop {
             if self.shared.generation() != generation {
                 let snap = self.shared.snapshot();
-                if snap.stop || snap.want != Want::Run {
+                if snap.stop {
                     return Ended::Changed;
                 }
-                match self.tracker(info, &snap.monitors) {
-                    Ok(t) => tracker = t,
-                    Err(why) => {
-                        self.say(GazeStatus::Uncalibrated, why);
-                        return Ended::Uncalibrated(snap.generation);
-                    }
+                match (&mut sink, snap.want) {
+                    (Sink::Track(tracker), Want::Run) => match self.tracker(info, &snap.monitors) {
+                        Ok(t) => **tracker = t,
+                        Err(why) => {
+                            self.say(GazeStatus::Uncalibrated, why);
+                            return Ended::Uncalibrated(snap.generation);
+                        }
+                    },
+                    // The same calibration goes on; a new one starts afresh.
+                    (Sink::Calibrate(c), Want::Calibrate)
+                        if snap.calibrating.as_ref().map(|n| n.number) == Some(c.number) => {}
+                    _ => return Ended::Changed,
                 }
                 generation = snap.generation;
             }
@@ -873,10 +969,22 @@ impl<P: Platform> Worker<P> {
                         h.reset();
                     }
                     o.face = pose.is_some();
-                    slot.publish(pose.and_then(|p| tracker.update(at, p.angles())));
+                    match &mut sink {
+                        Sink::Track(tracker) => {
+                            slot.publish(pose.and_then(|p| tracker.update(at, p.angles())));
+                        }
+                        Sink::Calibrate(c) => {
+                            let _ = c.events.send(CalibrationEvent::Frame { at, pose });
+                        }
+                    }
                 } else {
                     o.error = true;
-                    slot.publish(None);
+                    match &sink {
+                        Sink::Track(_) => slot.publish(None),
+                        Sink::Calibrate(c) => {
+                            let _ = c.events.send(CalibrationEvent::Frame { at, pose: None });
+                        }
+                    }
                 }
                 o.ms = start.elapsed().as_secs_f32() * 1000.0;
                 outcome = Some(o);

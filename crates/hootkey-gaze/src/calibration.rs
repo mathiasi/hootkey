@@ -11,9 +11,18 @@
 //! user calibrates again; it isn't converted (prior art, 6). A change to
 //! how poses are computed, such as the face shape or the camera's assumed
 //! field of view, is a new version.
+//!
+//! The file is written whole or not at all ([`Calibration::save`]), and
+//! checked against today's camera and monitors
+//! ([`Calibration::check_setup`]), so the app can ask for a new calibration
+//! when either changes.
 
 #![forbid(unsafe_code)]
 
+use std::io;
+use std::path::Path;
+
+use hootkey_core::Monitor;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -59,6 +68,19 @@ pub struct CalibratedMonitor {
     pub y: i32,
     pub width: u32,
     pub height: u32,
+}
+
+/// A monitor as a calibration records it (D-067): its stable device ID and
+/// its rectangle in the desktop's pixels. Calibrating and checking a
+/// calibration both make them here, so they match.
+pub fn calibrated_monitor(device: String, m: &Monitor) -> CalibratedMonitor {
+    CalibratedMonitor {
+        device,
+        x: m.origin.x.round() as i32,
+        y: m.origin.y.round() as i32,
+        width: m.size_px.0,
+        height: m.size_px.1,
+    }
 }
 
 /// The head at one frame of the calibration.
@@ -136,6 +158,31 @@ pub enum FileError {
     Version { found: u32 },
     #[error("the calibration file is inconsistent: {0}")]
     Invalid(&'static str),
+    #[error("the calibration file can't be read or written: {0}")]
+    Io(#[from] io::Error),
+}
+
+/// What changed since a calibration was made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Change {
+    /// The camera gaze would read isn't the one it was made with.
+    Camera,
+    /// A monitor was added, taken away or moved, or is another one.
+    Monitors,
+}
+
+/// A calibration file against today's camera and monitors. The app tells
+/// a missing or unusable file apart from [`Calibration::load`]'s answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Check {
+    /// There is no file: nothing was calibrated, so there is nothing to
+    /// ask for again.
+    Missing,
+    Fits,
+    /// Made for another camera or other monitors: calibrate again.
+    Changed(Change),
+    /// The file can't be read or used, and why: calibrate again.
+    Unusable(String),
 }
 
 #[derive(Serialize)]
@@ -220,6 +267,46 @@ impl Calibration {
             v
         };
         self.camera == camera && sorted(&self.monitors) == sorted(monitors)
+    }
+
+    /// Whether this calibration is for this camera and these monitors, and
+    /// if not, what changed. With `camera` None, when the camera isn't
+    /// plugged in, only the monitors are compared.
+    pub fn check_setup(&self, camera: Option<&str>, monitors: &[CalibratedMonitor]) -> Check {
+        if !self.same_setup(&self.camera, monitors) {
+            Check::Changed(Change::Monitors)
+        } else if camera.is_some_and(|c| c != self.camera) {
+            Check::Changed(Change::Camera)
+        } else {
+            Check::Fits
+        }
+    }
+
+    /// The file at `path`: None if there is none.
+    pub fn load(path: &Path) -> Result<Option<Self>, FileError> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Self::from_json(&text).map(Some),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Writes the file at `path`, and its folder if need be: to a file
+    /// beside it first, then renamed over it, so the gaze thread never
+    /// reads half a file.
+    pub fn save(&self, path: &Path) -> Result<(), FileError> {
+        let text = self.to_json()?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut part = path.as_os_str().to_owned();
+        part.push(".part");
+        let part = std::path::PathBuf::from(part);
+        std::fs::write(&part, text)?;
+        std::fs::rename(&part, path).inspect_err(|_| {
+            let _ = std::fs::remove_file(&part);
+        })?;
+        Ok(())
     }
 
     /// The file's text, pretty-printed JSON.
@@ -606,6 +693,94 @@ mod tests {
             cal.monitors[1].clone(),
         ];
         assert!(!cal.same_setup("usb#vid_046d&pid_082d", &twice));
+    }
+
+    #[test]
+    fn a_check_says_what_changed() {
+        let cal = calibration();
+        let cam = Some("usb#vid_046d&pid_082d");
+        let mut now = cal.monitors.clone();
+        now.rotate_left(1);
+        assert_eq!(cal.check_setup(cam, &now), Check::Fits);
+        // The camera isn't plugged in: the monitors alone decide.
+        assert_eq!(cal.check_setup(None, &now), Check::Fits);
+        assert_eq!(
+            cal.check_setup(Some("another"), &now),
+            Check::Changed(Change::Camera)
+        );
+        now[0].y = 200;
+        assert_eq!(cal.check_setup(cam, &now), Check::Changed(Change::Monitors));
+        assert_eq!(
+            cal.check_setup(Some("another"), &now[..2]),
+            Check::Changed(Change::Monitors)
+        );
+    }
+
+    /// A folder of the test's own, removed when it ends.
+    struct Dir(std::path::PathBuf);
+
+    impl Dir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("hootkey-calibration-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            Self(dir)
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_saved_file_loads_and_replaces_the_old_one() {
+        let dir = Dir::new("save");
+        let path = dir.0.join("Hootkey").join("gaze.json");
+        assert!(matches!(Calibration::load(&path), Ok(None)));
+
+        let mut cal = calibration();
+        cal.save(&path).unwrap();
+        cal.made_unix_ms += 1;
+        cal.save(&path).unwrap();
+        let back = Calibration::load(&path).unwrap().unwrap();
+        assert_eq!(back.made_unix_ms, cal.made_unix_ms);
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            1,
+            "no part file left"
+        );
+
+        std::fs::write(&path, "{").unwrap();
+        assert!(matches!(Calibration::load(&path), Err(FileError::Json(_))));
+        // An inconsistent calibration isn't written.
+        cal.camera.clear();
+        assert!(matches!(cal.save(&path), Err(FileError::Invalid(_))));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{");
+    }
+
+    #[test]
+    fn a_calibrated_monitor_is_its_device_and_rectangle() {
+        let m = Monitor {
+            id: hootkey_core::MonitorId(5),
+            name: r"\\.\DISPLAY5".into(),
+            size_px: (2560, 1440),
+            scale: 1.0,
+            origin: hootkey_core::GlobalPoint::new(2560.4, -0.4),
+            px_per_global: 1.0,
+            primary: false,
+        };
+        assert_eq!(
+            calibrated_monitor("d".into(), &m),
+            CalibratedMonitor {
+                device: "d".into(),
+                x: 2560,
+                y: 0,
+                width: 2560,
+                height: 1440
+            }
+        );
     }
 
     #[test]
