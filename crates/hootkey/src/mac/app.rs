@@ -25,6 +25,7 @@ use std::io::Write as _;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -55,6 +56,7 @@ use super::access::AccessWindow;
 use super::clicks::{self, Checks};
 use super::displays::{self, SETTLE, Settle, Watch};
 use super::front::{self, Front};
+use super::hint_dump;
 use super::measure::{self, MarkerSeen, Measure};
 use super::menu::{Command, MenuBar, State};
 use super::walks::{WalkStats, what_name};
@@ -175,6 +177,11 @@ struct App {
     checks: Checks,
     running: Option<Running>,
     pending: Option<Pending>,
+    /// "Save hints at each hotkey" is ticked: each hotkey's hints and the
+    /// front window's elements are saved (`crate::dump`).
+    save_hints: bool,
+    /// A save is under way; a hotkey during it saves nothing.
+    saving: Arc<AtomicBool>,
     invokes: Option<File>,
     walk_stats: WalkStats,
     /// What the watchdog checks, and its thread, which the tap's waker
@@ -448,10 +455,23 @@ impl App {
                         .checked_sub(ago)
                         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0));
+                    let exe = front_exe().unwrap_or_else(|| "?".into());
+                    let composed = r.a11y.last_composed();
+                    if self.save_hints {
+                        let invoke = hint_dump::Invoke {
+                            hints: r.engine.hints_up(),
+                            monitors: r.engine.monitors().to_vec(),
+                            exe: exe.clone(),
+                            front: composed.as_ref().and_then(|c| c.front),
+                            hotkey: stats.at,
+                            unix_ms,
+                        };
+                        hint_dump::start(&self.saving, r.a11y.clone(), invoke, &self.paths.logs);
+                    }
                     self.pending = Some(Pending {
                         stats,
-                        composed: r.a11y.last_composed(),
-                        exe: front_exe().unwrap_or_else(|| "?".into()),
+                        composed,
+                        exe,
                         unix_ms,
                         keys: 0,
                         source: None,
@@ -846,6 +866,13 @@ impl App {
                 self.restart();
             }
             Command::OpenLogs => open(&self.paths.logs, false),
+            Command::SaveHints => {
+                self.save_hints = !self.save_hints;
+                tracing::info!(on = self.save_hints, "save hints at each hotkey");
+                if let Some(menu) = &self.menu {
+                    menu.show_saving(self.save_hints);
+                }
+            }
             Command::Quit => self.quit("quit from the menu bar"),
             Command::ShowAccess => self.access.show(self.mtm),
         }
@@ -1097,6 +1124,8 @@ pub fn run(measure: bool) -> ExitCode {
         checks: Checks::default(),
         running: None,
         pending: None,
+        save_hints: false,
+        saving: Arc::default(),
         invokes: None,
         walk_stats: WalkStats::default(),
         watched,

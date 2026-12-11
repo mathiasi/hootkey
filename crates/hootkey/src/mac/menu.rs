@@ -24,6 +24,10 @@ pub enum Command {
     OpenConfig,
     ReloadConfig,
     OpenLogs,
+    /// "Save hints at each hotkey" was clicked: while it's ticked, each
+    /// hotkey's hints and the front window's elements go to a file in the
+    /// log folder (`crate::dump`).
+    SaveHints,
     Quit,
     /// The Accessibility line was clicked.
     ShowAccess,
@@ -78,6 +82,7 @@ pub struct MenuBar {
     icon: TrayIcon,
     menu: Menu,
     pause: CheckMenuItem,
+    save: CheckMenuItem,
     access: MenuItem,
     separator: PredefinedMenuItem,
     /// Whether the Accessibility line is in the menu now.
@@ -110,6 +115,7 @@ impl MenuBar {
         let open_config = MenuItem::new("Open config file", true, None);
         let reload = MenuItem::new("Reload config", true, None);
         let open_logs = MenuItem::new("Open log folder", true, None);
+        let save = CheckMenuItem::new("Save hints at each hotkey", true, false, None);
         let quit = MenuItem::new("Quit Hootkey", true, None);
         let access = MenuItem::new(ACCESS_LINE, true, None);
         let menu = Menu::new();
@@ -119,6 +125,7 @@ impl MenuBar {
             &open_config,
             &reload,
             &open_logs,
+            &save,
             &PredefinedMenuItem::separator(),
             &quit,
         ])
@@ -129,6 +136,7 @@ impl MenuBar {
             (open_config.id().clone(), Command::OpenConfig),
             (reload.id().clone(), Command::ReloadConfig),
             (open_logs.id().clone(), Command::OpenLogs),
+            (save.id().clone(), Command::SaveHints),
             (quit.id().clone(), Command::Quit),
             (access.id().clone(), Command::ShowAccess),
         ];
@@ -150,6 +158,7 @@ impl MenuBar {
             icon,
             menu,
             pause,
+            save,
             access,
             separator: PredefinedMenuItem::separator(),
             access_shown: false,
@@ -176,6 +185,12 @@ impl MenuBar {
         {
             tracing::warn!("the menu's Accessibility line: {e}");
         }
+    }
+
+    /// Ticks "Save hints at each hotkey" while hotkeys' hints are saved. A
+    /// click ticks or unticks it by itself, so this follows each.
+    pub fn show_saving(&self, on: bool) {
+        self.save.set_checked(on);
     }
 
     /// Puts the Accessibility line and a separator at the top, or takes
