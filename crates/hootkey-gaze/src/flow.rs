@@ -265,6 +265,21 @@ impl Flow {
         if self.failed.is_some() {
             return;
         }
+        // Frames go by when they were read, not by when the app reads
+        // them: a first frame read after the camera's time to start comes
+        // too late, and the tick fails;
+        if self.first.is_none() && at.duration_since(self.created) > self.timing.start {
+            return;
+        }
+        // and a gap longer than a stall is one, though the frame after it
+        // came in before a tick could see the gap.
+        if self
+            .last_frame
+            .is_some_and(|l| at.duration_since(l) > self.timing.stall)
+        {
+            self.failed = Some("the camera stopped giving frames".to_owned());
+            return;
+        }
         let first = *self.first.get_or_insert(at);
         self.last_frame = Some(self.last_frame.map_or(at, |l| l.max(at)));
         if pose.is_some() {
@@ -739,6 +754,33 @@ mod tests {
         assert_eq!(
             tick(&mut f, 10_001).view,
             View::Failed("the camera didn't start: no camera matches \"C920\"".into())
+        );
+    }
+
+    #[test]
+    fn a_first_frame_goes_by_when_it_was_read() {
+        let late = View::Failed("the camera gave no frame in 10 s".into());
+        let mut f = flow();
+        f.event(opened());
+        f.event(frame(10_001, Some(25.0)));
+        assert_eq!(tick(&mut f, 10_050).view, late);
+        // Read in time, though the app reads it late.
+        let mut f = flow();
+        f.event(opened());
+        f.event(frame(10_000, Some(25.0)));
+        assert!(matches!(tick(&mut f, 10_050).view, View::Dot { .. }));
+    }
+
+    #[test]
+    fn a_gap_in_the_frames_is_a_stall_though_a_frame_ends_it() {
+        let mut f = flow();
+        f.event(opened());
+        step(&mut f, 1000, Some(25.0));
+        // The app's tick is late: the frame after a 3.2 s gap is in first.
+        f.event(frame(4200, Some(25.0)));
+        assert_eq!(
+            tick(&mut f, 4250).view,
+            View::Failed("the camera stopped giving frames".into())
         );
     }
 

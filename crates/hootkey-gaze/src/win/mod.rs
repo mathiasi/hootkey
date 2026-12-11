@@ -56,8 +56,9 @@ pub fn start(config: GazeConfig) -> Result<Gaze, StartError> {
 /// monitors, for asking the user to calibrate again when either changed
 /// (M4, "Calibration"). Without a file it does nothing more. Else it lists
 /// the cameras, opening none, on a thread of its own for COM; with the
-/// camera unplugged, only the monitors are compared. It waits for that
-/// list, so call it off the app's main thread.
+/// camera unplugged, only the monitors are compared. A list that fails is
+/// [`Check::Unchecked`], not an unplugged camera. It waits for that list,
+/// so call it off the app's main thread.
 pub fn check(config: &GazeConfig, monitors: &[Monitor]) -> Check {
     let calibration = match Calibration::load(&config.calibration) {
         Ok(None) => return Check::Missing,
@@ -69,20 +70,25 @@ pub fn check(config: &GazeConfig, monitors: &[Monitor]) -> Check {
     let Some(now) = calibrated_monitors(monitors, |m| monitor_device(&m.name)) else {
         return Check::Changed(Change::Monitors);
     };
-    let camera = std::thread::scope(|s| {
+    let camera: Result<Option<String>, String> = std::thread::scope(|s| {
         std::thread::Builder::new()
             .name("gaze-check".into())
             .spawn_scoped(s, || {
-                let _com = Com::init().ok()?;
-                let cameras = camera::cameras().ok()?;
-                pick_camera(&cameras, &config.camera).map(|c| c.id.clone())
+                let _com = Com::init().map_err(|e| e.to_string())?;
+                let cameras = camera::cameras().map_err(|e| e.to_string())?;
+                Ok(pick_camera(&cameras, &config.camera).map(|c| c.id.clone()))
             })
-            .ok()?
+            .map_err(|e| e.to_string())?
             .join()
-            .ok()
-            .flatten()
+            .map_err(|_| "its thread panicked".to_owned())?
     });
-    calibration.check_setup(camera.as_deref(), &now)
+    match camera {
+        Ok(camera) => calibration.check_setup(camera.as_deref(), &now),
+        Err(why) => match calibration.check_setup(None, &now) {
+            Check::Fits => Check::Unchecked(format!("the cameras couldn't be listed: {why}")),
+            other => other,
+        },
+    }
 }
 
 /// The system, on the gaze thread.

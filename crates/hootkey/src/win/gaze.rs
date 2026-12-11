@@ -266,6 +266,10 @@ mod tests {
         }
         assert_eq!(calibration_ask(true, None), None, "not checked yet");
         assert_eq!(calibration_ask(true, Some(&Check::Fits)), None);
+        // The cameras couldn't be listed: no ask, as gaze checks again.
+        let unchecked = Check::Unchecked("no list".into());
+        assert_eq!(calibration_ask(true, Some(&unchecked)), None);
+        assert!(!asks_again(true, Some(&unchecked)));
         assert_eq!(
             calibration_ask(true, Some(&Check::Missing)).as_deref(),
             Some(CALIBRATE_FIRST)

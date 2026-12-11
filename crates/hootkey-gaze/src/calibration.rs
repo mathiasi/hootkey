@@ -197,6 +197,9 @@ pub enum Check {
     Changed(Change),
     /// The file can't be read or used, and why: calibrate again.
     Unusable(String),
+    /// The monitors fit, but the cameras couldn't be listed, and why: the
+    /// camera wasn't checked, and nothing is asked.
+    Unchecked(String),
 }
 
 #[derive(Serialize)]
@@ -285,12 +288,16 @@ impl Calibration {
 
     /// Whether this calibration is for this camera and these monitors, and
     /// if not, what changed. With `camera` None, when the camera isn't
-    /// plugged in, only the monitors are compared.
+    /// plugged in, only the monitors are compared. One that fits them but
+    /// can't fit a classifier, such as one without samples, is unusable:
+    /// the gaze thread would refuse it.
     pub fn check_setup(&self, camera: Option<&str>, monitors: &[CalibratedMonitor]) -> Check {
         if !self.same_setup(&self.camera, monitors) {
             Check::Changed(Change::Monitors)
         } else if camera.is_some_and(|c| c != self.camera) {
             Check::Changed(Change::Camera)
+        } else if let Err(e) = self.fit() {
+            Check::Unusable(e.to_string())
         } else {
             Check::Fits
         }
@@ -738,6 +745,18 @@ mod tests {
         assert_eq!(
             cal.check_setup(Some("another"), &now[..2]),
             Check::Changed(Change::Monitors)
+        );
+        // It fits the setup, but nothing can be trained on it.
+        let mut empty = calibration();
+        empty.points.clear();
+        assert!(matches!(
+            empty.check_setup(cam, &empty.monitors),
+            Check::Unusable(_)
+        ));
+        assert_eq!(
+            empty.check_setup(Some("another"), &empty.monitors),
+            Check::Changed(Change::Camera),
+            "a changed setup comes first"
         );
     }
 
