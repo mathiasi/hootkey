@@ -166,15 +166,26 @@ enum Command {
     Show(Vec<Hint>),
     Filter(Vec<PhysicalKey>),
     /// Calibration's dot, if at a point, and its caption; a note without.
-    Target(Option<Point>, String),
+    /// Each has a number of its own, so a draw is known to be its.
+    Target(Option<Point>, String, u64),
     Hide,
     Suspend(bool),
     Raise,
 }
 
-/// Calibration's dot on a monitor, or its note (None), and when it was
-/// first handed to the compositor, written by its render thread.
-type Drawn = Arc<Mutex<Option<(Option<Point>, Timestamp)>>>;
+/// Calibration's dot or note a render thread handed to the compositor,
+/// written by that thread.
+#[derive(Clone, Copy)]
+struct Drew {
+    /// The dot's point, or None for a note.
+    at: Option<Point>,
+    /// The number of the [`Command::Target`] drawn.
+    request: u64,
+    /// When it first was.
+    when: Timestamp,
+}
+
+type Drawn = Arc<Mutex<Option<Drew>>>;
 
 struct OverlayThread {
     monitor: MonitorId,
@@ -209,6 +220,10 @@ pub struct WinOverlay {
     marker: bool,
     readable: bool,
     threads: Vec<OverlayThread>,
+    /// The last [`Command::Target`]'s number.
+    requests: u64,
+    /// The last note's number: only its draw says it was drawn.
+    last_note: u64,
 }
 
 impl std::fmt::Debug for WinOverlay {
@@ -234,6 +249,8 @@ impl WinOverlay {
             marker: false,
             readable: false,
             threads: Vec::new(),
+            requests: 0,
+            last_note: 0,
         }
     }
 
@@ -377,25 +394,33 @@ impl OverlayRenderer for WinOverlay {
         at: Point,
         caption: &str,
     ) -> Result<(), OverlayError> {
+        self.requests += 1;
         self.thread(monitor)?
-            .try_send(Command::Target(Some(at), caption.to_owned()))
+            .try_send(Command::Target(Some(at), caption.to_owned(), self.requests))
     }
 
     fn show_note(&mut self, monitor: MonitorId, text: &str) -> Result<(), OverlayError> {
+        self.requests += 1;
+        self.last_note = self.requests;
         self.thread(monitor)?
-            .try_send(Command::Target(None, text.to_owned()))
+            .try_send(Command::Target(None, text.to_owned(), self.requests))
     }
 
+    /// By the point alone: a new caption for the same dot keeps its time.
     fn target_drawn(&self, monitor: MonitorId, at: Point) -> Option<Timestamp> {
         let t = self.thread(monitor).ok()?;
         let drawn = *t.drawn.lock().unwrap_or_else(PoisonError::into_inner);
-        drawn.filter(|&(p, _)| p == Some(at)).map(|(_, when)| when)
+        drawn.filter(|d| d.at == Some(at)).map(|d| d.when)
     }
 
+    /// The last note's draw only: an earlier note's, or one its render
+    /// thread finished after the last was sent, doesn't count.
     fn note_drawn(&self, monitor: MonitorId) -> Option<Timestamp> {
         let t = self.thread(monitor).ok()?;
         let drawn = *t.drawn.lock().unwrap_or_else(PoisonError::into_inner);
-        drawn.filter(|&(p, _)| p.is_none()).map(|(_, when)| when)
+        drawn
+            .filter(|d| d.at.is_none() && d.request == self.last_note)
+            .map(|d| d.when)
     }
 }
 
@@ -478,6 +503,8 @@ struct Renderer {
     typed: Vec<PhysicalKey>,
     /// Calibration's dot, if any, and its caption, or a note.
     target: Option<(Option<Point>, String)>,
+    /// The [`Command::Target`] that set `target`.
+    request: u64,
     /// The dot on screen and when it first was, for
     /// [`OverlayRenderer::target_drawn`].
     drawn: Drawn,
@@ -539,6 +566,7 @@ impl Renderer {
             hints: Vec::new(),
             typed: Vec::new(),
             target: None,
+            request: 0,
             drawn,
             shown: false,
             suspended: false,
@@ -555,8 +583,15 @@ impl Renderer {
     /// draw timed before it.
     fn drew(&self, at: Option<Point>) {
         let mut drawn = self.drawn.lock().unwrap_or_else(PoisonError::into_inner);
-        if drawn.is_none_or(|(q, _)| q != at) {
-            *drawn = Some((at, Timestamp::now()));
+        match drawn.as_mut() {
+            Some(d) if d.at == at => d.request = self.request,
+            _ => {
+                *drawn = Some(Drew {
+                    at,
+                    request: self.request,
+                    when: Timestamp::now(),
+                });
+            }
         }
     }
 
@@ -591,7 +626,7 @@ impl Renderer {
                     showed = true;
                 }
                 Command::Filter(typed) => self.typed = typed,
-                Command::Target(at, text) => {
+                Command::Target(at, text, request) => {
                     self.hints.clear();
                     self.typed.clear();
                     // A dot moved, or any note, is drawn afresh: until it
@@ -601,6 +636,7 @@ impl Renderer {
                         self.clear_drawn();
                     }
                     self.target = Some((at, text));
+                    self.request = request;
                     targeted = true;
                 }
                 Command::Hide => {
