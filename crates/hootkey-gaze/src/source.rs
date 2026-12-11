@@ -113,7 +113,8 @@ pub struct Timing {
     pub stall: Duration,
     /// The log line's period.
     pub log_every: Duration,
-    /// A frame this soon after the last one is dropped before the models.
+    /// The models run on a frame this often, for a camera faster than
+    /// 5 fps: see [`Cadence`].
     pub frame_gap: Duration,
     /// How long dropping a [`Gaze`] waits for its thread to end.
     pub join: Duration,
@@ -126,9 +127,41 @@ impl Timing {
         retry_max: Duration::from_secs(60),
         stall: Duration::from_secs(3),
         log_every: Duration::from_secs(60),
-        frame_gap: Duration::from_millis(150),
+        frame_gap: Duration::from_millis(200),
         join: Duration::from_secs(2),
     };
+}
+
+/// Which frames the models run on: one every period, on a schedule, so a
+/// 30 fps camera averages 5 a second too. A frame up to a quarter period
+/// early or late keeps the schedule, so a 5 fps camera's jitter drops none.
+#[derive(Debug)]
+struct Cadence {
+    every: Duration,
+    due: Option<Instant>,
+}
+
+impl Cadence {
+    fn new(every: Duration) -> Self {
+        Self { every, due: None }
+    }
+
+    /// Whether the models run on a frame read at `now`.
+    fn take(&mut self, now: Instant) -> bool {
+        let slack = self.every / 4;
+        if self.due.is_some_and(|due| now + slack < due) {
+            return false;
+        }
+        // The next is due a period after this one was. A frame later than
+        // the slack starts the schedule anew from itself, so the frames
+        // after it don't come in a burst.
+        let from = match self.due {
+            Some(due) if now <= due + slack => due,
+            _ => now,
+        };
+        self.due = Some(from + self.every);
+        true
+    }
 }
 
 /// Why gaze is paused.
@@ -787,6 +820,7 @@ impl<P: Platform> Worker<P> {
         let m = std::mem::take(&mut self.minute);
         let round = |v: f64| (v * 100.0).round() / 100.0;
         tracing::info!(
+            read = m.read,
             frames = m.frames,
             faces = m.faces,
             detections = m.detections,
@@ -898,6 +932,10 @@ impl<P: Platform> Worker<P> {
                 };
                 self.say(GazeStatus::Starting, why);
                 let ended = self.read(&mut cam, &mut models, &camera, generation, sink, opened);
+                if matches!(ended, Ended::Lost(_) | Ended::ModelsFailed(_)) {
+                    // Lost from now, not once the camera has closed.
+                    self.shared.set_status(GazeStatus::Lost);
+                }
                 let closing = Instant::now();
                 drop(cam);
                 tracing::info!(
@@ -926,7 +964,7 @@ impl<P: Platform> Worker<P> {
     ) -> Ended {
         let mut follower = Follower::new();
         let mut head: Option<((usize, usize), HeadPose)> = None;
-        let mut last: Option<Instant> = None;
+        let mut cadence = Cadence::new(self.timing.frame_gap);
         let mut first = true;
         let mut model_error_said = false;
         // When the camera last gave a frame, and since when every frame's
@@ -954,8 +992,10 @@ impl<P: Platform> Worker<P> {
                     _ => return Ended::Changed,
                 }
                 generation = snap.generation;
+                // The control may have changed again while the tracker was
+                // made: look before the next read.
+                continue;
             }
-            let gap = self.timing.frame_gap;
             let slot = &self.shared.slot;
             // The estimate is for the setup of this generation.
             let tag = generation;
@@ -965,10 +1005,9 @@ impl<P: Platform> Worker<P> {
             let read = camera.read(&mut |frame: &Frame<'_>| {
                 delivered = true;
                 let start = Instant::now();
-                if last.is_some_and(|t| start.duration_since(t) < gap) {
+                if !cadence.take(start) {
                     return;
                 }
-                last = Some(start);
                 let at = Timestamp::now();
                 let mut o = Outcome::default();
                 if frame.check().is_ok() {
@@ -1033,6 +1072,7 @@ impl<P: Platform> Worker<P> {
             }
             if delivered {
                 last_frame = Instant::now();
+                self.minute.frame_read();
             } else if last_frame.elapsed() >= stall {
                 // Reads that return without a frame, again and again.
                 self.shared.slot.clear();
@@ -1042,9 +1082,14 @@ impl<P: Platform> Worker<P> {
                 ));
             }
             if let Some(o) = outcome {
+                // The back-off starts over once the models have run on a
+                // frame, face or not: a camera that opens and reads, with
+                // models that fail, keeps waiting longer.
+                if !o.error {
+                    self.retry.reset();
+                }
                 if first {
                     first = false;
-                    self.retry.reset();
                     tracing::info!(
                         first_frame_ms = opened.elapsed().as_millis() as u64,
                         "gaze is reading {}",

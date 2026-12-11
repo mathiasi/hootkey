@@ -187,8 +187,10 @@ mod tests {
     use crate::frame::PixelFormat;
 
     /// The real models, from the folder in `HOOTKEY_MODELS`, on a grey
-    /// frame: no face. Run with `cargo test -p hootkey-gaze -- --ignored`
-    /// after `scripts/fetch-models.ps1`.
+    /// frame: no face. Run with `cargo test -p hootkey-gaze
+    /// the_real_models_load_and_find_no_face_in_grey -- --ignored` after
+    /// `scripts/fetch-models.ps1`. Name the test: the other ignored one
+    /// opens the camera.
     #[test]
     #[ignore = "needs the models: set HOOTKEY_MODELS to their folder"]
     fn the_real_models_load_and_find_no_face_in_grey() {

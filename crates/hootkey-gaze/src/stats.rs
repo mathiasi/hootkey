@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 /// A minute's counts.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Minute {
-    /// Frames read from the camera.
+    /// Frames the camera gave, those dropped to keep 5 a second included.
+    pub read: u32,
+    /// Frames the models ran on.
     pub frames: u32,
     /// Of those, frames with a face that gave a pose.
     pub faces: u32,
@@ -23,6 +25,10 @@ pub struct Minute {
 }
 
 impl Minute {
+    pub fn frame_read(&mut self) {
+        self.read += 1;
+    }
+
     pub fn frame(&mut self, ms: f32, face: bool, detected: bool) {
         self.frames += 1;
         self.faces += u32::from(face);
@@ -100,6 +106,8 @@ mod tests {
         assert_eq!(m.ms_at(0.0), 1.0);
         m.error();
         assert_eq!(m.errors, 1);
+        m.frame_read();
+        assert_eq!(m.read, 1);
         assert!(!m.is_empty());
     }
 
