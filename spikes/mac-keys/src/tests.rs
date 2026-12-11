@@ -454,14 +454,28 @@ fn remap(seconds: u64) -> Result<(), String> {
     if tap::caps_on().0 {
         return Err("caps lock is on; switch it off first".into());
     }
-    if let Some(way) = hid::restore_from_file()? {
-        eprintln!("put back a mapping an earlier run left behind ({way})");
+    let (put_back, running) =
+        hid::restore_abandoned(|pid| i32::try_from(pid).is_ok_and(tap::is_spike));
+    for what in put_back {
+        eprintln!("an earlier run left a mapping behind; {what}");
+    }
+    if let Some(pid) = running.first() {
+        return Err(format!(
+            "another remap (process {pid}) is running; wait for it to end"
+        ));
     }
     let original = hid::current()?;
     if original.has_remap() {
         return Err(format!(
             "Caps Lock is already F18 ({original}), and no original is saved; \
              put it back with hidutil first"
+        ));
+    }
+    // F18 stands for Caps Lock during the run, so another key going to F18
+    // would start grabs too.
+    if let Some((src, _)) = original.0.iter().find(|&&(_, dst)| dst == hid::F18) {
+        return Err(format!(
+            "0x{src:X} is already mapped to F18 ({original}), which the run needs for Caps Lock"
         ));
     }
     let seconds = seconds.clamp(1, tap::MOST_SECONDS);
@@ -498,7 +512,16 @@ fn remap(seconds: u64) -> Result<(), String> {
                 .unwrap_or_default();
             toggles.extend(asked.into_iter().map(toggle));
         }
-        Ok((running.join()?, toggles))
+        // Asked for between the last look and the tap's end: served late,
+        // so that every request asked is in the report.
+        let shared = running.join()?;
+        let late: Vec<u64> = shared
+            .log
+            .lock()
+            .map(|l| l.toggles[toggles.len().min(l.toggles.len())..].to_vec())
+            .unwrap_or_default();
+        toggles.extend(late.into_iter().map(toggle));
+        Ok((shared, toggles))
     });
     let typed = ui::on_main(ui::text_length);
     let _ = ui::on_main(ui::close_text);
@@ -562,16 +585,26 @@ fn remap(seconds: u64) -> Result<(), String> {
         Ok(n) => println!("\ncharacters that reached our window: {n} (not recorded)"),
         Err(e) => println!("\ncharacters that reached our window: unknown ({e})"),
     }
-    match restored {
-        Ok(Some(way)) => println!("mapping put back through {way}"),
-        Ok(None) => println!("mapping: nothing to put back, which is wrong"),
-        Err(e) => println!("COULDN'T PUT THE MAPPING BACK: {e}; run: mac-keys unmap"),
-    }
     println!(
         "mapping now: {}",
         hid::current().map_or_else(|e| e, |m| m.to_string())
     );
-    Ok(())
+    // The run's numbers are printed either way; the command fails unless
+    // the mapping is known to be back.
+    match restored {
+        Ok(Some(what)) => {
+            println!("{what}");
+            Ok(())
+        }
+        Ok(None) => Err(
+            "the run's original was gone before the end, which is wrong; \
+             check the mapping above, and run: mac-keys unmap"
+                .into(),
+        ),
+        Err(e) => Err(format!(
+            "COULDN'T PUT THE MAPPING BACK: {e}; run: mac-keys unmap"
+        )),
+    }
 }
 
 /// Presses `n` keys of the home row at the HID level.

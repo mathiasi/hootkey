@@ -8,9 +8,17 @@
 //! filter never sees Caps Lock, and the tap gets a plain F18.
 //!
 //! The mapping is system-wide and outlives this process. So the original is
-//! saved to [`restore_file`] before anything changes, and put back by this
-//! process, by its watchdog, or by `mac-keys unmap`; the file goes only once
-//! the keyboards read back the original.
+//! saved to this run's own [`restore_file`] before anything changes, and put
+//! back by this process, by its watchdog, or by `mac-keys unmap`; the file
+//! goes only once the keyboards read back the original.
+//!
+//! - **A file per run,** named by its process ID. A watchdog puts back only
+//!   its own run's; `remap` and `unmap` only those of runs that are gone
+//!   ([`restore_abandoned`]).
+//! - **Only what is still set is undone:** with Caps Lock no longer F18 on any
+//!   keyboard, the file goes and nothing is applied.
+//! - **A file is written whole or not at all,** through a temporary file and
+//!   a rename, and [`Mapping::from_json`] refuses a truncated one.
 
 use std::ffi::{c_char, c_void};
 use std::fs;
@@ -67,11 +75,30 @@ fn owned(r: Ref) -> Option<CFRetained<CFType>> {
     NonNull::new(r.cast_mut().cast::<CFType>()).map(|p| unsafe { CFRetained::from_raw(p) })
 }
 
-/// Where the original mapping waits to be put back. Outside the repository,
-/// so writing it never needs access to a removable volume, and the same for
-/// every build.
-pub fn restore_file() -> PathBuf {
-    support_dir().join("remap-restore.json")
+const RESTORE_PREFIX: &str = "remap-restore-";
+
+/// Where run `pid`'s original mapping waits to be put back. Outside the
+/// repository, so writing it never needs access to a removable volume, and
+/// the same for every build.
+pub fn restore_file(pid: u32) -> PathBuf {
+    support_dir().join(format!("{RESTORE_PREFIX}{pid}.json"))
+}
+
+/// The restore files there are, with their runs' process IDs.
+pub fn restore_files() -> Vec<(u32, PathBuf)> {
+    let Ok(entries) = fs::read_dir(support_dir()) else {
+        return Vec::new();
+    };
+    let mut files: Vec<(u32, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let pid = name.strip_prefix(RESTORE_PREFIX)?.strip_suffix(".json")?;
+            Some((pid.parse().ok()?, e.path()))
+        })
+        .collect();
+    files.sort();
+    files
 }
 
 pub fn watchdog_log() -> PathBuf {
@@ -129,7 +156,11 @@ impl Mapping {
                 .collect()
         };
         let (sources, destinations) = (numbers(SRC), numbers(DST));
-        if !text.contains(KEY) || sources.len() != destinations.len() {
+        // A file cut short ends before its closing brackets.
+        if !text.contains(KEY)
+            || !text.trim_end().ends_with("]}")
+            || sources.len() != destinations.len()
+        {
             return Err(format!("not a saved mapping: {text}"));
         }
         Ok(Self(sources.into_iter().zip(destinations).collect()))
@@ -355,7 +386,16 @@ pub fn apply(mapping: &Mapping) -> Result<&'static str, String> {
             "the event system client" => unsafe {
                 IOHIDEventSystemClientSetProperty(client.raw(), raw(&*key), raw(&*value)) != 0
             },
-            "each keyboard service" => client.keyboards().iter().all(|k| k.set(KEY, raw(&*value))),
+            // Every keyboard is tried, refused or not; the read-back says
+            // whether it worked.
+            "each keyboard service" => {
+                let keyboards = client.keyboards();
+                let refused = keyboards
+                    .iter()
+                    .filter(|k| !k.set(KEY, raw(&*value)))
+                    .count();
+                refused == 0
+            }
             _ => Command::new("/usr/bin/hidutil")
                 .args(["property", "--set", &mapping.to_json()])
                 .output()
@@ -376,34 +416,81 @@ pub fn apply(mapping: &Mapping) -> Result<&'static str, String> {
     Err(format!("couldn't set {mapping}: {}", tried.join("; ")))
 }
 
-/// Saves the original before anything changes, to disk and synced, so the
-/// watchdog or `unmap` can put it back if this process can't.
+/// Saves this run's original before anything changes, to disk and synced,
+/// so the watchdog or `unmap` can put it back if this process can't. Written
+/// to a temporary file first, so the restore file is whole or absent.
 pub fn save(original: &Mapping) -> Result<(), String> {
-    let path = restore_file();
-    let dir = support_dir();
-    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let mut file = fs::File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let path = restore_file(std::process::id());
+    let temp = path.with_extension("tmp");
+    let at = |p: &PathBuf, e: std::io::Error| format!("{}: {e}", p.display());
+    fs::create_dir_all(support_dir()).map_err(|e| at(&support_dir(), e))?;
+    let mut file = fs::File::create(&temp).map_err(|e| at(&temp, e))?;
     file.write_all(original.to_json().as_bytes())
         .and_then(|()| file.sync_all())
-        .map_err(|e| format!("{}: {e}", path.display()))
+        .map_err(|e| at(&temp, e))?;
+    fs::rename(&temp, &path).map_err(|e| at(&path, e))
 }
 
-/// Puts back the saved original, if there is one, and deletes the file once
-/// the keyboards read it back. `None` if there was nothing to put back.
-pub fn restore_from_file() -> Result<Option<&'static str>, String> {
-    let path = restore_file();
+/// Whether any keyboard maps Caps Lock to F18 now.
+pub fn still_mapped() -> Result<bool, String> {
+    let client = Client::new()?;
+    Ok(client
+        .keyboards()
+        .iter()
+        .any(|k| k.mapping().is_ok_and(|m| m.has_remap())))
+}
+
+/// Puts back run `pid`'s saved original, if it has one and Caps Lock is
+/// still F18, and deletes its file once the keyboards read it back. Says
+/// what it did; `None` if that run saved nothing.
+pub fn restore_run(pid: u32) -> Result<Option<String>, String> {
+    let path = restore_file(pid);
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
-    let original = Mapping::from_json(&text)?;
-    let way = apply(&original)?;
-    fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(Some(way))
+    let what = if still_mapped()? {
+        let original = Mapping::from_json(&text)?;
+        format!("put the mapping back ({})", apply(&original)?)
+    } else {
+        "Caps Lock wasn't F18 any more, so nothing was put back".into()
+    };
+    match fs::remove_file(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("{}: {e}", path.display()))
+        }
+        _ => Ok(Some(what)),
+    }
 }
 
-/// Puts the original back when dropped, if [`Remapped::restore`] didn't.
+/// Puts back the originals of runs that are gone, for `remap` before it
+/// starts and for `unmap`. A run that `alive` says still runs keeps its
+/// file, and is returned. A gone run's watchdog gets a second to put its
+/// own back first.
+pub fn restore_abandoned(alive: impl Fn(u32) -> bool) -> (Vec<String>, Vec<u32>) {
+    let mut done = Vec::new();
+    let mut running = Vec::new();
+    for (pid, path) in restore_files() {
+        if alive(pid) {
+            running.push(pid);
+            continue;
+        }
+        let start = Instant::now();
+        while path.exists() && start.elapsed() < Duration::from_secs(1) {
+            sleep(Duration::from_millis(50));
+        }
+        match restore_run(pid) {
+            Ok(Some(what)) => done.push(format!("run {pid}: {what}")),
+            Ok(None) => done.push(format!("run {pid}: its watchdog put it back")),
+            Err(e) => done.push(format!("run {pid}: couldn't put it back: {e}")),
+        }
+    }
+    (done, running)
+}
+
+/// Puts this run's original back when dropped, if [`Remapped::restore`]
+/// didn't.
 pub struct Remapped {
     done: bool,
 }
@@ -415,9 +502,9 @@ impl Remapped {
         Self { done: false }
     }
 
-    pub fn restore(mut self) -> Result<Option<&'static str>, String> {
+    pub fn restore(mut self) -> Result<Option<String>, String> {
         self.done = true;
-        restore_from_file()
+        restore_run(std::process::id())
     }
 }
 
@@ -426,8 +513,8 @@ impl Drop for Remapped {
         if self.done {
             return;
         }
-        let message = match restore_from_file() {
-            Ok(Some(way)) => format!("mapping put back ({way})"),
+        let message = match restore_run(std::process::id()) {
+            Ok(Some(what)) => what,
             Ok(None) => "no mapping to put back".into(),
             Err(e) => format!("couldn't put the mapping back: {e}; run: mac-keys unmap"),
         };
@@ -532,5 +619,22 @@ mod tests {
     #[test]
     fn a_stranger_file_is_refused() {
         assert!(Mapping::from_json("{\"Other\":[]}").is_err());
+    }
+
+    #[test]
+    fn a_file_cut_short_is_refused() {
+        let whole = Mapping(vec![(0x7_0000_0004, 0x7_0000_0005), (CAPS_LOCK, F18)]).to_json();
+        for end in 1..whole.len() {
+            assert!(
+                Mapping::from_json(&whole[..end]).is_err(),
+                "{}",
+                &whole[..end]
+            );
+        }
+        assert!(Mapping::from_json(&whole).is_ok());
+        assert_eq!(
+            Mapping::from_json(&Mapping::default().to_json()),
+            Ok(Mapping::default())
+        );
     }
 }

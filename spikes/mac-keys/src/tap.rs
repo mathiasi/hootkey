@@ -131,7 +131,8 @@ pub struct Shared {
     run_loop: AtomicPtr<CFRunLoop>,
     /// The slow mode's next delay, in ms; 0 once it is done.
     delay_ms: AtomicU64,
-    /// In remap mode: a Shift + F18 is down, so its key-up is swallowed too.
+    /// In remap mode: the F18 press that is down is Shift + Caps Lock's, a
+    /// toggle, so its repeats and key-up are swallowed too.
     shift_f18: AtomicBool,
 }
 
@@ -182,14 +183,8 @@ pub fn watchdog(args: &[String]) {
         restoring_watchdog(pid, seconds);
         return;
     }
-    let me = std::env::current_exe().ok();
     sleep(Duration::from_secs(seconds));
-    // SAFETY: signal 0 only asks whether the process exists.
-    if pid <= 0 || unsafe { libc::kill(pid, 0) } != 0 {
-        return;
-    }
-    let path = executable(pid);
-    if me.is_some_and(|me| me.to_string_lossy() == path) {
+    if is_spike(pid) {
         eprintln!("watchdog: the spike was still running after {seconds} s; killing it");
         // SAFETY: a plain signal to a process that is this program.
         unsafe { libc::kill(pid, libc::SIGKILL) };
@@ -212,11 +207,7 @@ fn restoring_watchdog(pid: i32, seconds: u64) {
         let at = start.elapsed().as_secs_f64();
         let _ = writeln!(std::io::stderr(), "watchdog for {pid}, {at:6.2} s: {what}");
     };
-    let me = std::env::current_exe()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    // SAFETY: signal 0 only asks whether the process exists.
-    let alive = || pid > 0 && unsafe { libc::kill(pid, 0) } == 0 && executable(pid) == me;
+    let alive = || is_spike(pid);
     let deadline = start + Duration::from_secs(seconds);
     log(format!("watching, for {seconds} s at most"));
     loop {
@@ -235,13 +226,27 @@ fn restoring_watchdog(pid: i32, seconds: u64) {
         }
         sleep(Duration::from_millis(100));
     }
-    match hid::restore_from_file() {
-        Ok(Some(way)) => log(format!("put the mapping back ({way})")),
-        Ok(None) => log("nothing to put back".into()),
-        Err(e) => log(format!(
+    // Only this run's own file: another run's is that run's to put back.
+    match u32::try_from(pid).map(hid::restore_run) {
+        Ok(Ok(Some(what))) => log(what),
+        Ok(Ok(None)) => log("nothing to put back".into()),
+        Err(_) => log(format!("no run {pid}")),
+        Ok(Err(e)) => log(format!(
             "couldn't put the mapping back: {e}; run: mac-keys unmap"
         )),
     }
+}
+
+/// Whether `pid` is a running process of this program. Both paths are
+/// canonical: `proc_pidpath` gives the binary's real path, and the spike
+/// may have been started through a link.
+pub fn is_spike(pid: i32) -> bool {
+    let me = std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // SAFETY: signal 0 only asks whether the process exists.
+    pid > 0 && unsafe { libc::kill(pid, 0) } == 0 && !me.is_empty() && executable(pid) == me
 }
 
 fn executable(pid: i32) -> String {
@@ -645,8 +650,14 @@ unsafe extern "C-unwind" fn callback(
             if shared.mode == Mode::Remap && code == F18 {
                 // Shift + Caps Lock: a caps lock toggle, asked for here and
                 // served by the test, since it is IPC to the HID system.
-                if kind == CGEventType::KeyDown && flags.contains(CGEventFlags::MaskShift) {
-                    if !repeat {
+                // The press picks its owner, the toggle or the grab, and
+                // keeps it through its repeats and its release, whatever
+                // Shift does meanwhile.
+                let down = kind == CGEventType::KeyDown;
+                if down && !repeat {
+                    let shift = flags.contains(CGEventFlags::MaskShift);
+                    shared.shift_f18.store(shift, Ordering::Release);
+                    if shift {
                         log.toggles.push(clock::now_ns());
                         log.timeline.push((
                             clock::now_ns(),
@@ -654,11 +665,11 @@ unsafe extern "C-unwind" fn callback(
                             true,
                         ));
                     }
-                    shared.shift_f18.store(true, Ordering::Release);
-                    log.swallowed += 1;
-                    return ptr::null_mut();
                 }
-                if kind == CGEventType::KeyUp && shared.shift_f18.swap(false, Ordering::AcqRel) {
+                if shared.shift_f18.load(Ordering::Acquire) {
+                    if !down {
+                        shared.shift_f18.store(false, Ordering::Release);
+                    }
                     log.swallowed += 1;
                     return ptr::null_mut();
                 }

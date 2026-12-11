@@ -2,7 +2,7 @@
 
 Status, 2026-11-26: **done, decision accepted** (see "The decision"). Caps Lock is out as the Mac's hotkey, by your choice after runs 1–3; on 2026-11-27 you chose ⌘⇧Space instead.
 
-**Run 8, 2026-12-11:** Caps Lock remapped to F18 at the HID level passes the Caps Lock rule that the tap failed. Whether Caps Lock becomes the Mac's default again is your choice (see "Caps Lock remapped").
+**Run 8, 2026-12-11:** Caps Lock remapped to F18 at the HID level passes the two counts of the Caps Lock rule that the tap failed. Its 10 ms passed from the event's timestamp to the callback; the time before the timestamp wasn't measured. Whether Caps Lock becomes the Mac's default again is your choice (see "Caps Lock remapped").
 
 The plan is [M3-spikes.md](../plans/M3-spikes.md), and the tool is [spikes/mac-keys](../../spikes/mac-keys/src/main.rs). Each run's output is in its git-ignored `logs/`. No typed key was recorded: only counts, times, event kinds, and what Caps Lock and the modifiers send.
 
@@ -51,7 +51,7 @@ A session-level tap sees events only after all three, which is why dropping them
   | The spike frozen (SIGSTOP) | its watchdog, which killed it at its deadline and put the mapping back 0.2 s later |
   | SIGKILL to the spike and its watchdog | `mac-keys unmap` |
 
-- **The original** waits in `~/Library/Application Support/dev.hootkey.mac-keys/remap-restore.json`. It is written before anything changes and deleted only once every keyboard reads it back. No mapping comes back as an empty list, which hidutil shows as `(` rather than `(null)`. The filter treats both as no mapping.
+- **The original** waits in `~/Library/Application Support/dev.hootkey.mac-keys/remap-restore-<pid>.json`, a file for each run. It is written whole, through a temporary file, before anything changes, and deleted only once every keyboard reads it back. A watchdog puts back only its own run's file, and `remap` and `unmap` only those of runs that are gone; a second `remap` refuses while another runs. Each puts the original back only while some keyboard still maps Caps Lock to F18. These came after the runs, from the PR's review, and were checked again without keys: a 3 s run, a second run refused during a first, SIGINT, and `kill -9` on both followed by `unmap`. No mapping comes back as an empty list, which hidutil shows as `(` rather than `(null)`. The filter treats both as no mapping.
 
 **Against the rule,** with you watching the light and the letters. Same Mac and macOS as runs 1–7, the built-in keyboard. Hootkey was running too; its tap ignores F18.
 
@@ -59,9 +59,9 @@ A session-level tap sees events only after all three, which is why dropping them
 | --- | --- | --- |
 | One press gives exactly one hotkey | **fails:** quick taps send nothing | **passes:** 22 presses, 22 hotkeys, 4 quick taps of 50–65 ms included |
 | Never toggles caps lock | **fails** | **passes:** caps lock never changed |
-| Adds at most 10 ms | **fails:** about 80 ms | **passes:** 0.22 ms at p50, 0.36 ms at most, event to callback |
+| Adds at most 10 ms | **fails:** about 80 ms | **not measured end to end:** 0.22 ms at p50 and 0.36 ms at most from the event's timestamp to the callback; the time from the press to the timestamp wasn't measured |
 
-- **The hotkey comes on the press,** 50–120 ms before each release. Run 1's switch came at or after the release.
+- **The hotkey comes on the press,** 50–120 ms before each release. Run 1's switch came at or after the release. So the 75 ms hold of Caps Lock is gone, as the filter's order says: it holds Caps Lock's usage, which the remap replaces first. Nothing timed a press against its event, though.
 - **Caps Lock itself never showed:** no raw system event (subtype 211), no modifier change.
 - **Held for 1.5 s:** one hotkey, and 12 repeats, all swallowed.
 - **The grab:** six rounds of Caps Lock and two letters, and one of Caps Lock and Esc. Every label key was swallowed, and only your 3 control letters reached the window. Six other key-downs passed with the grab off and typed nothing. No key stuck.
@@ -71,6 +71,7 @@ A session-level tap sees events only after all three, which is why dropping them
 So Caps Lock can be the Mac's hotkey, through the remap, while Hootkey runs.
 
 **Not measured:**
+- From a press to its event's timestamp, with or without the remap.
 - A keyboard connected while the mapping is set: whether the client-level property reaches it.
 - Sleep and wake.
 - A `UserKeyMapping` you already have. It is merged and put back by design, but this Mac had none.

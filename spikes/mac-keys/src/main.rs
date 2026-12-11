@@ -136,31 +136,32 @@ fn main() -> ExitCode {
     }
     // These two only talk to the HID system.
     if o.command == "unmap" {
-        return match hid::restore_from_file() {
-            Ok(Some(way)) => {
-                println!("put the mapping back ({way})");
-                ExitCode::SUCCESS
-            }
-            Ok(None) => {
-                println!(
-                    "nothing to put back: {} doesn't exist",
-                    hid::restore_file().display()
-                );
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("{e}");
-                ExitCode::FAILURE
-            }
+        let (done, running) =
+            hid::restore_abandoned(|pid| i32::try_from(pid).is_ok_and(tap::is_spike));
+        for what in &done {
+            println!("{what}");
+        }
+        for pid in &running {
+            println!("run {pid} still runs; its mapping is left to it");
+        }
+        if done.is_empty() && running.is_empty() {
+            println!("nothing to put back");
+        }
+        return if done.iter().any(|d| d.contains("couldn't")) {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
         };
     }
     if o.command == "mapping" {
         return match hid::describe() {
             Ok(text) => {
                 print!("{text}");
-                let file = hid::restore_file();
-                if file.exists() {
-                    println!("an original waits to be put back in {}", file.display());
+                for (pid, file) in hid::restore_files() {
+                    println!(
+                        "run {pid}'s original waits to be put back in {}",
+                        file.display()
+                    );
                 }
                 ExitCode::SUCCESS
             }
