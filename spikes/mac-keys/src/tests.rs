@@ -454,6 +454,7 @@ fn remap(seconds: u64) -> Result<(), String> {
     if tap::caps_on().0 {
         return Err("caps lock is on; switch it off first".into());
     }
+    let _only_run = hid::RunLock::take()?;
     let (put_back, running) =
         hid::restore_abandoned(|pid| i32::try_from(pid).is_ok_and(tap::is_spike));
     for what in put_back {
@@ -479,16 +480,18 @@ fn remap(seconds: u64) -> Result<(), String> {
         ));
     }
     let seconds = seconds.clamp(1, tap::MOST_SECONDS);
-    tap::spawn_restoring_watchdog(seconds)?;
-    hid::save(&original)?;
-    let remapped = hid::Remapped::new();
-    let way = hid::apply(&original.merged())?;
+    // Before anything changes, so the original is on screen whatever the
+    // restore file comes to.
     println!("mapping before: {original}");
-    println!("Caps Lock remapped to F18 through {way}");
     eprintln!(
         "to put it back by hand: hidutil property --set '{}'",
         original.to_json()
     );
+    tap::spawn_restoring_watchdog(seconds)?;
+    hid::save(&original)?;
+    let remapped = hid::Remapped::new();
+    let way = hid::apply(&original.merged())?;
+    println!("Caps Lock remapped to F18 through {way}");
     let iso = iso();
     ui::on_main(ui::open_text)?;
     sleep(Duration::from_millis(800));

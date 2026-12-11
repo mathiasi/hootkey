@@ -24,6 +24,7 @@ use std::ffi::{c_char, c_void};
 use std::fs;
 use std::io::Write;
 use std::marker::PhantomData;
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::ptr::{self, NonNull};
 use std::thread::sleep;
@@ -102,6 +103,32 @@ pub fn restore_files() -> Vec<(u32, PathBuf)> {
 
 pub fn watchdog_log() -> PathBuf {
     support_dir().join("remap-watchdog.log")
+}
+
+/// Held by a `remap` run from before it looks for other runs until it ends,
+/// so two runs started together can't both pass that look before either
+/// has saved its file. The lock goes with the process however it ends; a
+/// watchdog doesn't inherit it.
+pub struct RunLock(#[allow(dead_code)] fs::File);
+
+impl RunLock {
+    pub fn take() -> Result<Self, String> {
+        let path = support_dir().join("remap.lock");
+        let at = |e: std::io::Error| format!("{}: {e}", path.display());
+        fs::create_dir_all(support_dir()).map_err(at)?;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(at)?;
+        // SAFETY: an open file's descriptor, locked for as long as `file`
+        // lives.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err("another remap is running; wait for it to end".into());
+        }
+        Ok(Self(file))
+    }
 }
 
 fn support_dir() -> PathBuf {
