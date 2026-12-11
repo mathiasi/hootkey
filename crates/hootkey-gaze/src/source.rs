@@ -128,7 +128,9 @@ impl Timing {
 
 /// Which frames the models run on: one every period, on a schedule, so a
 /// 30 fps camera averages 5 a second too. A frame up to a quarter period
-/// early or late keeps the schedule, so a 5 fps camera's jitter drops none.
+/// early or late keeps the schedule. A camera set to no more than one
+/// frame a period isn't scheduled: each of its frames is taken, whatever
+/// its jitter.
 #[derive(Debug)]
 struct Cadence {
     every: Duration,
@@ -138,6 +140,13 @@ struct Cadence {
 impl Cadence {
     fn new(every: Duration) -> Self {
         Self { every, due: None }
+    }
+
+    /// For a camera set to `fps`.
+    fn for_camera(every: Duration, fps: Option<f64>) -> Self {
+        // 1% over, for a rate Media Foundation gives as a ratio.
+        let slow = fps.is_some_and(|f| f > 0.0 && f * every.as_secs_f64() <= 1.01);
+        Self::new(if slow { Duration::ZERO } else { every })
     }
 
     /// Whether the models run on a frame read at `now`.
@@ -630,6 +639,8 @@ struct Outcome {
     ms: f32,
     face: bool,
     detected: bool,
+    /// The models ran on it, or tried to: it wasn't refused before them.
+    ran: bool,
     /// The frame was refused, or a model failed on it.
     error: bool,
     /// A model failed on it.
@@ -842,9 +853,15 @@ impl<P: Platform> Worker<P> {
             Ok(mut cam) => {
                 self.say(GazeStatus::Starting, format!("opening {}", camera.name));
                 let ended = self.read(&mut cam, &mut models, &camera, generation, tracker, opened);
-                if matches!(ended, Ended::Lost(_) | Ended::ModelsFailed(_)) {
-                    // Lost from now, not once the camera has closed.
-                    self.shared.set_status(GazeStatus::Lost);
+                // The state from now, not once the camera has closed.
+                match &ended {
+                    Ended::Lost(_) | Ended::ModelsFailed(_) => {
+                        self.shared.set_status(GazeStatus::Lost);
+                    }
+                    Ended::Uncalibrated(g) if *g == self.shared.generation() => {
+                        self.shared.set_status(GazeStatus::Uncalibrated);
+                    }
+                    _ => {}
                 }
                 let closing = Instant::now();
                 drop(cam);
@@ -874,7 +891,7 @@ impl<P: Platform> Worker<P> {
     ) -> Ended {
         let mut follower = Follower::new();
         let mut head: Option<((usize, usize), HeadPose)> = None;
-        let mut cadence = Cadence::new(self.timing.frame_gap);
+        let mut cadence = Cadence::for_camera(self.timing.frame_gap, camera.frame_rate());
         let mut first = true;
         let mut model_error_said = false;
         // When the camera last gave a frame, and since when every frame's
@@ -915,6 +932,7 @@ impl<P: Platform> Worker<P> {
                 let at = Timestamp::now();
                 let mut o = Outcome::default();
                 if frame.check().is_ok() {
+                    o.ran = true;
                     let size = (frame.width, frame.height);
                     if head.as_ref().is_none_or(|(s, _)| *s != size) {
                         let cam = pose::Camera::from_hfov(size.0 as f64, size.1 as f64, HFOV_DEG);
@@ -994,11 +1012,17 @@ impl<P: Platform> Worker<P> {
                     tracing::warn!("gaze: a face model failed on a frame: {e}");
                     model_error_said = true;
                 }
+                if o.error {
+                    self.minute.error();
+                }
+                // A frame refused before the models adds no time of theirs.
+                if o.ran {
+                    self.minute.frame(o.ms, o.face, o.detected);
+                }
                 if o.model_failed {
                     let since = *failing_since.get_or_insert_with(Instant::now);
                     if since.elapsed() >= stall {
                         self.shared.slot.clear();
-                        self.minute.error();
                         let e = model_error.map(|e| e.0).unwrap_or_default();
                         return Ended::ModelsFailed(format!(
                             "the face models failed on every frame for {} s: {e}",
@@ -1008,10 +1032,6 @@ impl<P: Platform> Worker<P> {
                 } else if !o.error {
                     failing_since = None;
                 }
-                if o.error {
-                    self.minute.error();
-                }
-                self.minute.frame(o.ms, o.face, o.detected);
                 let status = if o.face {
                     GazeStatus::Tracking
                 } else {
