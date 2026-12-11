@@ -5,6 +5,8 @@
 //! turns them into a head pose: M4's plausibility check, then our PnP on 10
 //! of them against a 3D face shape.
 
+#![forbid(unsafe_code)]
+
 use thiserror::Error;
 
 use crate::pose::{self, Camera, Pose, Vec3};

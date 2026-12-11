@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Synthetic faces for the unit tests: no images, no model files.
 
+#![forbid(unsafe_code)]
+
 use crate::face::{FaceBox, LANDMARKS};
 use crate::pose::{Camera, Pose, Vec3};
 
