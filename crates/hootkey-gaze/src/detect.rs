@@ -46,25 +46,38 @@ pub enum DecodeError {
     },
 }
 
-/// The output called `name`, else the one at `index`: the order the
-/// model's file lists them in, cls, obj, bbox, then kps.
-fn pick<'a>(outputs: &[Output<'a>], name: &str, index: usize) -> Option<Output<'a>> {
-    outputs
-        .iter()
-        .find(|o| o.name == name)
-        .or_else(|| outputs.get(index))
-        .copied()
+const KINDS: [&str; 4] = ["cls", "obj", "bbox", "kps"];
+
+/// Whether the outputs carry YuNet's names, such as `cls_8`. Decided once
+/// for the whole set: a named set missing one isn't read by place.
+fn named(outputs: &[Output<'_>]) -> bool {
+    outputs.iter().any(|o| {
+        KINDS
+            .iter()
+            .any(|k| STRIDES.iter().any(|s| o.name == format!("{k}_{s}")))
+    })
+}
+
+/// The output called `name` in a named set, else the one at `index`: the
+/// order the model's file lists them in, cls, obj, bbox, then kps.
+fn pick<'a>(outputs: &[Output<'a>], named: bool, name: &str, index: usize) -> Option<Output<'a>> {
+    if named {
+        outputs.iter().find(|o| o.name == name).copied()
+    } else {
+        outputs.get(index).copied()
+    }
 }
 
 /// The faces in YuNet's outputs for a `w`×`h` input, best first, with
 /// overlapping boxes merged.
 pub fn decode(outputs: &[Output<'_>], w: usize, h: usize) -> Result<Vec<Detection>, DecodeError> {
     let mut found = Vec::new();
+    let named = named(outputs);
     for (i, s) in STRIDES.into_iter().enumerate() {
         let get = |kind: &str, base: usize, per_cell: usize| {
             let name = format!("{kind}_{s}");
-            let o =
-                pick(outputs, &name, base + i).ok_or_else(|| DecodeError::Missing(name.clone()))?;
+            let o = pick(outputs, named, &name, base + i)
+                .ok_or_else(|| DecodeError::Missing(name.clone()))?;
             let need = per_cell * (w / s) * (h / s);
             if o.data.len() < need {
                 return Err(DecodeError::Short {
@@ -224,6 +237,14 @@ mod tests {
             decode(&view(&v), 64, 64),
             Err(DecodeError::Missing(_))
         ));
+        // A named set missing one isn't read by place, where another
+        // output would stand in for it.
+        let mut v = outputs();
+        v.retain(|(n, _)| n != "obj_32");
+        assert_eq!(
+            decode(&view(&v), 64, 64),
+            Err(DecodeError::Missing("obj_32".into()))
+        );
         let mut v = outputs();
         v.iter_mut().find(|(n, _)| n == "bbox_32").unwrap().1.pop();
         assert!(matches!(

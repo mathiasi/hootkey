@@ -39,6 +39,12 @@ struct World {
     failing: AtomicBool,
     /// Reads don't return.
     hang: AtomicBool,
+    /// Reads return at once with no frame.
+    empty: AtomicBool,
+    /// The models fail on every frame.
+    models_fail: AtomicBool,
+    /// Loading the models waits while it is set.
+    load_gate: AtomicBool,
 }
 
 impl World {
@@ -91,11 +97,15 @@ impl Platform for FakePlatform {
 
     fn load_models(&mut self) -> Result<FakeModels, ModelError> {
         self.0.loads.fetch_add(1, Ordering::SeqCst);
+        while self.0.load_gate.load(Ordering::SeqCst) {
+            sleep(Duration::from_millis(2));
+        }
         Ok(FakeModels(Arc::clone(&self.0)))
     }
 
+    /// None for a monitor whose name says it's unknown.
     fn monitor_device(&mut self, m: &Monitor) -> Option<String> {
-        Some(format!("device-of-{}", m.name))
+        (!m.name.contains("unknown")).then(|| format!("device-of-{}", m.name))
     }
 }
 
@@ -105,6 +115,9 @@ impl Camera for FakeCamera {
             sleep(Duration::from_millis(2));
         }
         sleep(Duration::from_millis(10));
+        if self.world.empty.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
         if self.reads == 0 && self.world.busy.load(Ordering::SeqCst) {
             return Err(CameraError::Busy);
         }
@@ -138,6 +151,9 @@ impl Drop for FakeCamera {
 
 impl FaceModels for FakeModels {
     fn detect(&mut self, _: &Frame<'_>) -> Result<Vec<Detection>, ModelError> {
+        if self.0.models_fail.load(Ordering::SeqCst) {
+            return Err(ModelError("the session failed".into()));
+        }
         Ok(self
             .0
             .face()
@@ -296,8 +312,95 @@ fn off_never_opens_the_camera() {
     control.set_on(false);
     assert_eq!(gaze.status(), GazeStatus::Off, "at once");
     assert_eq!(gaze.current(), None, "at once");
-    until("closed", || !world.open_now.load(Ordering::SeqCst));
-    assert_eq!(world.closes.load(Ordering::SeqCst), 1);
+    until("closed", || world.closes.load(Ordering::SeqCst) == 1);
+    assert!(!world.open_now.load(Ordering::SeqCst));
+}
+
+#[test]
+fn a_try_made_stale_while_the_models_load_doesnt_open_the_camera() {
+    let (gaze, control, world, _file) = start("stale-try");
+    world.load_gate.store(true, Ordering::SeqCst);
+    control.set_on(true);
+    until("loading", || world.loads.load(Ordering::SeqCst) == 1);
+    control.set_on(false);
+    world.load_gate.store(false, Ordering::SeqCst);
+    sleep(Duration::from_millis(100));
+    assert_eq!(world.opens.load(Ordering::SeqCst), 0);
+    assert_eq!(gaze.status(), GazeStatus::Off);
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    assert_eq!(world.opens.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_monitor_without_a_device_id_keeps_the_camera_closed() {
+    let (gaze, control, world, _file) = start("unknown-monitor");
+    // The calibrated three, and one Windows can't name.
+    let mut four = monitors();
+    four.push(Monitor {
+        name: "unknown".into(),
+        ..monitor(9, 5120.0)
+    });
+    control.set_monitors(four);
+    control.set_on(true);
+    until("uncalibrated", || gaze.status() == GazeStatus::Uncalibrated);
+    assert_eq!(world.opens.load(Ordering::SeqCst), 0);
+    control.set_monitors(monitors());
+    until("tracking", || tracking(&gaze));
+}
+
+#[test]
+fn an_estimate_from_before_new_monitors_is_refused() {
+    let (gaze, control, world, _file) = start("superseded");
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    // Reads stop, so no frame of the new setup comes; one already being
+    // read publishes for the old one.
+    world.hang.store(true, Ordering::SeqCst);
+    let renumbered: Vec<Monitor> = monitors()
+        .into_iter()
+        .map(|m| Monitor {
+            id: MonitorId(m.id.0 + 10),
+            ..m
+        })
+        .collect();
+    assert!(gaze.current().is_some());
+    control.set_monitors(renumbered);
+    assert_eq!(gaze.current(), None, "at once");
+    sleep(Duration::from_millis(50));
+    assert_eq!(gaze.current(), None, "after the frame being read");
+    world.hang.store(false, Ordering::SeqCst);
+    until("the new number", || {
+        gaze.current().is_some_and(|e| e.monitor == MonitorId(16))
+    });
+}
+
+#[test]
+fn reads_without_a_frame_are_lost_after_the_stall() {
+    let (gaze, control, world, _file) = start("empty-reads");
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    world.empty.store(true, Ordering::SeqCst);
+    until("closed", || world.closes.load(Ordering::SeqCst) >= 1);
+    assert_eq!(gaze.status(), GazeStatus::Lost);
+    assert_eq!(gaze.current(), None);
+    world.empty.store(false, Ordering::SeqCst);
+    until("tracking", || tracking(&gaze));
+    assert!(world.opens.load(Ordering::SeqCst) >= 2);
+}
+
+#[test]
+fn models_that_fail_on_every_frame_are_lost_and_loaded_again() {
+    let (gaze, control, world, _file) = start("models-fail");
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    assert_eq!(world.loads.load(Ordering::SeqCst), 1);
+    world.models_fail.store(true, Ordering::SeqCst);
+    until("closed", || world.closes.load(Ordering::SeqCst) >= 1);
+    assert_eq!(gaze.status(), GazeStatus::Lost);
+    world.models_fail.store(false, Ordering::SeqCst);
+    until("tracking", || tracking(&gaze));
+    assert!(world.loads.load(Ordering::SeqCst) >= 2, "loaded afresh");
 }
 
 #[test]
