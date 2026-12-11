@@ -33,6 +33,8 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **The order** is the picked monitor, then the rest by distance: up to 8, in a `MonitorOrder` that is `Copy`. `GazeSource` gets `status()`, with M4's seven states.
   - **The report's smallest separation is between any two monitors,** not only neighbours. In a row of monitors the closest two are always neighbours, and it needs no rule for which rectangles touch.
   - **The file, version 1,** is JSON with `version`, `made_unix_ms`, `camera`, `monitors` (each `device`, `x`, `y`, `width` and `height`) and `points` (each `monitor`, `at`: `centre`, `left` or `right`, `frames`, and `samples`, each `t_ms`, `yaw`, `pitch`, `roll`, `x`, `y` and `z`). It holds no model: the classifier is fitted again at each load, so new floors apply to old calibrations. A file of another version is refused, and you calibrate again. A change to how poses are computed, such as the face or the camera's assumed field of view, makes a new version.
+
+  Accepted by the user on 2026-12-11.
 - **Not measured:** any of this on real invokes, which step 8's check does; flicker at a shared edge, since the replay's frames are from a still head in each dot's window; the 3DMM's mean face with more than these 10 landmarks, since Spike N's logs kept 12 of the 68; which floor is best for the fallback. In the gaze check the cursor sits on a random monitor, right 1 time in 3. In daily use it was right on 85% of actions.
 
 ## D-066 · 2026-12-11 · Gaze finds the face with YuNet and fits it with Qualcomm's 3DMM, and reads yaw and pitch at 5 fps
