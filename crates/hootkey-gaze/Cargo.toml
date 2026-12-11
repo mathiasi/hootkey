@@ -13,5 +13,10 @@ mock = []
 [dependencies]
 hootkey-core.workspace = true
 
+# Not used yet: M4's step 5, the Windows source, runs the face models with it.
+# Here now so that cargo-deny and Cargo.lock check it.
+[target.'cfg(windows)'.dependencies]
+ort.workspace = true
+
 [lints]
 workspace = true
