@@ -389,8 +389,12 @@ struct Shared {
     generation: AtomicU64,
     /// [`want`]'s answer, for the lock-free read.
     wanted: AtomicU8,
-    /// The thread's state.
-    status: AtomicU8,
+    /// Raised each time gaze is switched on or resumed, under `control`'s
+    /// lock.
+    activation: AtomicU64,
+    /// The thread's state, and the activation it is for: the activation
+    /// shifted 8 bits up, the state's code below.
+    status: AtomicU64,
     /// When the thread last read a frame or started the camera,
     /// [`Timestamp`] nanoseconds.
     progress: AtomicU64,
@@ -409,6 +413,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The control's state, as the thread reads it.
 struct Snapshot {
     generation: u64,
+    activation: u64,
     want: Want,
     monitors: Vec<Monitor>,
     /// The running calibration's number.
@@ -425,6 +430,9 @@ impl Shared {
         let forced = f(&mut c);
         let after = want(&c.inputs);
         if forced || before != after {
+            if after == Want::Run && before != Want::Run {
+                self.activation.fetch_add(1, Ordering::SeqCst);
+            }
             self.wanted.store(want_code(after), Ordering::SeqCst);
             self.generation.fetch_add(1, Ordering::SeqCst);
             self.changed.notify_all();
@@ -435,6 +443,7 @@ impl Shared {
         let c = lock(&self.control);
         Snapshot {
             generation: self.generation.load(Ordering::SeqCst),
+            activation: self.activation.load(Ordering::SeqCst),
             want: want(&c.inputs),
             monitors: c.monitors.clone(),
             calibrating: c.calibrating.as_ref().map(|k| k.number),
@@ -466,8 +475,18 @@ impl Shared {
         }
     }
 
-    fn set_status(&self, s: GazeStatus) {
-        self.status.store(status_code(s), Ordering::SeqCst);
+    /// Sets the thread's state, for the activation it read last.
+    fn set_status(&self, s: GazeStatus, activation: u64) {
+        self.status.store(
+            activation << 8 | u64::from(status_code(s)),
+            Ordering::SeqCst,
+        );
+    }
+
+    /// The thread's state as it set it, and for which activation.
+    fn worker_status(&self) -> (u64, GazeStatus) {
+        let packed = self.status.load(Ordering::Acquire);
+        (packed >> 8, status_of((packed & 0xff) as u8))
     }
 
     fn progress(&self) {
@@ -587,7 +606,8 @@ impl Gaze {
             changed: Condvar::new(),
             generation: AtomicU64::new(0),
             wanted: AtomicU8::new(WANT_OFF),
-            status: AtomicU8::new(status_code(GazeStatus::Off)),
+            activation: AtomicU64::new(0),
+            status: AtomicU64::new(u64::from(status_code(GazeStatus::Off))),
             progress: AtomicU64::new(Timestamp::now().0),
             slot: Slot::default(),
             min_confidence: config.tuning.min_confidence,
@@ -638,7 +658,14 @@ impl GazeSource for Gaze {
             WANT_PAUSED => return GazeStatus::Paused,
             _ => {}
         }
-        let s = status_of(self.shared.status.load(Ordering::Acquire));
+        let (made_for, s) = self.shared.worker_status();
+        // Set before gaze was last switched on, as by a frame read across
+        // an off and on: not this activation's state.
+        let s = if made_for == self.shared.activation.load(Ordering::Acquire) {
+            s
+        } else {
+            GazeStatus::Starting
+        };
         let since = Timestamp::now()
             .duration_since(Timestamp(self.shared.progress.load(Ordering::Acquire)));
         match s {
@@ -730,6 +757,8 @@ struct Worker<P: Platform> {
     /// The newest calibration seen: a new one tries the camera at once,
     /// whatever the back-off.
     calibration: u64,
+    /// The activation of the control's state the thread read last.
+    activation: u64,
 }
 
 impl<P: Platform> Worker<P> {
@@ -745,12 +774,14 @@ impl<P: Platform> Worker<P> {
             every: Every::new(timing.log_every, Instant::now()),
             said: None,
             calibration: 0,
+            activation: 0,
         }
     }
 
     fn run(mut self) {
         loop {
             let snap = self.shared.snapshot();
+            self.activation = snap.activation;
             if snap.stop {
                 break;
             }
@@ -788,7 +819,7 @@ impl<P: Platform> Worker<P> {
                         Ended::Lost(why) | Ended::ModelsFailed(why) => {
                             let wait = self.retry.failed(Instant::now());
                             self.minute.error();
-                            self.shared.set_status(GazeStatus::Lost);
+                            self.set_status(GazeStatus::Lost);
                             self.say(
                                 GazeStatus::Lost,
                                 format!("{why}; trying again in {} s", wait.as_secs_f32()),
@@ -799,8 +830,12 @@ impl<P: Platform> Worker<P> {
             }
         }
         self.shared.slot.clear();
-        self.shared.set_status(GazeStatus::Off);
+        self.set_status(GazeStatus::Off);
         self.flush(GazeStatus::Off);
+    }
+
+    fn set_status(&self, s: GazeStatus) {
+        self.shared.set_status(s, self.activation);
     }
 
     /// Logs a change of state once, with why.
@@ -825,7 +860,7 @@ impl<P: Platform> Worker<P> {
     /// Without a timeout, the minute so far is logged first, as no line
     /// comes while asleep.
     fn sleep(&mut self, status: GazeStatus, generation: u64, timeout: Option<Duration>) {
-        self.shared.set_status(status);
+        self.set_status(status);
         self.shared.slot.clear();
         if timeout.is_some() {
             self.maybe_log(status);
@@ -934,7 +969,7 @@ impl<P: Platform> Worker<P> {
                 }
             },
         };
-        self.shared.set_status(GazeStatus::Starting);
+        self.set_status(GazeStatus::Starting);
         self.shared.progress();
         let mut models = match self.models.take() {
             Some(m) => m,
@@ -977,7 +1012,7 @@ impl<P: Platform> Worker<P> {
                 // The state from now, not once the camera has closed.
                 match &ended {
                     Ended::Lost(why) | Ended::ModelsFailed(why) => {
-                        self.shared.set_status(GazeStatus::Lost);
+                        self.set_status(GazeStatus::Lost);
                         // The calibration hears of it now too, so it can't
                         // end as done while the camera closes.
                         if let Some(n) = calibrating {
@@ -985,13 +1020,17 @@ impl<P: Platform> Worker<P> {
                         }
                     }
                     Ended::Uncalibrated(g) if *g == self.shared.generation() => {
-                        self.shared.set_status(GazeStatus::Uncalibrated);
+                        self.set_status(GazeStatus::Uncalibrated);
                     }
                     _ => {}
                 }
                 let closing = Instant::now();
                 drop(cam);
-                if !(retrying && matches!(ended, Ended::Lost(_))) {
+                // Still lost since the last warning, which the next one
+                // follows: no line of its own.
+                let still_lost = matches!(self.said, Some((GazeStatus::Lost, _)))
+                    && matches!(ended, Ended::Lost(_) | Ended::ModelsFailed(_));
+                if !still_lost {
                     tracing::info!(
                         close_ms = closing.elapsed().as_millis() as u64,
                         "gaze closed the camera"
@@ -1022,8 +1061,12 @@ impl<P: Platform> Worker<P> {
         let mut cadence = Cadence::for_camera(self.timing.frame_gap, camera.frame_rate());
         let mut first = true;
         let mut model_error_said = false;
-        // When the camera last gave a frame, and since when every frame's
-        // models have failed.
+        // A retry after Lost adds no lines until the models work on a
+        // frame: a try that fails again is the next warning's to say.
+        let mut quiet = matches!(self.said, Some((GazeStatus::Lost, _)));
+        let mut first_logged = false;
+        // When the camera last gave a frame gaze can use, and since when
+        // every frame's models have failed.
         let mut last_frame = Instant::now();
         let mut failing_since: Option<Instant> = None;
         let stall = self.timing.stall;
@@ -1033,6 +1076,9 @@ impl<P: Platform> Worker<P> {
                 if snap.stop {
                     return Ended::Changed;
                 }
+                // Off and on again within one read: the camera stays, and
+                // the next frame's state is for this activation.
+                self.activation = snap.activation;
                 match (&mut sink, snap.want) {
                     (Sink::Track(tracker), Want::Run) => match self.tracker(info, &snap.monitors) {
                         Ok(t) => **tracker = t,
@@ -1055,17 +1101,20 @@ impl<P: Platform> Worker<P> {
             // The estimate is for the setup of this generation.
             let tag = generation;
             let mut delivered = false;
+            let mut usable = false;
             let mut outcome: Option<Outcome> = None;
             let mut model_error: Option<ModelError> = None;
             let read = camera.read(&mut |frame: &Frame<'_>| {
                 delivered = true;
+                let ok = frame.check().is_ok();
+                usable |= ok;
                 let start = Instant::now();
                 if !cadence.take(start) {
                     return;
                 }
                 let at = Timestamp::now();
                 let mut o = Outcome::default();
-                if frame.check().is_ok() {
+                if ok {
                     o.ran = true;
                     let size = (frame.width, frame.height);
                     if head.as_ref().is_none_or(|(s, _)| *s != size) {
@@ -1125,35 +1174,42 @@ impl<P: Platform> Worker<P> {
                 return Ended::Lost(why);
             }
             if delivered {
-                last_frame = Instant::now();
                 self.minute.frame_read();
+            }
+            if usable {
+                last_frame = Instant::now();
             } else if last_frame.elapsed() >= stall {
-                // Reads that return without a frame, again and again.
+                // Reads that give no frame, or only frames that fail the
+                // check, again and again.
                 self.shared.slot.clear();
                 return Ended::Lost(format!(
-                    "the camera gave no frame for {} s",
+                    "the camera gave no usable frame for {} s",
                     stall.as_secs_f32()
                 ));
             }
             if let Some(o) = outcome {
-                // The back-off starts over once the models have run on a
-                // frame, face or not: a camera that opens and reads, with
-                // models that fail, keeps waiting longer.
+                first = false;
+                // The models ran on the frame, face or not, without an
+                // error: the back-off starts over, and the next Lost or
+                // other state is news. A camera that opens and reads, with
+                // models that fail, keeps waiting longer and logs nothing
+                // new.
                 if !o.error {
                     self.retry.reset();
+                    self.said = None;
+                    quiet = false;
                 }
-                if first {
-                    first = false;
+                if !first_logged && !quiet {
+                    first_logged = true;
                     tracing::info!(
                         first_frame_ms = opened.elapsed().as_millis() as u64,
                         "gaze is reading {}",
                         info.name
                     );
-                    // Reading: the next Lost or other state is news.
-                    self.said = None;
                 }
                 if let Some(e) = &model_error
                     && !model_error_said
+                    && !quiet
                 {
                     tracing::warn!("gaze: a face model failed on a frame: {e}");
                     model_error_said = true;
@@ -1183,7 +1239,7 @@ impl<P: Platform> Worker<P> {
                 } else {
                     GazeStatus::NoFace
                 };
-                self.shared.set_status(status);
+                self.set_status(status);
                 self.shared.progress();
                 self.maybe_log(status);
             }
