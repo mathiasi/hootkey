@@ -13,8 +13,8 @@
 //!   let go.
 //! - **Paused** from the tray, while the session is locked or asleep, and
 //!   after [`Timing::idle`] without input. The app tells [`GazeControl`].
-//!   The camera is closed after the frame being read: at 5 fps, within
-//!   0.2 s and the close.
+//!   A read waiting for a frame is ended at once, and the camera closed
+//!   (D-071): within the close, after the models if they are on a frame.
 //! - **Uncalibrated:** no `gaze.json` for this camera and these monitors.
 //!   The camera isn't opened, so its light stays off, until a calibration
 //!   is there ([`GazeControl::reload_calibration`]).
@@ -25,8 +25,10 @@
 //! - **Lost:** no camera matches, it can't be opened, another app is
 //!   reading it (D-063), a read fails, or the models don't load. Tried
 //!   again after [`Timing::retry_first`], doubling up to
-//!   [`Timing::retry_max`]. A read that hangs shows as Lost after
-//!   [`Timing::stall`].
+//!   [`Timing::retry_max`]. A read that gives no frame for
+//!   [`Timing::stall`] is ended, and the camera closed and tried again.
+//!   A close that hangs holds the thread: no other camera is opened, and
+//!   on shows Lost after the stall (D-071).
 //! - While off, paused or uncalibrated the thread waits on a condition
 //!   variable with no timeout: it uses no cycles until something changes.
 //! - **Once a minute,** while it is awake, a line in `hootkey.log`: frames
@@ -109,7 +111,8 @@ pub struct Timing {
     /// doubles it, up to `retry_max`.
     pub retry_first: Duration,
     pub retry_max: Duration,
-    /// A camera read that gives no frame this long shows as Lost.
+    /// A camera that gives no usable frame this long is lost: the read is
+    /// ended, and the camera closed and tried again.
     pub stall: Duration,
     /// The log line's period.
     pub log_every: Duration,
@@ -372,6 +375,15 @@ struct Calibrating {
 
 #[derive(Debug, Default)]
 struct Control {
+    /// The open camera's [`Wake`](crate::camera::Wake), while the thread
+    /// reads it: each change the thread must see ends its wait for a frame
+    /// (D-071).
+    waker: Option<Arc<dyn crate::camera::Wake>>,
+    /// Called at the top of each pass of the read loop, before the thread
+    /// looks at the control: a test makes a change there, between two
+    /// reads.
+    #[cfg(test)]
+    between_reads: Option<Arc<dyn crate::camera::Wake>>,
     inputs: Inputs,
     monitors: Vec<Monitor>,
     calibrating: Option<Calibrating>,
@@ -441,6 +453,9 @@ impl Shared {
             self.wanted.store(want_code(after), Ordering::SeqCst);
             self.generation.fetch_add(1, Ordering::SeqCst);
             self.changed.notify_all();
+            if let Some(w) = &c.waker {
+                w.wake();
+            }
         }
     }
 
@@ -707,7 +722,7 @@ impl Drop for Gaze {
                 let _ = t.join();
             }
         } else {
-            // A camera read that never returns would hold the app here.
+            // A close that never returns would hold the app here (D-071).
             tracing::warn!(
                 "the gaze thread didn't end within {} ms; left to end by itself",
                 self.join.as_millis()
@@ -735,6 +750,35 @@ enum Ended {
     /// The models failed on every frame for [`Timing::stall`]: lost, and
     /// they are loaded again on the next try.
     ModelsFailed(String),
+}
+
+/// The camera's [`Wake`](crate::camera::Wake), in the control while the
+/// thread reads it, so a change ends the read's wait at once (D-071).
+/// Taken out when the read ends, before the camera closes.
+struct Reading(Arc<Shared>);
+
+impl Reading {
+    fn new(shared: &Arc<Shared>, wake: Arc<dyn crate::camera::Wake>) -> Self {
+        lock(&shared.control).waker = Some(wake);
+        Self(Arc::clone(shared))
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        lock(&self.0.control).waker = None;
+    }
+}
+
+#[cfg(test)]
+impl Shared {
+    /// Runs a test's hook between two reads, outside the control's lock.
+    fn between_reads(&self) {
+        let hook = lock(&self.control).between_reads.clone();
+        if let Some(hook) = hook {
+            hook.wake();
+        }
+    }
 }
 
 /// One frame's outcome.
@@ -1089,7 +1133,17 @@ impl<P: Platform> Worker<P> {
         let mut last_frame = Instant::now();
         let mut failing_since: Option<Instant> = None;
         let stall = self.timing.stall;
+        let _reading = Reading::new(&self.shared, camera.waker());
+        // The generation and activation the frame on its way was asked for
+        // in, if one is. A read that gives no frame leaves it on its way, to
+        // come to a later read (D-071).
+        let mut asked_in: Option<(u64, u64)> = None;
+        // A change was taken on since the last read: the wake it left may
+        // end the next read at once (D-071).
+        let mut took_change = false;
         loop {
+            #[cfg(test)]
+            self.shared.between_reads();
             if self.shared.generation() != generation {
                 let snap = self.shared.snapshot();
                 if snap.stop {
@@ -1111,6 +1165,7 @@ impl<P: Platform> Worker<P> {
                     _ => return Ended::Changed,
                 }
                 generation = snap.generation;
+                took_change = true;
                 // The control may have changed again while the tracker was
                 // made: look before the next read.
                 continue;
@@ -1124,13 +1179,25 @@ impl<P: Platform> Worker<P> {
             let mut refused = false;
             let mut outcome: Option<Outcome> = None;
             let mut model_error: Option<ModelError> = None;
-            let read = camera.read(&mut |frame: &Frame<'_>| {
+            // A read waits no longer than the stall allows (D-071).
+            let timeout = stall.saturating_sub(last_frame.elapsed());
+            // The frame this read gets was asked for before the control
+            // last changed: it sets nothing (D-071).
+            let (asked_generation, asked_activation) =
+                *asked_in.get_or_insert((generation, self.activation));
+            let stale = asked_generation != generation;
+            let read = camera.read(timeout, &mut |frame: &Frame<'_>| {
                 delivered = true;
                 if frame.check().is_err() {
                     // Refused, before the schedule: no estimate from it, no
                     // sample for a calibration, and the next frame finds the
                     // face afresh.
                     refused = true;
+                    // Unless it was asked for before the change: it sets
+                    // nothing (D-071).
+                    if stale {
+                        return;
+                    }
                     follower.reset();
                     if let Some((_, h)) = head.as_mut() {
                         h.reset();
@@ -1139,6 +1206,11 @@ impl<P: Platform> Worker<P> {
                     return;
                 }
                 usable = true;
+                // Counted as read, refused or not, but no estimate or state
+                // from it, as a frame read across a change gave none before.
+                if stale {
+                    return;
+                }
                 let start = Instant::now();
                 if !cadence.take(start) {
                     return;
@@ -1178,6 +1250,10 @@ impl<P: Platform> Worker<P> {
                 outcome = Some(o);
             });
             if let Err(e) = read {
+                // A frame asked for before an off and on, or a pause and
+                // resume, failed: the failure is that activation's, and the
+                // one now opens the camera again with no back-off (D-071).
+                self.activation = asked_activation;
                 // No estimate while the camera closes.
                 self.shared.slot.clear();
                 let why = match e {
@@ -1187,6 +1263,17 @@ impl<P: Platform> Worker<P> {
                 };
                 return Ended::Lost(why);
             }
+            // A change ended this read's wait, or the wake one left ended it
+            // at once: it had no full chance at a frame, so it makes no
+            // stall, and a frame that came meanwhile is the next read's
+            // (D-071).
+            let cut_short = took_change || self.shared.generation() != generation;
+            took_change = false;
+            // The next read asks for a frame afresh, unless the one asked
+            // for is still on its way.
+            if !camera.asked() {
+                asked_in = None;
+            }
             if delivered {
                 first = false;
                 self.minute.frame_read();
@@ -1195,16 +1282,23 @@ impl<P: Platform> Worker<P> {
                 // An error, counted before the stall can end the try; no
                 // frame of the models'.
                 self.minute.error();
-                self.set_status(GazeStatus::NoFace);
+                // A frame asked for before the change says nothing of the
+                // face now (D-071).
+                if !stale {
+                    self.set_status(GazeStatus::NoFace);
+                }
             }
             if usable {
                 last_frame = Instant::now();
                 // The watchdog's progress: a frame gaze can use, whether
                 // the models ran on it or the schedule skipped it.
                 self.shared.progress();
-            } else if last_frame.elapsed() >= stall {
+            } else if !cut_short && last_frame.elapsed() >= stall {
                 // Reads that give no frame, or only frames that fail the
-                // check, again and again.
+                // check, again and again. If the time ran out on a frame
+                // asked for before an off and on, or a pause and resume, it
+                // is that activation's, as a failure is (D-071).
+                self.activation = asked_activation;
                 self.shared.slot.clear();
                 return Ended::Lost(format!(
                     "the camera gave no usable frame for {} s",
