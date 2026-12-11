@@ -22,8 +22,8 @@
 pub(crate) mod gpu;
 mod window;
 
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use hootkey_core::{GlobalPoint, Monitor, MonitorId, PhysicalKey, Point, Timestamp};
@@ -170,12 +170,17 @@ enum Command {
     Raise,
 }
 
+/// The dot on a monitor and when it was first handed to the compositor,
+/// written by its render thread.
+type Drawn = Arc<Mutex<Option<(Point, Timestamp)>>>;
+
 struct OverlayThread {
     monitor: MonitorId,
     tid: u32,
     commands: Sender<Command>,
     handle: JoinHandle<()>,
     device: Option<OverlayDevice>,
+    drawn: Drawn,
 }
 
 impl OverlayThread {
@@ -301,10 +306,12 @@ impl OverlayRenderer for WinOverlay {
             let (ready_tx, ready_rx) = channel();
             let (monitor, style, presented) = (m.clone(), self.style, self.presented.clone());
             let (warm_up, marker) = (self.warm_up.clone(), self.marker);
+            let drawn = Drawn::default();
             let options = Options {
                 style,
                 marker,
                 readable: self.readable,
+                drawn: Arc::clone(&drawn),
             };
             let handle = thread::Builder::new()
                 .name(format!("hootkey-overlay-{}", m.id.0))
@@ -331,6 +338,7 @@ impl OverlayRenderer for WinOverlay {
                 commands: tx,
                 handle,
                 device,
+                drawn,
             });
         }
         Ok(())
@@ -370,6 +378,12 @@ impl OverlayRenderer for WinOverlay {
             .send(Command::Target(None, text.to_owned()));
         Ok(())
     }
+
+    fn target_drawn(&self, monitor: MonitorId, at: Point) -> Option<Timestamp> {
+        let t = self.thread(monitor).ok()?;
+        let drawn = *t.drawn.lock().unwrap_or_else(PoisonError::into_inner);
+        drawn.filter(|&(p, _)| p == at).map(|(_, when)| when)
+    }
 }
 
 /// Calibration's caption and note text, in logical pixels.
@@ -383,12 +397,12 @@ const DOT_RADIUS: f32 = 14.0;
 /// The dark middle of the dot, for the eye to rest on.
 const DOT_PUPIL: f32 = 3.0;
 
-/// How a render thread draws.
-#[derive(Clone, Copy)]
+/// How a render thread draws, and where it says which dot it drew.
 struct Options {
     style: Style,
     marker: bool,
     readable: bool,
+    drawn: Drawn,
 }
 
 /// The thread's id, and its device if the overlay is readable.
@@ -443,6 +457,9 @@ struct Renderer {
     typed: Vec<PhysicalKey>,
     /// Calibration's dot, if any, and its caption, or a note.
     target: Option<(Option<Point>, String)>,
+    /// The dot on screen and when it first was, for
+    /// [`OverlayRenderer::target_drawn`].
+    drawn: Drawn,
     shown: bool,
     suspended: bool,
     /// The measuring marker's even and odd brushes, when it is on.
@@ -457,6 +474,7 @@ impl Renderer {
             style,
             marker,
             readable,
+            drawn,
         } = options;
         let (size, scale) = (m.size_px, m.scale);
         let window = Window::new(m)?;
@@ -499,11 +517,23 @@ impl Renderer {
             hints: Vec::new(),
             typed: Vec::new(),
             target: None,
+            drawn,
             shown: false,
             suspended: false,
             markers,
             shows: 0,
         })
+    }
+
+    /// The dot at `at` is on screen, or with None, no dot is. A dot that
+    /// was there already keeps its time: only its caption changed.
+    fn set_drawn(&self, at: Option<Point>) {
+        let mut drawn = self.drawn.lock().unwrap_or_else(PoisonError::into_inner);
+        match at {
+            Some(p) if drawn.is_some_and(|(q, _)| q == p) => {}
+            Some(p) => *drawn = Some((p, Timestamp::now())),
+            None => *drawn = None,
+        }
     }
 
     fn set_window_shown(&mut self, shown: bool) {
@@ -528,6 +558,7 @@ impl Renderer {
                     self.hints = hints;
                     self.typed.clear();
                     self.target = None;
+                    self.set_drawn(None);
                     self.shows += 1;
                     showed = true;
                 }
@@ -541,6 +572,7 @@ impl Renderer {
                 Command::Hide => {
                     self.hints.clear();
                     self.target = None;
+                    self.set_drawn(None);
                 }
                 Command::Suspend(s) => self.suspended = s,
                 Command::Raise => {
@@ -566,6 +598,7 @@ impl Renderer {
                     self.window.raise_if_covered();
                 }
                 self.set_window_shown(true);
+                self.set_drawn(at);
             }
             return;
         }
