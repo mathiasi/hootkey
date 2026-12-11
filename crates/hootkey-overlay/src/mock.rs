@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use hootkey_core::{Monitor, MonitorId, PhysicalKey, Point};
+use hootkey_core::{Monitor, MonitorId, PhysicalKey, Point, Timestamp};
 
 use crate::{Hint, OverlayError, OverlayRenderer};
 
@@ -49,6 +49,8 @@ impl OverlayLog {
 pub struct MockOverlay {
     prepared: Vec<MonitorId>,
     log: OverlayLog,
+    /// The dot on screen, and when it was drawn: at once, here.
+    drawn: Option<(MonitorId, Point, Timestamp)>,
 }
 
 impl MockOverlay {
@@ -85,6 +87,7 @@ impl OverlayRenderer for MockOverlay {
 
     fn hide_all(&mut self) {
         self.log.push(OverlayCall::HideAll);
+        self.drawn = None;
     }
 
     fn show_target(
@@ -101,6 +104,9 @@ impl OverlayRenderer for MockOverlay {
             at,
             caption: caption.to_owned(),
         });
+        if !self.drawn.is_some_and(|(m, p, _)| (m, p) == (monitor, at)) {
+            self.drawn = Some((monitor, at, Timestamp::now()));
+        }
         Ok(())
     }
 
@@ -112,7 +118,16 @@ impl OverlayRenderer for MockOverlay {
             monitor,
             text: text.to_owned(),
         });
+        if self.drawn.is_some_and(|(m, ..)| m == monitor) {
+            self.drawn = None;
+        }
         Ok(())
+    }
+
+    fn target_drawn(&self, monitor: MonitorId, at: Point) -> Option<Timestamp> {
+        self.drawn
+            .filter(|&(m, p, _)| (m, p) == (monitor, at))
+            .map(|(.., t)| t)
     }
 }
 
@@ -158,18 +173,33 @@ mod tests {
         };
         let mut overlay = MockOverlay::new();
         overlay.prepare(&[monitor]).unwrap();
+        let at = Point::new(400, 300);
         overlay
-            .show_target(MonitorId(1), Point::new(400, 300), "Look at the dot")
+            .show_target(MonitorId(1), at, "Look at the dot")
             .unwrap();
+        let drawn = overlay.target_drawn(MonitorId(1), at);
+        assert!(drawn.is_some());
+        // A new caption isn't a new dot.
+        overlay
+            .show_target(MonitorId(1), at, "Face not found")
+            .unwrap();
+        assert_eq!(overlay.target_drawn(MonitorId(1), at), drawn);
+        assert_eq!(overlay.target_drawn(MonitorId(1), Point::new(1, 1)), None);
         overlay.show_note(MonitorId(1), "Saved").unwrap();
+        assert_eq!(overlay.target_drawn(MonitorId(1), at), None);
         overlay.hide_all();
         assert_eq!(
             overlay.log().calls(),
             [
                 OverlayCall::Target {
                     monitor: MonitorId(1),
-                    at: Point::new(400, 300),
+                    at,
                     caption: "Look at the dot".into()
+                },
+                OverlayCall::Target {
+                    monitor: MonitorId(1),
+                    at,
+                    caption: "Face not found".into()
                 },
                 OverlayCall::Note {
                     monitor: MonitorId(1),

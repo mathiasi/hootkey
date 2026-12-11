@@ -163,6 +163,16 @@ pub trait OverlayRenderer {
         let _ = text;
         Err(OverlayError::Unsupported(monitor))
     }
+
+    /// When the dot [`OverlayRenderer::show_target`] put at `at` on
+    /// `monitor` was handed to the compositor: the first time it was, not
+    /// again for a new caption. None until then, once it has moved or been
+    /// taken down, and on a backend without dots. Calibration's samples
+    /// count from here.
+    fn target_drawn(&self, monitor: MonitorId, at: Point) -> Option<Timestamp> {
+        let _ = (monitor, at);
+        None
+    }
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -272,6 +282,7 @@ mod tests {
             HintsOnly.show_note(m, "Saved"),
             Err(OverlayError::Unsupported(m))
         );
+        assert_eq!(HintsOnly.target_drawn(m, Point::new(1, 2)), None);
     }
 
     #[test]

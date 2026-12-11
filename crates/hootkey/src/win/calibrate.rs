@@ -17,8 +17,9 @@
 //!
 //! Calibration needs hints running: it draws on their overlays and grabs
 //! the keyboard through their hook. A pause, the lock or new displays end
-//! it. Its samples are for the dots drawn: a dot that can't be drawn ends
-//! it, and the displays are read again before it is saved.
+//! it. Its samples are for the dots drawn: each dot's time starts when its
+//! overlay says it was drawn, a dot that can't be drawn ends it, and the
+//! displays are read again before it is saved.
 
 #![forbid(unsafe_code)]
 
@@ -59,8 +60,8 @@ pub enum Calibrate {
 pub struct Dots {
     flow: Flow,
     events: Receiver<CalibrationEvent>,
-    /// The dot drawn now, so only a change is drawn.
-    drawn: Option<View>,
+    /// The dot last sent to the overlay, so only a change is sent.
+    sent: Option<View>,
 }
 
 /// The tone for a sound: higher for the samples' start, as Spike N's
@@ -163,7 +164,7 @@ impl App {
         self.calibrate = Some(Calibrate::Dots(Box::new(Dots {
             flow,
             events,
-            drawn: None,
+            sent: None,
         })));
         self.window.set_timer(TIMER_CALIBRATE, TICK_MS);
         self.calibration_tick();
@@ -178,6 +179,13 @@ impl App {
             self.window.kill_timer(TIMER_CALIBRATE);
             return;
         };
+        // Whether the dot is up yet, before the frames read since: those
+        // read after it was drawn then count for it.
+        if let Some(View::Dot { monitor, at, .. }) = &dots.sent
+            && let Some(drawn) = r.engine.parts_mut().overlay.target_drawn(*monitor, *at)
+        {
+            dots.flow.drawn(drawn);
+        }
         for e in dots.events.try_iter() {
             dots.flow.event(e);
         }
@@ -192,11 +200,11 @@ impl App {
                 at,
                 ref caption,
             } => {
-                if dots.drawn.as_ref() == Some(&tick.view) {
+                if dots.sent.as_ref() == Some(&tick.view) {
                     return;
                 }
                 let moved = !matches!(
-                    dots.drawn,
+                    dots.sent,
                     Some(View::Dot { monitor: m, .. }) if m == monitor
                 );
                 let overlay = &mut r.engine.parts_mut().overlay;
@@ -204,7 +212,7 @@ impl App {
                     overlay.hide_all();
                 }
                 match overlay.show_target(monitor, at, caption) {
-                    Ok(()) => dots.drawn = Some(tick.view),
+                    Ok(()) => dots.sent = Some(tick.view),
                     // The samples would be for a dot that isn't there.
                     Err(e) => self.fail_calibration(&format!("the dot couldn't be drawn: {e}")),
                 }
@@ -511,6 +519,7 @@ mod tests {
             });
             f.event(CalibrationEvent::Frame { at, pose });
             f.tick(at);
+            f.drawn(at);
         }
         f.finish(1).unwrap()
     }
