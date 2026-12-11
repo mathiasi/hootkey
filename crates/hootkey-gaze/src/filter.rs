@@ -59,7 +59,8 @@ impl OneEuro {
     }
 
     /// The filtered value of `x` at `t` seconds. The first value passes
-    /// through; a value that isn't a number does too, and starts afresh.
+    /// through; a value that isn't a number does too, and starts afresh. So
+    /// does a value so far off that the speed overflows.
     pub fn filter(&mut self, t: f64, x: f64) -> f64 {
         let Some((t0, x0, dx0)) = self.last.filter(|_| x.is_finite()) else {
             self.last = x.is_finite().then_some((t, x, 0.0));
@@ -70,6 +71,11 @@ impl OneEuro {
         let edx = dx0 + alpha(self.params.d_cutoff_hz, dt) * (dx - dx0);
         let cutoff = self.params.min_cutoff_hz + self.params.beta * edx.abs();
         let y = x0 + alpha(cutoff, dt) * (x - x0);
+        if !(edx.is_finite() && y.is_finite()) {
+            // An outlier overflowed the speed: start afresh from this value.
+            self.last = Some((t, x, 0.0));
+            return x;
+        }
         self.last = Some((t, y, edx));
         y
     }
@@ -169,6 +175,18 @@ mod tests {
         assert!(f.filter(5.2, f64::NAN).is_nan());
         // After the NaN it starts afresh rather than staying NaN.
         assert_eq!(f.filter(5.4, -3.0), -3.0);
+    }
+
+    #[test]
+    fn an_overflowing_outlier_doesnt_stick() {
+        let mut f = OneEuro::new(OneEuroParams::SHORT);
+        let out: Vec<f64> = [0.0, 1e308, 0.0, 0.0, 0.0]
+            .iter()
+            .enumerate()
+            .map(|(i, &x)| f.filter(i as f64 * 0.2, x))
+            .collect();
+        assert!(out.iter().all(|v| v.is_finite()), "{out:?}");
+        assert_eq!(out[4], 0.0);
     }
 
     #[test]

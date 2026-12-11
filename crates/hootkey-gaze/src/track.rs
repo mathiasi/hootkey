@@ -52,6 +52,8 @@ impl Default for Tuning {
 pub enum TrackerError {
     #[error("the classifier tells {classifier} monitors apart, but {given} monitor IDs were given")]
     Monitors { classifier: usize, given: usize },
+    #[error("monitor {0:?} is given twice")]
+    Duplicate(MonitorId),
 }
 
 /// Turns each frame's head angles into an estimate.
@@ -67,7 +69,7 @@ pub struct Tracker {
 
 impl Tracker {
     /// `monitors[i]` is the monitor the classifier calls i: the
-    /// calibration's monitors as they are numbered now.
+    /// calibration's monitors as they are numbered now, each once.
     pub fn new(
         classifier: Classifier,
         monitors: Vec<MonitorId>,
@@ -78,6 +80,13 @@ impl Tracker {
                 classifier: classifier.monitors(),
                 given: monitors.len(),
             });
+        }
+        let twice = monitors
+            .iter()
+            .enumerate()
+            .find_map(|(i, id)| monitors[..i].contains(id).then_some(*id));
+        if let Some(id) = twice {
+            return Err(TrackerError::Duplicate(id));
         }
         Ok(Self {
             classifier,
@@ -261,10 +270,17 @@ mod tests {
     fn a_gap_forgets_the_last_monitor() {
         let mut t = tracker(&Tuning::START);
         hold(&mut t, 0, 5, 0.0, 0.0);
-        // The face comes back 2 s later, near the right monitor: the filter
-        // doesn't drag it from the middle, and the hysteresis doesn't hold.
-        let e = t.update(Timestamp(3000 * MS), angles(-16.0, 0.0)).unwrap();
-        assert_eq!(e.yaw_deg, -16.0);
+        // The face comes back 2 s later, a little nearer the right monitor
+        // than the middle one, by less than the margin: only a fresh start
+        // picks the right one. Nor does the filter drag it from the middle.
+        let mid = t.classifier.mean(1).unwrap();
+        let right = t.classifier.mean(2).unwrap();
+        let x = [mid[0] + 0.51 * (right[0] - mid[0]), 0.0];
+        let ranked = t.classifier.rank(x);
+        assert_eq!(ranked[0].monitor, 2);
+        assert!(ranked[1].distance - ranked[0].distance < Tuning::START.margin);
+        let e = t.update(Timestamp(3000 * MS), angles(x[0], x[1])).unwrap();
+        assert_eq!(e.yaw_deg, x[0] as f32);
         assert_eq!(e.monitor, RIGHT);
     }
 
@@ -285,6 +301,11 @@ mod tests {
                 classifier: 3,
                 given: 2
             })
+        );
+        let c = tracker(&Tuning::START).classifier;
+        assert_eq!(
+            Tracker::new(c, vec![LAPTOP, MIDDLE, LAPTOP], &Tuning::START).err(),
+            Some(TrackerError::Duplicate(LAPTOP))
         );
     }
 }

@@ -101,6 +101,9 @@ impl Classifier {
             [floored[1][1] / det, -floored[0][1] / det],
             [-floored[1][0] / det, floored[0][0] / det],
         ];
+        if !inverse.iter().flatten().all(|v| v.is_finite()) {
+            return Err(FitError::Singular);
+        }
         Ok(Self {
             means,
             pooled,
@@ -262,6 +265,12 @@ mod tests {
         assert_eq!(Classifier::fit(&s, [1.0, 0.0]), Err(FitError::Floors));
         s[2] = vec![[f64::NAN, 0.0]];
         assert_eq!(Classifier::fit(&s, FLOORS), Err(FitError::NoSamples(2)));
+        // Floors so small that the inverse overflows.
+        let one = [vec![[0.0, 0.0]], vec![[10.0, 0.0]]];
+        assert_eq!(
+            Classifier::fit(&one, [1e-160, 1.0]),
+            Err(FitError::Singular)
+        );
         // One sample each still fits: the floors alone are the spread.
         let one = Classifier::fit(&[vec![[0.0, 0.0]], vec![[10.0, 0.0]]], FLOORS).unwrap();
         assert!((one.separation(0, 1).unwrap() - 10.0).abs() < 1e-9);
