@@ -47,7 +47,7 @@ impl PointKind {
 }
 
 /// A monitor as calibrated.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct CalibratedMonitor {
     /// The monitor's stable device ID: display numbers don't outlive a
     /// change of display configuration, and the calibration must.
@@ -210,9 +210,14 @@ impl Calibration {
     /// any order. If not, gaze gives no estimate until the user calibrates
     /// again.
     pub fn same_setup(&self, camera: &str, monitors: &[CalibratedMonitor]) -> bool {
-        self.camera == camera
-            && self.monitors.len() == monitors.len()
-            && monitors.iter().all(|m| self.monitors.contains(m))
+        // Sorted copies, so a monitor given twice can't stand in for one
+        // that is missing.
+        let sorted = |m: &[CalibratedMonitor]| {
+            let mut v = m.to_vec();
+            v.sort();
+            v
+        };
+        self.camera == camera && sorted(&self.monitors) == sorted(monitors)
     }
 
     /// The file's text, pretty-printed JSON.
@@ -272,9 +277,9 @@ impl Calibration {
 /// What M4's report shows when calibration ends.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Report {
-    /// The two monitors whose means are closest. In a row of monitors that
-    /// is always a pair of neighbours. None if the classifier has fewer
-    /// than 2 monitors.
+    /// The two monitors whose means are closest, of any two: not only
+    /// neighbours, as M4 put it, so it can name two monitors that don't sit
+    /// side by side. None if the classifier has fewer than 2 monitors.
     pub closest: Option<Separation>,
     /// Each point, in the calibration's order.
     pub points: Vec<PointReport>,
@@ -490,6 +495,10 @@ mod tests {
             c
         };
         assert_eq!(strip(&back), strip(&cal));
+        assert_eq!(back.points.len(), cal.points.len());
+        for (a, b) in back.points.iter().zip(&cal.points) {
+            assert_eq!(a.samples.len(), b.samples.len());
+        }
         let pairs = back
             .points
             .iter()
@@ -588,6 +597,13 @@ mod tests {
         now[0].x += 100;
         assert!(!cal.same_setup("usb#vid_046d&pid_082d", &now));
         assert!(!cal.same_setup("usb#vid_046d&pid_082d", &cal.monitors[..2]));
+        // As many monitors, but one twice and one missing.
+        let twice = vec![
+            cal.monitors[0].clone(),
+            cal.monitors[0].clone(),
+            cal.monitors[1].clone(),
+        ];
+        assert!(!cal.same_setup("usb#vid_046d&pid_082d", &twice));
     }
 
     #[test]

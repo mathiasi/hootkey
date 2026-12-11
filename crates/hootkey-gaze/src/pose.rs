@@ -176,7 +176,7 @@ fn guess(
 }
 
 /// The summed squared reprojection error, pixels²; None if a point falls
-/// behind the camera or the sum isn't a number.
+/// behind the camera, isn't a finite number, or the sum isn't one.
 fn squared_error(
     shape: &[Vec3],
     image: &[[f64; 2]],
@@ -188,7 +188,7 @@ fn squared_error(
     for (x, u) in shape.iter().zip(image) {
         let rx = mul(r, *x);
         let p = [rx[0] + t[0], rx[1] + t[1], rx[2] + t[2]];
-        if p[2].is_nan() || p[2] < 1.0 {
+        if !(p.iter().all(|v| v.is_finite()) && p[2] >= 1.0) {
             return None;
         }
         let q = camera.project(p);
@@ -505,5 +505,14 @@ mod tests {
         let mut nan = image;
         nan[4][0] = f64::NAN;
         assert!(solve(&FACE, &nan, &camera(), None).is_none());
+        // A last pose infinitely far away would put every point on the
+        // principal point with no error: it is no start.
+        let centre = vec![[320.0, 240.0]; FACE.len()];
+        let far = Pose::new(Angles::default(), [0.0, 0.0, f64::INFINITY]);
+        let p = solve(&FACE, &centre, &camera(), Some(&far));
+        assert!(
+            p.is_none_or(|p| p.position.iter().all(|v| v.is_finite())),
+            "{p:?}"
+        );
     }
 }

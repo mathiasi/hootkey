@@ -18,6 +18,8 @@ pub const LANDMARKS: usize = 68;
 pub const POSE_LANDMARKS: [usize; 10] = [36, 39, 42, 45, 30, 48, 54, 8, 27, 33];
 
 const NOSE_TIP: usize = 30;
+/// The nose tip's place in [`POSE_LANDMARKS`].
+const NOSE_TIP_POINT: usize = 4;
 const RIGHT_EYE: std::ops::Range<usize> = 36..42;
 const LEFT_EYE: std::ops::Range<usize> = 42..48;
 
@@ -87,12 +89,16 @@ impl FaceShape {
         Ok(Self { points })
     }
 
-    /// Points already in the pose's axes, in [`POSE_LANDMARKS`]' order.
+    /// Points already in the pose's axes, in [`POSE_LANDMARKS`]' order, mm.
+    /// They are moved so the nose tip is the origin, as for the mean face.
     pub fn new(points: [Vec3; POSE_LANDMARKS.len()]) -> Result<Self, ShapeError> {
         if !points.iter().flatten().all(|v| v.is_finite()) {
             return Err(ShapeError::NotFinite);
         }
-        Ok(Self { points })
+        let nose = points[NOSE_TIP_POINT];
+        Ok(Self {
+            points: points.map(|p| [p[0] - nose[0], p[1] - nose[1], p[2] - nose[2]]),
+        })
     }
 
     pub fn points(&self) -> &[Vec3] {
@@ -182,6 +188,10 @@ mod tests {
         }
         assert_eq!(shape, FaceShape::new(FACE).unwrap());
         assert_eq!(FaceShape::GENERIC.points(), FACE);
+        assert_eq!(POSE_LANDMARKS[NOSE_TIP_POINT], NOSE_TIP);
+        // A shape given off its nose tip is moved onto it.
+        let shifted = FACE.map(|p| [p[0] + 10.0, p[1] - 5.0, p[2] + 600.0]);
+        assert_eq!(FaceShape::new(shifted).unwrap(), FaceShape::GENERIC);
     }
 
     #[test]
