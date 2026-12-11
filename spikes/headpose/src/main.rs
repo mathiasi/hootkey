@@ -13,8 +13,9 @@
 //! [--log-dir spikes/headpose/logs] [--setup JSON].
 //!
 //! `models` loads every model, prints its inputs and outputs, and runs the
-//! MediaPipe pair on a fixed synthetic pattern, to compare with the TFLite
-//! originals. It opens no camera.
+//! MediaPipe pair on a fixed synthetic pattern. It prints each output's
+//! first values and sum, to compare by hand with the TFLite originals'; it
+//! doesn't compare them itself. It opens no camera.
 //!
 //! Frames stay in memory. The preview window shows the camera's image with
 //! the landmarks; its pixels are never saved. The logs, in
