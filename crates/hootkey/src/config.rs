@@ -14,7 +14,7 @@ use serde::Deserialize;
 use tracing_subscriber::filter::{LevelFilter, Targets};
 
 /// What the default file says differently on the Mac: what Caps Lock does
-/// there (D-069), its menu, and the Mac's names for the modifiers.
+/// there (D-072), its menu, and the Mac's names for the modifiers.
 #[cfg(target_os = "macos")]
 macro_rules! by_platform {
     (title) => {
@@ -836,7 +836,7 @@ mod tests {
     #[test]
     fn the_default_hotkey_is_caps_lock_on_every_platform() {
         let file: File = toml::from_str(DEFAULT_FILE).unwrap();
-        // D-014, and on the Mac D-069, through the remap to F18.
+        // D-014, and on the Mac D-072, through the remap to F18.
         assert_eq!(file.hotkey, "CapsLock");
         assert_eq!(Hotkey::DEFAULT, Hotkey::CAPS_LOCK);
         assert_eq!(parse_hotkey(&file.hotkey), Ok(Hotkey::DEFAULT));

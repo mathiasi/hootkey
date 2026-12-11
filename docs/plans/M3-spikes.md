@@ -162,7 +162,7 @@ Answered on 2026-11-25 by approving the plan as drafted.
    - **Left to you;** Spike H runs without it.
 3. **May Hootkey remap Caps Lock while it runs,** if a tap can't swallow it? The alternative is another default hotkey on the Mac.
    - **Left until Spike I** shows what a tap can do.
-   - **Measured 2026-12-11** ([I-keys.md](../spikes/I-keys.md), "Caps Lock remapped"): the remap passes the Caps Lock rule's two counts, and its 10 ms from the event's timestamp, and is put back however the spike ends. You chose it for Hootkey the same day: D-069.
+   - **Measured 2026-12-11** ([I-keys.md](../spikes/I-keys.md), "Caps Lock remapped"): the remap passes the Caps Lock rule's two counts, and its 10 ms from the event's timestamp, and is put back however the spike ends. You chose it for Hootkey the same day: D-072.
 4. **Test the freeze?** It may need a forced restart. I suggest no for now: design for it, and ask again before a release.
    - **Answer:** no.
 5. **May we use `_AXUIElementGetWindow`,** if process and bounds turn out ambiguous? I suggest only then.

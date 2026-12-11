@@ -48,7 +48,7 @@ pub struct Hotkey {
 }
 
 impl Hotkey {
-    /// Caps Lock alone, the default (D-014, and D-069 on the Mac). A hotkey
+    /// Caps Lock alone, the default (D-014, and D-072 on the Mac). A hotkey
     /// with Alt makes apps such as Notepad show their menu access keys.
     /// Shift + Caps Lock still toggles caps lock, because the hotkey matches
     /// only with no modifier held. On the Mac, where Caps Lock is F18 while
@@ -58,7 +58,7 @@ impl Hotkey {
         key: PhysicalKey::CapsLock,
     };
 
-    /// ⌘⇧Space, the Mac's default until D-069 (D-032). An event tap alone
+    /// ⌘⇧Space, the Mac's default until D-072 (D-032). An event tap alone
     /// can't make Caps Lock a hotkey there: macOS switches caps lock on even
     /// when its events are dropped. Caps Lock mapped to F18 below the tap
     /// can ([`macremap`]).
@@ -72,7 +72,7 @@ impl Hotkey {
     };
 
     /// The default on every platform (D-014). On the Mac, the tap maps
-    /// Caps Lock to F18 while it runs (D-069).
+    /// Caps Lock to F18 while it runs (D-072).
     pub const DEFAULT: Self = Self::CAPS_LOCK;
 }
 
@@ -119,7 +119,7 @@ pub enum InputError {
     #[error("the keyboard hook is already running")]
     AlreadyStarted,
     /// macOS: Caps Lock couldn't be mapped to F18, which a hotkey with Caps
-    /// Lock needs there (D-069).
+    /// Lock needs there (D-072).
     #[error("couldn't map Caps Lock to F18 for the hotkey: {0}")]
     Remap(String),
     #[error("input failed: {0}")]

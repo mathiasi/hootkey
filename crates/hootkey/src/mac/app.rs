@@ -191,7 +191,7 @@ struct App {
     watchdog: Option<Thread>,
     /// Providers being ended.
     stopping: Vec<JoinHandle<()>>,
-    /// Puts Caps Lock back if Hootkey ends without doing so (D-069).
+    /// Puts Caps Lock back if Hootkey ends without doing so (D-072).
     /// Started with the first remap.
     caps_guard: Option<Guard>,
 }

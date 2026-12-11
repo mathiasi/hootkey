@@ -49,7 +49,7 @@ impl Paths {
     }
 
     /// Where this run's Caps Lock remap saves the original mapping, beside
-    /// the config file, until it's put back (D-069). A file for each run,
+    /// the config file, until it's put back (D-072). A file for each run,
     /// so that a run's guard only ever puts back its own.
     #[cfg(target_os = "macos")]
     pub fn caps_lock_remap(&self) -> PathBuf {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The Caps Lock guard (D-069): a process of its own that puts Caps Lock
+//! The Caps Lock guard (D-072): a process of its own that puts Caps Lock
 //! back when Hootkey ends without doing so.
 //!
 //! While Caps Lock is the hotkey, Caps Lock is mapped to F18 system-wide,

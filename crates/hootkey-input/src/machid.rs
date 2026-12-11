@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Caps Lock mapped to F18 in `UserKeyMapping`, and put back (D-069), with
+//! Caps Lock mapped to F18 in `UserKeyMapping`, and put back (D-072), with
 //! [`crate::macremap`]'s mapping.
 //!
 //! - **Setting it** goes through a simple HID event system client, which

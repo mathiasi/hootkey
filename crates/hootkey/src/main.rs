@@ -10,7 +10,7 @@
 //!   hootkey quit             asks the running Hootkey to quit
 //!
 //! On the Mac, `hootkey caps-lock-guard <file>` is the process the app
-//! starts to put Caps Lock back if it ends without doing so (D-069).
+//! starts to put Caps Lock back if it ends without doing so (D-072).
 //!
 //! A release build is a Windows GUI app, so it never opens a console. For
 //! `report` it borrows the console of the terminal it was started from.

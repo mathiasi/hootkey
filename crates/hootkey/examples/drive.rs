@@ -614,13 +614,13 @@ mod mac {
         });
     }
 
-    /// Caps Lock while Hootkey has it as F18 (D-069). An injected key never
+    /// Caps Lock while Hootkey has it as F18 (D-072). An injected key never
     /// passes through the remap, but Hootkey's tap takes F18 for Caps Lock
     /// all the same.
     const F18: u16 = hootkey_input::macremap::KVK_F18;
 
     /// Whether Hootkey's config has Caps Lock as the hotkey, its default
-    /// since D-069, rather than ⌘⇧Space, the default before. Read once.
+    /// since D-072, rather than ⌘⇧Space, the default before. Read once.
     fn hotkey_is_caps_lock() -> bool {
         static CAPS_LOCK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *CAPS_LOCK.get_or_init(|| {

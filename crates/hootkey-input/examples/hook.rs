@@ -22,7 +22,7 @@
 //!
 //!   hook [seconds]   (default 30, at most 55)
 //!
-//! The same, without tones; Caps Lock is F18 while it runs (D-069), and is
+//! The same, without tones; Caps Lock is F18 while it runs (D-072), and is
 //! put back when it ends; if it is killed, `hidutil property --set
 //! '{"UserKeyMapping":[]}'` puts it back. The tap ends after `seconds`,
 //! and a shell started first kills the example 5 s after that if it hasn't

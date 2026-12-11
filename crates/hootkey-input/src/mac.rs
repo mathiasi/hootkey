@@ -28,7 +28,7 @@
 //!   gets them, and its hotkeys, for the app's minute line
 //!   ([`MacKeyboard::take_stats`]).
 //! - With Caps Lock in the hotkey, Caps Lock is mapped to F18 while the tap
-//!   runs (D-069, [`machid`]). macOS switches caps lock before any tap sees
+//!   runs (D-072, [`machid`]). macOS switches caps lock before any tap sees
 //!   Caps Lock, but it applies the mapping first, so the tap gets F18 and
 //!   gives `grab.rs` Caps Lock. A remapped Caps Lock that the hotkey doesn't
 //!   take, such as Shift + Caps Lock, is swallowed too, and a thread of its
@@ -958,7 +958,7 @@ impl TapContext {
         let flags = CGEvent::flags(Some(e)).0;
         let code = CGEvent::integer_value_field(Some(e), CGEventField::KeyboardEventKeycode);
         let code = u16::try_from(code).unwrap_or(u16::MAX);
-        // Caps Lock, while it's F18 (D-069).
+        // Caps Lock, while it's F18 (D-072).
         let remapped_caps = self.caps_toggle.is_some()
             && kind != CGEventType::FlagsChanged
             && code == macremap::KVK_F18;

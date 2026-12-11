@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Caps Lock as the Mac's hotkey (D-069): the parts of the remap that need
+//! Caps Lock as the Mac's hotkey (D-072): the parts of the remap that need
 //! no Mac, so that every platform tests them.
 //!
 //! macOS holds Caps Lock back and switches caps lock in
