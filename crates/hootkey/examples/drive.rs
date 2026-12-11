@@ -627,12 +627,14 @@ mod mac {
             let home = std::env::var_os("HOME").unwrap_or_default();
             let config = Path::new(&home).join("Library/Application Support/Hootkey/config.toml");
             let text = fs::read_to_string(config).unwrap_or_default();
-            let hotkey = text.lines().find_map(|line| {
-                let rest = line.trim().strip_prefix("hotkey")?.trim_start();
-                Some(rest.strip_prefix('=')?.trim().trim_matches('"').to_string())
-            });
-            // No file, or no line: the default.
-            hotkey.is_none_or(|h| h == "CapsLock")
+            // Read as the app reads it, so quotes and comments don't matter.
+            let hotkey = text
+                .parse::<toml::Table>()
+                .ok()
+                .and_then(|t| t.get("hotkey")?.as_str().map(str::to_owned));
+            // No file, no line, or a file that doesn't parse: the default,
+            // as the app falls back to it.
+            hotkey.is_none_or(|h| h.trim().eq_ignore_ascii_case("CapsLock"))
         })
     }
 

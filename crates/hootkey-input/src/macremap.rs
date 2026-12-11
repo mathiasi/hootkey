@@ -36,27 +36,30 @@ pub fn needs_remap(hotkey: Hotkey) -> bool {
 pub struct Mapping(pub Vec<(i64, i64)>);
 
 impl Mapping {
-    /// This mapping with Caps Lock going to F18, whatever it went to before.
-    pub fn merged(&self) -> Self {
+    /// Where Caps Lock goes in this mapping, if anywhere.
+    pub fn caps(&self) -> Option<i64> {
+        self.0
+            .iter()
+            .find(|&&(src, _)| src == CAPS_LOCK_USAGE)
+            .map(|&(_, dst)| dst)
+    }
+
+    /// This mapping with Caps Lock going to `dst`, or nowhere, and every
+    /// other entry as it is.
+    pub fn with_caps(&self, dst: Option<i64>) -> Self {
         let mut pairs = self.0.clone();
-        pairs.retain(|(src, _)| *src != CAPS_LOCK_USAGE);
-        pairs.push((CAPS_LOCK_USAGE, F18_USAGE));
+        pairs.retain(|&(src, _)| src != CAPS_LOCK_USAGE);
+        pairs.extend(dst.map(|dst| (CAPS_LOCK_USAGE, dst)));
         Self(pairs)
     }
 
-    /// This mapping without Caps Lock going to F18.
-    pub fn without_remap(&self) -> Self {
-        Self(
-            self.0
-                .iter()
-                .copied()
-                .filter(|&pair| pair != (CAPS_LOCK_USAGE, F18_USAGE))
-                .collect(),
-        )
+    /// This mapping with Caps Lock going to F18, whatever it went to before.
+    pub fn merged(&self) -> Self {
+        self.with_caps(Some(F18_USAGE))
     }
 
     pub fn has_remap(&self) -> bool {
-        self.0.contains(&(CAPS_LOCK_USAGE, F18_USAGE))
+        self.caps() == Some(F18_USAGE)
     }
 
     /// A key other than Caps Lock that this mapping sends to F18. While Caps
@@ -69,8 +72,7 @@ impl Mapping {
             .map(|&(src, _)| src)
     }
 
-    /// The saved form: what `hidutil property --set` takes, in decimal, so
-    /// that it can be put back by hand too.
+    /// What `hidutil property --set` takes, in decimal.
     pub fn to_json(&self) -> String {
         let pairs: Vec<String> = self
             .0
@@ -80,29 +82,27 @@ impl Mapping {
         format!("{{\"{KEY}\":[{}]}}", pairs.join(","))
     }
 
-    /// Reads what [`Mapping::to_json`] wrote.
+    /// Reads what [`Mapping::to_json`] wrote: an object whose `UserKeyMapping`
+    /// is an array of entries, each with a source and a destination that are
+    /// whole numbers. Anything else, an entry short of either included, is
+    /// refused, so that no half-read file is ever put back.
     pub fn from_json(text: &str) -> Result<Self, String> {
-        let numbers = |key: &str| -> Vec<i64> {
-            let pattern = format!("\"{key}\":");
-            text.match_indices(&pattern)
-                .filter_map(|(at, m)| {
-                    let rest = text[at + m.len()..].trim_start();
-                    let end = rest
-                        .find(|c: char| !c.is_ascii_digit())
-                        .unwrap_or(rest.len());
-                    rest[..end].parse().ok()
-                })
-                .collect()
-        };
-        let (sources, destinations) = (numbers(SRC), numbers(DST));
-        // A file cut short ends before its closing brackets.
-        if !text.contains(KEY)
-            || !text.trim_end().ends_with("]}")
-            || sources.len() != destinations.len()
-        {
-            return Err(format!("not a saved mapping: {text}"));
+        let refuse = |why: &str| format!("not a saved mapping ({why}): {text}");
+        let value: serde_json::Value =
+            serde_json::from_str(text).map_err(|e| refuse(&e.to_string()))?;
+        let entries = value
+            .get(KEY)
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| refuse("no UserKeyMapping array"))?;
+        let mut pairs = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let number = |key: &str| entry.get(key).and_then(serde_json::Value::as_i64);
+            match (number(SRC), number(DST)) {
+                (Some(src), Some(dst)) => pairs.push((src, dst)),
+                _ => return Err(refuse("an entry lacks a source or a destination")),
+            }
         }
-        Ok(Self(sources.into_iter().zip(destinations).collect()))
+        Ok(Self(pairs))
     }
 }
 
@@ -120,33 +120,119 @@ impl std::fmt::Display for Mapping {
     }
 }
 
-/// What a saved original asks for, when a remap ends or after a run that
-/// ended without putting it back.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Leftover {
-    /// Nothing was saved.
-    Nothing,
-    /// Caps Lock isn't F18 any more: a restart cleared the mapping, or
-    /// something else replaced it. Nothing is put back, so nothing that
-    /// isn't Hootkey's is undone; the saved file goes.
-    Stale,
-    /// Caps Lock is still F18: this original goes back.
-    Restore(Mapping),
-    /// Caps Lock is still F18, and the saved file can't be read: Caps Lock
-    /// going to F18 comes out of what is there.
-    Unreadable,
+/// Where Caps Lock went before the remap: the one entry Hootkey owns, and
+/// all that it saves and puts back. Every other entry of the mapping is
+/// read live each time, so a change made to one meanwhile stays.
+pub fn describe(before: Option<i64>) -> String {
+    before.map_or_else(|| "itself".to_string(), |dst| format!("0x{dst:X}"))
 }
 
-/// `saved` is the saved file's text, if there is one; `still_mapped`
-/// whether any keyboard still maps Caps Lock to F18.
-pub fn leftover(saved: Option<&str>, still_mapped: bool) -> Leftover {
-    let Some(text) = saved else {
-        return Leftover::Nothing;
-    };
-    if !still_mapped {
-        return Leftover::Stale;
+/// The saved form of `before`: a mapping of Caps Lock alone, or an empty
+/// one.
+pub fn save_form(before: Option<i64>) -> String {
+    Mapping::default().with_caps(before).to_json()
+}
+
+/// Reads what [`save_form`] wrote. A file of a whole mapping, as before,
+/// gives its Caps Lock entry. Text that isn't UTF-8, or isn't a whole saved
+/// mapping, or saves F18 itself as where Caps Lock went, is refused.
+pub fn read_form(bytes: &[u8]) -> Result<Option<i64>, String> {
+    let text = std::str::from_utf8(bytes).map_err(|e| format!("not UTF-8: {e}"))?;
+    let before = Mapping::from_json(text)?.caps();
+    if before == Some(F18_USAGE) {
+        return Err("it saves F18 as where Caps Lock went".into());
     }
-    Mapping::from_json(text).map_or(Leftover::Unreadable, Leftover::Restore)
+    Ok(before)
+}
+
+/// The keyboard's mapping once the remap is undone: Caps Lock back to
+/// `before`, the rest as it is now. `None` while Caps Lock isn't F18 there,
+/// so nothing that isn't Hootkey's is changed.
+pub fn undo(live: &Mapping, before: Option<i64>) -> Option<Mapping> {
+    live.has_remap().then(|| live.with_caps(before))
+}
+
+/// The keyboard's mapping with the remap: the rest as it is now. `None`
+/// while Caps Lock is F18 there already.
+pub fn redo(live: &Mapping) -> Option<Mapping> {
+    (!live.has_remap()).then(|| live.merged())
+}
+
+/// Where Caps Lock goes on the keyboards that don't map it to F18, which
+/// the remap is about to replace. `None` inside when it goes nowhere. An
+/// error when they disagree, or when every keyboard maps it to F18.
+pub fn replaced(keyboards: &[Mapping]) -> Result<Option<i64>, String> {
+    let mut found: Option<Option<i64>> = None;
+    for m in keyboards.iter().filter(|m| !m.has_remap()) {
+        match found {
+            Some(before) if before != m.caps() => {
+                return Err(format!(
+                    "the keyboards map Caps Lock differently ({} and {})",
+                    describe(before),
+                    describe(m.caps())
+                ));
+            }
+            _ => found = Some(m.caps()),
+        }
+    }
+    found.ok_or_else(|| "every keyboard maps Caps Lock to F18 already".into())
+}
+
+/// Before a remap starts: where Caps Lock went before it, and whether that
+/// must be saved first. `saved` is this run's own file, if it has one.
+/// - Another key going to F18 refuses it: the tap would take that key for
+///   Caps Lock.
+/// - With no keyboard mapping Caps Lock to F18, what Caps Lock goes to now
+///   is the one, saved afresh: an older file of this run's is out of date.
+/// - With one that does, only this run's own file says where Caps Lock went
+///   before. Without one, or with one that can't be read, it is refused:
+///   the F18 was left by a run whose remap wasn't put back, and saving it
+///   as the original would keep Caps Lock F18 for good.
+pub fn plan(
+    keyboards: &[Mapping],
+    saved: Option<Result<Option<i64>, String>>,
+) -> Result<(Option<i64>, bool), String> {
+    if let Some(src) = keyboards.iter().find_map(Mapping::other_to_f18) {
+        return Err(format!(
+            "0x{src:X} already goes to F18, and the tap would take it for Caps Lock"
+        ));
+    }
+    if !keyboards.iter().any(Mapping::has_remap) {
+        return Ok((replaced(keyboards)?, true));
+    }
+    match saved {
+        Some(Ok(before)) => Ok((before, false)),
+        Some(Err(e)) => Err(format!(
+            "Caps Lock is F18 already, and this run's saved entry can't be read ({e})"
+        )),
+        None => Err(
+            "Caps Lock is F18 already, left by a run whose remap couldn't be put back; \
+             that run's file is needed first"
+                .into(),
+        ),
+    }
+}
+
+/// What a run that ended without putting Caps Lock back left in its file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Leftover {
+    /// No file.
+    Nothing,
+    /// Where Caps Lock went before: it goes back there, wherever it is
+    /// still F18.
+    Before(Option<i64>),
+    /// The file can't be read as one: Caps Lock going to F18 comes out
+    /// instead, so Caps Lock is itself.
+    Unreadable(String),
+}
+
+/// `saved` is the file's bytes, if there is one.
+pub fn leftover(saved: Option<&[u8]>) -> Leftover {
+    match saved.map(read_form) {
+        None => Leftover::Nothing,
+        Some(Ok(before)) => Leftover::Before(before),
+        Some(Err(e)) => Leftover::Unreadable(e),
+    }
 }
 
 /// What the tap does with a remapped Caps Lock after `grab.rs` decided: it
@@ -166,6 +252,10 @@ mod tests {
     use crate::scancode;
 
     const A_TO_B: (i64, i64) = (0x7_0000_0004, 0x7_0000_0005);
+    const A_TO_C: (i64, i64) = (0x7_0000_0004, 0x7_0000_0006);
+    const B_TO_C: (i64, i64) = (0x7_0000_0005, 0x7_0000_0006);
+    const ESCAPE: i64 = 0x7_0000_0029;
+    const RIGHT_CTRL: i64 = 0x7_0000_00E4;
 
     #[test]
     fn json_round_trips() {
@@ -173,6 +263,7 @@ mod tests {
             Mapping::default(),
             Mapping(vec![(CAPS_LOCK_USAGE, F18_USAGE)]),
             Mapping(vec![A_TO_B, (CAPS_LOCK_USAGE, F18_USAGE)]),
+            Mapping(vec![(-1, -1)]),
         ] {
             assert_eq!(Mapping::from_json(&m.to_json()), Ok(m));
         }
@@ -184,17 +275,33 @@ mod tests {
     }
 
     #[test]
-    fn merging_replaces_caps_lock_and_keeps_the_rest() {
-        let m = Mapping(vec![(CAPS_LOCK_USAGE, 0x7_0000_0029), A_TO_B]).merged();
+    fn caps_lock_is_the_only_entry_changed() {
+        let m = Mapping(vec![(CAPS_LOCK_USAGE, ESCAPE), A_TO_B]).merged();
         assert_eq!(m, Mapping(vec![A_TO_B, (CAPS_LOCK_USAGE, F18_USAGE)]));
         assert!(m.has_remap());
-        assert_eq!(m.without_remap(), Mapping(vec![A_TO_B]));
+        assert_eq!(m.with_caps(None), Mapping(vec![A_TO_B]));
         assert_eq!(m.merged(), m);
+        assert_eq!(m.caps(), Some(F18_USAGE));
+        assert_eq!(Mapping(vec![A_TO_B]).caps(), None);
     }
 
     #[test]
     fn a_stranger_file_is_refused() {
-        assert!(Mapping::from_json("{\"Other\":[]}").is_err());
+        for text in [
+            "{\"Other\":[]}",
+            "{\"UserKeyMapping\":{}}",
+            // An entry with a source only, then one with a destination only:
+            // the counts match, but no entry is whole.
+            "{\"UserKeyMapping\":[{\"HIDKeyboardModifierMappingSrc\":1},{\"HIDKeyboardModifierMappingDst\":2}]}",
+            "{\"UserKeyMapping\":[{\"HIDKeyboardModifierMappingSrc\":1,\"HIDKeyboardModifierMappingDst\":\"2\"}]}",
+            "{\"UserKeyMapping\":[{\"HIDKeyboardModifierMappingSrc\":1.5,\"HIDKeyboardModifierMappingDst\":2}]}",
+        ] {
+            assert!(Mapping::from_json(text).is_err(), "{text}");
+        }
+        assert_eq!(
+            Mapping::from_json("{\"UserKeyMapping\":[]}"),
+            Ok(Mapping::default())
+        );
     }
 
     #[test]
@@ -211,11 +318,29 @@ mod tests {
     }
 
     #[test]
+    fn the_saved_form_is_where_caps_lock_went() {
+        for before in [None, Some(ESCAPE)] {
+            assert_eq!(read_form(save_form(before).as_bytes()), Ok(before));
+        }
+        // A whole mapping, as the first builds saved.
+        let old = Mapping(vec![A_TO_B, (CAPS_LOCK_USAGE, ESCAPE)]).to_json();
+        assert_eq!(read_form(old.as_bytes()), Ok(Some(ESCAPE)));
+        assert!(
+            read_form(
+                Mapping(vec![(CAPS_LOCK_USAGE, F18_USAGE)])
+                    .to_json()
+                    .as_bytes()
+            )
+            .is_err()
+        );
+        assert!(read_form(b"{\"UserKeyMapping\":[]}\xff").is_err());
+    }
+
+    #[test]
     fn another_key_going_to_f18_is_found() {
-        let right_ctrl = 0x7_0000_00E4;
         assert_eq!(
-            Mapping(vec![(right_ctrl, F18_USAGE)]).other_to_f18(),
-            Some(right_ctrl)
+            Mapping(vec![(RIGHT_CTRL, F18_USAGE)]).other_to_f18(),
+            Some(RIGHT_CTRL)
         );
         assert_eq!(
             Mapping(vec![(CAPS_LOCK_USAGE, F18_USAGE), A_TO_B]).other_to_f18(),
@@ -224,15 +349,71 @@ mod tests {
     }
 
     #[test]
-    fn only_a_remap_still_set_is_undone() {
-        let original = Mapping(vec![A_TO_B]);
-        let saved = original.to_json();
-        assert_eq!(leftover(None, true), Leftover::Nothing);
-        assert_eq!(leftover(None, false), Leftover::Nothing);
-        assert_eq!(leftover(Some(&saved), false), Leftover::Stale);
-        assert_eq!(leftover(Some(&saved), true), Leftover::Restore(original));
-        assert_eq!(leftover(Some("garbage"), true), Leftover::Unreadable);
-        assert_eq!(leftover(Some("garbage"), false), Leftover::Stale);
+    fn undoing_keeps_what_changed_meanwhile() {
+        // B -> C was added while Hootkey listened: it stays.
+        let live = Mapping(vec![A_TO_B, (CAPS_LOCK_USAGE, F18_USAGE), B_TO_C]);
+        assert_eq!(
+            undo(&live, Some(ESCAPE)),
+            Some(Mapping(vec![A_TO_B, B_TO_C, (CAPS_LOCK_USAGE, ESCAPE)]))
+        );
+        assert_eq!(undo(&live, None), Some(Mapping(vec![A_TO_B, B_TO_C])));
+        // Caps Lock isn't F18 there: nothing of Hootkey's to undo.
+        assert_eq!(undo(&Mapping(vec![A_TO_B]), None), None);
+        assert_eq!(undo(&Mapping(vec![(CAPS_LOCK_USAGE, ESCAPE)]), None), None);
+    }
+
+    #[test]
+    fn redoing_merges_into_the_live_mapping() {
+        // A -> B became A -> C while the remap was lifted: A -> C stays.
+        let live = Mapping(vec![A_TO_C]);
+        assert_eq!(
+            redo(&live),
+            Some(Mapping(vec![A_TO_C, (CAPS_LOCK_USAGE, F18_USAGE)]))
+        );
+        assert_eq!(redo(&live.merged()), None);
+    }
+
+    #[test]
+    fn a_remap_saves_what_it_replaces() {
+        let plain = || Mapping(vec![A_TO_B]);
+        let escape = || Mapping(vec![(CAPS_LOCK_USAGE, ESCAPE)]);
+        let remapped = || plain().merged();
+        // Nothing is F18: what is there now is saved, over any older file.
+        assert_eq!(plan(&[plain()], None), Ok((None, true)));
+        assert_eq!(plan(&[escape()], Some(Ok(None))), Ok((Some(ESCAPE), true)));
+        assert!(plan(&[escape(), plain()], None).is_err());
+        // Something is F18: only this run's own file says what it replaced.
+        assert_eq!(
+            plan(&[remapped(), escape()], Some(Ok(Some(ESCAPE)))),
+            Ok((Some(ESCAPE), false))
+        );
+        assert!(plan(&[remapped()], None).is_err());
+        assert!(plan(&[remapped()], Some(Err("bad".into()))).is_err());
+        // Another key going to F18.
+        assert!(plan(&[Mapping(vec![(RIGHT_CTRL, F18_USAGE)])], None).is_err());
+        assert!(replaced(&[remapped()]).is_err());
+    }
+
+    #[test]
+    fn a_leftover_file_says_what_goes_back() {
+        assert_eq!(leftover(None), Leftover::Nothing);
+        assert_eq!(
+            leftover(Some(save_form(Some(ESCAPE)).as_bytes())),
+            Leftover::Before(Some(ESCAPE))
+        );
+        assert_eq!(
+            leftover(Some(save_form(None).as_bytes())),
+            Leftover::Before(None)
+        );
+        // Not UTF-8, or not JSON: the same fallback.
+        assert!(matches!(
+            leftover(Some(b"\xff\xfe")),
+            Leftover::Unreadable(_)
+        ));
+        assert!(matches!(
+            leftover(Some(b"garbage")),
+            Leftover::Unreadable(_)
+        ));
     }
 
     #[test]

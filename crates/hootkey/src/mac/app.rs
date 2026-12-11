@@ -19,7 +19,7 @@
 //! and wakes Chrome's trees. Pausing, losing Accessibility and quitting end
 //! it, on a thread of its own: it takes up to the messaging timeout.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::Path;
@@ -192,8 +192,27 @@ struct App {
     /// Providers being ended.
     stopping: Vec<JoinHandle<()>>,
     /// Puts Caps Lock back if Hootkey ends without doing so (D-072).
-    /// Started with the first remap.
+    /// Started with the first remap, and again if it ended.
     caps_guard: Option<Guard>,
+    /// A remap an earlier run left couldn't be put back: until it is, Caps
+    /// Lock isn't remapped, since saving where it goes now would save F18.
+    caps_unresolved: Cell<bool>,
+}
+
+/// Logs what was done with each remap of Caps Lock left over. Says whether
+/// any is still left.
+fn log_leftovers(done: Vec<Result<String, String>>) -> bool {
+    let mut left = false;
+    for done in done {
+        match done {
+            Ok(what) => tracing::warn!("a remap of Caps Lock was left over: {what}"),
+            Err(e) => {
+                left = true;
+                tracing::error!("a remap of Caps Lock was left over and couldn't be put back: {e}");
+            }
+        }
+    }
+    left
 }
 
 fn action_name(a: Action) -> &'static str {
@@ -267,7 +286,9 @@ impl App {
             }
             return;
         }
-        if macremap::needs_remap(self.settings.hotkey) && self.caps_guard.is_none() {
+        if macremap::needs_remap(self.settings.hotkey)
+            && !self.caps_guard.as_mut().is_some_and(Guard::alive)
+        {
             match Guard::spawn(&self.paths.caps_lock_remap()) {
                 Ok(guard) => self.caps_guard = Some(guard),
                 Err(e) => tracing::warn!(
@@ -308,6 +329,27 @@ impl App {
         }
     }
 
+    /// Before a remap, when a remap left by an earlier run couldn't be put
+    /// back at the start: tries again, and refuses the remap while any is
+    /// left. A hotkey without Caps Lock doesn't come here.
+    fn resolve_leftovers(&self) -> Result<(), String> {
+        if !self.caps_unresolved.get() {
+            return Ok(());
+        }
+        let own = self.paths.caps_lock_remap();
+        let left = log_leftovers(guard::restore_leftovers(&self.paths, Some(&own)));
+        self.caps_unresolved.set(left);
+        if left {
+            return Err(
+                "keyboard tap: a Caps Lock remap that an earlier run left couldn't be put back, \
+                 so Caps Lock isn't remapped again until it is (see above); \
+                 hotkey = \"Cmd+Shift+Space\" in the config needs no remap"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
     fn build(&self, monitors: Vec<Monitor>, a11y: Arc<MacA11y>) -> Result<Running, String> {
         let dog = self.watchdog.clone();
         let waker = move || {
@@ -316,6 +358,9 @@ impl App {
                 dog.unpark();
             }
         };
+        if macremap::needs_remap(self.settings.hotkey) {
+            self.resolve_leftovers()?;
+        }
         let mut keyboard = MacKeyboard::with_waker(waker).map_err(|e| format!("keyboard: {e}"))?;
         keyboard.set_restore_file(self.paths.caps_lock_remap());
         keyboard
@@ -1091,14 +1136,7 @@ pub fn run(measure: bool) -> ExitCode {
     let run_file = begin_run(&paths);
     // Before anything maps Caps Lock: remaps that runs, and their guards,
     // ended without putting back.
-    for done in guard::restore_leftovers(&paths) {
-        match done {
-            Ok(what) => tracing::warn!("a remap of Caps Lock was left over: {what}"),
-            Err(e) => {
-                tracing::error!("a remap of Caps Lock was left over and couldn't be put back: {e}");
-            }
-        }
-    }
+    let caps_unresolved = log_leftovers(guard::restore_leftovers(&paths, None));
     if measure && !measure::allowed() {
         // Lists Hootkey under Screen Recording, switched off.
         measure::ask();
@@ -1162,6 +1200,7 @@ pub fn run(measure: bool) -> ExitCode {
         watchdog,
         stopping: Vec::new(),
         caps_guard: None,
+        caps_unresolved: Cell::new(caps_unresolved),
     };
     APP.with(|a| *a.borrow_mut() = Some(app));
 

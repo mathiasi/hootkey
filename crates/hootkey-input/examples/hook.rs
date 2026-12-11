@@ -23,8 +23,9 @@
 //!   hook [seconds]   (default 30, at most 55)
 //!
 //! The same, without tones; Caps Lock is F18 while it runs (D-072), and is
-//! put back when it ends; if it is killed, `hidutil property --set
-//! '{"UserKeyMapping":[]}'` puts it back. The tap ends after `seconds`,
+//! put back when it ends. A guard, this example started again in a process
+//! of its own, puts it back if it is killed, by the watchdog or Ctrl+C.
+//! The tap ends after `seconds`,
 //! and a shell started first kills the example 5 s after that if it hasn't
 //! ended. Never change Accessibility while it runs: input is reported to
 //! freeze system-wide when it is revoked from an active tap.
@@ -44,7 +45,16 @@ fn main() {
 
     use hootkey_core::{DEFAULT_ALPHABET, PhysicalKey, Timestamp};
     use hootkey_input::mac::{self, MacKeyboard, MacLayout};
-    use hootkey_input::{HookEvent, Hotkey, KeyboardGrab, KeyboardLayout};
+    use hootkey_input::{HookEvent, Hotkey, KeyboardGrab, KeyboardLayout, machid};
+
+    // Started again as the Caps Lock guard of the run below.
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some(machid::GUARD_ARG) {
+        if let Some(file) = args.get(2) {
+            let _ = machid::guard(std::path::Path::new(file));
+        }
+        return;
+    }
 
     let seconds: u64 = std::env::args()
         .nth(1)
@@ -76,6 +86,14 @@ fn main() {
             return;
         }
     };
+    // Caps Lock is F18 while the tap runs: its guard puts it back if this
+    // process dies without doing so.
+    let restore =
+        std::env::temp_dir().join(format!("hootkey-hook-caps-{}.json", std::process::id()));
+    let guard = machid::Guard::spawn(&restore)
+        .inspect_err(|e| eprintln!("no Caps Lock guard, so a kill leaves Caps Lock as F18: {e}"))
+        .ok();
+    keyboard.set_restore_file(restore);
     let (tx, rx) = channel();
     if let Err(e) = keyboard.start(Hotkey::DEFAULT, tx) {
         eprintln!("could not start the tap: {e}");
@@ -140,6 +158,9 @@ fn main() {
     }
     let state = keyboard.state();
     keyboard.stop();
+    if let Some(guard) = guard {
+        guard.end();
+    }
     std::thread::sleep(Duration::from_millis(200));
     println!(
         "tap stopped ({state:?} before stopping, switched on again {} times); keys still down: {:?}",

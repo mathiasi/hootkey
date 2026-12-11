@@ -476,7 +476,7 @@ impl MacKeyboard {
         })
     }
 
-    /// Where a Caps Lock remap saves the original mapping before it changes
+    /// Where a Caps Lock remap saves where Caps Lock went before it changes
     /// anything ([`CapsRemap::apply`]). Without one, only this process puts
     /// it back.
     pub fn set_restore_file(&mut self, path: PathBuf) {
@@ -752,8 +752,8 @@ const TRUST_EVERY: u32 = 4;
 /// - Once a second it checks Accessibility. When Hootkey is no longer
 ///   allowed, the grab ends, the tap's thread is stopped, which removes the
 ///   tap, and Caps Lock is put back.
-/// - Four times a second, while Caps Lock is F18, it puts the original
-///   mapping back while secure input is on, and maps Caps Lock again after.
+/// - Four times a second, while Caps Lock is F18, it puts Caps Lock back
+///   while secure input is on, and maps it again after.
 fn watch(
     status: &Status,
     grabbed: &AtomicBool,
@@ -789,12 +789,14 @@ fn watch(
     }
 }
 
-/// Puts the original mapping back while secure input is on, so that Caps
-/// Lock switches caps lock where the tap sees no keys, and maps it to F18
-/// again after. An error is logged once until something changes.
+/// Puts Caps Lock back while secure input is on, so that Caps Lock switches
+/// caps lock where the tap sees no keys, and maps it to F18 again after.
+/// A lift or reapply that failed, perhaps on some keyboards only, is tried
+/// again at each look until it holds, even if secure input went back
+/// meanwhile. An error is logged once until something changes.
 fn follow_secure_input(remap: &mut CapsRemap, failed: &mut Option<String>) {
     let secure = secure_input();
-    if secure == remap.lifted() {
+    if remap.settled(secure) {
         return;
     }
     let done = if secure {

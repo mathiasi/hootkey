@@ -7,16 +7,23 @@
 //!   remapping letters, digits and punctuation only (Spike I's run 8). Every
 //!   keyboard must read it back within half a second, or the call on each
 //!   keyboard service is tried.
+//! - **Only Caps Lock's entry is Hootkey's.** Every change reads each
+//!   keyboard's mapping as it is now and replaces Caps Lock's entry alone
+//!   ([`crate::macremap::undo`], [`crate::macremap::redo`]), so an entry
+//!   changed meanwhile, by System Settings or hidutil, stays. A keyboard
+//!   where Caps Lock isn't F18 is left alone when the remap is undone. When
+//!   a keyboard can't be read, nothing is written.
 //! - **Putting it back.** The mapping is system-wide and outlives the
-//!   process. [`CapsRemap`] saves the original to a file, synced, before
-//!   anything changes, and deletes it once the keyboards read the original
-//!   back. A run that ended without putting it back leaves the file for
-//!   [`restore_leftover`]. The app's guard process calls it when Hootkey
-//!   ends, and the app calls it when it starts.
-//! - **Undoing only what is Hootkey's.** Whatever puts the original back
-//!   first checks that some keyboard still maps Caps Lock to F18
-//!   ([`crate::macremap::leftover`]). After a restart, or once something
-//!   else replaced the mapping, it changes nothing.
+//!   process. [`CapsRemap`] saves where Caps Lock went before to a file,
+//!   synced, before anything changes, and deletes it once the keyboards read
+//!   Caps Lock back. A run that ended without putting it back leaves the
+//!   file for [`restore_leftover`]. The app's guard process calls it when
+//!   Hootkey ends, and the app calls it when it starts.
+//! - **The guard,** [`Guard`]: a process of its own that runs
+//!   [`restore_leftover`] when the program that started it ends, whichever
+//!   way. It holds a lock beside the file until it's done, so that a new run
+//!   waits for it rather than writing the mapping at the same time
+//!   ([`wait_for_guard`]).
 //! - **Shift + Caps Lock:** [`set_caps_lock`] switches caps lock by hand.
 //! - **The client outlives its keyboards.** A keyboard's service client
 //!   borrows the event system client it came from: a property set on one
@@ -28,7 +35,10 @@ use std::ffi::c_void;
 use std::fs;
 use std::io::{self, Write};
 use std::marker::PhantomData;
+use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::ptr::{self, NonNull};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -38,7 +48,10 @@ use objc2_core_foundation::{
 };
 use objc2_core_graphics::{CGEventFlags, CGEventSource, CGEventSourceStateID};
 
-use crate::macremap::{DST, KEY, Leftover, Mapping, SRC, leftover};
+use crate::macremap::{
+    DST, KEY, Leftover, Mapping, SRC, describe, leftover, plan, read_form, redo, replaced,
+    save_form, undo,
+};
 
 /// `kIOHIDServiceCapsLockStateKey`.
 const CAPS_STATE: &str = "HIDCapsLockState";
@@ -180,61 +193,48 @@ impl Keyboard<'_> {
     }
 }
 
-/// The mapping the keyboards have now, if they all have the same.
-pub fn current() -> Result<Mapping, String> {
-    let client = Client::new()?;
-    let mut seen: Option<Mapping> = None;
-    for k in &client.keyboards() {
-        let m = k.mapping()?;
-        match &seen {
-            Some(first) if *first != m => {
-                return Err(format!(
-                    "the keyboards' mappings differ ({first} against {m})"
-                ));
-            }
-            _ => seen = Some(m),
-        }
-    }
-    seen.ok_or_else(|| "no keyboard among the HID services".into())
-}
-
-/// Whether any keyboard maps Caps Lock to F18 now. Not knowing is an
-/// error, not a no: with no keyboard to read, or one whose mapping can't be
-/// read, the saved original stays for a later try.
-pub fn still_mapped() -> Result<bool, String> {
-    let client = Client::new()?;
+/// Every keyboard's mapping now. An error when there's no keyboard, or one
+/// can't be read: then nothing may be written on what the mapping is.
+fn read_all<'a>(client: &'a Client) -> Result<Vec<(Keyboard<'a>, Mapping)>, String> {
     let keyboards = client.keyboards();
     if keyboards.is_empty() {
-        return Err(
-            "no keyboard among the HID services, so whether Caps Lock is F18 isn't known".into(),
-        );
+        return Err("no keyboard among the HID services".into());
     }
-    let mut unreadable = None;
-    for k in &keyboards {
-        match k.mapping() {
-            Ok(m) if m.has_remap() => return Ok(true),
-            Ok(_) => {}
-            Err(e) => unreadable = Some(e),
-        }
-    }
-    match unreadable {
-        Some(e) => Err(format!(
-            "a keyboard's mapping can't be read ({e}), so whether Caps Lock is F18 isn't known"
-        )),
-        None => Ok(false),
-    }
+    keyboards
+        .into_iter()
+        .map(|k| {
+            let m = k
+                .mapping()
+                .map_err(|e| format!("a keyboard's mapping can't be read: {e}"))?;
+            Ok((k, m))
+        })
+        .collect()
 }
 
-/// Whether every keyboard reads back `mapping`, within [`READ_BACK`].
-fn agrees(client: &Client, mapping: &Mapping) -> bool {
+/// Every keyboard's mapping now, as [`read_all`].
+fn mappings() -> Result<Vec<Mapping>, String> {
+    let client = Client::new()?;
+    Ok(read_all(&client)?.into_iter().map(|(_, m)| m).collect())
+}
+
+/// Whether every keyboard in `want` reads back its mapping, within
+/// [`READ_BACK`]; with `want` empty, every keyboard reads back `all`.
+fn reads_back(client: &Client, want: &[(Keyboard<'_>, Mapping)], all: Option<&Mapping>) -> bool {
     let start = Instant::now();
     loop {
-        let keyboards = client.keyboards();
-        if !keyboards.is_empty()
-            && keyboards
+        let done = match all {
+            Some(mapping) => {
+                let keyboards = client.keyboards();
+                !keyboards.is_empty()
+                    && keyboards
+                        .iter()
+                        .all(|k| k.mapping().is_ok_and(|m| m == *mapping))
+            }
+            None => want
                 .iter()
-                .all(|k| k.mapping().is_ok_and(|m| m == *mapping))
-        {
+                .all(|(k, mapping)| k.mapping().is_ok_and(|m| m == *mapping)),
+        };
+        if done {
             return true;
         }
         if start.elapsed() > READ_BACK {
@@ -244,31 +244,33 @@ fn agrees(client: &Client, mapping: &Mapping) -> bool {
     }
 }
 
-/// Sets `mapping` until every keyboard reads it back, and says which way
-/// did it: the client-level call, or the call on each keyboard service.
-pub fn apply(mapping: &Mapping) -> Result<&'static str, String> {
+/// Rewrites each keyboard's mapping through `change`, from its mapping now:
+/// `None` leaves that keyboard as it is. When every keyboard changes to the
+/// same mapping, the client-level call sets it, as run 8 did, then the call
+/// on each keyboard service if that doesn't hold; otherwise each changing
+/// keyboard is set on its own. Done once every changed keyboard reads its
+/// mapping back. Says which way, or `None` when no keyboard needed a change.
+fn rewrite(change: impl Fn(&Mapping) -> Option<Mapping>) -> Result<Option<&'static str>, String> {
     let client = Client::new()?;
-    let value = mapping_to_cf(mapping);
+    let keyboards = read_all(&client)?;
+    let count = keyboards.len();
+    let targets: Vec<(Keyboard<'_>, Mapping)> = keyboards
+        .into_iter()
+        .filter_map(|(k, live)| change(&live).map(|new| (k, new)))
+        .collect();
+    let Some((_, first)) = targets.first() else {
+        return Ok(None);
+    };
+    let first = first.clone();
     let mut tried = Vec::new();
-    for way in ["the event system client", "each keyboard service"] {
-        let set = match way {
-            "the event system client" => client.set(KEY, raw(&*value)),
-            // Every keyboard is tried, refused or not; the read-back says
-            // whether it worked.
-            _ => {
-                let keyboards = client.keyboards();
-                let refused = keyboards
-                    .iter()
-                    .filter(|k| !k.set(KEY, raw(&*value)))
-                    .count();
-                refused == 0
-            }
-        };
-        if agrees(&client, mapping) {
-            return Ok(way);
+    if targets.len() == count && targets.iter().all(|(_, m)| *m == first) {
+        let value = mapping_to_cf(&first);
+        let set = client.set(KEY, raw(&*value));
+        if reads_back(&client, &[], Some(&first)) {
+            return Ok(Some("the event system client"));
         }
         tried.push(format!(
-            "{way} {}",
+            "the event system client {}",
             if set {
                 "said yes, but the keyboards don't read it back"
             } else {
@@ -276,27 +278,43 @@ pub fn apply(mapping: &Mapping) -> Result<&'static str, String> {
             }
         ));
     }
-    Err(format!("couldn't set {mapping}: {}", tried.join("; ")))
+    // Every keyboard is tried, refused or not; the read-back says whether it
+    // worked.
+    let refused = targets
+        .iter()
+        .filter(|(k, m)| !k.set(KEY, raw(&*mapping_to_cf(m))))
+        .count();
+    if reads_back(&client, &targets, None) {
+        return Ok(Some("each keyboard service"));
+    }
+    tried.push(format!(
+        "each keyboard service: {refused} of {} refused, and the rest don't all read it back",
+        targets.len()
+    ));
+    Err(format!("couldn't change the mapping: {}", tried.join("; ")))
 }
 
-fn read_saved(path: &Path) -> Result<Option<String>, String> {
-    match fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
+/// The saved file's bytes, if there is one. An error only when it can't be
+/// read at all; what it holds is [`crate::macremap::read_form`]'s to judge.
+fn read_saved(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }
 
-/// Saves `original`, to disk and synced, before anything changes. Written
-/// to a temporary file first, so the file is whole or absent.
-fn save(path: &Path, original: &Mapping) -> Result<(), String> {
+/// Saves where Caps Lock went before, to disk and synced, before anything
+/// changes. Written to a temporary file first, so the file is whole or
+/// absent.
+fn save(path: &Path, before: Option<i64>) -> Result<(), String> {
     let temp = path.with_extension("tmp");
     let at = |p: &Path, e: io::Error| format!("{}: {e}", p.display());
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|e| at(dir, e))?;
     }
     let mut file = fs::File::create(&temp).map_err(|e| at(&temp, e))?;
-    file.write_all(original.to_json().as_bytes())
+    file.write_all(save_form(before).as_bytes())
         .and_then(|()| file.sync_all())
         .map_err(|e| at(&temp, e))?;
     fs::rename(&temp, path).map_err(|e| at(path, e))
@@ -309,23 +327,24 @@ fn remove(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Puts back what a run that ended without doing so saved in `path`, if
-/// Caps Lock is still F18. Says what it did; `None` if nothing was saved.
+/// Puts back what a run that ended without doing so saved in `path`:
+/// wherever Caps Lock is still F18, it goes back where it went before. Says
+/// what it did; `None` if nothing was saved. The file goes only once that
+/// is done, or once no keyboard maps Caps Lock to F18; a keyboard that
+/// can't be read, or a change that doesn't hold, keeps it for a later try.
 pub fn restore_leftover(path: &Path) -> Result<Option<String>, String> {
     let saved = read_saved(path)?;
-    let mapped = saved.is_some() && still_mapped()?;
-    let what = match leftover(saved.as_deref(), mapped) {
+    let (before, note) = match leftover(saved.as_deref()) {
         Leftover::Nothing => return Ok(None),
-        Leftover::Stale => "Caps Lock wasn't F18 any more, so nothing was put back".to_string(),
-        Leftover::Restore(original) => {
-            let way = apply(&original)?;
-            format!("put back the mapping from before, {original}, through {way}")
-        }
-        Leftover::Unreadable => {
-            let without = current()?.without_remap();
-            let way = apply(&without)?;
-            format!("the saved mapping was unreadable; took Caps Lock to F18 out ({way})")
-        }
+        Leftover::Before(before) => (before, String::new()),
+        Leftover::Unreadable(e) => (None, format!(", since the saved file can't be read ({e})")),
+    };
+    let what = match rewrite(|live| undo(live, before))? {
+        None => "Caps Lock wasn't F18 any more, so nothing was put back".to_string(),
+        Some(way) => format!(
+            "put Caps Lock back to {} through {way}{note}",
+            describe(before)
+        ),
     };
     remove(path)?;
     Ok(Some(what))
@@ -334,86 +353,103 @@ pub fn restore_leftover(path: &Path) -> Result<Option<String>, String> {
 /// Caps Lock mapped to F18 until [`CapsRemap::restore`], or until dropped.
 #[derive(Debug)]
 pub struct CapsRemap {
-    /// Where the original waits, for a guard to put back.
+    /// Where `before` waits, for a guard to put back.
     file: Option<PathBuf>,
-    original: Mapping,
+    /// Where Caps Lock went before the remap.
+    before: Option<i64>,
     /// Put back for now, while secure input is on.
     lifted: bool,
+    /// The last lift or reapply failed, perhaps halfway: some keyboards may
+    /// have changed and others not, so it's tried again.
+    unsure: bool,
     done: bool,
 }
 
 impl CapsRemap {
-    /// Saves the original to `file`, if given, then maps Caps Lock to F18.
-    /// A file that is already there holds the original of a remap that
-    /// couldn't put it back, which is still the one to keep.
+    /// Saves where Caps Lock goes now to `file`, if given, then maps Caps
+    /// Lock to F18 on every keyboard, keeping their other entries. When some
+    /// keyboard has Caps Lock as F18 already, only this run's own file says
+    /// where it went before ([`crate::macremap::plan`]).
     pub fn apply(file: Option<PathBuf>) -> Result<Self, String> {
-        let current = current()?;
-        if let Some(src) = current.other_to_f18() {
-            return Err(format!(
-                "0x{src:X} already goes to F18 ({current}), and the tap would take it for Caps Lock"
-            ));
-        }
+        let keyboards = mappings()?;
         let saved = match &file {
-            Some(path) => read_saved(path)?,
+            Some(path) => read_saved(path)?.map(|bytes| read_form(&bytes)),
             None => None,
         };
-        let original = match &saved {
-            Some(text) => Mapping::from_json(text).unwrap_or_else(|_| current.without_remap()),
-            None => current,
-        };
-        if saved.is_none()
-            && let Some(path) = &file
-        {
-            save(path, &original)?;
+        let (before, fresh) = plan(&keyboards, saved)?;
+        if fresh && let Some(path) = &file {
+            save(path, before)?;
         }
         let remap = Self {
             file,
-            original,
+            before,
             lifted: false,
+            unsure: false,
             done: false,
         };
-        // On an error, `remap` is dropped and puts back whatever got set.
-        let way = apply(&remap.original.merged())?;
-        tracing::info!(original = %remap.original, way, "Caps Lock is F18");
+        // On an error, `remap` is dropped and undoes whatever got set.
+        let way = rewrite(redo)?.unwrap_or("nothing to change");
+        tracing::info!(before = describe(remap.before), way, "Caps Lock is F18");
         Ok(remap)
     }
 
-    pub fn lifted(&self) -> bool {
-        self.lifted
+    /// Whether the mapping is known to follow `secure`: put back while
+    /// secure input is on, F18 while it's off.
+    pub fn settled(&self, secure: bool) -> bool {
+        self.lifted == secure && !self.unsure
     }
 
-    /// Puts the original back for now, keeping the saved file.
+    /// Puts Caps Lock back for now, wherever it's F18, keeping the saved
+    /// file. Tried again after a failure, which may have changed some
+    /// keyboards.
     pub fn lift(&mut self) -> Result<(), String> {
-        if !self.lifted {
-            apply(&self.original)?;
-            self.lifted = true;
-        }
-        Ok(())
+        self.lifted = true;
+        let done = rewrite(|live| undo(live, self.before)).map(drop);
+        self.unsure = done.is_err();
+        done
     }
 
-    /// Maps Caps Lock to F18 again after [`CapsRemap::lift`].
+    /// Maps Caps Lock to F18 again after [`CapsRemap::lift`], wherever it
+    /// isn't, from each keyboard's mapping now. Where Caps Lock went
+    /// meanwhile is the one to put back later: saved first if it changed. A
+    /// key that went to F18 meanwhile refuses it.
     pub fn reapply(&mut self) -> Result<(), String> {
-        if self.lifted {
-            apply(&self.original.merged())?;
-            self.lifted = false;
-        }
-        Ok(())
+        self.lifted = false;
+        let done = self.redo_live();
+        self.unsure = done.is_err();
+        done
     }
 
-    /// Puts the original back, if Caps Lock is still F18, and deletes the
-    /// saved file. Says how.
+    fn redo_live(&mut self) -> Result<(), String> {
+        let keyboards = mappings()?;
+        if let Some(src) = keyboards.iter().find_map(Mapping::other_to_f18) {
+            return Err(format!(
+                "0x{src:X} now goes to F18, and the tap would take it for Caps Lock"
+            ));
+        }
+        if keyboards.iter().any(|m| !m.has_remap()) {
+            let before = replaced(&keyboards)?;
+            if before != self.before {
+                if let Some(path) = &self.file {
+                    save(path, before)?;
+                }
+                self.before = before;
+            }
+        }
+        rewrite(redo).map(drop)
+    }
+
+    /// Puts Caps Lock back wherever it is still F18, and deletes the saved
+    /// file. Says how.
     pub fn restore(mut self) -> Result<&'static str, String> {
         self.done = true;
         self.put_back()
     }
 
+    /// A keyboard that can't be read is an error, and keeps the file: no
+    /// mapping is written on a guess.
     fn put_back(&self) -> Result<&'static str, String> {
-        // When the keyboards can't be read, put it back anyway.
-        let way = if still_mapped().unwrap_or(true) {
-            apply(&self.original)?
-        } else {
-            "nothing to undo"
-        };
+        let way = rewrite(|live| undo(live, self.before))?.unwrap_or("nothing to undo");
         if let Some(path) = &self.file {
             remove(path)?;
         }
@@ -431,6 +467,120 @@ impl Drop for CapsRemap {
             Err(e) => tracing::error!("couldn't put Caps Lock back: {e}"),
         }
     }
+}
+
+/// The argument that makes a program the guard: the app, and the examples
+/// that remap Caps Lock, check for it first thing.
+pub const GUARD_ARG: &str = "caps-lock-guard";
+
+/// The lock beside a run's file, which its guard holds until it's done.
+pub fn guard_lock_path(file: &Path) -> PathBuf {
+    file.with_extension("lock")
+}
+
+/// A lock on `path`'s file, held for as long as the value lives.
+#[derive(Debug)]
+pub struct FileLock {
+    _file: fs::File,
+}
+
+impl FileLock {
+    /// Takes the lock if it's free: `Ok(None)` while another process holds
+    /// it.
+    pub fn try_take(path: &Path) -> Result<Option<Self>, String> {
+        let at = |e: io::Error| format!("{}: {e}", path.display());
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).map_err(at)?;
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)
+            .map_err(at)?;
+        // SAFETY: an open file's descriptor, locked for as long as `file`
+        // lives; the lock goes with the process however it ends.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(Some(Self { _file: file }));
+        }
+        match io::Error::last_os_error() {
+            e if e.raw_os_error() == Some(libc::EWOULDBLOCK) => Ok(None),
+            e => Err(at(e)),
+        }
+    }
+}
+
+/// Waits up to `wait` for the guard of the run that saved `file` to be done,
+/// and returns its lock, held. An error if it's still at work then: the
+/// caller mustn't write the mapping while it may.
+pub fn wait_for_guard(file: &Path, wait: Duration) -> Result<FileLock, String> {
+    let path = guard_lock_path(file);
+    let start = Instant::now();
+    loop {
+        if let Some(lock) = FileLock::try_take(&path)? {
+            return Ok(lock);
+        }
+        if start.elapsed() > wait {
+            return Err(format!(
+                "its guard is still putting Caps Lock back after {} s",
+                wait.as_secs()
+            ));
+        }
+        sleep(Duration::from_millis(50));
+    }
+}
+
+/// The running guard. Its stdin is the pipe it watches.
+#[derive(Debug)]
+pub struct Guard(Child);
+
+impl Guard {
+    /// Starts this program as the guard of the remap that saves in `file`:
+    /// in a process group of its own, so that Ctrl+C in a terminal doesn't
+    /// end it with the program.
+    pub fn spawn(file: &Path) -> io::Result<Self> {
+        Command::new(std::env::current_exe()?)
+            .arg(GUARD_ARG)
+            .arg(file)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .map(Self)
+    }
+
+    /// Whether it still runs. One that ended is reaped.
+    pub fn alive(&mut self) -> bool {
+        matches!(self.0.try_wait(), Ok(None))
+    }
+
+    /// At the end of a clean run: closes the pipe and waits for the guard,
+    /// which finds nothing to put back unless the program couldn't.
+    pub fn end(mut self) {
+        drop(self.0.stdin.take());
+        let _ = self.0.wait();
+    }
+}
+
+/// The guard's work, in the guard's process: holds the run's lock, ignores
+/// the quit signals, waits for its stdin to close, which happens when the
+/// program that started it ends, whichever way, then puts back what `file`
+/// saved ([`restore_leftover`]) and lets the lock go.
+pub fn guard(file: &Path) -> Result<Option<String>, String> {
+    let lock_path = guard_lock_path(file);
+    let lock = FileLock::try_take(&lock_path)?;
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: plain call. An ignored signal no longer ends the process.
+        unsafe { libc::signal(signal, libc::SIG_IGN) };
+    }
+    let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+    let done = restore_leftover(file);
+    if lock.is_some() && done.is_ok() {
+        let _ = remove(&lock_path);
+    }
+    drop(lock);
+    done
 }
 
 /// Whether caps lock is on, by the HID system's state.

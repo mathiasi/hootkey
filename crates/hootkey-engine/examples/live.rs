@@ -8,8 +8,9 @@
 //!
 //! Runs the engine with the real accessibility provider, overlay, keyboard
 //! hook and layout. Press the hotkey, Caps Lock (on the Mac it is F18 while
-//! the example runs, D-072): hints appear on the clickable elements of every window you can
-//! see. Type a label and the mouse cursor moves to that element's click
+//! the example runs, D-072, and a guard, this example started again in a
+//! process of its own, puts it back if the example is killed): hints appear
+//! on the clickable elements of every window you can see. Type a label and the mouse cursor moves to that element's click
 //! point; nothing is clicked. Esc, or the hotkey again, cancels.
 //!
 //! `quiet` runs only the provider: no hook, no overlay, no input. On
@@ -401,6 +402,7 @@ mod live {
     use hootkey_input::mac::{MacInjector, MacKeyboard, MacLayout};
     use hootkey_input::{
         HookEvent, Hotkey, InputError, InputInjector, KeyboardGrab, KeyboardLayout, MouseButton,
+        machid,
     };
     use hootkey_overlay::mac::{MacOverlay, monitors};
     use hootkey_overlay::{Presented, Style, label_texts};
@@ -542,6 +544,13 @@ mod live {
 
     pub fn run() -> Result<(), String> {
         let args: Vec<String> = std::env::args().collect();
+        // Started again as the Caps Lock guard of a hints run.
+        if args.get(1).map(String::as_str) == Some(machid::GUARD_ARG) {
+            if let Some(file) = args.get(2) {
+                let _ = machid::guard(std::path::Path::new(file));
+            }
+            return Ok(());
+        }
         let seconds: u64 = args
             .get(1)
             .and_then(|s| s.parse().ok())
@@ -864,6 +873,13 @@ mod live {
     ) -> Result<(), String> {
         watchdog(seconds)?;
         let mut keyboard = MacKeyboard::new().map_err(|e| format!("keyboard: {e}"))?;
+        // Caps Lock is F18 while the tap runs: its guard puts it back if the
+        // watchdog kills this process.
+        let restore =
+            std::env::temp_dir().join(format!("hootkey-live-caps-{}.json", std::process::id()));
+        let guard =
+            machid::Guard::spawn(&restore).map_err(|e| format!("the Caps Lock guard: {e}"))?;
+        keyboard.set_restore_file(restore);
         let (keys_tx, keys_rx) = channel();
         keyboard
             .start(Hotkey::DEFAULT, keys_tx)
@@ -965,6 +981,7 @@ mod live {
         }
         summary(&since);
         drop(engine);
+        guard.end();
         Ok(())
     }
 

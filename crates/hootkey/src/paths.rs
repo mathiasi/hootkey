@@ -57,12 +57,12 @@ impl Paths {
             .with_file_name(format!("{CAPS_LOCK_REMAP}{}.json", std::process::id()))
     }
 
-    /// The other runs' restore files that are there. No folder means none;
-    /// a folder or an entry that can't be read is an error, since a file in
-    /// it may hold an original.
+    /// Every run's restore file that is there, or whose guard's lock is: the
+    /// file's path either way, one for each run. No folder means none; a
+    /// folder or an entry that can't be read is an error, since a file in it
+    /// may hold where Caps Lock went.
     #[cfg(target_os = "macos")]
     pub fn caps_lock_leftovers(&self) -> std::io::Result<Vec<PathBuf>> {
-        let mine = self.caps_lock_remap();
         let Some(dir) = self.config.parent() else {
             return Ok(Vec::new());
         };
@@ -74,15 +74,18 @@ impl Paths {
         let mut files = Vec::new();
         for entry in entries {
             let path = entry?.path();
-            let ours = path
+            let run = path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with(CAPS_LOCK_REMAP) && n.ends_with(".json"));
-            if ours && path != mine {
-                files.push(path);
+                .and_then(|n| n.strip_prefix(CAPS_LOCK_REMAP))
+                .and_then(|n| n.strip_suffix(".json").or_else(|| n.strip_suffix(".lock")))
+                .filter(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()));
+            if let Some(pid) = run {
+                files.push(dir.join(format!("{CAPS_LOCK_REMAP}{pid}.json")));
             }
         }
         files.sort();
+        files.dedup();
         Ok(files)
     }
 }

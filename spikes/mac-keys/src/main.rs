@@ -136,6 +136,16 @@ fn main() -> ExitCode {
     }
     // These two only talk to the HID system.
     if o.command == "unmap" {
+        // A remap holds this while it runs, whichever build it is: one from
+        // another binary wouldn't pass `is_spike`, and its file would look
+        // abandoned.
+        let _no_remap = match hid::RunLock::take() {
+            Ok(lock) => lock,
+            Err(e) => {
+                eprintln!("{e}; its mapping is left to it");
+                return ExitCode::FAILURE;
+            }
+        };
         let (done, running) =
             match hid::restore_abandoned(|pid| i32::try_from(pid).is_ok_and(tap::is_spike)) {
                 Ok(found) => found,
