@@ -848,10 +848,15 @@ impl<P: Platform> Worker<P> {
             self.models = Some(models);
             return Ended::Changed;
         }
+        // A retry after Lost logs nothing of its own: the warning that
+        // follows a failed try says it, once until it changes.
+        let retrying = matches!(self.said, Some((GazeStatus::Lost, _)));
         let opened = Instant::now();
         let ended = match self.platform.open(&camera) {
             Ok(mut cam) => {
-                self.say(GazeStatus::Starting, format!("opening {}", camera.name));
+                if !retrying {
+                    tracing::info!(state = "starting", "gaze: opening {}", camera.name);
+                }
                 let ended = self.read(&mut cam, &mut models, &camera, generation, tracker, opened);
                 // The state from now, not once the camera has closed.
                 match &ended {
@@ -865,10 +870,12 @@ impl<P: Platform> Worker<P> {
                 }
                 let closing = Instant::now();
                 drop(cam);
-                tracing::info!(
-                    close_ms = closing.elapsed().as_millis() as u64,
-                    "gaze closed the camera"
-                );
+                if !(retrying && matches!(ended, Ended::Lost(_))) {
+                    tracing::info!(
+                        close_ms = closing.elapsed().as_millis() as u64,
+                        "gaze closed the camera"
+                    );
+                }
                 ended
             }
             Err(e) => Ended::Lost(e.to_string()),
@@ -1005,6 +1012,8 @@ impl<P: Platform> Worker<P> {
                         "gaze is reading {}",
                         info.name
                     );
+                    // Reading: the next Lost or other state is news.
+                    self.said = None;
                 }
                 if let Some(e) = &model_error
                     && !model_error_said

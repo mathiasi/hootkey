@@ -75,7 +75,13 @@ pub fn pick_format(formats: &[Format]) -> Option<usize> {
             })
             .collect();
         let rate = |i: &usize| formats[*i].fps;
-        if let Some(&i) = sized.iter().find(|i| (rate(i) - want).abs() < 0.01) {
+        // 5 fps, the nearest of those within 0.01: 5/1 before 5000/1001.
+        let off = |i: &&usize| (rate(i) - want).abs();
+        if let Some(&i) = sized
+            .iter()
+            .filter(|i| off(i) < 0.01)
+            .min_by(|a, b| off(a).total_cmp(&off(b)))
+        {
             return Some(i);
         }
         if let Some(&i) = sized
@@ -189,6 +195,12 @@ mod tests {
             f(Yuy2, 640, 10.0),
         ];
         assert_eq!(pick_format(&formats), Some(3));
+        // An exact 5 fps before one a hair under it, in either order.
+        let ntsc = f(Yuy2, 640, 5000.0 / 1001.0);
+        let five = f(Yuy2, 640, 5.0);
+        assert_eq!(pick_format(&[ntsc, five]), Some(1));
+        assert_eq!(pick_format(&[five, ntsc]), Some(0));
+        assert_eq!(pick_format(&[ntsc]), Some(0));
         // Without 5 fps, the slowest above it; without one above, the
         // fastest.
         assert_eq!(pick_format(&formats[..3]), Some(0));
