@@ -1017,6 +1017,9 @@ impl<P: Platform> Worker<P> {
         // in, if one is. A read that gives no frame leaves it on its way, to
         // come to a later read (D-071).
         let mut asked_in: Option<(u64, u64)> = None;
+        // A change was taken on since the last read: the wake it left may
+        // end the next read at once (D-071).
+        let mut took_change = false;
         loop {
             #[cfg(test)]
             self.shared.between_reads();
@@ -1036,6 +1039,7 @@ impl<P: Platform> Worker<P> {
                     }
                 }
                 generation = snap.generation;
+                took_change = true;
                 // The control may have changed again while the tracker was
                 // made: look before the next read.
                 continue;
@@ -1126,6 +1130,12 @@ impl<P: Platform> Worker<P> {
                 };
                 return Ended::Lost(why);
             }
+            // A change ended this read's wait, or the wake one left ended it
+            // at once: it had no full chance at a frame, so it makes no
+            // stall, and a frame that came meanwhile is the next read's
+            // (D-071).
+            let cut_short = took_change || self.shared.generation() != generation;
+            took_change = false;
             // The next read asks for a frame afresh, unless the one asked
             // for is still on its way.
             if !camera.asked() {
@@ -1150,7 +1160,7 @@ impl<P: Platform> Worker<P> {
                 // The watchdog's progress: a frame gaze can use, whether
                 // the models ran on it or the schedule skipped it.
                 self.shared.progress();
-            } else if last_frame.elapsed() >= stall {
+            } else if !cut_short && last_frame.elapsed() >= stall {
                 // Reads that give no frame, or only frames that fail the
                 // check, again and again. If the time ran out on a frame
                 // asked for before an off and on, or a pause and resume, it
