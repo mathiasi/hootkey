@@ -175,7 +175,7 @@ mod tests {
         let mut plausible = 0;
         while minute.frames < 150 {
             let got = cam
-                .read(&mut |f: &Frame<'_>| {
+                .read(std::time::Duration::from_secs(3), &mut |f: &Frame<'_>| {
                     first.get_or_insert_with(|| opened.elapsed());
                     if format.is_empty() {
                         format = format!(

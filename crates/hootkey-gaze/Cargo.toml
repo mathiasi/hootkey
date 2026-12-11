@@ -27,6 +27,8 @@ windows = { workspace = true, features = [
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
 ] }
+# The camera reader's callback, through `#[implement]` (D-071).
+windows-core.workspace = true
 
 [lints]
 workspace = true
