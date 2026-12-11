@@ -58,10 +58,6 @@ use crate::macremap::{
 /// `kIOHIDServiceCapsLockStateKey`.
 const CAPS_STATE: &str = "HIDCapsLockState";
 
-/// A property every keyboard service has: one that answers it is there, so
-/// a mapping it doesn't answer is one it hasn't got.
-const ANSWERS: &str = "PrimaryUsagePage";
-
 /// How long the remap lock is waited for: one who holds it may just be
 /// putting a remap back, which takes about a second at most.
 const REMAP_LOCK_WAIT: Duration = Duration::from_secs(3);
@@ -200,13 +196,20 @@ impl Keyboard<'_> {
         owned(unsafe { IOHIDServiceClientCopyProperty(raw(&*self.service), raw(&*key)) })
     }
 
-    /// No value is no mapping only if the keyboard still answers: a read
-    /// that failed gives no value too. Good enough to plan from, never to
-    /// prove a write: [`Keyboard::written`] is for that.
+    /// No value is no mapping only if the keyboard filter, which keeps the
+    /// mapping, answers for caps lock's state right after: a read that
+    /// failed gives no value too, and taken for "no mapping" it would let
+    /// a put-back skip a keyboard still on F18 and delete the saved file.
+    /// Caps lock's state comes from the filter each time, about 0.2 ms here
+    /// as the mapping does; a property such as `PrimaryUsagePage` comes
+    /// from the client's copy, in 0.01 ms, and proves nothing. Never proof
+    /// of a write: [`Keyboard::written`] is for that.
     fn mapping(&self) -> Result<Mapping, String> {
         let value = self.property(KEY);
-        if value.is_none() && self.property(ANSWERS).is_none() {
-            return Err("the keyboard doesn't answer".into());
+        if value.is_none() && self.property(CAPS_STATE).is_none() {
+            return Err(
+                "the keyboard's mapping can't be read, and its filter doesn't answer".into(),
+            );
         }
         mapping_from_cf(value)
     }
