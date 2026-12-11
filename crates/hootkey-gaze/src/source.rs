@@ -411,7 +411,8 @@ struct Snapshot {
     generation: u64,
     want: Want,
     monitors: Vec<Monitor>,
-    calibrating: Option<Calibrating>,
+    /// The running calibration's number.
+    calibrating: Option<u64>,
     stop: bool,
 }
 
@@ -436,13 +437,23 @@ impl Shared {
             generation: self.generation.load(Ordering::SeqCst),
             want: want(&c.inputs),
             monitors: c.monitors.clone(),
-            calibrating: c.calibrating.clone(),
+            calibrating: c.calibrating.as_ref().map(|k| k.number),
             stop: c.stop,
         }
     }
 
     fn generation(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
+    }
+
+    /// Sends `e` to calibration `number` if it is still the one running.
+    /// Under the control's lock, so a calibration ended or replaced
+    /// meanwhile gets nothing more, not even a frame read before then.
+    fn tell(&self, number: u64, e: CalibrationEvent) {
+        let c = lock(&self.control);
+        if let Some(k) = c.calibrating.as_ref().filter(|k| k.number == number) {
+            let _ = k.events.send(e);
+        }
     }
 
     /// Waits until the generation moves on from `seen`, or `timeout`.
@@ -674,8 +685,8 @@ enum Sink {
     /// The estimate, from a calibration that fits. Boxed: a tracker is
     /// ten times a calibration's channel.
     Track(Box<Tracker>),
-    /// A calibration's samples.
-    Calibrate(Calibrating),
+    /// A calibration's samples, for the calibration of this number.
+    Calibrate(u64),
 }
 
 enum Ended {
@@ -756,7 +767,7 @@ impl<P: Platform> Worker<P> {
                     self.sleep(GazeStatus::Paused, snap.generation, None);
                 }
                 Want::Run | Want::Calibrate => {
-                    let number = snap.calibrating.as_ref().map_or(0, |c| c.number);
+                    let number = snap.calibrating.unwrap_or(0);
                     if snap.want == Want::Calibrate && number != self.calibration {
                         self.calibration = number;
                         self.retry.reset();
@@ -766,7 +777,7 @@ impl<P: Platform> Worker<P> {
                         continue;
                     }
                     let calibrating = snap.calibrating.filter(|_| snap.want == Want::Calibrate);
-                    match self.attempt(snap.generation, &snap.monitors, calibrating.clone()) {
+                    match self.attempt(snap.generation, &snap.monitors, calibrating) {
                         Ended::Changed => {}
                         Ended::Uncalibrated(generation) => {
                             self.sleep(GazeStatus::Uncalibrated, generation, None);
@@ -775,9 +786,6 @@ impl<P: Platform> Worker<P> {
                             let wait = self.retry.failed(Instant::now());
                             self.minute.error();
                             self.shared.set_status(GazeStatus::Lost);
-                            if let Some(c) = &calibrating {
-                                let _ = c.events.send(CalibrationEvent::Lost(why.clone()));
-                            }
                             self.say(
                                 GazeStatus::Lost,
                                 format!("{why}; trying again in {} s", wait.as_secs_f32()),
@@ -885,20 +893,30 @@ impl<P: Platform> Worker<P> {
             .map_err(|why| format!("the calibration doesn't fit: {why}"))
     }
 
+    /// The camera is lost before it was read: the calibration, if any, is
+    /// told why.
+    fn lost(&self, calibrating: Option<u64>, why: String) -> Ended {
+        if let Some(n) = calibrating {
+            self.shared.tell(n, CalibrationEvent::Lost(why.clone()));
+        }
+        Ended::Lost(why)
+    }
+
     /// Finds the camera and, unless calibrating, a calibration for it,
     /// then reads it until the control changes or the camera is lost.
     fn attempt(
         &mut self,
         generation: u64,
         monitors: &[Monitor],
-        calibrating: Option<Calibrating>,
+        calibrating: Option<u64>,
     ) -> Ended {
         let cameras = match self.platform.cameras() {
             Ok(c) => c,
-            Err(e) => return Ended::Lost(format!("the cameras can't be listed: {e}")),
+            Err(e) => return self.lost(calibrating, format!("the cameras can't be listed: {e}")),
         };
         let Some(camera) = pick_camera(&cameras, &self.config.camera).cloned() else {
-            return Ended::Lost(CameraError::NotFound(self.config.camera.clone()).to_string());
+            let why = CameraError::NotFound(self.config.camera.clone()).to_string();
+            return self.lost(calibrating, why);
         };
         let sink = match calibrating {
             Some(c) => {
@@ -919,7 +937,9 @@ impl<P: Platform> Worker<P> {
             Some(m) => m,
             None => match self.platform.load_models() {
                 Ok(m) => m,
-                Err(e) => return Ended::Lost(format!("the face models didn't load: {e}")),
+                Err(e) => {
+                    return self.lost(calibrating, format!("the face models didn't load: {e}"));
+                }
             },
         };
         // Off, a pause or new monitors while the models loaded: this try is
@@ -933,11 +953,14 @@ impl<P: Platform> Worker<P> {
             Ok(mut cam) => {
                 let why = match &sink {
                     Sink::Track(_) => format!("opening {}", camera.name),
-                    Sink::Calibrate(c) => {
-                        let _ = c.events.send(CalibrationEvent::Opened {
-                            camera: camera.id.clone(),
-                            name: camera.name.clone(),
-                        });
+                    Sink::Calibrate(n) => {
+                        self.shared.tell(
+                            *n,
+                            CalibrationEvent::Opened {
+                                camera: camera.id.clone(),
+                                name: camera.name.clone(),
+                            },
+                        );
                         format!("opening {} to calibrate", camera.name)
                     }
                 };
@@ -945,8 +968,13 @@ impl<P: Platform> Worker<P> {
                 let ended = self.read(&mut cam, &mut models, &camera, generation, sink, opened);
                 // The state from now, not once the camera has closed.
                 match &ended {
-                    Ended::Lost(_) | Ended::ModelsFailed(_) => {
+                    Ended::Lost(why) | Ended::ModelsFailed(why) => {
                         self.shared.set_status(GazeStatus::Lost);
+                        // The calibration hears of it now too, so it can't
+                        // end as done while the camera closes.
+                        if let Some(n) = calibrating {
+                            self.shared.tell(n, CalibrationEvent::Lost(why.clone()));
+                        }
                     }
                     Ended::Uncalibrated(g) if *g == self.shared.generation() => {
                         self.shared.set_status(GazeStatus::Uncalibrated);
@@ -961,7 +989,7 @@ impl<P: Platform> Worker<P> {
                 );
                 ended
             }
-            Err(e) => Ended::Lost(e.to_string()),
+            Err(e) => self.lost(calibrating, e.to_string()),
         };
         // Models that failed on every frame are loaded afresh next time.
         if !matches!(ended, Ended::ModelsFailed(_)) {
@@ -1004,8 +1032,7 @@ impl<P: Platform> Worker<P> {
                         }
                     },
                     // The same calibration goes on; a new one starts afresh.
-                    (Sink::Calibrate(c), Want::Calibrate)
-                        if snap.calibrating.as_ref().map(|n| n.number) == Some(c.number) => {}
+                    (Sink::Calibrate(n), Want::Calibrate) if snap.calibrating == Some(*n) => {}
                     _ => return Ended::Changed,
                 }
                 generation = snap.generation;
@@ -1013,7 +1040,8 @@ impl<P: Platform> Worker<P> {
                 // made: look before the next read.
                 continue;
             }
-            let slot = &self.shared.slot;
+            let shared = &self.shared;
+            let slot = &shared.slot;
             // The estimate is for the setup of this generation.
             let tag = generation;
             let mut delivered = false;
@@ -1057,9 +1085,7 @@ impl<P: Platform> Worker<P> {
                         Sink::Track(tracker) => {
                             slot.publish(pose.and_then(|p| tracker.update(at, p.angles())), tag);
                         }
-                        Sink::Calibrate(c) => {
-                            let _ = c.events.send(CalibrationEvent::Frame { at, pose });
-                        }
+                        Sink::Calibrate(n) => shared.tell(*n, CalibrationEvent::Frame { at, pose }),
                     }
                 } else {
                     // No face in this frame: the next finds it afresh.
@@ -1070,8 +1096,8 @@ impl<P: Platform> Worker<P> {
                     }
                     match &sink {
                         Sink::Track(_) => slot.clear(),
-                        Sink::Calibrate(c) => {
-                            let _ = c.events.send(CalibrationEvent::Frame { at, pose: None });
+                        Sink::Calibrate(n) => {
+                            shared.tell(*n, CalibrationEvent::Frame { at, pose: None });
                         }
                     }
                 }

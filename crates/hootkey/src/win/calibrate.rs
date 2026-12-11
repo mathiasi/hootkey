@@ -17,7 +17,8 @@
 //!
 //! Calibration needs hints running: it draws on their overlays and grabs
 //! the keyboard through their hook. A pause, the lock or new displays end
-//! it.
+//! it. Its samples are for the dots drawn: a dot that can't be drawn ends
+//! it, and the displays are read again before it is saved.
 
 #![forbid(unsafe_code)]
 
@@ -27,10 +28,12 @@ use std::thread;
 use hootkey_core::{Monitor, PhysicalKey, Timestamp};
 use hootkey_gaze::win::{monitor_device, start as start_gaze};
 use hootkey_gaze::{
-    CalibrationEvent, Change, Check, Finished, Flow, FlowTiming, GazeConfig, Sound, View,
+    Calibration, CalibrationEvent, Change, Check, Finished, Flow, FlowTiming, GazeConfig, Sound,
+    View, calibrated_monitors,
 };
 use hootkey_input::{HookEvent, KeyboardGrab};
 use hootkey_overlay::OverlayRenderer;
+use hootkey_overlay::win::monitors;
 
 use super::{App, TIMER_CALIBRATE, TIMER_NOTE, sys};
 use crate::exits;
@@ -200,19 +203,23 @@ impl App {
                 if moved {
                     overlay.hide_all();
                 }
-                if let Err(e) = overlay.show_target(monitor, at, caption) {
-                    tracing::warn!("gaze: the calibration's dot: {e}");
+                match overlay.show_target(monitor, at, caption) {
+                    Ok(()) => dots.drawn = Some(tick.view),
+                    // The samples would be for a dot that isn't there.
+                    Err(e) => self.fail_calibration(&format!("the dot couldn't be drawn: {e}")),
                 }
-                dots.drawn = Some(tick.view);
             }
             View::Done => self.finish_calibration(),
-            View::Failed(why) => {
-                tracing::warn!("gaze: calibration stopped: {why}");
-                self.calibrate = None;
-                self.stop_dots();
-                self.show_calibration_note(&stopped_note(&why));
-            }
+            View::Failed(why) => self.fail_calibration(&why),
         }
+    }
+
+    /// The dots end early: the note says why.
+    fn fail_calibration(&mut self, why: &str) {
+        tracing::warn!("gaze: calibration stopped: {why}");
+        self.calibrate = None;
+        self.stop_dots();
+        self.show_calibration_note(&stopped_note(why));
     }
 
     /// Every dot is done: the report, and the file if it fits.
@@ -231,6 +238,11 @@ impl App {
             }
         };
         let saved = match &finished.report {
+            // A display change is handled 500 ms late, so the dots can end
+            // first: their samples may be for monitors that have moved.
+            Ok(_) if !displays_unchanged(&finished.calibration) => {
+                Err("the displays changed during it".to_owned())
+            }
             Ok(_) => {
                 let path = self.paths.gaze();
                 finished
@@ -400,6 +412,14 @@ impl App {
         self.gaze_ask = ask;
         self.show_state();
     }
+}
+
+/// Whether the displays are still the ones `c` was made on, read afresh.
+fn displays_unchanged(c: &Calibration) -> bool {
+    monitors()
+        .ok()
+        .and_then(|now| calibrated_monitors(&now, |m| monitor_device(&m.name)))
+        .is_some_and(|now| c.same_setup(&c.camera, &now))
 }
 
 /// The report in the log: counts and numbers only.

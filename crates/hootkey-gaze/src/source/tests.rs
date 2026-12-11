@@ -741,6 +741,23 @@ fn events(rx: &Receiver<CalibrationEvent>, n: usize) -> Vec<CalibrationEvent> {
     got
 }
 
+/// Waits up to 5 s for `n` frames read after `since`, and gives their
+/// poses; frames read before it, and other events, are skipped.
+fn poses_after(rx: &Receiver<CalibrationEvent>, since: Timestamp, n: usize) -> Vec<Option<Pose>> {
+    let t = Instant::now();
+    let mut got = Vec::new();
+    while got.len() < n {
+        let left = Duration::from_secs(5).saturating_sub(t.elapsed());
+        assert!(!left.is_zero(), "timed out after {got:?}");
+        if let Ok(CalibrationEvent::Frame { at, pose }) = rx.recv_timeout(left)
+            && at > since
+        {
+            got.push(pose);
+        }
+    }
+    got
+}
+
 #[test]
 fn calibrating_reads_the_camera_without_a_calibration() {
     let (gaze, control, world, file) = start("calibrate");
@@ -768,16 +785,12 @@ fn calibrating_reads_the_camera_without_a_calibration() {
     // No estimate meanwhile, and the face shows in the status.
     assert_eq!(gaze.current(), None);
     until("tracking", || gaze.status() == GazeStatus::Tracking);
-    // No face: frames without a pose.
+    // No face: frames read after it have no pose. A frame's time is taken
+    // before its models run, so one read before the change is skipped.
     *lock(&world.yaw) = None;
-    let got = events(&rx, 3);
-    assert!(
-        got.iter()
-            .rev()
-            .take(2)
-            .all(|e| matches!(e, CalibrationEvent::Frame { pose: None, .. })),
-        "{got:?}"
-    );
+    let changed = Timestamp::now();
+    let got = poses_after(&rx, changed, 3);
+    assert!(got.iter().all(Option::is_none), "{got:?}");
     control.end_calibration();
     assert_eq!(gaze.status(), GazeStatus::Off, "at once");
     until("closed", || !world.open_now.load(Ordering::SeqCst));
@@ -847,6 +860,58 @@ fn a_new_calibration_gets_the_frames_and_the_old_one_none() {
         rx1.recv_timeout(Duration::from_millis(100)),
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
     ));
+}
+
+#[test]
+fn a_replaced_calibration_gets_no_frame_from_a_read_under_way() {
+    let (_gaze, control, world, _file) = start("calibrate-late-frame");
+    let (tx1, rx1) = channel();
+    control.calibrate(tx1);
+    events(&rx1, 1);
+    // A read is under way for the first calibration when the second starts.
+    world.hang.store(true, Ordering::SeqCst);
+    until("held", || world.held.load(Ordering::SeqCst));
+    while rx1.try_recv().is_ok() {}
+    let (tx2, rx2) = channel();
+    control.calibrate(tx2);
+    let delivered = world.delivered.load(Ordering::SeqCst);
+    *lock(&world.passes) += 1;
+    until("the held frame", || {
+        world.delivered.load(Ordering::SeqCst) > delivered
+    });
+    // Its frame went nowhere: the first channel is closed and empty.
+    assert!(matches!(
+        rx1.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
+    ));
+    world.hang.store(false, Ordering::SeqCst);
+    let got = events(&rx2, 2);
+    assert!(matches!(got[0], CalibrationEvent::Opened { .. }), "{got:?}");
+}
+
+#[test]
+fn a_calibration_hears_of_a_lost_camera_before_it_closes() {
+    let (_gaze, control, world, _file) = start("calibrate-lost-early");
+    let (tx, rx) = channel();
+    control.calibrate(tx);
+    events(&rx, 1);
+    world.close_gate.store(true, Ordering::SeqCst);
+    world.failing.store(true, Ordering::SeqCst);
+    let t = Instant::now();
+    let why = loop {
+        assert!(t.elapsed() < Duration::from_secs(5));
+        if let Ok(CalibrationEvent::Lost(why)) = rx.recv_timeout(Duration::from_secs(5)) {
+            break why;
+        }
+    };
+    assert!(why.starts_with("the camera stopped"), "{why}");
+    // Told while the camera was still closing.
+    assert!(world.open_now.load(Ordering::SeqCst));
+    assert_eq!(world.closes.load(Ordering::SeqCst), 0);
+    world.failing.store(false, Ordering::SeqCst);
+    world.close_gate.store(false, Ordering::SeqCst);
+    until("closed", || world.closes.load(Ordering::SeqCst) >= 1);
+    control.end_calibration();
 }
 
 #[test]
