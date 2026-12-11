@@ -48,6 +48,10 @@ objc2-core-text ={ version = "0.3.2", default-features = false, features = ["std
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std"] }
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std"] }
 objc2-screen-capture-kit = { version = "0.3.2", default-features = false, features = ["std"] }
+# The face models on Windows (M4, D-066), as Spike N ran them with ONNX
+# Runtime 1.31.1. `load-dynamic` loads Microsoft's onnxruntime.dll at run time,
+# so the build downloads nothing; `scripts/fetch-models.ps1` fetches the DLL.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-31"] }
 # Fixtures and the local corpus, in hootkey-bench only (docs/PLAN.md).
 png = "0.18.1"
 serde = { version = "1.0.229", features = ["derive"] }
