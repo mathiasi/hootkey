@@ -244,8 +244,17 @@ impl AppWindow {
     /// Sends [`Message::Timer`] every `ms` from now on, starting over if the
     /// timer already runs.
     pub fn set_timer(self, id: usize, ms: u32) {
+        let _ = self.try_set_timer(id, ms);
+    }
+
+    /// [`AppWindow::set_timer`], or why Windows refused it: for work that
+    /// only its timer moves on.
+    pub fn try_set_timer(self, id: usize, ms: u32) -> Result<(), String> {
         // SAFETY: a timer without a callback.
-        unsafe { SetTimer(self.hwnd(), id, ms, None) };
+        if unsafe { SetTimer(self.hwnd(), id, ms, None) } == 0 {
+            return Err(windows::core::Error::from_thread().to_string());
+        }
+        Ok(())
     }
 
     pub fn kill_timer(self, id: usize) {
