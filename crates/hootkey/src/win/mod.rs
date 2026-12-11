@@ -74,6 +74,8 @@ const TIMER_RAISE: usize = 4;
 const TIMER_CALIBRATE: usize = 5;
 /// Calibration's note or report goes after a while.
 const TIMER_NOTE: usize = 6;
+/// A while after calibration's note went up: was it drawn?
+const TIMER_NOTE_DRAWN: usize = 7;
 const LABEL_LEN_WARMED: usize = 3;
 /// Pixels are read on the overlay's device for each monitor (D-034, D-036),
 /// not on a device of their own.
@@ -85,6 +87,9 @@ static BATTERY_SAVER: AtomicBool = AtomicBool::new(false);
 /// Whether the session is locked, from [`Message::Locked`], for the same
 /// reason.
 static LOCKED: AtomicBool = AtomicBool::new(false);
+/// How many display changes Windows has sent ([`Message::Displays`]), for
+/// the same reason: calibration saves nothing if one came while it ran.
+static DISPLAY_MESSAGES: AtomicU64 = AtomicU64::new(0);
 
 /// Whether [`LOCKED`] is the session's state now: read once registered for
 /// its changes ([`App::watch_session`]), or a change reported since.
@@ -776,6 +781,12 @@ impl App {
             None => tracing::info!("no full-screen app in front any more"),
         }
         r.fullscreen = now.map(|m| (m, Timestamp::now()));
+        // Calibration's dot or report would stay over it, which D-011's
+        // pass for an invoke doesn't cover, and its samples would be for a
+        // dot the app may hide.
+        if now.is_some() && self.calibrate.is_some() {
+            self.cancel_calibration("a full-screen app came to the front");
+        }
     }
 
     /// Every second.
@@ -1052,6 +1063,10 @@ fn on_message(window: AppWindow, message: Message) {
         Message::Timer(TIMER_NOTE) => {
             with_app(App::close_calibration_note);
         }
+        Message::Timer(TIMER_NOTE_DRAWN) => {
+            window.kill_timer(TIMER_NOTE_DRAWN);
+            with_app(App::check_calibration_note);
+        }
         Message::Timer(TIMER_DISPLAY) => {
             window.kill_timer(TIMER_DISPLAY);
             if !with_app(App::display_changed) {
@@ -1060,7 +1075,11 @@ fn on_message(window: AppWindow, message: Message) {
         }
         Message::Timer(_) => {}
         // Docking sends several in a row: act once they stop.
-        Message::Displays | Message::Colours => window.set_timer(TIMER_DISPLAY, 500),
+        Message::Displays => {
+            DISPLAY_MESSAGES.fetch_add(1, Ordering::SeqCst);
+            window.set_timer(TIMER_DISPLAY, 500);
+        }
+        Message::Colours => window.set_timer(TIMER_DISPLAY, 500),
         // Signing out, shutting down or restarting: Windows may end the
         // process as soon as this returns.
         Message::EndSession(true) => {

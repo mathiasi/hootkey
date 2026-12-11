@@ -172,9 +172,9 @@ enum Command {
     Raise,
 }
 
-/// The dot on a monitor and when it was first handed to the compositor,
-/// written by its render thread.
-type Drawn = Arc<Mutex<Option<(Point, Timestamp)>>>;
+/// Calibration's dot on a monitor, or its note (None), and when it was
+/// first handed to the compositor, written by its render thread.
+type Drawn = Arc<Mutex<Option<(Option<Point>, Timestamp)>>>;
 
 struct OverlayThread {
     monitor: MonitorId,
@@ -187,9 +187,16 @@ struct OverlayThread {
 
 impl OverlayThread {
     fn send(&self, c: Command) {
-        if self.commands.send(c).is_ok() {
-            window::wake(self.tid);
-        }
+        let _ = self.try_send(c);
+    }
+
+    /// Sends `c` and wakes the thread for it: an error if either fails, as
+    /// when the thread has gone. Sent isn't drawn: [`Drawn`] says that.
+    fn try_send(&self, c: Command) -> Result<(), OverlayError> {
+        self.commands
+            .send(c)
+            .map_err(|_| OverlayError::Os("the overlay's thread has gone".to_owned()))?;
+        window::wake(self.tid).map_err(OverlayError::Os)
     }
 }
 
@@ -371,20 +378,24 @@ impl OverlayRenderer for WinOverlay {
         caption: &str,
     ) -> Result<(), OverlayError> {
         self.thread(monitor)?
-            .send(Command::Target(Some(at), caption.to_owned()));
-        Ok(())
+            .try_send(Command::Target(Some(at), caption.to_owned()))
     }
 
     fn show_note(&mut self, monitor: MonitorId, text: &str) -> Result<(), OverlayError> {
         self.thread(monitor)?
-            .send(Command::Target(None, text.to_owned()));
-        Ok(())
+            .try_send(Command::Target(None, text.to_owned()))
     }
 
     fn target_drawn(&self, monitor: MonitorId, at: Point) -> Option<Timestamp> {
         let t = self.thread(monitor).ok()?;
         let drawn = *t.drawn.lock().unwrap_or_else(PoisonError::into_inner);
-        drawn.filter(|&(p, _)| p == at).map(|(_, when)| when)
+        drawn.filter(|&(p, _)| p == Some(at)).map(|(_, when)| when)
+    }
+
+    fn note_drawn(&self, monitor: MonitorId) -> Option<Timestamp> {
+        let t = self.thread(monitor).ok()?;
+        let drawn = *t.drawn.lock().unwrap_or_else(PoisonError::into_inner);
+        drawn.filter(|&(p, _)| p.is_none()).map(|(_, when)| when)
     }
 }
 
@@ -538,13 +549,19 @@ impl Renderer {
 
     /// The dot at `at` is on screen, or with None, no dot is. A dot that
     /// was there already keeps its time: only its caption changed.
-    fn set_drawn(&self, at: Option<Point>) {
+    /// Calibration's dot at `at`, or its note (None), was handed to the
+    /// compositor: the time is kept if it already was. Taken under the
+    /// lock, so a reader that looks after its own clock reading sees every
+    /// draw timed before it.
+    fn drew(&self, at: Option<Point>) {
         let mut drawn = self.drawn.lock().unwrap_or_else(PoisonError::into_inner);
-        match at {
-            Some(p) if drawn.is_some_and(|(q, _)| q == p) => {}
-            Some(p) => *drawn = Some((p, Timestamp::now())),
-            None => *drawn = None,
+        if drawn.is_none_or(|(q, _)| q != at) {
+            *drawn = Some((at, Timestamp::now()));
         }
+    }
+
+    fn clear_drawn(&self) {
+        *self.drawn.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     fn set_window_shown(&mut self, shown: bool) {
@@ -569,7 +586,7 @@ impl Renderer {
                     self.hints = hints;
                     self.typed.clear();
                     self.target = None;
-                    self.set_drawn(None);
+                    self.clear_drawn();
                     self.shows += 1;
                     showed = true;
                 }
@@ -577,13 +594,19 @@ impl Renderer {
                 Command::Target(at, text) => {
                     self.hints.clear();
                     self.typed.clear();
+                    // A dot moved, or any note, is drawn afresh: until it
+                    // is, nothing says it was. A new caption for the same
+                    // dot keeps its time.
+                    if at.is_none() || self.target.as_ref().is_none_or(|(a, _)| *a != at) {
+                        self.clear_drawn();
+                    }
                     self.target = Some((at, text));
                     targeted = true;
                 }
                 Command::Hide => {
                     self.hints.clear();
                     self.target = None;
-                    self.set_drawn(None);
+                    self.clear_drawn();
                 }
                 Command::Suspend(s) => self.suspended = s,
                 Command::Raise => {
@@ -609,7 +632,7 @@ impl Renderer {
                     self.window.raise_if_covered();
                 }
                 self.set_window_shown(true);
-                self.set_drawn(at);
+                self.drew(at);
             }
             return;
         }
@@ -793,6 +816,13 @@ impl Renderer {
             .captions
             .as_ref()
             .and_then(|t| t.wrapped_layout(text, mw * 0.8));
+        // A caption that can't be laid out isn't drawn without its text: a
+        // dot would be taken as drawn without the words that go with it.
+        if !text.is_empty() && layout.as_ref().and_then(Layout::size).is_none() {
+            return Err(OverlayError::Os(
+                "the caption couldn't be laid out".to_owned(),
+            ));
+        }
         let pad = CAPTION_PAD * s;
         let radius = self.style.radius * s;
         let border_w = (self.style.border_width * s).max(1.0);

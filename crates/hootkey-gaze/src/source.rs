@@ -479,7 +479,24 @@ impl Shared {
     /// Under the control's lock, so a calibration ended or replaced
     /// meanwhile gets nothing more, not even a frame read before then.
     fn tell(&self, number: u64, e: CalibrationEvent) {
+        self.tell_if(number, None, e);
+    }
+
+    /// As [`Shared::tell`], for a frame asked for in `generation`: none is
+    /// sent once the control has changed since, so a frame whose models
+    /// were still running when the lock or sleep paused the calibration
+    /// isn't sent after that returned. The next read's frame goes on, if
+    /// the same calibration does.
+    fn tell_frame(&self, number: u64, generation: u64, e: CalibrationEvent) {
+        self.tell_if(number, Some(generation), e);
+    }
+
+    fn tell_if(&self, number: u64, generation: Option<u64>, e: CalibrationEvent) {
         let c = lock(&self.control);
+        // The generation moves on only under this lock.
+        if generation.is_some_and(|g| g != self.generation()) {
+            return;
+        }
         if let Some(k) = c.calibrating.as_ref().filter(|k| k.number == number) {
             let _ = k.events.send(e);
         }
@@ -1244,7 +1261,13 @@ impl<P: Platform> Worker<P> {
                     Sink::Track(tracker) => {
                         slot.publish(pose.and_then(|p| tracker.update(at, p.angles())), tag);
                     }
-                    Sink::Calibrate(n) => shared.tell(*n, CalibrationEvent::Frame { at, pose }),
+                    Sink::Calibrate(n) => {
+                        shared.tell_frame(
+                            *n,
+                            asked_generation,
+                            CalibrationEvent::Frame { at, pose },
+                        );
+                    }
                 }
                 o.ms = start.elapsed().as_secs_f32() * 1000.0;
                 outcome = Some(o);

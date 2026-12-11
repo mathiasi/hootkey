@@ -253,6 +253,16 @@ impl Flow {
     pub fn event(&mut self, e: CalibrationEvent) {
         match e {
             CalibrationEvent::Opened { camera, .. } => {
+                // Another camera once frames have come, after a pause the
+                // flow didn't end: its samples and the first's can't be
+                // saved under one ID. Before the first frame, the camera
+                // opened last is the one.
+                if self.first.is_some() && self.camera.as_ref().is_some_and(|c| *c != camera) {
+                    if self.failed.is_none() {
+                        self.failed = Some("the camera changed during it".to_owned());
+                    }
+                    return;
+                }
                 self.camera = Some(camera);
                 self.lost = None;
             }
@@ -1023,6 +1033,38 @@ mod tests {
         // Sent before the app ended the calibration, read after.
         f.event(CalibrationEvent::Lost("read failed".into()));
         assert_eq!(f.finish(1).unwrap_err(), "the camera stopped: read failed");
+    }
+
+    #[test]
+    fn another_camera_after_the_first_frame_means_no_calibration() {
+        let other = || CalibrationEvent::Opened {
+            camera: "other".into(),
+            name: "C920".into(),
+        };
+        // Before the first frame, the camera opened last is the one.
+        let mut f = flow();
+        f.event(opened());
+        f.event(other());
+        run(&mut f, 1000);
+        assert_eq!(tick(&mut f, 1000 + 27_300).view, View::Done);
+        assert_eq!(f.finish(1).unwrap().calibration.camera, "other");
+        // After it, the same camera opened again goes on.
+        let mut f = flow();
+        f.event(opened());
+        step(&mut f, 1000, Some(0.0));
+        f.event(opened());
+        assert!(matches!(
+            step(&mut f, 1200, Some(0.0)).view,
+            View::Dot { .. }
+        ));
+        // Another's frames can't join the first's.
+        f.event(other());
+        let why = "the camera changed during it".to_owned();
+        assert_eq!(
+            step(&mut f, 1400, Some(0.0)).view,
+            View::Failed(why.clone())
+        );
+        assert_eq!(f.finish(1).unwrap_err(), why);
     }
 
     #[test]
