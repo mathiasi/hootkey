@@ -67,12 +67,24 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
     - The first run's two misses were the driver's: it typed one key of a two-key label.
     - `mark_ms`: 1.03 ms p50, 0.57 to 2.97 ms (n = 22).
     - **Again after CodeRabbit's fixes, on the build merged with main** (#65's changes): all ten as expected, and no warning or error in Hootkey's log. `mark_ms`: 1.02 ms p50, 4.66 ms at most (n = 11).
+  - **A driven run on Windows, 2026-12-11, with your OK.** This branch's release build at `933649d`, the default one, built on the Windows PC with its MSVC toolchain, ran in place of the `uiAccess` build. A PowerShell driver, not in the repository, injected the keys with `keybd_event` and the mouse with `SendInput`, against three WinForms windows of its own on the primary display. Hints were 590–598 a session, with vision on. All 14 cases went as expected, and Hootkey's log had no warning or error:
+    - A click with no hints up, twice: no invoke line, and the click reached the window.
+    - A pick with nothing changed clicked its button, and a move only moved, to within 1 px of the button's centre. A pick after all the other cases clicked too.
+    - A label's last key and the hotkey back to back, 15 ms apart: `click`, and the new hints stayed up until Esc (`cancel`). The pick's own click didn't end them.
+    - A click with hints up: `mouse`, and the click reached the window. The wheel, and the horizontal wheel: `mouse`.
+    - Six mouse moves, then 0.8 s idle: the hints stayed up until Esc (`cancel`).
+    - Another window of the same app brought to the front: `app`. No session ended by itself, so showing the hints changes no window in front.
+    - The window moved 100 px, then its label typed: `stale`, and the cursor didn't move.
+    - Another window put above the label's point without activating it: `stale`, with the first one still in front.
+    - The label's window closed, not the one in front: `stale`.
+    - `mark_ms`: 3.10 ms p50, 2.55 to 8.38 ms (n = 13). That is about three times the Mac's, for a fifth more hints: about 5 µs a hint for `WindowFromPoint` and its DWM frame.
+    - `cargo test --workspace --all-features` passes there too, 492 tests, the new Windows one among them, and so do `cargo fmt --check` and clippy with `-D warnings`.
 - **Not measured:**
-  - Windows: none of it tried in the app.
+  - Windows: the `uiAccess` build, displays other than the primary, apps running as administrator, a virtual desktop switch, and real hands: the run's keys and mouse were injected.
   - A Space or desktop switch with hints up: each display here has one Space.
   - Whether Ctrl+←, Ctrl+→ and Ctrl+↑ get past the Mac's tap while the keyboard is grabbed, as ⌘Tab doesn't. The Mission Control key comes as a system-defined event, which the tap doesn't ask for.
   - Whether trackpad swipes reach a session tap as events that A or B could see, on the Mac or on Windows.
-  - Real hands: the run's keys, clicks and scrolls were injected at the HID tap, where the system's own go through.
+  - Real hands on the Mac: the run's keys, clicks and scrolls were injected at the HID tap, where the system's own go through.
 
 ## D-063 · 2026-12-10 · Gaze reads the C920 through Media Foundation, with exclusive use, at 640×480 YUY2 and 10 fps; calls need the tray pause
 
