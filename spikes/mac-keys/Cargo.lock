@@ -139,14 +139,14 @@ dependencies = [
 
 [[package]]
 name = "hootkey-core"
-version = "0.0.0"
+version = "0.2.1"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "hootkey-input"
-version = "0.0.0"
+version = "0.2.1"
 dependencies = [
  "enigo",
  "hootkey-core",

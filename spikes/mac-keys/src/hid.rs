@@ -1,0 +1,536 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Caps Lock remapped to F18 below the layer where macOS handles Caps Lock.
+//!
+//! macOS holds Caps Lock back and toggles caps lock in `IOHIDKeyboardFilter`,
+//! a plugin of the HID event system, before any event tap sees the key
+//! (Spike I). The same filter applies `UserKeyMapping` (TN2450, what
+//! `hidutil property --set` writes) first, so with Caps Lock mapped to F18 the
+//! filter never sees Caps Lock, and the tap gets a plain F18.
+//!
+//! The mapping is system-wide and outlives this process. So the original is
+//! saved to [`restore_file`] before anything changes, and put back by this
+//! process, by its watchdog, or by `mac-keys unmap`; the file goes only once
+//! the keyboards read back the original.
+
+use std::ffi::{c_char, c_void};
+use std::fs;
+use std::io::Write;
+use std::marker::PhantomData;
+use std::path::PathBuf;
+use std::process::Command;
+use std::ptr::{self, NonNull};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use objc2_core_foundation::{
+    CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType,
+};
+
+/// Usage page 7 (keyboard) in the high half, the usage in the low half.
+pub const CAPS_LOCK: i64 = 0x7_0000_0039;
+pub const F18: i64 = 0x7_0000_006D;
+
+const KEY: &str = "UserKeyMapping";
+const SRC: &str = "HIDKeyboardModifierMappingSrc";
+const DST: &str = "HIDKeyboardModifierMappingDst";
+/// `kIOHIDServiceCapsLockStateKey`.
+const CAPS_STATE: &str = "HIDCapsLockState";
+
+type Ref = *const c_void;
+
+#[link(name = "IOKit", kind = "framework")]
+unsafe extern "C" {
+    fn IOHIDEventSystemClientCreateSimpleClient(allocator: Ref) -> Ref;
+    fn IOHIDEventSystemClientCopyProperty(client: Ref, key: Ref) -> Ref;
+    fn IOHIDEventSystemClientSetProperty(client: Ref, key: Ref, value: Ref) -> u8;
+    fn IOHIDEventSystemClientCopyServices(client: Ref) -> Ref;
+    fn IOHIDServiceClientCopyProperty(service: Ref, key: Ref) -> Ref;
+    fn IOHIDServiceClientSetProperty(service: Ref, key: Ref, value: Ref) -> u8;
+    fn IOHIDServiceClientConformsTo(service: Ref, page: u32, usage: u32) -> u32;
+    fn IOHIDServiceClientGetRegistryID(service: Ref) -> Ref;
+    fn IOServiceMatching(name: *const c_char) -> Ref;
+    fn IOServiceGetMatchingService(main_port: u32, matching: Ref) -> u32;
+    fn IOServiceOpen(service: u32, task: u32, kind: u32, connect: *mut u32) -> i32;
+    fn IOServiceClose(connect: u32) -> i32;
+    fn IOObjectRelease(object: u32) -> i32;
+    fn IOHIDSetModifierLockState(connect: u32, selector: i32, state: bool) -> i32;
+}
+
+fn raw<T: ?Sized>(object: &T) -> Ref {
+    ptr::from_ref(object).cast()
+}
+
+/// Takes ownership of a +1 reference, if there is one.
+fn owned(r: Ref) -> Option<CFRetained<CFType>> {
+    // SAFETY: every caller passes the result of a Create or Copy call, which
+    // the caller owns.
+    NonNull::new(r.cast_mut().cast::<CFType>()).map(|p| unsafe { CFRetained::from_raw(p) })
+}
+
+/// Where the original mapping waits to be put back. Outside the repository,
+/// so writing it never needs access to a removable volume, and the same for
+/// every build.
+pub fn restore_file() -> PathBuf {
+    support_dir().join("remap-restore.json")
+}
+
+pub fn watchdog_log() -> PathBuf {
+    support_dir().join("remap-watchdog.log")
+}
+
+fn support_dir() -> PathBuf {
+    let home = std::env::var_os("HOME").unwrap_or_else(|| "/tmp".into());
+    PathBuf::from(home).join("Library/Application Support/dev.hootkey.mac-keys")
+}
+
+/// A `UserKeyMapping`: pairs of source and destination usages.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Mapping(pub Vec<(i64, i64)>);
+
+impl Mapping {
+    /// This mapping with Caps Lock going to F18, whatever it went to before.
+    pub fn merged(&self) -> Self {
+        let mut pairs: Vec<(i64, i64)> = self
+            .0
+            .iter()
+            .copied()
+            .filter(|(src, _)| *src != CAPS_LOCK)
+            .collect();
+        pairs.push((CAPS_LOCK, F18));
+        Self(pairs)
+    }
+
+    pub fn has_remap(&self) -> bool {
+        self.0.contains(&(CAPS_LOCK, F18))
+    }
+
+    /// What `hidutil property --set` takes, in decimal.
+    pub fn to_json(&self) -> String {
+        let pairs: Vec<String> = self
+            .0
+            .iter()
+            .map(|(s, d)| format!("{{\"{SRC}\":{s},\"{DST}\":{d}}}"))
+            .collect();
+        format!("{{\"{KEY}\":[{}]}}", pairs.join(","))
+    }
+
+    /// Reads what [`Mapping::to_json`] wrote.
+    pub fn from_json(text: &str) -> Result<Self, String> {
+        let numbers = |key: &str| -> Vec<i64> {
+            let pattern = format!("\"{key}\":");
+            text.match_indices(&pattern)
+                .filter_map(|(at, m)| {
+                    let rest = text[at + m.len()..].trim_start();
+                    let end = rest
+                        .find(|c: char| !c.is_ascii_digit())
+                        .unwrap_or(rest.len());
+                    rest[..end].parse().ok()
+                })
+                .collect()
+        };
+        let (sources, destinations) = (numbers(SRC), numbers(DST));
+        if !text.contains(KEY) || sources.len() != destinations.len() {
+            return Err(format!("not a saved mapping: {text}"));
+        }
+        Ok(Self(sources.into_iter().zip(destinations).collect()))
+    }
+
+    fn from_cf(value: Option<CFRetained<CFType>>) -> Result<Self, String> {
+        let Some(value) = value else {
+            return Ok(Self::default());
+        };
+        let array = value
+            .downcast::<CFArray>()
+            .map_err(|_| "the mapping isn't an array".to_string())?;
+        // SAFETY: an array of CF objects; each is checked before use.
+        let array = unsafe { CFRetained::cast_unchecked::<CFArray<CFType>>(array) };
+        let (src, dst) = (CFString::from_str(SRC), CFString::from_str(DST));
+        let mut pairs = Vec::new();
+        for i in 0..array.len() {
+            let entry = array
+                .get(i)
+                .and_then(|e| e.downcast::<CFDictionary>().ok())
+                .ok_or("a mapping entry isn't a dictionary")?;
+            // SAFETY: string keys; each value is checked before use.
+            let entry =
+                unsafe { CFRetained::cast_unchecked::<CFDictionary<CFString, CFType>>(entry) };
+            let number = |key: &CFString| {
+                entry
+                    .get(key)
+                    .and_then(|v| v.downcast_ref::<CFNumber>().and_then(CFNumber::as_i64))
+            };
+            match (number(&src), number(&dst)) {
+                (Some(s), Some(d)) => pairs.push((s, d)),
+                _ => return Err("a mapping entry lacks a source or destination".into()),
+            }
+        }
+        Ok(Self(pairs))
+    }
+
+    fn to_cf(&self) -> CFRetained<CFArray<CFDictionary<CFString, CFNumber>>> {
+        let (src, dst) = (CFString::from_str(SRC), CFString::from_str(DST));
+        let entries: Vec<_> = self
+            .0
+            .iter()
+            .map(|&(s, d)| {
+                let (s, d) = (CFNumber::new_i64(s), CFNumber::new_i64(d));
+                CFDictionary::from_slices(&[&*src, &*dst], &[&*s, &*d])
+            })
+            .collect();
+        CFArray::from_retained_objects(&entries)
+    }
+}
+
+impl std::fmt::Display for Mapping {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0.is_empty() {
+            return f.write_str("none");
+        }
+        let pairs: Vec<String> = self
+            .0
+            .iter()
+            .map(|(s, d)| format!("0x{s:X} -> 0x{d:X}"))
+            .collect();
+        f.write_str(&pairs.join(", "))
+    }
+}
+
+struct Client(CFRetained<CFType>);
+
+/// A keyboard's service client. It borrows the event system client it came
+/// from: setting a property on a service whose client is gone aborts in
+/// IOKit (`__IOHIDEventSystemClientTerminationCallback`, run 8's first try).
+struct Keyboard<'a> {
+    service: CFRetained<CFType>,
+    id: i64,
+    client: PhantomData<&'a Client>,
+}
+
+impl Client {
+    fn new() -> Result<Self, String> {
+        // SAFETY: a null allocator is the default one.
+        owned(unsafe { IOHIDEventSystemClientCreateSimpleClient(ptr::null()) })
+            .map(Self)
+            .ok_or_else(|| "no HID event system client".into())
+    }
+
+    fn raw(&self) -> Ref {
+        raw(&*self.0)
+    }
+
+    /// The HID services that are keyboards (generic desktop, keyboard).
+    fn keyboards(&self) -> Vec<Keyboard<'_>> {
+        // SAFETY: a live client; the array is owned.
+        let Some(services) = owned(unsafe { IOHIDEventSystemClientCopyServices(self.raw()) })
+            .and_then(|s| s.downcast::<CFArray>().ok())
+        else {
+            return Vec::new();
+        };
+        // SAFETY: an array of service clients, used only through IOKit.
+        let services = unsafe { CFRetained::cast_unchecked::<CFArray<CFType>>(services) };
+        (0..services.len())
+            .filter_map(|i| services.get(i))
+            .filter(|s| {
+                // SAFETY: a live service client.
+                unsafe { IOHIDServiceClientConformsTo(raw(&**s), 1, 6) != 0 }
+            })
+            .map(|service| {
+                // SAFETY: a live service client; the ID isn't retained, so
+                // it's read while the service lives.
+                let id = unsafe {
+                    let id = IOHIDServiceClientGetRegistryID(raw(&*service));
+                    id.cast::<CFType>()
+                        .as_ref()
+                        .and_then(|n| n.downcast_ref::<CFNumber>())
+                        .and_then(CFNumber::as_i64)
+                        .unwrap_or(0)
+                };
+                Keyboard {
+                    service,
+                    id,
+                    client: PhantomData,
+                }
+            })
+            .collect()
+    }
+
+    fn mapping(&self) -> Result<Mapping, String> {
+        let key = CFString::from_str(KEY);
+        // SAFETY: a live client and a CFString key; the result is owned.
+        Mapping::from_cf(owned(unsafe {
+            IOHIDEventSystemClientCopyProperty(self.raw(), raw(&*key))
+        }))
+    }
+}
+
+impl Keyboard<'_> {
+    fn mapping(&self) -> Result<Mapping, String> {
+        let key = CFString::from_str(KEY);
+        // SAFETY: a live service client and a CFString key; owned result.
+        Mapping::from_cf(owned(unsafe {
+            IOHIDServiceClientCopyProperty(raw(&*self.service), raw(&*key))
+        }))
+    }
+
+    fn set(&self, key: &str, value: Ref) -> bool {
+        let key = CFString::from_str(key);
+        // SAFETY: a live service client, a CFString key and a CF value.
+        unsafe { IOHIDServiceClientSetProperty(raw(&*self.service), raw(&*key), value) != 0 }
+    }
+}
+
+/// What the event system and each keyboard say the mapping is.
+pub fn describe() -> Result<String, String> {
+    use std::fmt::Write as _;
+    let client = Client::new()?;
+    let mut out = String::new();
+    let _ = writeln!(out, "event system client: {}", show(&client.mapping()));
+    for k in client.keyboards() {
+        let _ = writeln!(out, "keyboard 0x{:X}: {}", k.id, show(&k.mapping()));
+    }
+    Ok(out)
+}
+
+fn show(m: &Result<Mapping, String>) -> String {
+    match m {
+        Ok(m) => m.to_string(),
+        Err(e) => format!("unreadable ({e})"),
+    }
+}
+
+/// The mapping the keyboards have now, if they all have the same.
+pub fn current() -> Result<Mapping, String> {
+    let client = Client::new()?;
+    let keyboards = client.keyboards();
+    let mut seen: Option<Mapping> = None;
+    for k in &keyboards {
+        let m = k.mapping()?;
+        match &seen {
+            Some(first) if *first != m => {
+                return Err(format!(
+                    "the keyboards' mappings differ ({first} against {m}); \
+                     not changing them"
+                ));
+            }
+            _ => seen = Some(m),
+        }
+    }
+    seen.ok_or_else(|| "no keyboard among the HID services".into())
+}
+
+/// Whether every keyboard reads back `mapping`, within half a second.
+fn agrees(client: &Client, mapping: &Mapping) -> bool {
+    let start = Instant::now();
+    loop {
+        let keyboards = client.keyboards();
+        if !keyboards.is_empty()
+            && keyboards
+                .iter()
+                .all(|k| k.mapping().is_ok_and(|m| m == *mapping))
+        {
+            return true;
+        }
+        if start.elapsed() > Duration::from_millis(500) {
+            return false;
+        }
+        sleep(Duration::from_millis(50));
+    }
+}
+
+/// Sets `mapping`, trying each way in turn until every keyboard reads it
+/// back, and says which way that was: the client-level call, the call on
+/// each keyboard service, or hidutil.
+pub fn apply(mapping: &Mapping) -> Result<&'static str, String> {
+    let client = Client::new()?;
+    let value = mapping.to_cf();
+    let key = CFString::from_str(KEY);
+    let mut tried = Vec::new();
+    for way in [
+        "the event system client",
+        "each keyboard service",
+        "hidutil",
+    ] {
+        let set = match way {
+            // SAFETY: a live client, a CFString key and a CFArray value.
+            "the event system client" => unsafe {
+                IOHIDEventSystemClientSetProperty(client.raw(), raw(&*key), raw(&*value)) != 0
+            },
+            "each keyboard service" => client.keyboards().iter().all(|k| k.set(KEY, raw(&*value))),
+            _ => Command::new("/usr/bin/hidutil")
+                .args(["property", "--set", &mapping.to_json()])
+                .output()
+                .is_ok_and(|o| o.status.success()),
+        };
+        if agrees(&client, mapping) {
+            return Ok(way);
+        }
+        tried.push(format!(
+            "{way}: {}",
+            if set {
+                "said yes, but the keyboards don't read it back"
+            } else {
+                "refused"
+            }
+        ));
+    }
+    Err(format!("couldn't set {mapping}: {}", tried.join("; ")))
+}
+
+/// Saves the original before anything changes, to disk and synced, so the
+/// watchdog or `unmap` can put it back if this process can't.
+pub fn save(original: &Mapping) -> Result<(), String> {
+    let path = restore_file();
+    let dir = support_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut file = fs::File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    file.write_all(original.to_json().as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Puts back the saved original, if there is one, and deletes the file once
+/// the keyboards read it back. `None` if there was nothing to put back.
+pub fn restore_from_file() -> Result<Option<&'static str>, String> {
+    let path = restore_file();
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let original = Mapping::from_json(&text)?;
+    let way = apply(&original)?;
+    fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(Some(way))
+}
+
+/// Puts the original back when dropped, if [`Remapped::restore`] didn't.
+pub struct Remapped {
+    done: bool,
+}
+
+impl Remapped {
+    /// After [`save`]: from here on, the original is put back however this
+    /// scope ends.
+    pub fn new() -> Self {
+        Self { done: false }
+    }
+
+    pub fn restore(mut self) -> Result<Option<&'static str>, String> {
+        self.done = true;
+        restore_from_file()
+    }
+}
+
+impl Drop for Remapped {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        let message = match restore_from_file() {
+            Ok(Some(way)) => format!("mapping put back ({way})"),
+            Ok(None) => "no mapping to put back".into(),
+            Err(e) => format!("couldn't put the mapping back: {e}; run: mac-keys unmap"),
+        };
+        let _ = writeln!(std::io::stderr(), "{message}");
+    }
+}
+
+/// The ways [`set_caps`] can try, in order.
+pub const CAPS_WAYS: [&str; 3] = [
+    "each keyboard service",
+    "the event system client",
+    "IOHIDSystem",
+];
+
+/// Switches caps lock on or off by hand, one of [`CAPS_WAYS`]: Shift + Caps
+/// Lock, while Caps Lock is F18.
+pub fn set_caps(way: &str, on: bool) -> Result<(), String> {
+    let value = raw(CFBoolean::new(on));
+    match way {
+        "each keyboard service" => {
+            let client = Client::new()?;
+            let keyboards = client.keyboards();
+            let refused = keyboards
+                .iter()
+                .filter(|k| !k.set(CAPS_STATE, value))
+                .count();
+            if keyboards.is_empty() || refused > 0 {
+                return Err(format!(
+                    "{refused} of {} keyboards refused",
+                    keyboards.len()
+                ));
+            }
+            Ok(())
+        }
+        "the event system client" => {
+            let client = Client::new()?;
+            let key = CFString::from_str(CAPS_STATE);
+            // SAFETY: a live client, a CFString key and a CFBoolean.
+            if unsafe { IOHIDEventSystemClientSetProperty(client.raw(), raw(&*key), value) } != 0 {
+                Ok(())
+            } else {
+                Err("refused".into())
+            }
+        }
+        _ => caps_by_hid_system(on),
+    }
+}
+
+/// The old way: `IOHIDSetModifierLockState` on a connection to IOHIDSystem.
+#[allow(
+    deprecated,
+    reason = "libc points to the mach2 crate for mach_task_self"
+)]
+fn caps_by_hid_system(on: bool) -> Result<(), String> {
+    // SAFETY: the matching dictionary is consumed by the lookup; the service
+    // and the connection are released here.
+    unsafe {
+        let service = IOServiceGetMatchingService(0, IOServiceMatching(c"IOHIDSystem".as_ptr()));
+        if service == 0 {
+            return Err("no IOHIDSystem".into());
+        }
+        let mut connect = 0u32;
+        // kIOHIDParamConnectType.
+        let opened = IOServiceOpen(service, libc::mach_task_self(), 1, &raw mut connect);
+        IOObjectRelease(service);
+        if opened != 0 {
+            return Err(format!("IOServiceOpen: 0x{opened:X}"));
+        }
+        // kIOHIDCapsLockState.
+        let set = IOHIDSetModifierLockState(connect, 1, on);
+        IOServiceClose(connect);
+        if set != 0 {
+            return Err(format!("IOHIDSetModifierLockState: 0x{set:X}"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_round_trips() {
+        for m in [
+            Mapping::default(),
+            Mapping(vec![(CAPS_LOCK, F18)]),
+            Mapping(vec![(0x7_0000_0004, 0x7_0000_0005), (CAPS_LOCK, F18)]),
+        ] {
+            assert_eq!(Mapping::from_json(&m.to_json()), Ok(m));
+        }
+    }
+
+    #[test]
+    fn merging_replaces_caps_lock_and_keeps_the_rest() {
+        let other = (0x7_0000_0004, 0x7_0000_0005);
+        let m = Mapping(vec![(CAPS_LOCK, 0x7_0000_0029), other]).merged();
+        assert_eq!(m, Mapping(vec![other, (CAPS_LOCK, F18)]));
+        assert!(m.has_remap());
+    }
+
+    #[test]
+    fn a_stranger_file_is_refused() {
+        assert!(Mapping::from_json("{\"Other\":[]}").is_err());
+    }
+}

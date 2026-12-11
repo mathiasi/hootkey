@@ -8,7 +8,12 @@
 //!   mac-keys caps   [--swallow]   what Caps Lock sends, and whether
 //!                                 dropping it stops the toggle
 //!   mac-keys grab [HOTKEY]        M1's grab.rs on real keys: caps,
-//!                                 cmd-shift-space or ctrl-option-space
+//!                                 cmd-shift-space, ctrl-option-space or f18
+//!   mac-keys remap                Caps Lock remapped to F18 at the HID level,
+//!                                 then the grab with F18 as the hotkey
+//!   mac-keys unmap                puts back a mapping a remap left behind
+//!   mac-keys mapping              the HID-level key mapping now
+//!   mac-keys caps-set             each way of switching caps lock by hand
 //!   mac-keys inject               1,000 injected keys while grabbed
 //!   mac-keys slow                 how slow a callback may be
 //!   mac-keys secure               what a tap sees in a password field
@@ -25,6 +30,10 @@
 //! system-wide when Accessibility is revoked while an active tap runs, so
 //! never change Accessibility while this runs.
 //!
+//! `remap` changes a system-wide setting that outlives this process. It
+//! saves the original first, and puts it back when it ends; its watchdog
+//! puts it back if this process dies, and `unmap` if both do.
+//!
 //! No typed key is printed or written: only counts, times, and which events
 //! Caps Lock and the modifiers send. `swap` keeps the code of two keys
 //! only, `kVK_ISO_Section` and `kVK_ANSI_Grave`, and counts the rest.
@@ -37,6 +46,8 @@ mod carbon;
 mod clicks;
 #[cfg(target_os = "macos")]
 mod clock;
+#[cfg(target_os = "macos")]
+mod hid;
 #[cfg(target_os = "macos")]
 mod keymap;
 #[cfg(target_os = "macos")]
@@ -55,7 +66,8 @@ fn main() -> ExitCode {
 #[cfg(target_os = "macos")]
 const USAGE: &str = "usage: mac-keys check [--prompt] | taps | layout
        mac-keys caps   [--swallow] [--seconds N]
-       mac-keys grab   [caps|cmd-shift-space|ctrl-option-space] [--seconds N]
+       mac-keys grab   [caps|cmd-shift-space|ctrl-option-space|f18] [--seconds N]
+       mac-keys remap  [--seconds N] | unmap | mapping | caps-set
        mac-keys inject [--count N]
        mac-keys slow   [--seconds N]
        mac-keys secure [--seconds N]
@@ -121,6 +133,42 @@ fn main() -> ExitCode {
     if o.command == "watchdog" {
         tap::watchdog(&o.rest);
         return ExitCode::SUCCESS;
+    }
+    // These two only talk to the HID system.
+    if o.command == "unmap" {
+        return match hid::restore_from_file() {
+            Ok(Some(way)) => {
+                println!("put the mapping back ({way})");
+                ExitCode::SUCCESS
+            }
+            Ok(None) => {
+                println!(
+                    "nothing to put back: {} doesn't exist",
+                    hid::restore_file().display()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if o.command == "mapping" {
+        return match hid::describe() {
+            Ok(text) => {
+                print!("{text}");
+                let file = hid::restore_file();
+                if file.exists() {
+                    println!("an original waits to be put back in {}", file.display());
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
     }
     let Some(mtm) = MainThreadMarker::new() else {
         return ExitCode::FAILURE;
