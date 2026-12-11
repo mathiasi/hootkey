@@ -57,6 +57,12 @@ struct World {
     close_gate: AtomicBool,
     /// Frames come a byte short, so they fail the check.
     short: AtomicBool,
+    /// Opening waits while it is set.
+    open_gate: AtomicBool,
+    /// An open is waiting on `open_gate`.
+    opening: AtomicBool,
+    /// The next open fails.
+    open_fails_once: AtomicBool,
 }
 
 impl World {
@@ -98,6 +104,18 @@ impl Platform for FakePlatform {
     }
 
     fn open(&mut self, _: &CameraInfo) -> Result<FakeCamera, CameraError> {
+        while self.0.open_gate.load(Ordering::SeqCst) {
+            self.0.opening.store(true, Ordering::SeqCst);
+            sleep(Duration::from_millis(2));
+        }
+        self.0.opening.store(false, Ordering::SeqCst);
+        if self.0.open_fails_once.swap(false, Ordering::SeqCst) {
+            return Err(CameraError::Failed {
+                step: "open",
+                code: 0x8007_0005,
+                message: "access denied".into(),
+            });
+        }
         lock(&self.0.events).push((true, Instant::now()));
         self.0.opens.fetch_add(1, Ordering::SeqCst);
         self.0.open_now.store(true, Ordering::SeqCst);
@@ -293,6 +311,11 @@ const TIMING: Timing = Timing {
 /// A source over a fresh world, its calibration written, monitors set,
 /// and the face at the middle monitor; off until the test switches it on.
 fn start(name: &str) -> (Gaze, GazeControl, Arc<World>, File) {
+    start_timed(name, TIMING)
+}
+
+/// [`start`], with other timing.
+fn start_timed(name: &str, timing: Timing) -> (Gaze, GazeControl, Arc<World>, File) {
     let file = File::new(name);
     file.write(&calibration(CAMERA));
     let world = Arc::new(World::default());
@@ -301,7 +324,7 @@ fn start(name: &str) -> (Gaze, GazeControl, Arc<World>, File) {
     let gaze = Gaze::spawn(
         move || FakePlatform(w),
         GazeConfig::new(file.0.clone()),
-        TIMING,
+        timing,
     )
     .unwrap();
     let control = gaze.control();
@@ -421,11 +444,13 @@ fn a_state_from_before_gaze_was_switched_on_again_isnt_shown() {
     world.hang.store(true, Ordering::SeqCst);
     until("a read held", || world.held.load(Ordering::SeqCst));
     let (before, _) = gaze.shared.worker_status();
+    // Held past the stall: the old activation's watchdog says Lost.
+    until("lost", || gaze.status() == GazeStatus::Lost);
     // Off and on within the read: the thread hasn't seen either.
     control.set_on(false);
     control.set_on(true);
     assert_eq!(gaze.shared.worker_status(), (before, GazeStatus::Tracking));
-    assert_ne!(gaze.status(), GazeStatus::Tracking, "at once");
+    assert_eq!(gaze.status(), GazeStatus::Starting, "at once");
     // The held read's frame is written for the old activation too.
     let delivered = world.delivered.load(Ordering::SeqCst);
     *lock(&world.passes) = 1;
@@ -433,10 +458,73 @@ fn a_state_from_before_gaze_was_switched_on_again_isnt_shown() {
         world.delivered.load(Ordering::SeqCst) > delivered
     });
     until("the next read held", || world.held.load(Ordering::SeqCst));
-    assert_ne!(gaze.status(), GazeStatus::Tracking, "after its frame");
+    assert_eq!(gaze.status(), GazeStatus::Starting, "after its frame");
     world.hang.store(false, Ordering::SeqCst);
     until("tracking", || tracking(&gaze));
     assert!(gaze.shared.worker_status().0 > before);
+}
+
+#[test]
+fn a_new_activation_doesnt_wait_out_the_last_ones_back_off() {
+    let timing = Timing {
+        retry_first: Duration::from_secs(30),
+        retry_max: Duration::from_secs(60),
+        ..TIMING
+    };
+    let (gaze, control, world, _file) = start_timed("fresh-back-off", timing);
+    world.open_gate.store(true, Ordering::SeqCst);
+    control.set_on(true);
+    until("opening", || world.opening.load(Ordering::SeqCst));
+    // A pause and a resume during the open; then the open fails.
+    world.open_fails_once.store(true, Ordering::SeqCst);
+    control.set_paused(true);
+    control.set_paused(false);
+    world.open_gate.store(false, Ordering::SeqCst);
+    // Its 30 s wait was the old activation's: this one opens at once.
+    until("tracking", || tracking(&gaze));
+}
+
+#[test]
+fn a_refused_frame_clears_the_estimate_between_scheduled_frames() {
+    let timing = Timing {
+        frame_gap: Duration::from_secs(60),
+        ..TIMING
+    };
+    let (gaze, control, world, _file) = start_timed("refused-unscheduled", timing);
+    control.set_on(true);
+    until("an estimate", || gaze.shared.slot.read().is_some());
+    // The models won't run for a minute; a refused frame comes.
+    world.hang.store(true, Ordering::SeqCst);
+    until("a read held", || world.held.load(Ordering::SeqCst));
+    world.short.store(true, Ordering::SeqCst);
+    let delivered = world.delivered.load(Ordering::SeqCst);
+    *lock(&world.passes) = 1;
+    until("the refused frame", || {
+        world.delivered.load(Ordering::SeqCst) > delivered
+    });
+    assert_eq!(gaze.shared.slot.read(), None);
+    world.short.store(false, Ordering::SeqCst);
+    world.hang.store(false, Ordering::SeqCst);
+}
+
+#[test]
+fn refused_frames_dont_feed_the_watchdog() {
+    let (gaze, control, world, _file) = start("refused-watchdog");
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    world.hang.store(true, Ordering::SeqCst);
+    until("a read held", || world.held.load(Ordering::SeqCst));
+    let progress = gaze.shared.progress.load(Ordering::SeqCst);
+    world.short.store(true, Ordering::SeqCst);
+    let delivered = world.delivered.load(Ordering::SeqCst);
+    *lock(&world.passes) = 3;
+    until("three refused frames", || {
+        world.delivered.load(Ordering::SeqCst) >= delivered + 3
+    });
+    assert_eq!(gaze.shared.progress.load(Ordering::SeqCst), progress);
+    world.short.store(false, Ordering::SeqCst);
+    world.hang.store(false, Ordering::SeqCst);
+    until("tracking", || tracking(&gaze));
 }
 
 #[test]

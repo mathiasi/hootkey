@@ -392,6 +392,9 @@ struct Shared {
     /// Raised each time gaze is switched on or resumed, under `control`'s
     /// lock.
     activation: AtomicU64,
+    /// When the last activation came, [`Timestamp`] nanoseconds: the
+    /// watchdog's start until the thread makes progress in it.
+    activated_at: AtomicU64,
     /// The thread's state, and the activation it is for: the activation
     /// shifted 8 bits up, the state's code below.
     status: AtomicU64,
@@ -431,6 +434,8 @@ impl Shared {
         let after = want(&c.inputs);
         if forced || before != after {
             if after == Want::Run && before != Want::Run {
+                self.activated_at
+                    .store(Timestamp::now().0, Ordering::SeqCst);
                 self.activation.fetch_add(1, Ordering::SeqCst);
             }
             self.wanted.store(want_code(after), Ordering::SeqCst);
@@ -609,6 +614,7 @@ impl Gaze {
             activation: AtomicU64::new(0),
             status: AtomicU64::new(u64::from(status_code(GazeStatus::Off))),
             progress: AtomicU64::new(Timestamp::now().0),
+            activated_at: AtomicU64::new(Timestamp::now().0),
             slot: Slot::default(),
             min_confidence: config.tuning.min_confidence,
             idle_after: timing.idle,
@@ -666,8 +672,11 @@ impl GazeSource for Gaze {
         } else {
             GazeStatus::Starting
         };
-        let since = Timestamp::now()
-            .duration_since(Timestamp(self.shared.progress.load(Ordering::Acquire)));
+        // Since the thread last made progress, or since gaze was last
+        // switched on, whichever came later: a long pause doesn't count.
+        let last = self.shared.progress.load(Ordering::Acquire);
+        let on = self.shared.activated_at.load(Ordering::Acquire);
+        let since = Timestamp::now().duration_since(Timestamp(last.max(on)));
         match s {
             GazeStatus::Starting | GazeStatus::NoFace | GazeStatus::Tracking
                 if since > self.shared.stall =>
@@ -734,10 +743,6 @@ struct Outcome {
     ms: f32,
     face: bool,
     detected: bool,
-    /// The models ran on it, or tried to: it wasn't refused before them.
-    ran: bool,
-    /// The frame was refused, or a model failed on it.
-    error: bool,
     /// A model failed on it.
     model_failed: bool,
 }
@@ -759,6 +764,8 @@ struct Worker<P: Platform> {
     calibration: u64,
     /// The activation of the control's state the thread read last.
     activation: u64,
+    /// The activation the back-off's failures were in.
+    retry_for: u64,
 }
 
 impl<P: Platform> Worker<P> {
@@ -775,6 +782,7 @@ impl<P: Platform> Worker<P> {
             said: None,
             calibration: 0,
             activation: 0,
+            retry_for: 0,
         }
     }
 
@@ -798,6 +806,7 @@ impl<P: Platform> Worker<P> {
                     self.sleep(GazeStatus::Paused, snap.generation, None);
                 }
                 Want::Run | Want::Calibrate => {
+                    self.retry_in_this_activation();
                     let number = snap.calibrating.unwrap_or(0);
                     if snap.want == Want::Calibrate && number != self.calibration {
                         // A new calibration is a new run: it tries at once,
@@ -817,6 +826,7 @@ impl<P: Platform> Worker<P> {
                             self.sleep(GazeStatus::Uncalibrated, generation, None);
                         }
                         Ended::Lost(why) | Ended::ModelsFailed(why) => {
+                            self.retry_in_this_activation();
                             let wait = self.retry.failed(Instant::now());
                             self.minute.error();
                             self.set_status(GazeStatus::Lost);
@@ -836,6 +846,15 @@ impl<P: Platform> Worker<P> {
 
     fn set_status(&self, s: GazeStatus) {
         self.shared.set_status(s, self.activation);
+    }
+
+    /// Each activation starts with no back-off: failures before a pause,
+    /// or before an off and on the thread didn't see, don't delay it.
+    fn retry_in_this_activation(&mut self) {
+        if self.retry_for != self.activation {
+            self.retry.reset();
+            self.retry_for = self.activation;
+        }
     }
 
     /// Logs a change of state once, with why.
@@ -1102,63 +1121,58 @@ impl<P: Platform> Worker<P> {
             let tag = generation;
             let mut delivered = false;
             let mut usable = false;
+            let mut refused = false;
             let mut outcome: Option<Outcome> = None;
             let mut model_error: Option<ModelError> = None;
             let read = camera.read(&mut |frame: &Frame<'_>| {
                 delivered = true;
-                let ok = frame.check().is_ok();
-                usable |= ok;
+                if frame.check().is_err() {
+                    // Refused, before the schedule: no estimate from it, no
+                    // sample for a calibration, and the next frame finds the
+                    // face afresh.
+                    refused = true;
+                    follower.reset();
+                    if let Some((_, h)) = head.as_mut() {
+                        h.reset();
+                    }
+                    slot.clear();
+                    return;
+                }
+                usable = true;
                 let start = Instant::now();
                 if !cadence.take(start) {
                     return;
                 }
                 let at = Timestamp::now();
                 let mut o = Outcome::default();
-                if ok {
-                    o.ran = true;
-                    let size = (frame.width, frame.height);
-                    if head.as_ref().is_none_or(|(s, _)| *s != size) {
-                        let cam = pose::Camera::from_hfov(size.0 as f64, size.1 as f64, HFOV_DEG);
-                        head = Some((size, HeadPose::new(FaceShape::GENERIC, cam)));
+                let size = (frame.width, frame.height);
+                if head.as_ref().is_none_or(|(s, _)| *s != size) {
+                    let cam = pose::Camera::from_hfov(size.0 as f64, size.1 as f64, HFOV_DEG);
+                    head = Some((size, HeadPose::new(FaceShape::GENERIC, cam)));
+                }
+                let found = follower.next(frame, models);
+                // YuNet may have run before the 3DMM failed.
+                o.detected = follower.detected();
+                let pose = match (found, head.as_mut()) {
+                    (Ok(Some(face)), Some((_, h))) => h.solve(&face.landmarks, face.face_box),
+                    (Err(e), _) => {
+                        o.model_failed = true;
+                        model_error = Some(e);
+                        None
                     }
-                    let found = follower.next(frame, models);
-                    // YuNet may have run before the 3DMM failed.
-                    o.detected = follower.detected();
-                    let pose = match (found, head.as_mut()) {
-                        (Ok(Some(face)), Some((_, h))) => h.solve(&face.landmarks, face.face_box),
-                        (Err(e), _) => {
-                            o.error = true;
-                            o.model_failed = true;
-                            model_error = Some(e);
-                            None
-                        }
-                        _ => None,
-                    };
-                    if pose.is_none()
-                        && let Some((_, h)) = head.as_mut()
-                    {
-                        h.reset();
+                    _ => None,
+                };
+                if pose.is_none()
+                    && let Some((_, h)) = head.as_mut()
+                {
+                    h.reset();
+                }
+                o.face = pose.is_some();
+                match &mut sink {
+                    Sink::Track(tracker) => {
+                        slot.publish(pose.and_then(|p| tracker.update(at, p.angles())), tag);
                     }
-                    o.face = pose.is_some();
-                    match &mut sink {
-                        Sink::Track(tracker) => {
-                            slot.publish(pose.and_then(|p| tracker.update(at, p.angles())), tag);
-                        }
-                        Sink::Calibrate(n) => shared.tell(*n, CalibrationEvent::Frame { at, pose }),
-                    }
-                } else {
-                    // No face in this frame: the next finds it afresh.
-                    o.error = true;
-                    follower.reset();
-                    if let Some((_, h)) = head.as_mut() {
-                        h.reset();
-                    }
-                    match &sink {
-                        Sink::Track(_) => slot.clear(),
-                        Sink::Calibrate(n) => {
-                            shared.tell(*n, CalibrationEvent::Frame { at, pose: None });
-                        }
-                    }
+                    Sink::Calibrate(n) => shared.tell(*n, CalibrationEvent::Frame { at, pose }),
                 }
                 o.ms = start.elapsed().as_secs_f32() * 1000.0;
                 outcome = Some(o);
@@ -1174,10 +1188,20 @@ impl<P: Platform> Worker<P> {
                 return Ended::Lost(why);
             }
             if delivered {
+                first = false;
                 self.minute.frame_read();
+            }
+            if refused {
+                // An error, counted before the stall can end the try; no
+                // frame of the models'.
+                self.minute.error();
+                self.set_status(GazeStatus::NoFace);
             }
             if usable {
                 last_frame = Instant::now();
+                // The watchdog's progress: a frame gaze can use, whether
+                // the models ran on it or the schedule skipped it.
+                self.shared.progress();
             } else if last_frame.elapsed() >= stall {
                 // Reads that give no frame, or only frames that fail the
                 // check, again and again.
@@ -1188,13 +1212,12 @@ impl<P: Platform> Worker<P> {
                 ));
             }
             if let Some(o) = outcome {
-                first = false;
                 // The models ran on the frame, face or not, without an
                 // error: the back-off starts over, and the next Lost or
                 // other state is news. A camera that opens and reads, with
                 // models that fail, keeps waiting longer and logs nothing
                 // new.
-                if !o.error {
+                if !o.model_failed {
                     self.retry.reset();
                     self.said = None;
                     quiet = false;
@@ -1214,13 +1237,10 @@ impl<P: Platform> Worker<P> {
                     tracing::warn!("gaze: a face model failed on a frame: {e}");
                     model_error_said = true;
                 }
-                if o.error {
+                if o.model_failed {
                     self.minute.error();
                 }
-                // A frame refused before the models adds no time of theirs.
-                if o.ran {
-                    self.minute.frame(o.ms, o.face, o.detected);
-                }
+                self.minute.frame(o.ms, o.face, o.detected);
                 if o.model_failed {
                     let since = *failing_since.get_or_insert_with(Instant::now);
                     if since.elapsed() >= stall {
@@ -1231,7 +1251,7 @@ impl<P: Platform> Worker<P> {
                             stall.as_secs_f32()
                         ));
                     }
-                } else if !o.error {
+                } else {
                     failing_since = None;
                 }
                 let status = if o.face {
@@ -1240,7 +1260,6 @@ impl<P: Platform> Worker<P> {
                     GazeStatus::NoFace
                 };
                 self.set_status(status);
-                self.shared.progress();
                 self.maybe_log(status);
             }
         }
