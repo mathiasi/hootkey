@@ -2,7 +2,7 @@
 
 Status, 2026-11-26: **done, decision accepted** (see "The decision"). Caps Lock is out as the Mac's hotkey, by your choice after runs 1–3; on 2026-11-27 you chose ⌘⇧Space instead.
 
-**Run 8, 2026-12-11:** Caps Lock remapped to F18 at the HID level passes the two counts of the Caps Lock rule that the tap failed. Its 10 ms passed from the event's timestamp to the callback; the time before the timestamp wasn't measured. Whether Caps Lock becomes the Mac's default again is your choice (see "Caps Lock remapped").
+**Run 8, 2026-12-11:** Caps Lock remapped to F18 at the HID level passes the two counts of the Caps Lock rule that the tap failed. Its 10 ms passed from the event's timestamp to the callback; the time before the timestamp wasn't measured. On 2026-12-11 you chose it as the Mac's default: D-069, with the app's own run.
 
 The plan is [M3-spikes.md](../plans/M3-spikes.md), and the tool is [spikes/mac-keys](../../spikes/mac-keys/src/main.rs). Each run's output is in its git-ignored `logs/`. No typed key was recorded: only counts, times, event kinds, and what Caps Lock and the modifiers send.
 
@@ -175,7 +175,7 @@ Accepted on 2026-11-26; the default hotkey was chosen on 2026-11-27. It is D-032
 
 ## Open
 
-- Whether Caps Lock, through the remap, becomes the Mac's default hotkey again (run 8). Your choice; D-032's hotkey part would change with it.
+- ~~Whether Caps Lock, through the remap, becomes the Mac's default hotkey again (run 8).~~ Yes, chosen 2026-12-11: D-069, which supersedes D-032's hotkey part.
 - Whether the hook needs a watchdog of its own, given the freeze reported when Accessibility is revoked with an active tap (not tested, as agreed).
 - ~~The ISO and ANSI swap, by pressing the two keys.~~ Done 2026-11-27 (Labels): ISO's codes, and the keyboard type comes from each event.
 - What sent the key events marked ANSI on 2026-11-27, and what type a real ANSI keyboard's events carry (none here).
