@@ -854,6 +854,7 @@ impl App {
                 for n in &notes {
                     tracing::warn!("config: {n}");
                 }
+                let bad_config = !notes.is_empty();
                 if settings.log != self.settings.log {
                     tracing::info!("the log setting applies from the next start");
                 }
@@ -861,6 +862,7 @@ impl App {
                 tracing::info!("config reloaded");
                 self.set_state(State {
                     failed: false,
+                    bad_config,
                     ..self.state
                 });
                 self.restart();
@@ -1052,8 +1054,10 @@ pub fn run(measure: bool) -> ExitCode {
     let (settings, notes) = config::load(&paths.config);
     let (log_guard, log_note) = init_logging(&paths.logs, &settings.log);
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "Hootkey starting");
+    let mut bad_config = false;
     for n in notes.iter().chain(log_note.iter()) {
         tracing::warn!("config: {n}");
+        bad_config = true;
     }
 
     let _instance = match instance::take(&paths.instance()) {
@@ -1085,6 +1089,7 @@ pub fn run(measure: bool) -> ExitCode {
         trusted: accessibility_trusted(),
         secure_input: secure_input(),
         failed: false,
+        bad_config,
         showing: false,
     };
     tracing::info!(on = state.trusted, "Accessibility");

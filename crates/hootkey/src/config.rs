@@ -23,7 +23,7 @@ macro_rules! by_platform {
     (hotkey_help) => {
         "# The hotkey: a key, with modifiers (Cmd, Ctrl, Option, Shift) joined by \"+\"\n\
          # if you want them, such as \"Ctrl+Option+Space\". Keys go by their W3C names:\n\
-         # KeyA, Digit1, Semicolon, Space, F5 and so on."
+         # KeyA, Digit1, Semicolon, Space, F1 to F20 and so on."
     };
     (hotkey) => {
         "Cmd+Shift+Space"
@@ -45,7 +45,7 @@ macro_rules! by_platform {
     (hotkey_help) => {
         "# The hotkey: a key, with modifiers joined by \"+\" if you want them, such as\n\
          # \"Ctrl+Alt+Space\". Keys go by their W3C names: KeyA, Digit1, Semicolon,\n\
-         # Space, F5 and so on."
+         # Space, F1 to F24 and so on."
     };
     (hotkey) => {
         "CapsLock"
@@ -279,6 +279,7 @@ pub fn parse_hotkey(s: &str) -> Result<Hotkey, String> {
     let key_name = parts.pop().unwrap_or_default();
     let key =
         PhysicalKey::from_name(key_name).ok_or_else(|| format!("unknown key {key_name:?}"))?;
+    usable_here(key)?;
     let mut modifiers = Modifiers::NONE;
     for m in parts {
         match parse_modifier(m)? {
@@ -290,6 +291,22 @@ pub fn parse_hotkey(s: &str) -> Result<Hotkey, String> {
         }
     }
     Ok(Hotkey { modifiers, key })
+}
+
+/// Whether this platform's keyboards have `key`.
+fn usable_here(key: PhysicalKey) -> Result<(), String> {
+    usable_on(key, cfg!(target_os = "macos"))
+}
+
+/// The Mac has no F21 to F24: macOS has no key codes for them.
+fn usable_on(key: PhysicalKey, mac: bool) -> Result<(), String> {
+    use hootkey_input::mackeys::{KeyboardKind, code_of};
+    let on_a_mac = || code_of(key, KeyboardKind::Iso).or(code_of(key, KeyboardKind::Ansi));
+    if mac && on_a_mac().is_none() {
+        let name = key.name().unwrap_or("that key");
+        return Err(format!("{name} has no key on the Mac"));
+    }
+    Ok(())
 }
 
 /// A modifier's name, ignoring case. The Mac's names are taken on every
@@ -345,6 +362,7 @@ fn parse_alphabet(names: &[String], hotkey: &Hotkey) -> Result<Vec<PhysicalKey>,
     let mut keys = Vec::new();
     for name in names {
         let key = PhysicalKey::from_name(name).ok_or_else(|| format!("unknown key {name:?}"))?;
+        usable_here(key)?;
         if matches!(key, PhysicalKey::Escape | PhysicalKey::Backspace) {
             return Err(format!("{name} is needed to cancel and to take back a key"));
         }
@@ -492,6 +510,17 @@ pub fn resolve(file: &File) -> (Settings, Vec<String>) {
     (settings, notes)
 }
 
+/// What the owl's tooltip says about the config's notes: the first one's
+/// first line, and how many more the log has. `None` without notes.
+pub fn summary(notes: &[String]) -> Option<String> {
+    let (first, rest) = notes.split_first()?;
+    let first = first.lines().next().unwrap_or_default();
+    Some(match rest.len() {
+        0 => format!("config.toml: {first}"),
+        n => format!("config.toml: {first} (and {n} more in the log)"),
+    })
+}
+
 /// Parses the text of a config file.
 pub fn parse(text: &str) -> (Settings, Vec<String>) {
     match toml::from_str::<File>(text) {
@@ -589,6 +618,66 @@ mod tests {
         assert_eq!(h.key, PhysicalKey::Space);
         assert!(parse_hotkey("Hyper+Space").is_err());
         assert!(parse_hotkey("Ctrl+").is_err());
+    }
+
+    #[test]
+    fn f13_to_f24_can_be_the_hotkey() {
+        // A bug report: `hotkey = "F24"` did nothing, because the names
+        // stopped at F12 and the hotkey fell back to the default.
+        let (settings, problems) = parse("hotkey = \"F24\"\n");
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(settings.hotkey.key.name(), Some("F24"));
+        assert_eq!(settings.hotkey.modifiers, Modifiers::NONE);
+        let h = parse_hotkey("Ctrl+F13").unwrap();
+        assert!(h.modifiers.ctrl && !h.modifiers.alt);
+        assert_eq!(h.key.name(), Some("F13"));
+    }
+
+    #[test]
+    fn the_mac_takes_f13_to_f20_but_not_f21_to_f24() {
+        for key in [PhysicalKey::CapsLock, PhysicalKey::F13, PhysicalKey::F20] {
+            assert_eq!(usable_on(key, true), Ok(()), "{key:?}");
+        }
+        assert_eq!(
+            usable_on(PhysicalKey::F24, true),
+            Err("F24 has no key on the Mac".into())
+        );
+        assert_eq!(usable_on(PhysicalKey::F24, false), Ok(()));
+        let (settings, problems) = parse("hotkey = \"F21\"\n");
+        if cfg!(target_os = "macos") {
+            assert_eq!(settings.hotkey, Hotkey::DEFAULT);
+            assert_eq!(
+                problems,
+                ["hotkey: F21 has no key on the Mac; using the default"]
+            );
+        } else {
+            assert!(problems.is_empty(), "{problems:?}");
+        }
+    }
+
+    #[test]
+    fn the_summary_is_the_first_notes_first_line_and_a_count() {
+        assert_eq!(summary(&[]), None);
+        let (_, problems) = parse("hotkey = \"F99\"\n");
+        assert_eq!(
+            summary(&problems).as_deref(),
+            Some("config.toml: hotkey: unknown key \"F99\"; using the default")
+        );
+        let (_, problems) = parse("hotkey = \"F99\"\nvision = \"sometimes\"\n");
+        assert_eq!(
+            summary(&problems).as_deref(),
+            Some(
+                "config.toml: hotkey: unknown key \"F99\"; using the default (and 1 more in the log)"
+            )
+        );
+        // TOML's errors run over several lines, with the file's text.
+        let (_, problems) = parse("hotkey = ");
+        let s = summary(&problems).unwrap();
+        assert!(!s.contains('\n'), "{s:?}");
+        assert!(
+            s.starts_with("config.toml: the file doesn't parse"),
+            "{s:?}"
+        );
     }
 
     #[test]

@@ -2,6 +2,31 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-065 · 2026-12-11 · F13 to F24 can be the hotkey (F13 to F20 on the Mac), and a config value Hootkey can't use puts the dot on the owl
+
+- **Context:** a bug report said F24 didn't trigger Hootkey. The hook was never the problem.
+  - **The names stopped at F12.** `PhysicalKey` and its W3C names (`hootkey-core/src/keys.rs`) went up to F12. So `hotkey = "F24"` failed in `parse_hotkey` with `unknown key "F24"`, and the hotkey fell back to the default: Caps Lock on Windows, ⌘⇧Space on the Mac. The config file's own help says keys go by their W3C names, and F24 is one.
+  - **Nothing showed it.** A value Hootkey can't use was one `WARN config: …; using the default` line in `hootkey.log`, and nothing else. To the user, F24 just did nothing.
+  - **Windows' hook would have taken F24.** `handle` in `hootkey-input/src/win.rs` asks `MapVirtualKeyExW` for the scan code of a key injected by virtual key alone, as macro tools send F13 to F24. Only `scancode.rs`' table was missing them.
+  - **The Mac has no F21 to F24.** HIToolbox's `Events.h` has key codes up to `kVK_F20`.
+- **Options:**
+  - **The keys:** name F13 to F24 on every platform and refuse what a platform lacks when the config is read; or name F13 to F20 only, which leaves Windows' F21 to F24 out for the Mac's sake.
+  - **A bad value:** keep it to the log line; or put the owl's dot on it (`Look::Attention`, "something needs the user"), as for hints that couldn't start; or refuse to start.
+- **Decision:** F13 to F24 are keys, by their W3C names, on every platform. A hotkey or label key the platform lacks is refused when the config is read, as an unknown key is: on the Mac, `F21` to `F24` give `has no key on the Mac`, and the default is used. A value Hootkey couldn't use puts the dot on the owl until a reload of a file without one. Not refusing to start: a typo should never stop the app.
+  - **Windows:** `scancode.rs` gives F13 to F23 0x64 to 0x6E, and F24 0x76, what `MapVirtualKeyExW` gives VK_F13 to VK_F24 (a test checks). The tray's tooltip is the first note's first line, prefixed `config.toml: `, and says how many more the log has (`config::summary`). Hints that couldn't start come first.
+  - **The Mac:** `mackeys.rs` gives F13 to F20 their `kVK_` codes. The menu bar's `State` has `bad_config`, and its tooltip says "a value in config.toml is wrong; the log says which". Accessibility being off, and hints that couldn't start, come first.
+  - The default file's help says F1 to F24 on Windows, and F1 to F20 on the Mac.
+
+  Proposed; to be accepted by the user.
+- **Measurements:**
+  - `MapVirtualKeyExW(VK, MAPVK_VK_TO_VSC_EX)` on the Windows PC, 2026-12-11: F13 to F23 are 0x64 to 0x6E, and F24 is 0x76.
+  - Before the change, `parse("hotkey = \"F24\"")` gave `hotkey: unknown key "F24"; using the default`: the reported bug, reproduced as a test.
+  - **The hook with F24, on the Windows PC, 2026-12-11, with your OK:** `hook 12 F24` (`hootkey-input/examples/hook.rs`, which now takes a key name), with F24 injected by `keybd_event`. By virtual key alone, as macro tools send it: grabbed, 69 µs from the event to the example. With scan code 0x76, as a keyboard sends it: grabbed, 50 µs. F24 again released the grab both times.
+  - `cargo test --workspace --all-features` passes, 497 tests, and so do `cargo fmt --check` and clippy with `-D warnings`.
+- **Not measured:**
+  - The Mac by hand: no keyboard here has F13 to F20. Its unit tests run on CI's macOS runner.
+  - The app itself with `hotkey = "F24"`, and the owl's dot: that would change the config of the Hootkey running here.
+
 ## D-064 · 2026-12-11 · The mouse, or another app or Space in front, ends a hint session, and a label clicks only if its window is still under it
 
 - **Context:** each hint keeps its element's click point from the invoke, and typing its label clicks there (`act` in `hootkey-engine/src/lib.rs`). If the screen changes while the hints are up, the label clicks whatever is at that point now. CodeRabbit found it on PR #64, where a Mission Control thumbnail can go before its label is typed (D-062). But any hint goes stale when the scene changes, and the walked windows' labels already did in Mission Control before D-062.
