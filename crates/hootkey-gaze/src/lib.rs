@@ -228,8 +228,8 @@ pub struct GazeRead {
     /// one too old or too unsure to use. None while off, paused or
     /// calibrating, and with no face.
     pub newest: Option<GazeEstimate>,
-    /// `newest` is fresh and sure enough: it is what
-    /// [`GazeSource::current`] gives.
+    /// `newest` is fresh and sure enough, and was read while tracking: it
+    /// is what [`GazeSource::current`] gives.
     pub usable: bool,
 }
 
@@ -249,23 +249,27 @@ impl GazeRead {
         self.newest.filter(|_| self.usable)
     }
 
-    /// Why there is no estimate to use; None if there is one.
+    /// Why there is no estimate to use; None if there is one. An estimate
+    /// kept while the status says otherwise, as when a frame without a
+    /// face came as it was read, goes by the status.
     pub fn why_none(&self) -> Option<NoEstimate> {
-        if let Some(e) = self.newest {
-            return match (self.usable, self.at.duration_since(e.at)) {
-                (true, _) => None,
-                (false, age) if age > GazeEstimate::MAX_AGE => Some(NoEstimate::Stale),
-                (false, _) => Some(NoEstimate::Unsure),
-            };
+        if self.estimate().is_some() {
+            return None;
         }
-        Some(match self.status {
-            GazeStatus::Off => NoEstimate::Off,
-            GazeStatus::Paused => NoEstimate::Paused,
-            GazeStatus::Starting => NoEstimate::Starting,
-            GazeStatus::Uncalibrated => NoEstimate::Uncalibrated,
-            GazeStatus::NoFace => NoEstimate::NoFace,
-            GazeStatus::Lost => NoEstimate::Lost,
-            GazeStatus::Tracking => NoEstimate::Waiting,
+        Some(match (self.status, self.newest) {
+            (GazeStatus::Off, _) => NoEstimate::Off,
+            (GazeStatus::Paused, _) => NoEstimate::Paused,
+            (GazeStatus::Starting, _) => NoEstimate::Starting,
+            (GazeStatus::Uncalibrated, _) => NoEstimate::Uncalibrated,
+            (GazeStatus::NoFace, _) => NoEstimate::NoFace,
+            (GazeStatus::Lost, _) => NoEstimate::Lost,
+            (GazeStatus::Tracking, None) => NoEstimate::Waiting,
+            (GazeStatus::Tracking, Some(e))
+                if self.at.duration_since(e.at) > GazeEstimate::MAX_AGE =>
+            {
+                NoEstimate::Stale
+            }
+            (GazeStatus::Tracking, Some(_)) => NoEstimate::Unsure,
         })
     }
 
@@ -422,6 +426,12 @@ mod tests {
         let r = read(GazeStatus::Tracking, Some(estimate(950, 0.55)), false);
         assert_eq!(r.why_none(), Some(NoEstimate::Unsure));
         assert!(r.newest.is_some());
+        // Kept while the status says no face: the status says why.
+        let r = read(GazeStatus::NoFace, Some(sure), false);
+        assert_eq!(
+            (r.estimate(), r.why_none()),
+            (None, Some(NoEstimate::NoFace))
+        );
         for (status, why) in [
             (GazeStatus::Off, NoEstimate::Off),
             (GazeStatus::Paused, NoEstimate::Paused),

@@ -193,8 +193,8 @@ impl Tray {
         }
         let tooltip = tooltip(paused, problem, camera);
         let tooltip = config::utf16_prefix(&tooltip, TOOLTIP_MAX);
-        if *self.tooltip.borrow() != tooltip {
-            let _ = self.icon.set_tooltip(Some(&tooltip));
+        // Kept only once set, so a failed set is tried again next time.
+        if *self.tooltip.borrow() != tooltip && self.icon.set_tooltip(Some(&tooltip)).is_ok() {
             *self.tooltip.borrow_mut() = tooltip;
         }
     }

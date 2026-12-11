@@ -419,8 +419,13 @@ struct Snapshot {
 impl Shared {
     /// Applies `f`; the thread is woken if what it wants changed, or if `f`
     /// says something else it must see changed.
+    /// Once the source is dropped, nothing changes it: a reader left over
+    /// reads off.
     fn update(&self, f: impl FnOnce(&mut Control) -> bool) {
         let mut c = lock(&self.control);
+        if c.stop {
+            return;
+        }
         let before = want(&c.inputs);
         let forced = f(&mut c);
         let after = want(&c.inputs);
@@ -487,7 +492,7 @@ impl Shared {
     }
 
     fn current(&self) -> Option<GazeEstimate> {
-        self.newest()?.usable(Timestamp::now(), self.min_confidence)
+        self.read().estimate()
     }
 
     fn status(&self) -> GazeStatus {
@@ -511,14 +516,30 @@ impl Shared {
         }
     }
 
+    /// The status and the estimate, as one. The thread publishes or clears
+    /// the estimate, then sets the status, so the status is read before
+    /// and after the estimate: if it changed between, all is read again.
+    /// The estimate is used only while tracking, and not at all if the
+    /// status keeps changing.
     fn read(&self) -> GazeRead {
-        let at = Timestamp::now();
-        let newest = self.newest();
-        GazeRead {
-            at,
-            status: self.status(),
-            newest,
-            usable: newest.is_some_and(|e| e.usable(at, self.min_confidence).is_some()),
+        const TRIES: u32 = 4;
+        let mut tries = 0;
+        loop {
+            let at = Timestamp::now();
+            let status = self.status();
+            let newest = self.newest();
+            let after = self.status();
+            tries += 1;
+            let settled = status == after;
+            if settled || tries == TRIES {
+                let sure = newest.is_some_and(|e| e.usable(at, self.min_confidence).is_some());
+                return GazeRead {
+                    at,
+                    status: after,
+                    newest,
+                    usable: settled && after == GazeStatus::Tracking && sure,
+                };
+            }
         }
     }
 }

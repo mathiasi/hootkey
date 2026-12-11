@@ -200,6 +200,8 @@ struct App {
     gaze: Option<Gaze>,
     /// Why gaze is on and its thread couldn't start, for the tray.
     gaze_problem: Option<String>,
+    /// Why the tray's last camera switch wasn't written to the config.
+    gaze_unsaved: Option<String>,
     /// Calibrating the camera, or its note up.
     calibrate: Option<Calibrate>,
     /// Whether `gaze.json` fits the camera and these monitors, once
@@ -342,6 +344,7 @@ impl App {
             .problem
             .as_deref()
             .or(self.config_problem.as_deref())
+            .or(self.gaze_unsaved.as_deref())
             .or(self.gaze_problem.as_deref())
             .or(ask.as_deref());
         let camera = self.camera_words();
@@ -387,6 +390,8 @@ impl App {
                 }
                 let camera_changed = settings.camera != self.settings.camera;
                 self.settings = settings;
+                // The file says whether gaze is on now.
+                self.gaze_unsaved = None;
                 tracing::info!("config reloaded");
                 if !self.paused {
                     self.stop();
@@ -1299,6 +1304,7 @@ pub fn run(measure: bool) -> ExitCode {
         quit_why: "",
         gaze: None,
         gaze_problem: None,
+        gaze_unsaved: None,
         calibrate: None,
         gaze_check: None,
         checks_tx,

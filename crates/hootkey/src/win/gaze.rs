@@ -142,17 +142,20 @@ impl App {
 
     /// The tray's "Camera": switches gaze and writes it to the config. If
     /// the config can't be written, the switch still holds until Hootkey
-    /// quits, and the owl's dot says so.
+    /// quits, and the owl's dot says so until a switch is saved.
     pub(super) fn toggle_camera(&mut self) {
         let on = !self.settings.gaze;
         self.settings.gaze = on;
-        match config::write_gaze(&self.paths.config, on) {
-            Ok(()) => tracing::info!(on, "gaze: switched from the tray, and saved"),
+        self.gaze_unsaved = match config::write_gaze(&self.paths.config, on) {
+            Ok(()) => {
+                tracing::info!(on, "gaze: switched from the tray, and saved");
+                None
+            }
             Err(e) => {
                 tracing::warn!(on, "gaze: switched from the tray, but not saved: {e}");
-                self.config_problem = Some(format!("the camera's switch wasn't saved: {e}"));
+                Some(format!("the camera's switch wasn't saved: {e}"))
             }
-        }
+        };
         self.apply_gaze();
         self.show_state();
     }

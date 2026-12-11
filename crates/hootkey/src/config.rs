@@ -597,16 +597,18 @@ pub fn resolve(file: &File) -> (Settings, Vec<String>) {
 /// value such as `"on"`, as the tray's "Camera" writes `gaze` (M4's step
 /// 7). The line that sets it is replaced, so the rest of the file and its
 /// comments stay as they are; without one, a line goes in before the first
-/// table. The result is parsed before it is given: an `Err` says why it
-/// can't be written, and nothing should be.
+/// table. The result is parsed before it is given, and must set `key` to
+/// `value` and every other value as before: a line that looks like the
+/// key inside a multi-line string would change that string instead. An
+/// `Err` says why it can't be written, and nothing should be.
 pub fn set_top_level(text: &str, key: &str, value: &str) -> Result<String, String> {
     let wanted: toml::Value = toml::from_str::<toml::Table>(&format!("v = {value}"))
         .ok()
         .and_then(|mut t| t.remove("v"))
         .ok_or_else(|| format!("{value} is not a TOML value"))?;
-    if toml::from_str::<toml::Table>(text).is_err() {
+    let Ok(mut before) = toml::from_str::<toml::Table>(text) else {
         return Err("the file doesn't parse; set it there by hand".into());
-    }
+    };
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let line = format!("{key} = {value}");
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
@@ -632,8 +634,10 @@ pub fn set_top_level(text: &str, key: &str, value: &str) -> Result<String, Strin
     if text.ends_with('\n') || text.is_empty() {
         out.push_str(newline);
     }
-    let parsed = toml::from_str::<toml::Table>(&out).map_err(|e| e.to_string())?;
-    if parsed.get(key) != Some(&wanted) {
+    let mut after = toml::from_str::<toml::Table>(&out).map_err(|e| e.to_string())?;
+    let set = after.remove(key);
+    before.remove(key);
+    if set.as_ref() != Some(&wanted) || after != before {
         return Err(format!(
             "{key} couldn't be set in the file; set it there by hand"
         ));
@@ -893,6 +897,10 @@ mod tests {
         assert!(set_top_level("hotkey = ", "gaze", "\"on\"").is_err());
         // A quoted key it doesn't recognise: a second gaze wouldn't parse.
         assert!(set_top_level("\"gaze\" = \"off\"\n", "gaze", "\"on\"").is_err());
+        // A line like it inside a multi-line string would change the string.
+        let text = "camera = '''\ngaze = \"off\"\n'''\ngaze = \"on\"\n";
+        assert!(set_top_level(text, "gaze", "\"on\"").is_err());
+        assert!(set_top_level(text, "gaze", "\"off\"").is_err());
         assert!(set_top_level("", "gaze", "on").is_err(), "not a TOML value");
     }
 
