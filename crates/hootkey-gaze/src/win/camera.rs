@@ -1,26 +1,36 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The camera through Media Foundation (D-063), as Spike M read it: the
-//! device's activation object, its media source, and a synchronous source
-//! reader with converters off, so the camera's own YUY2 comes through. It
-//! opens with exclusive use. Closing shuts the source and the activation
-//! object down, as Microsoft's capture samples do, so another app can
-//! have the camera about 0.35 s later (Spike M).
+//! device's activation object, its media source, and a source reader with
+//! converters off, so the camera's own YUY2 comes through. It opens with
+//! exclusive use. Closing shuts the source and the activation object down,
+//! as Microsoft's capture samples do, so another app can have the camera
+//! about 0.35 s later (Spike M).
 //!
-//! A frame is lent to the caller for one read, from the sample's locked
-//! buffer, and unlocked and released right after. Nothing is copied out.
+//! The reader is asynchronous (D-071): a read asks for a sample, and Media
+//! Foundation hands it over on one of its own threads, through a
+//! [`Mailbox`]. The gaze thread waits on that with a timeout, and the
+//! control's [`Wake`] ends the wait, so a pause or an off never waits on
+//! the camera. A sample asked for and not yet come is kept for the next
+//! read.
+//!
+//! A frame is lent to the caller for one read, on the gaze thread, from
+//! the sample's locked buffer, and unlocked and released right after.
+//! Nothing is copied out.
 
 #![allow(unsafe_code, reason = "Media Foundation's COM calls")]
 
 use std::marker::PhantomData;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use windows::Win32::Media::MediaFoundation::{
-    IMFActivate, IMFAttributes, IMFMediaSource, IMFMediaType, IMFSample, IMFSourceReader,
+    IMFActivate, IMFAttributes, IMFMediaEvent, IMFMediaSource, IMFMediaType, IMFSample,
+    IMFSourceReader, IMFSourceReaderCallback, IMFSourceReaderCallback_Impl,
     MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_E_HW_MFT_FAILED_START_STREAMING,
     MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_SUBTYPE,
-    MF_READWRITE_DISABLE_CONVERTERS, MF_SOURCE_READER_ALL_STREAMS,
+    MF_READWRITE_DISABLE_CONVERTERS, MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ASYNC_CALLBACK,
     MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
     MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_VERSION, MFCreateAttributes,
     MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources, MFSTARTUP_NOSOCKET, MFStartup,
@@ -29,9 +39,10 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
-use windows::core::{GUID, PWSTR};
+use windows::core::{GUID, HRESULT, PWSTR};
+use windows_core::{Ref, implement};
 
-use crate::camera::{Camera, CameraError, CameraInfo, Format, pick_format};
+use crate::camera::{Camera, CameraError, CameraInfo, Format, Mailbox, Waited, Wake, pick_format};
 use crate::frame::{Frame, PixelFormat};
 
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
@@ -41,6 +52,62 @@ fn failed(step: &'static str) -> impl Fn(windows::core::Error) -> CameraError {
         step,
         code: e.code().0 as u32,
         message: e.message(),
+    }
+}
+
+fn read_failed(e: windows::core::Error) -> CameraError {
+    // Another app is streaming from it (D-063).
+    if e.code() == MF_E_HW_MFT_FAILED_START_STREAMING {
+        CameraError::Busy
+    } else {
+        failed("read")(e)
+    }
+}
+
+/// A read's outcome, as Media Foundation hands it over.
+#[derive(Debug)]
+struct Delivery {
+    status: HRESULT,
+    flags: u32,
+    sample: Option<IMFSample>,
+}
+
+// SAFETY: the sample comes from one of Media Foundation's work queue
+// threads, which are all in the multithreaded apartment, as the gaze
+// thread is (`Com`); in the MTA a pointer is used from any of its threads
+// without marshalling. Microsoft's "Media Foundation and COM" says all
+// Media Foundation components must be thread-safe.
+unsafe impl Send for Delivery {}
+
+/// Media Foundation's side of a read: it leaves each outcome in the
+/// camera's box, and nothing more. One that comes after the camera closed
+/// is let go at once.
+#[implement(IMFSourceReaderCallback)]
+struct Callback(Arc<Mailbox<Delivery>>);
+
+impl IMFSourceReaderCallback_Impl for Callback_Impl {
+    fn OnReadSample(
+        &self,
+        status: HRESULT,
+        _stream: u32,
+        flags: u32,
+        _timestamp: i64,
+        sample: Ref<IMFSample>,
+    ) -> windows_core::Result<()> {
+        self.0.put(Delivery {
+            status,
+            flags,
+            sample: sample.cloned(),
+        });
+        Ok(())
+    }
+
+    fn OnFlush(&self, _stream: u32) -> windows_core::Result<()> {
+        Ok(())
+    }
+
+    fn OnEvent(&self, _stream: u32, _event: Ref<IMFMediaEvent>) -> windows_core::Result<()> {
+        Ok(())
     }
 }
 
@@ -203,6 +270,10 @@ pub struct MfCamera {
     activate: IMFActivate,
     source: IMFMediaSource,
     reader: Option<IMFSourceReader>,
+    /// Where the reader's callback leaves each sample.
+    mailbox: Arc<Mailbox<Delivery>>,
+    /// A sample is asked for and hasn't come yet.
+    asked: bool,
     format: Format,
     stride: usize,
     bottom_up: bool,
@@ -226,11 +297,14 @@ impl MfCamera {
                 return Err(failed("open")(e));
             }
         };
-        match Self::reader(&source) {
+        let mailbox = Arc::new(Mailbox::default());
+        match Self::reader(&source, &mailbox) {
             Ok((reader, format, stride, bottom_up)) => Ok(Self {
                 activate,
                 source,
                 reader: Some(reader),
+                mailbox,
+                asked: false,
                 format,
                 stride,
                 bottom_up,
@@ -247,10 +321,16 @@ impl MfCamera {
 
     fn reader(
         source: &IMFMediaSource,
+        mailbox: &Arc<Mailbox<Delivery>>,
     ) -> Result<(IMFSourceReader, Format, usize, bool), CameraError> {
         let attrs = attributes("reader")?;
         // SAFETY: plain COM calls on our own objects, through to the end.
         unsafe { attrs.SetUINT32(&MF_READWRITE_DISABLE_CONVERTERS, 1) }
+            .map_err(failed("reader"))?;
+        // The reader reads asynchronously, into the box (D-071).
+        let callback: IMFSourceReaderCallback = Callback(Arc::clone(mailbox)).into();
+        // SAFETY: as above.
+        unsafe { attrs.SetUnknown(&MF_SOURCE_READER_ASYNC_CALLBACK, &callback) }
             .map_err(failed("reader"))?;
         // SAFETY: as above.
         let reader = unsafe { MFCreateSourceReaderFromMediaSource(source, &attrs) }
@@ -282,7 +362,15 @@ impl Camera for MfCamera {
         Some(self.format.fps)
     }
 
-    fn read(&mut self, f: &mut dyn FnMut(&Frame<'_>)) -> Result<bool, CameraError> {
+    fn waker(&self) -> Arc<dyn Wake> {
+        Arc::clone(&self.mailbox) as Arc<dyn Wake>
+    }
+
+    fn read(
+        &mut self,
+        timeout: Duration,
+        f: &mut dyn FnMut(&Frame<'_>),
+    ) -> Result<bool, CameraError> {
         let Some(reader) = self.reader.as_ref() else {
             return Err(CameraError::Failed {
                 step: "read",
@@ -290,18 +378,23 @@ impl Camera for MfCamera {
                 message: "the camera is closed".into(),
             });
         };
-        let mut flags = 0u32;
-        let mut sample: Option<IMFSample> = None;
-        // SAFETY: a synchronous read into locals.
-        let read =
-            unsafe { reader.ReadSample(VIDEO, 0, None, Some(&mut flags), None, Some(&mut sample)) };
-        if let Err(e) = read {
-            // Another app is streaming from it (D-063).
-            if e.code() == MF_E_HW_MFT_FAILED_START_STREAMING {
-                return Err(CameraError::Busy);
-            }
-            return Err(failed("read")(e));
+        if !self.asked {
+            // SAFETY: an asynchronous read takes no out-pointers; the
+            // sample comes to the callback.
+            unsafe { reader.ReadSample(VIDEO, 0, None, None, None, None) }.map_err(read_failed)?;
+            self.asked = true;
         }
+        let Delivery {
+            status,
+            flags,
+            sample,
+        } = match self.mailbox.wait(timeout) {
+            Waited::Got(d) => d,
+            // The sample asked for is kept for the next read.
+            Waited::Woken | Waited::TimedOut => return Ok(false),
+        };
+        self.asked = false;
+        status.ok().map_err(read_failed)?;
         let flags = flags as i32;
         for (flag, what) in [
             (MF_SOURCE_READERF_ERROR.0, "the reader's error flag"),
@@ -350,12 +443,124 @@ impl Camera for MfCamera {
 
 impl Drop for MfCamera {
     fn drop(&mut self) {
-        // The reader owns the source and usually shuts it down as it goes;
-        // the source's own shutdown then gives MF_E_SHUTDOWN, which is fine.
+        // A sample asked for may still come after this, on Media
+        // Foundation's thread: the box is closed, so it is let go at once.
+        self.mailbox.close();
+        // Released with a sample asked for, as Microsoft's capture samples
+        // release theirs (D-071). The reader owns the source and usually
+        // shuts it down as it goes; the source's own shutdown then gives
+        // MF_E_SHUTDOWN, which is fine.
         drop(self.reader.take());
         // SAFETY: shuts down our own objects; nothing uses them after.
         let _ = unsafe { self.source.Shutdown() };
         // SAFETY: as above.
         let _ = unsafe { self.activate.ShutdownObject() };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread::JoinHandle;
+    use std::time::Instant;
+
+    use super::*;
+    use crate::camera::pick_camera;
+
+    fn wake_in(waker: Arc<dyn Wake>, after: Duration) -> JoinHandle<()> {
+        std::thread::spawn(move || {
+            std::thread::sleep(after);
+            waker.wake();
+        })
+    }
+
+    /// Reads until a frame comes.
+    fn frame(cam: &mut MfCamera) {
+        while !cam
+            .read(Duration::from_secs(3), &mut |f: &Frame<'_>| {
+                assert!(f.check().is_ok(), "a whole frame");
+            })
+            .expect("the camera reads")
+        {}
+    }
+
+    /// The asynchronous reader, live (D-071): 25 frames; then, 5 times, a
+    /// wake 50 ms after a frame ends the wait for the next, and the frame
+    /// asked for comes to the read after; then the camera closes with a
+    /// frame asked for, and opens again. Prints counts and times only; no
+    /// frame leaves memory. Opens the camera, so it runs only with the
+    /// user's OK:
+    /// `cargo test --release -p hootkey-gaze live_async -- --ignored --nocapture`,
+    /// with `HOOTKEY_CAMERA` to pick a camera other than the C920.
+    #[test]
+    #[ignore = "opens the camera: run it only with the user's OK"]
+    fn live_async_reads_and_a_wake_ends_a_read() {
+        let _com = Com::init().expect("COM");
+        let choice = std::env::var("HOOTKEY_CAMERA").unwrap_or_else(|_| "C920".into());
+        let listed = cameras().expect("the cameras are listed");
+        let info = pick_camera(&listed, &choice).expect("the camera").clone();
+        let opened = Instant::now();
+        let mut cam = MfCamera::open(&info).expect("the camera opens");
+        let open_ms = opened.elapsed().as_millis();
+        let (mut frames, mut empty, mut first) = (0u32, 0u32, None);
+        while frames < 25 {
+            let got = cam
+                .read(Duration::from_secs(3), &mut |f: &Frame<'_>| {
+                    assert!(f.check().is_ok(), "a whole frame");
+                })
+                .expect("the camera reads");
+            if got {
+                frames += 1;
+                first.get_or_insert_with(|| opened.elapsed());
+            } else {
+                empty += 1;
+            }
+        }
+        let first = first.unwrap_or_default();
+        let fps = f64::from(frames - 1) / (opened.elapsed() - first).as_secs_f64();
+        let wake = Duration::from_millis(50);
+        let mut ended = Vec::new();
+        let mut kept = Vec::new();
+        for _ in 0..5 {
+            frame(&mut cam);
+            let w = wake_in(cam.waker(), wake);
+            let t = Instant::now();
+            let got = cam
+                .read(Duration::from_secs(10), &mut |_: &Frame<'_>| {})
+                .expect("the camera reads");
+            ended.push((got, t.elapsed().as_millis()));
+            w.join().expect("the waking thread");
+            let t = Instant::now();
+            frame(&mut cam);
+            kept.push(t.elapsed().as_millis());
+        }
+        frame(&mut cam);
+        let w = wake_in(cam.waker(), wake);
+        let got = cam
+            .read(Duration::from_secs(10), &mut |_: &Frame<'_>| {})
+            .expect("the camera reads");
+        w.join().expect("the waking thread");
+        let closing = Instant::now();
+        drop(cam);
+        let close_ms = closing.elapsed().as_millis();
+        let again = Instant::now();
+        let mut cam = MfCamera::open(&info).expect("the camera opens again");
+        frame(&mut cam);
+        let again_ms = again.elapsed().as_millis();
+        drop(cam);
+        println!(
+            "{}: open {open_ms} ms, first frame {} ms, {fps:.2} fps, \
+             {empty} reads without a frame in {frames} frames",
+            info.name,
+            first.as_millis()
+        );
+        println!(
+            "a wake {} ms after a frame: (frame?, ms the read took) {ended:?}; \
+             ms to the next frame after it {kept:?}",
+            wake.as_millis()
+        );
+        println!(
+            "closed with a frame asked for (the last read gave one: {got}) \
+             in {close_ms} ms; opened again and read a frame in {again_ms} ms"
+        );
     }
 }

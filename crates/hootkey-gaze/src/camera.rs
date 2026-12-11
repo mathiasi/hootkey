@@ -6,6 +6,8 @@
 #![forbid(unsafe_code)]
 
 use std::fmt;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use crate::frame::{Frame, PixelFormat};
 
@@ -14,9 +16,9 @@ pub const WIDTH: u32 = 640;
 pub const HEIGHT: u32 = 480;
 /// The rate it asks for (D-066).
 pub const FPS: u32 = 5;
-/// The slowest rate it takes. A pause waits for the read to return, and
-/// closing took 469 ms in D-068's one live run: slower, M4's release
-/// within 1 s would be out of reach even when reads don't stall.
+/// The slowest rate it takes (D-068). It was set when a pause waited for
+/// the read to return; a pause now ends the wait at once (D-071), and the
+/// floor stays.
 pub const MIN_FPS: f64 = 2.0;
 
 /// A camera the system lists.
@@ -136,14 +138,116 @@ impl fmt::Display for CameraError {
 
 /// An open camera. Dropping it closes it and lets the device go.
 pub trait Camera {
-    /// Waits for the next frame and lends it to `f`. False if the read
-    /// gave no frame. After an error the camera is dropped, not read
-    /// again.
-    fn read(&mut self, f: &mut dyn FnMut(&Frame<'_>)) -> Result<bool, CameraError>;
+    /// Waits up to `timeout` for the next frame and lends it to `f`. False
+    /// if no frame came: the read gave none, the time ran out, or the
+    /// camera's [`Camera::waker`] ended the wait. A frame still on its way
+    /// is kept for the next call. After an error the camera is dropped,
+    /// not read again.
+    fn read(
+        &mut self,
+        timeout: Duration,
+        f: &mut dyn FnMut(&Frame<'_>),
+    ) -> Result<bool, CameraError>;
+
+    /// Ends a read's wait from another thread, or the next read's if none
+    /// is waiting.
+    fn waker(&self) -> Arc<dyn Wake>;
 
     /// The rate the camera was set to, frames a second, if known.
     fn frame_rate(&self) -> Option<f64> {
         None
+    }
+}
+
+/// Ends a wait from another thread: the gaze thread's control calls it on
+/// each change the thread must see (D-071).
+pub trait Wake: Send + Sync + fmt::Debug {
+    fn wake(&self);
+}
+
+/// What a camera's read waits on: the next thing its system hands over
+/// from another thread, such as Media Foundation's sample, or a [`Wake`].
+#[derive(Debug)]
+pub struct Mailbox<T> {
+    inbox: Mutex<Inbox<T>>,
+    changed: Condvar,
+}
+
+#[derive(Debug)]
+struct Inbox<T> {
+    item: Option<T>,
+    woken: bool,
+    closed: bool,
+}
+
+/// How a wait on a [`Mailbox`] ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Waited<T> {
+    Got(T),
+    /// A wake. Anything in the box stays for the next wait.
+    Woken,
+    TimedOut,
+}
+
+impl<T> Default for Mailbox<T> {
+    fn default() -> Self {
+        Self {
+            inbox: Mutex::new(Inbox {
+                item: None,
+                woken: false,
+                closed: false,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+}
+
+impl<T> Mailbox<T> {
+    fn inbox(&self) -> MutexGuard<'_, Inbox<T>> {
+        self.inbox.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Leaves `item` for the read, in place of one not taken yet. Once
+    /// the box is closed, `item` is dropped at once.
+    pub fn put(&self, item: T) {
+        let mut inbox = self.inbox();
+        if inbox.closed {
+            return;
+        }
+        inbox.item = Some(item);
+        self.changed.notify_all();
+    }
+
+    /// Waits up to `timeout` for an item or a wake, the wake first. A wake
+    /// that came while no one waited ends the next wait at once, so a
+    /// change just before a read isn't missed.
+    pub fn wait(&self, timeout: Duration) -> Waited<T> {
+        let inbox = self.inbox();
+        let (mut inbox, _) = self
+            .changed
+            .wait_timeout_while(inbox, timeout, |i| i.item.is_none() && !i.woken)
+            .unwrap_or_else(PoisonError::into_inner);
+        if std::mem::take(&mut inbox.woken) {
+            return Waited::Woken;
+        }
+        inbox.item.take().map_or(Waited::TimedOut, Waited::Got)
+    }
+
+    /// The camera is closing: drops what is there, and anything put later,
+    /// so nothing of a closed camera is kept.
+    pub fn close(&self) {
+        let mut inbox = self.inbox();
+        inbox.closed = true;
+        let item = inbox.item.take();
+        drop(inbox);
+        drop(item);
+    }
+}
+
+impl<T: Send + fmt::Debug> Wake for Mailbox<T> {
+    fn wake(&self) {
+        self.inbox().woken = true;
+        self.changed.notify_all();
     }
 }
 
@@ -222,6 +326,49 @@ mod tests {
             Some(1)
         );
         assert_eq!(pick_format(&[f(Yuy2, 640, 1.0)]), None);
+    }
+
+    #[test]
+    fn a_mailbox_gives_its_item_a_wake_or_nothing() {
+        let m = Mailbox::default();
+        let ms = Duration::from_millis;
+        assert_eq!(m.wait(ms(1)), Waited::TimedOut);
+        m.put(1);
+        m.put(2);
+        assert_eq!(m.wait(ms(1)), Waited::Got(2), "the newest");
+        // A wake before the wait ends it at once, and is taken once; the
+        // item stays for the next wait.
+        m.put(3);
+        m.wake();
+        assert_eq!(m.wait(Duration::from_secs(60)), Waited::Woken);
+        assert_eq!(m.wait(ms(1)), Waited::Got(3));
+        assert_eq!(m.wait(ms(1)), Waited::TimedOut);
+        // Closed: nothing is kept, now or later.
+        m.put(4);
+        m.close();
+        m.put(5);
+        assert_eq!(m.wait(ms(1)), Waited::TimedOut);
+    }
+
+    #[test]
+    fn a_wake_or_an_item_from_another_thread_ends_a_wait() {
+        let m = Arc::new(Mailbox::<u32>::default());
+        let minute = Duration::from_secs(60);
+        for wake in [true, false] {
+            let other = Arc::clone(&m);
+            let t = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                if wake {
+                    let w: Arc<dyn Wake> = other;
+                    w.wake();
+                } else {
+                    other.put(7);
+                }
+            });
+            let want = if wake { Waited::Woken } else { Waited::Got(7) };
+            assert_eq!(m.wait(minute), want);
+            t.join().unwrap();
+        }
     }
 
     #[test]

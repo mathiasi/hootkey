@@ -13,16 +13,18 @@
 //!   let go.
 //! - **Paused** from the tray, while the session is locked or asleep, and
 //!   after [`Timing::idle`] without input. The app tells [`GazeControl`].
-//!   The camera is closed after the frame being read: at 5 fps, within
-//!   0.2 s and the close.
+//!   A read waiting for a frame is ended at once, and the camera closed
+//!   (D-071): within the close, after the models if they are on a frame.
 //! - **Uncalibrated:** no `gaze.json` for this camera and these monitors.
 //!   The camera isn't opened, so its light stays off, until a calibration
 //!   is there ([`GazeControl::reload_calibration`]).
 //! - **Lost:** no camera matches, it can't be opened, another app is
 //!   reading it (D-063), a read fails, or the models don't load. Tried
 //!   again after [`Timing::retry_first`], doubling up to
-//!   [`Timing::retry_max`]. A read that hangs shows as Lost after
-//!   [`Timing::stall`].
+//!   [`Timing::retry_max`]. A read that gives no frame for
+//!   [`Timing::stall`] is ended, and the camera closed and tried again.
+//!   A close that hangs holds the thread: no other camera is opened, and
+//!   on shows Lost after the stall (D-071).
 //! - While off, paused or uncalibrated the thread waits on a condition
 //!   variable with no timeout: it uses no cycles until something changes.
 //! - **Once a minute,** while it is awake, a line in `hootkey.log`: frames
@@ -40,7 +42,7 @@ use std::time::{Duration, Instant};
 use hootkey_core::{Monitor, MonitorId, Timestamp};
 
 use crate::calibration::{CalibratedMonitor, Calibration};
-use crate::camera::{Camera, CameraError, CameraInfo, pick_camera};
+use crate::camera::{Camera, CameraError, CameraInfo, Wake, pick_camera};
 use crate::face::{FaceShape, HeadPose};
 use crate::follow::{FaceModels, Follower, ModelError};
 use crate::frame::Frame;
@@ -103,7 +105,8 @@ pub struct Timing {
     /// doubles it, up to `retry_max`.
     pub retry_first: Duration,
     pub retry_max: Duration,
-    /// A camera read that gives no frame this long shows as Lost.
+    /// A camera that gives no usable frame this long is lost: the read is
+    /// ended, and the camera closed and tried again.
     pub stall: Duration,
     /// The log line's period.
     pub log_every: Duration,
@@ -381,6 +384,9 @@ struct Shared {
     /// When the thread last read a frame or started the camera,
     /// [`Timestamp`] nanoseconds.
     progress: AtomicU64,
+    /// The open camera's [`Wake`], while the thread reads it: each change
+    /// the thread must see ends its wait for a frame (D-071).
+    waker: Mutex<Option<Arc<dyn Wake>>>,
     slot: Slot,
     min_confidence: f32,
     idle_after: Duration,
@@ -419,6 +425,9 @@ impl Shared {
             self.wanted.store(want_code(after), Ordering::SeqCst);
             self.generation.fetch_add(1, Ordering::SeqCst);
             self.changed.notify_all();
+            if let Some(w) = lock(&self.waker).as_ref() {
+                w.wake();
+            }
         }
     }
 
@@ -557,6 +566,7 @@ impl Gaze {
             status: AtomicU64::new(u64::from(status_code(GazeStatus::Off))),
             progress: AtomicU64::new(Timestamp::now().0),
             activated_at: AtomicU64::new(Timestamp::now().0),
+            waker: Mutex::new(None),
             slot: Slot::default(),
             min_confidence: config.tuning.min_confidence,
             idle_after: timing.idle,
@@ -648,7 +658,7 @@ impl Drop for Gaze {
                 let _ = t.join();
             }
         } else {
-            // A camera read that never returns would hold the app here.
+            // A close that never returns would hold the app here (D-071).
             tracing::warn!(
                 "the gaze thread didn't end within {} ms; left to end by itself",
                 self.join.as_millis()
@@ -667,6 +677,24 @@ enum Ended {
     /// The models failed on every frame for [`Timing::stall`]: lost, and
     /// they are loaded again on the next try.
     ModelsFailed(String),
+}
+
+/// The camera's [`Wake`], in [`Shared`] while the thread reads it, so a
+/// change ends the read's wait at once (D-071). Taken out when the read
+/// ends, before the camera closes.
+struct Reading(Arc<Shared>);
+
+impl Reading {
+    fn new(shared: &Arc<Shared>, wake: Arc<dyn Wake>) -> Self {
+        *lock(&shared.waker) = Some(wake);
+        Self(Arc::clone(shared))
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        *lock(&self.0.waker) = None;
+    }
 }
 
 /// One frame's outcome.
@@ -968,6 +996,7 @@ impl<P: Platform> Worker<P> {
         let mut last_frame = Instant::now();
         let mut failing_since: Option<Instant> = None;
         let stall = self.timing.stall;
+        let _reading = Reading::new(&self.shared, camera.waker());
         loop {
             if self.shared.generation() != generation {
                 let snap = self.shared.snapshot();
@@ -997,7 +1026,9 @@ impl<P: Platform> Worker<P> {
             let mut refused = false;
             let mut outcome: Option<Outcome> = None;
             let mut model_error: Option<ModelError> = None;
-            let read = camera.read(&mut |frame: &Frame<'_>| {
+            // A read waits no longer than the stall allows (D-071).
+            let timeout = stall.saturating_sub(last_frame.elapsed());
+            let read = camera.read(timeout, &mut |frame: &Frame<'_>| {
                 delivered = true;
                 if frame.check().is_err() {
                     // Refused, before the schedule: no estimate from it, and
