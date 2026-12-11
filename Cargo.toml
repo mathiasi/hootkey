@@ -69,6 +69,9 @@ tray-icon = { version = "0.26.1", default-features = false }
 # hootkey-a11y creates `CUIAutomation8` itself (D-013).
 uiautomation = { version = "=0.25.1", default-features = false, features = ["input"] }
 windows = "0.62.2"
+# `#[implement]` names `windows_core` in the code it writes: the version
+# `windows` uses.
+windows-core = "0.62.2"
 windows-numerics = "0.3.1"
 # Tile hashes (docs/PLAN.md, "Tiles").
 xxhash-rust = { version = "0.8.21", default-features = false, features = ["xxh3"] }

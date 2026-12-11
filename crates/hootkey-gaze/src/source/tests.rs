@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The gaze thread with a fake camera and fake models: a frame every
-//! 10 ms, and a face whose yaw the test sets.
+//! 10 ms, and a face whose yaw the test sets. A read can be held until the
+//! test lets it go (`hang`), or wait for a frame that never comes, until a
+//! wake or its timeout ends it (`stuck`), as Media Foundation's can.
 
 #![forbid(unsafe_code)]
 
@@ -11,6 +13,7 @@ use hootkey_core::GlobalPoint;
 
 use super::*;
 use crate::calibration::{CalibrationPoint, HeadSample, PointKind};
+use crate::camera::{Mailbox, Waited, Wake};
 use crate::detect::Detection;
 use crate::face::FaceBox;
 use crate::follow::Landmarks;
@@ -36,8 +39,22 @@ struct World {
     unplugged: AtomicBool,
     /// Reads fail from the next one on.
     failing: AtomicBool,
-    /// Reads don't return.
+    /// Reads are held, past wakes and timeouts, until the test lets them
+    /// go: the window in which the thread is busy with a frame.
     hang: AtomicBool,
+    /// Reads wait for a frame that never comes: only a wake or the read's
+    /// timeout ends them (D-071).
+    stuck: AtomicBool,
+    /// A read is waiting in `stuck`.
+    waiting: AtomicBool,
+    /// A read in `stuck`, once its wait has ended, waits while it is set.
+    wake_gate: AtomicBool,
+    /// The open camera's mailbox, for a test to put the frame asked for in.
+    queue: Mutex<Option<Arc<Mailbox<()>>>>,
+    /// Reads in `stuck` that a wake ended.
+    woken: AtomicU32,
+    /// A close is waiting on `close_gate`.
+    closing: AtomicBool,
     /// Reads return at once with no frame.
     empty: AtomicBool,
     /// The models fail on every frame.
@@ -84,6 +101,11 @@ struct FakeCamera {
     world: Arc<World>,
     reads: u32,
     data: Vec<u8>,
+    /// What a `stuck` read waits on: a wake, or the frame asked for, which
+    /// a test puts in through `World::queue`.
+    frames: Arc<Mailbox<()>>,
+    /// A `stuck` read left its frame asked for.
+    asked: bool,
 }
 
 struct FakeModels(Arc<World>);
@@ -118,10 +140,14 @@ impl Platform for FakePlatform {
         lock(&self.0.events).push((true, Instant::now()));
         self.0.opens.fetch_add(1, Ordering::SeqCst);
         self.0.open_now.store(true, Ordering::SeqCst);
+        let frames = Arc::<Mailbox<()>>::default();
+        *lock(&self.0.queue) = Some(Arc::clone(&frames));
         Ok(FakeCamera {
             world: Arc::clone(&self.0),
             reads: 0,
             data: vec![0; 640 * 480 * 2],
+            frames,
+            asked: false,
         })
     }
 
@@ -140,7 +166,31 @@ impl Platform for FakePlatform {
 }
 
 impl Camera for FakeCamera {
-    fn read(&mut self, f: &mut dyn FnMut(&Frame<'_>)) -> Result<bool, CameraError> {
+    fn read(
+        &mut self,
+        timeout: Duration,
+        f: &mut dyn FnMut(&Frame<'_>),
+    ) -> Result<bool, CameraError> {
+        if self.world.stuck.load(Ordering::SeqCst) {
+            self.asked = true;
+            self.world.waiting.store(true, Ordering::SeqCst);
+            let waited = self.frames.wait(timeout);
+            while self.world.wake_gate.load(Ordering::SeqCst) {
+                sleep(Duration::from_millis(2));
+            }
+            self.world.waiting.store(false, Ordering::SeqCst);
+            match waited {
+                Waited::Woken => {
+                    self.world.woken.fetch_add(1, Ordering::SeqCst);
+                    return Ok(false);
+                }
+                Waited::TimedOut => return Ok(false),
+                // The frame asked for has come: lent below.
+                Waited::Got(()) => {}
+            }
+        }
+        // Any other read has its answer: a frame, none, or an error.
+        self.asked = false;
         while self.world.hang.load(Ordering::SeqCst) {
             self.world.held.store(true, Ordering::SeqCst);
             {
@@ -184,13 +234,23 @@ impl Camera for FakeCamera {
         self.world.delivered.fetch_add(1, Ordering::SeqCst);
         Ok(true)
     }
+
+    fn waker(&self) -> Arc<dyn Wake> {
+        Arc::clone(&self.frames) as Arc<dyn Wake>
+    }
+
+    fn asked(&self) -> bool {
+        self.asked
+    }
 }
 
 impl Drop for FakeCamera {
     fn drop(&mut self) {
         while self.world.close_gate.load(Ordering::SeqCst) {
+            self.world.closing.store(true, Ordering::SeqCst);
             sleep(Duration::from_millis(2));
         }
+        self.world.closing.store(false, Ordering::SeqCst);
         lock(&self.world.events).push((false, Instant::now()));
         self.world.open_now.store(false, Ordering::SeqCst);
         self.world.closes.fetch_add(1, Ordering::SeqCst);
@@ -843,6 +903,514 @@ fn a_read_that_hangs_shows_as_lost() {
     assert_eq!(gaze.current(), None, "stale");
     world.hang.store(false, Ordering::SeqCst);
     until("tracking", || tracking(&gaze));
+}
+
+/// [`TIMING`] with a stall too long for a test to wait out: only a wake
+/// can end a stuck read.
+const NO_STALL: Timing = Timing {
+    stall: Duration::from_secs(60),
+    ..TIMING
+};
+
+/// Reads get stuck; waits until one is.
+fn stick(world: &World) {
+    world.stuck.store(true, Ordering::SeqCst);
+    until("a read waiting", || world.waiting.load(Ordering::SeqCst));
+}
+
+/// The thread set Lost for the activation now. The status shown isn't
+/// asked: its watchdog goes by the time since the last frame.
+fn lost_now(gaze: &Gaze) -> bool {
+    let (made_for, s) = gaze.shared.worker_status();
+    s == GazeStatus::Lost && made_for == gaze.shared.activation.load(Ordering::SeqCst)
+}
+
+/// The monitors, each numbered `by` higher.
+fn renumbered(by: u32) -> Vec<Monitor> {
+    monitors()
+        .into_iter()
+        .map(|m| Monitor {
+            id: MonitorId(m.id.0 + by),
+            ..m
+        })
+        .collect()
+}
+
+/// Each open was closed before the next, the last perhaps still open.
+fn one_camera_at_a_time(world: &World) {
+    let events = lock(&world.events);
+    for (k, (open, _)) in events.iter().enumerate() {
+        assert_eq!(*open, k % 2 == 0, "event {k} of {events:?}");
+    }
+}
+
+#[test]
+fn an_off_during_a_read_that_never_returns_closes_the_camera() {
+    let (gaze, control, world, _file) = start_timed("stuck-off", NO_STALL);
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    stick(&world);
+    let t = Instant::now();
+    control.set_on(false);
+    assert_eq!(gaze.status(), GazeStatus::Off, "at once");
+    until("closed", || world.closes.load(Ordering::SeqCst) == 1);
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    assert!(!world.open_now.load(Ordering::SeqCst));
+    assert_eq!(gaze.status(), GazeStatus::Off);
+    // The thread goes on: a later on opens the camera again.
+    world.stuck.store(false, Ordering::SeqCst);
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    assert_eq!(world.opens.load(Ordering::SeqCst), 2);
+    one_camera_at_a_time(&world);
+}
+
+#[test]
+fn a_pause_during_a_read_that_never_returns_closes_the_camera() {
+    let (gaze, control, world, _file) = start_timed("stuck-pause", NO_STALL);
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    stick(&world);
+    let t = Instant::now();
+    control.set_paused(true);
+    assert_eq!(gaze.status(), GazeStatus::Paused, "at once");
+    until("closed", || !world.open_now.load(Ordering::SeqCst));
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    assert_eq!(gaze.status(), GazeStatus::Paused);
+    world.stuck.store(false, Ordering::SeqCst);
+    control.set_paused(false);
+    until("tracking", || tracking(&gaze));
+    assert_eq!(world.opens.load(Ordering::SeqCst), 2);
+    one_camera_at_a_time(&world);
+}
+
+#[test]
+fn a_read_that_never_returns_is_lost_after_the_stall_and_tried_again() {
+    let (gaze, control, world, _file) = start("stuck-stall");
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    stick(&world);
+    until("lost, as the thread wrote it", || {
+        gaze.shared.worker_status().1 == GazeStatus::Lost
+    });
+    assert_eq!(gaze.status(), GazeStatus::Lost);
+    assert_eq!(gaze.current(), None);
+    // Still stuck: each try opens the camera after the back-off's wait,
+    // 20 ms then 40, waits out the stall, and closes it.
+    until("three tries closed", || {
+        world.closes.load(Ordering::SeqCst) >= 3
+    });
+    {
+        let events = lock(&world.events);
+        for (k, wait_ms) in [(1, 20), (3, 40)] {
+            let waited = events[k + 1].1.duration_since(events[k].1);
+            assert!(
+                waited >= Duration::from_millis(wait_ms),
+                "try {k}: {waited:?}"
+            );
+        }
+    }
+    one_camera_at_a_time(&world);
+    world.stuck.store(false, Ordering::SeqCst);
+    until("tracking", || tracking(&gaze));
+}
+
+#[test]
+fn new_monitors_during_a_read_that_never_returns_keep_the_camera() {
+    let (gaze, control, world, _file) = start_timed("stuck-monitors", NO_STALL);
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    stick(&world);
+    // The frame it asked for will come to the read after the wake, held
+    // there.
+    world.stuck.store(false, Ordering::SeqCst);
+    world.hang.store(true, Ordering::SeqCst);
+    let woken = world.woken.load(Ordering::SeqCst);
+    control.set_monitors(renumbered(10));
+    // The wait ends, the tracker is made anew, and the next read waits for
+    // that frame. The camera stays open.
+    until("the wait ended", || {
+        world.woken.load(Ordering::SeqCst) > woken
+    });
+    until("the next read held", || world.held.load(Ordering::SeqCst));
+    assert_eq!(world.opens.load(Ordering::SeqCst), 1);
+    assert_eq!(world.closes.load(Ordering::SeqCst), 0);
+    // A frame asked for before the change gives no estimate for the new
+    // monitors (D-071).
+    let delivered = world.delivered.load(Ordering::SeqCst);
+    *lock(&world.passes) = 1;
+    until("the frame asked for before the change", || {
+        world.delivered.load(Ordering::SeqCst) > delivered
+    });
+    until("the read after it held", || {
+        world.held.load(Ordering::SeqCst)
+    });
+    let tag = gaze.shared.slot.read().map(|(_, tag)| tag);
+    assert_ne!(tag, Some(gaze.shared.generation()), "an estimate from it");
+    assert_eq!(gaze.current(), None);
+    world.hang.store(false, Ordering::SeqCst);
+    until("the new number", || {
+        gaze.current().is_some_and(|e| e.monitor == MonitorId(16))
+    });
+}
+
+/// Runs `then` once, at the top of the first pass of the read loop where
+/// `when` holds.
+struct BetweenReads {
+    when: Box<dyn Fn() -> bool + Send + Sync>,
+    then: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    done: AtomicBool,
+}
+
+impl BetweenReads {
+    fn new(
+        when: impl Fn() -> bool + Send + Sync + 'static,
+        then: impl FnOnce() + Send + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            when: Box::new(when),
+            then: Mutex::new(Some(Box::new(then))),
+            done: AtomicBool::new(false),
+        })
+    }
+
+    /// Runs it at the top of each pass of `gaze`'s read loop.
+    fn hook(self: &Arc<Self>, gaze: &Gaze) {
+        lock(&gaze.shared.control).between_reads = Some(Arc::clone(self) as Arc<dyn Wake>);
+    }
+}
+
+impl std::fmt::Debug for BetweenReads {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BetweenReads")
+            .field("done", &self.done)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Wake for BetweenReads {
+    fn wake(&self) {
+        if !(self.when)() {
+            return;
+        }
+        let then = lock(&self.then).take();
+        if let Some(then) = then {
+            then();
+            self.done.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+#[test]
+fn a_frame_asked_for_between_two_changes_gives_no_estimate() {
+    let (gaze, control, world, _file) = start_timed("stuck-between", NO_STALL);
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    // A change while a read is held: its wake is left for a later read.
+    world.hang.store(true, Ordering::SeqCst);
+    until("a read held", || world.held.load(Ordering::SeqCst));
+    control.set_monitors(renumbered(10));
+    // That read gives its frame. The next asks for one for the new
+    // monitors, and the wake left ends it at once, with no frame. A second
+    // change comes then, between that read and the thread's next look at
+    // the control.
+    let woken = world.woken.load(Ordering::SeqCst);
+    let second = BetweenReads::new(
+        {
+            let world = Arc::clone(&world);
+            move || world.woken.load(Ordering::SeqCst) > woken
+        },
+        {
+            let world = Arc::clone(&world);
+            move || {
+                world.stuck.store(false, Ordering::SeqCst);
+                control.set_monitors(renumbered(20));
+            }
+        },
+    );
+    second.hook(&gaze);
+    world.stuck.store(true, Ordering::SeqCst);
+    *lock(&world.passes) = 1;
+    until("the second change", || second.done.load(Ordering::SeqCst));
+    // The frame asked for before it comes to the next read, and gives no
+    // estimate (D-071).
+    until("the next read held", || world.held.load(Ordering::SeqCst));
+    let delivered = world.delivered.load(Ordering::SeqCst);
+    *lock(&world.passes) = 1;
+    until("the frame asked for before the second change", || {
+        world.delivered.load(Ordering::SeqCst) > delivered
+    });
+    until("the read after it held", || {
+        world.held.load(Ordering::SeqCst)
+    });
+    let tag = gaze.shared.slot.read().map(|(_, tag)| tag);
+    assert_ne!(tag, Some(gaze.shared.generation()), "an estimate from it");
+    assert_eq!(gaze.current(), None);
+    world.hang.store(false, Ordering::SeqCst);
+    until("the second number", || {
+        gaze.current().is_some_and(|e| e.monitor == MonitorId(26))
+    });
+    assert_eq!(world.opens.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_refused_frame_asked_for_before_a_change_sets_nothing() {
+    let (gaze, control, world, _file) = start_timed("stuck-refused", NO_STALL);
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    stick(&world);
+    // The frame asked for comes after new monitors, and fails the check.
+    world.stuck.store(false, Ordering::SeqCst);
+    world.hang.store(true, Ordering::SeqCst);
+    world.short.store(true, Ordering::SeqCst);
+    let woken = world.woken.load(Ordering::SeqCst);
+    control.set_monitors(renumbered(10));
+    until("the wait ended", || {
+        world.woken.load(Ordering::SeqCst) > woken
+    });
+    until("the next read held", || world.held.load(Ordering::SeqCst));
+    let delivered = world.delivered.load(Ordering::SeqCst);
+    *lock(&world.passes) = 1;
+    until("the refused frame", || {
+        world.delivered.load(Ordering::SeqCst) > delivered
+    });
+    until("the read after it held", || {
+        world.held.load(Ordering::SeqCst)
+    });
+    // It says nothing of the face now: no No face (D-071).
+    assert_eq!(gaze.status(), GazeStatus::Tracking);
+    world.short.store(false, Ordering::SeqCst);
+    world.hang.store(false, Ordering::SeqCst);
+    until("the new number", || {
+        gaze.current().is_some_and(|e| e.monitor == MonitorId(16))
+    });
+}
+
+#[test]
+fn a_failed_frame_asked_for_before_an_off_and_on_doesnt_delay_the_open() {
+    let timing = Timing {
+        retry_first: Duration::from_secs(60),
+        retry_max: Duration::from_secs(60),
+        ..NO_STALL
+    };
+    let (gaze, control, world, _file) = start_timed("stuck-failed", timing);
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    stick(&world);
+    // Off and on, which the thread sees together: the read stays after
+    // the wake has ended its wait.
+    world.wake_gate.store(true, Ordering::SeqCst);
+    control.set_on(false);
+    control.set_on(true);
+    // The frame asked for before the off fails; the next open waits.
+    world.stuck.store(false, Ordering::SeqCst);
+    world.failing.store(true, Ordering::SeqCst);
+    world.open_gate.store(true, Ordering::SeqCst);
+    world.wake_gate.store(false, Ordering::SeqCst);
+    // The failure was the old activation's: the camera opens again at
+    // once, not after the minute's back-off, and this one isn't Lost
+    // (D-071).
+    until("the next open", || world.opening.load(Ordering::SeqCst));
+    assert_eq!(world.closes.load(Ordering::SeqCst), 1);
+    assert!(!lost_now(&gaze));
+    world.failing.store(false, Ordering::SeqCst);
+    world.open_gate.store(false, Ordering::SeqCst);
+    until("tracking again", || tracking(&gaze));
+    assert_eq!(world.opens.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_frame_asked_for_after_an_empty_answer_and_a_change_gives_an_estimate() {
+    let (gaze, control, world, _file) = start_timed("empty-then-change", NO_STALL);
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    // A read answered with no frame: the frame it asked for won't come.
+    world.hang.store(true, Ordering::SeqCst);
+    until("a read held", || world.held.load(Ordering::SeqCst));
+    world.empty.store(true, Ordering::SeqCst);
+    // New monitors between that read and the next, which asks afresh.
+    let change = BetweenReads::new(|| true, {
+        let world = Arc::clone(&world);
+        move || {
+            world.empty.store(false, Ordering::SeqCst);
+            control.set_monitors(renumbered(10));
+        }
+    });
+    change.hook(&gaze);
+    *lock(&world.passes) = 1;
+    until("the change", || change.done.load(Ordering::SeqCst));
+    until("the next read held", || world.held.load(Ordering::SeqCst));
+    // Its frame was asked for after the change: an estimate for the new
+    // monitors at once (D-071).
+    let delivered = world.delivered.load(Ordering::SeqCst);
+    *lock(&world.passes) = 1;
+    until("the frame asked for after the change", || {
+        world.delivered.load(Ordering::SeqCst) > delivered
+    });
+    until("the read after it held", || {
+        world.held.load(Ordering::SeqCst)
+    });
+    let now = gaze.shared.generation();
+    let read = gaze.shared.slot.read();
+    assert!(
+        read.as_ref()
+            .is_some_and(|(e, tag)| *tag == now && e.monitor == MonitorId(16)),
+        "{read:?}"
+    );
+    world.hang.store(false, Ordering::SeqCst);
+}
+
+#[test]
+fn a_timeout_on_a_frame_asked_for_before_an_off_and_on_doesnt_delay_the_open() {
+    // A second's stall, so the off and on come well before it.
+    let timing = Timing {
+        stall: Duration::from_secs(1),
+        retry_first: Duration::from_secs(60),
+        retry_max: Duration::from_secs(60),
+        ..TIMING
+    };
+    let (gaze, control, world, _file) = start_timed("stuck-timeout", timing);
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    stick(&world);
+    // Off and on, which the thread sees together, before the stall: the
+    // next read's time runs out on the frame asked for before them.
+    world.wake_gate.store(true, Ordering::SeqCst);
+    control.set_on(false);
+    control.set_on(true);
+    world.open_gate.store(true, Ordering::SeqCst);
+    world.wake_gate.store(false, Ordering::SeqCst);
+    // The stall was the old activation's: the camera opens again at once,
+    // not after the minute's back-off, and this one isn't Lost (D-071).
+    until("the next open", || world.opening.load(Ordering::SeqCst));
+    assert_eq!(world.closes.load(Ordering::SeqCst), 1);
+    assert!(!lost_now(&gaze));
+    world.stuck.store(false, Ordering::SeqCst);
+    world.open_gate.store(false, Ordering::SeqCst);
+    until("tracking again", || tracking(&gaze));
+    assert_eq!(world.opens.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_frame_come_by_the_stall_counts_when_new_monitors_end_the_read() {
+    // A second's stall, so the wake comes well before it.
+    let timing = Timing {
+        stall: Duration::from_secs(1),
+        ..TIMING
+    };
+    let (gaze, control, world, _file) = start_timed("stuck-come", timing);
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    stick(&world);
+    // New monitors end the wait, and the frame asked for comes just after.
+    // The thread looks only once the stall's time is up.
+    world.wake_gate.store(true, Ordering::SeqCst);
+    control.set_monitors(renumbered(10));
+    let queue = lock(&world.queue).clone().expect("an open camera");
+    queue.put(());
+    sleep(timing.stall);
+    let delivered = world.delivered.load(Ordering::SeqCst);
+    let progress = gaze.shared.progress.load(Ordering::SeqCst);
+    world.wake_gate.store(false, Ordering::SeqCst);
+    // The read the change ended makes no stall: the next takes the frame,
+    // which keeps the camera open but gives no estimate for the new
+    // monitors (D-071). The watchdog shows Lost until the thread counts
+    // the frame as its progress, after the camera has lent it.
+    until("the frame that came, counted", || {
+        world.delivered.load(Ordering::SeqCst) > delivered
+            && gaze.shared.progress.load(Ordering::SeqCst) > progress
+    });
+    assert_eq!(world.closes.load(Ordering::SeqCst), 0);
+    assert_ne!(gaze.status(), GazeStatus::Lost);
+    // Frames come again, also to a read already waiting.
+    world.stuck.store(false, Ordering::SeqCst);
+    queue.put(());
+    until("the new number", || {
+        gaze.current().is_some_and(|e| e.monitor == MonitorId(16))
+    });
+    assert_eq!(world.opens.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_frame_come_by_the_stall_counts_when_a_left_wake_ends_the_read() {
+    let timing = Timing {
+        stall: Duration::from_secs(1),
+        ..TIMING
+    };
+    let (gaze, control, world, _file) = start_timed("left-wake-come", timing);
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    // Between two reads: new monitors, whose wake is left for the next
+    // read, and the frame that read will ask for, come already. The thread
+    // goes on only once the stall's time is up.
+    let change = BetweenReads::new(|| true, {
+        let world = Arc::clone(&world);
+        move || {
+            world.stuck.store(true, Ordering::SeqCst);
+            control.set_monitors(renumbered(10));
+            let queue = lock(&world.queue).clone().expect("an open camera");
+            queue.put(());
+            sleep(timing.stall);
+        }
+    });
+    change.hook(&gaze);
+    until("the change", || change.done.load(Ordering::SeqCst));
+    // The read the left wake ended makes no stall: the next takes the
+    // frame, asked for after the change, and the camera stays open
+    // (D-071).
+    until("an estimate for the new monitors", || {
+        let now = gaze.shared.generation();
+        gaze.shared
+            .slot
+            .read()
+            .is_some_and(|(e, tag)| tag == now && e.monitor == MonitorId(16))
+    });
+    assert_eq!(world.closes.load(Ordering::SeqCst), 0);
+    world.stuck.store(false, Ordering::SeqCst);
+    let queue = lock(&world.queue).clone().expect("an open camera");
+    queue.put(());
+    until("tracking again", || tracking(&gaze));
+    assert_eq!(world.opens.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_close_that_hangs_keeps_another_camera_from_opening() {
+    let (gaze, control, world, _file) = start("stuck-close");
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    world.close_gate.store(true, Ordering::SeqCst);
+    stick(&world);
+    control.set_on(false);
+    until("closing", || world.closing.load(Ordering::SeqCst));
+    assert_eq!(gaze.status(), GazeStatus::Off);
+    // On again while the old camera is still held: no second one opens,
+    // and the stall's watchdog says Lost.
+    control.set_on(true);
+    assert_eq!(gaze.status(), GazeStatus::Starting, "at once");
+    until("lost", || gaze.status() == GazeStatus::Lost);
+    sleep(Duration::from_millis(100));
+    assert_eq!(world.opens.load(Ordering::SeqCst), 1);
+    assert!(world.open_now.load(Ordering::SeqCst), "still held");
+    // The close returns: the camera opens again.
+    world.stuck.store(false, Ordering::SeqCst);
+    world.close_gate.store(false, Ordering::SeqCst);
+    until("tracking", || tracking(&gaze));
+    assert_eq!(world.opens.load(Ordering::SeqCst), 2);
+    one_camera_at_a_time(&world);
+}
+
+#[test]
+fn dropping_the_source_during_a_read_that_never_returns_closes_the_camera() {
+    let (gaze, control, world, _file) = start_timed("stuck-drop", NO_STALL);
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    stick(&world);
+    let t = Instant::now();
+    drop(gaze);
+    // Within the join's 5 s, and well before it.
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    assert!(!world.open_now.load(Ordering::SeqCst));
+    assert_eq!(world.closes.load(Ordering::SeqCst), 1);
 }
 
 #[test]
