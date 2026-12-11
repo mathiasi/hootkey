@@ -4,6 +4,8 @@
 //! | OS | Config | Logs |
 //! | --- | --- | --- |
 //! | Windows | `%APPDATA%\Hootkey\config.toml` | `%LOCALAPPDATA%\Hootkey\logs\` |
+//!
+//! On Windows the camera's calibration is `gaze.json`, beside the config.
 //! | macOS | `~/Library/Application Support/Hootkey/config.toml` | `~/Library/Logs/Hootkey/` |
 //! | others | XDG's config folder | XDG's data folder, for `hootkey report` |
 //!
@@ -39,6 +41,13 @@ impl Paths {
     /// Panics, and the main thread getting stuck.
     pub fn exits(&self) -> PathBuf {
         self.logs.join("exits.jsonl")
+    }
+
+    /// The camera's calibration (M4), beside the config file: numbers
+    /// only, the head's angles and position at each dot, and no images.
+    #[cfg(any(windows, test))]
+    pub fn gaze(&self) -> PathBuf {
+        self.config.with_file_name("gaze.json")
     }
 
     /// Locked while a Hootkey runs, and holds its process ID. Beside the
@@ -134,6 +143,10 @@ mod tests {
         assert_eq!(
             paths.exits(),
             Path::new("/Users/someone/Library/Logs/Hootkey/exits.jsonl")
+        );
+        assert_eq!(
+            paths.gaze(),
+            Path::new("/Users/someone/Library/Application Support/Hootkey/gaze.json")
         );
     }
 

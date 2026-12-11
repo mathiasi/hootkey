@@ -15,11 +15,18 @@ hootkey-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 
-# Not used yet: M4's step 5, the Windows source, runs the face models with it.
-# Here now so that cargo-deny and Cargo.lock check it.
+# The Windows source: the camera, the face models and the monitors' IDs.
 [target.'cfg(windows)'.dependencies]
+known-folders.workspace = true
 ort.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+] }
 
 [lints]
 workspace = true

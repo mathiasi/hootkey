@@ -1,0 +1,845 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The calibration's flow (M4, "Calibration"): per monitor, from the left,
+//! a dot at its centre, then at its left and right edges. Each dot gives
+//! [`FlowTiming::settle`] to settle, then [`FlowTiming::sample`] of
+//! samples, with a sound at the start and end of the samples. While the
+//! face is lost, the caption says so. At the end come the calibration and
+//! its report.
+//!
+//! Time comes in from outside, the frames' and the clock's, so the flow is
+//! tested without a camera, a screen or a wait. The app feeds it the gaze
+//! thread's [`CalibrationEvent`]s, draws what [`Flow::tick`] says on its
+//! overlays, plays its sounds, and saves what [`Flow::finish`] makes.
+//!
+//! The dots' times start at the camera's first frame, not at the click:
+//! the camera takes about a second to give one (D-068). Until then the
+//! first dot is up, captioned "Starting the camera". A frame belongs to the
+//! dot whose sampling window holds the time it was read.
+
+#![forbid(unsafe_code)]
+
+use std::time::Duration;
+
+use hootkey_core::{Monitor, MonitorId, Point, Timestamp};
+use thiserror::Error;
+
+use crate::calibration::{
+    CalibratedMonitor, Calibration, CalibrationPoint, HeadSample, PointKind, Report, Verdict,
+    calibrated_monitor,
+};
+use crate::classify::FitError;
+use crate::pose::Pose;
+
+/// What the gaze thread tells a calibration, on its channel.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CalibrationEvent {
+    /// The camera is open: its device ID, which the file keeps, and its
+    /// name.
+    Opened { camera: String, name: String },
+    /// A frame was read at `at`: the head's pose, or None without a face.
+    Frame { at: Timestamp, pose: Option<Pose> },
+    /// The camera can't be read, and why. The thread tries again later.
+    Lost(String),
+}
+
+/// The flow's times.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlowTiming {
+    /// After a dot appears, before its samples count.
+    pub settle: Duration,
+    /// Its samples.
+    pub sample: Duration,
+    /// How long the camera may take to give its first frame. The gaze
+    /// thread tries a busy camera again after 2 s, then 4 s (D-068).
+    pub start: Duration,
+    /// Without a frame for this long, the camera has stopped (D-068).
+    pub stall: Duration,
+    /// After the last dot, how long its last frames may take to come in.
+    pub grace: Duration,
+    /// Without a face for this long, the caption says so.
+    pub face_lost: Duration,
+}
+
+impl FlowTiming {
+    /// M4's: 1.5 s to settle and 1.5 s of samples a dot, about 30 s for
+    /// three monitors.
+    pub const DEFAULT: Self = Self {
+        settle: Duration::from_millis(1500),
+        sample: Duration::from_millis(1500),
+        start: Duration::from_secs(10),
+        stall: Duration::from_secs(3),
+        grace: Duration::from_millis(300),
+        face_lost: Duration::from_millis(500),
+    };
+
+    /// One dot's time.
+    fn dot(&self) -> Duration {
+        self.settle + self.sample
+    }
+}
+
+/// A sound for the app to play.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Sound {
+    /// A dot's samples start.
+    Start,
+    /// They end: on to the next dot.
+    End,
+}
+
+/// What the overlays show now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum View {
+    /// A dot on `monitor`, at `at` in its pixels, with a caption.
+    Dot {
+        monitor: MonitorId,
+        at: Point,
+        caption: String,
+    },
+    /// Every dot is done: [`Flow::finish`] makes the calibration.
+    Done,
+    /// It can't go on, and why, in words that follow "Calibration
+    /// stopped: ".
+    Failed(String),
+}
+
+/// One tick of the flow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tick {
+    pub view: View,
+    /// The newest sound due since the last tick, if any. Sounds missed
+    /// while the app was busy aren't played late.
+    pub sound: Option<Sound>,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum FlowError {
+    #[error("gaze needs 2 or more monitors to choose between; there is {0}")]
+    TooFewMonitors(usize),
+}
+
+/// A calibration in progress.
+#[derive(Debug)]
+pub struct Flow {
+    /// Left to right.
+    monitors: Vec<Monitor>,
+    calibrated: Vec<CalibratedMonitor>,
+    names: Vec<String>,
+    timing: FlowTiming,
+    created: Timestamp,
+    camera: Option<String>,
+    /// The first frame's time: the dots' times start here.
+    first: Option<Timestamp>,
+    last_frame: Option<Timestamp>,
+    last_face: Option<Timestamp>,
+    /// Why the camera can't be read, while the thread tries again.
+    lost: Option<String>,
+    failed: Option<String>,
+    /// One per dot, in the order they are shown.
+    points: Vec<CalibrationPoint>,
+    /// How many sounds' times have passed: two a dot.
+    cued: usize,
+}
+
+impl Flow {
+    /// A flow over `monitors`, each with its stable device ID (D-068),
+    /// started at `now`.
+    pub fn new(
+        monitors: &[(Monitor, String)],
+        now: Timestamp,
+        timing: FlowTiming,
+    ) -> Result<Self, FlowError> {
+        if monitors.len() < 2 {
+            return Err(FlowError::TooFewMonitors(monitors.len()));
+        }
+        let mut sorted: Vec<&(Monitor, String)> = monitors.iter().collect();
+        sorted.sort_by(|a, b| {
+            let key = |m: &Monitor| (m.origin.x, m.origin.y);
+            key(&a.0)
+                .partial_cmp(&key(&b.0))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let calibrated = sorted
+            .iter()
+            .map(|(m, device)| calibrated_monitor(device.clone(), m))
+            .collect();
+        let monitors: Vec<Monitor> = sorted.into_iter().map(|(m, _)| m.clone()).collect();
+        let points = (0..monitors.len())
+            .flat_map(|monitor| {
+                PointKind::ALL.into_iter().map(move |at| CalibrationPoint {
+                    monitor,
+                    at,
+                    frames: 0,
+                    samples: Vec::new(),
+                })
+            })
+            .collect();
+        Ok(Self {
+            names: names(&monitors),
+            monitors,
+            calibrated,
+            timing,
+            created: now,
+            camera: None,
+            first: None,
+            last_frame: None,
+            last_face: None,
+            lost: None,
+            failed: None,
+            points,
+            cued: 0,
+        })
+    }
+
+    /// The monitors, left to right, as the calibration lists them.
+    pub fn monitors(&self) -> &[Monitor] {
+        &self.monitors
+    }
+
+    /// How many dots: three a monitor.
+    pub fn dots(&self) -> usize {
+        self.points.len()
+    }
+
+    pub fn event(&mut self, e: CalibrationEvent) {
+        match e {
+            CalibrationEvent::Opened { camera, .. } => {
+                self.camera = Some(camera);
+                self.lost = None;
+            }
+            CalibrationEvent::Frame { at, pose } => self.frame(at, pose),
+            CalibrationEvent::Lost(why) => {
+                if self.first.is_some() && self.failed.is_none() {
+                    self.failed = Some(format!("the camera stopped: {why}"));
+                }
+                self.lost = Some(why);
+            }
+        }
+    }
+
+    fn frame(&mut self, at: Timestamp, pose: Option<Pose>) {
+        if self.failed.is_some() {
+            return;
+        }
+        let first = *self.first.get_or_insert(at);
+        self.last_frame = Some(self.last_frame.map_or(at, |l| l.max(at)));
+        if pose.is_some() {
+            self.last_face = Some(self.last_face.map_or(at, |l| l.max(at)));
+        }
+        let t = at.duration_since(first);
+        let (dot, settle) = (self.timing.dot().as_nanos(), self.timing.settle.as_nanos());
+        if dot == 0 {
+            return;
+        }
+        let i = usize::try_from(t.as_nanos() / dot).unwrap_or(usize::MAX);
+        let Some(point) = self.points.get_mut(i) else {
+            return;
+        };
+        if t.as_nanos() % dot < settle {
+            return;
+        }
+        point.frames += 1;
+        if let Some(pose) = pose {
+            let t_ms = u32::try_from(t.as_millis()).unwrap_or(u32::MAX);
+            point.samples.push(HeadSample::new(t_ms, &pose));
+        }
+    }
+
+    /// What to show at `now`, and the sound due.
+    pub fn tick(&mut self, now: Timestamp) -> Tick {
+        let view = self.view(now);
+        let sound = match view {
+            View::Failed(_) => None,
+            _ => self.sound(now),
+        };
+        Tick { view, sound }
+    }
+
+    fn view(&mut self, now: Timestamp) -> View {
+        if let Some(why) = &self.failed {
+            return View::Failed(why.clone());
+        }
+        let Some(first) = self.first else {
+            if now.duration_since(self.created) > self.timing.start {
+                let why = match &self.lost {
+                    Some(why) => format!("the camera didn't start: {why}"),
+                    None => format!(
+                        "the camera gave no frame in {} s",
+                        self.timing.start.as_secs()
+                    ),
+                };
+                return self.fail(why);
+            }
+            let caption = match &self.lost {
+                Some(why) => format!("Waiting for the camera: {why}\nEsc cancels"),
+                None => "Starting the camera\nEsc cancels".to_owned(),
+            };
+            return self.dot_view(0, caption);
+        };
+        let t = now.duration_since(first);
+        let all = self.timing.dot().saturating_mul(self.dots() as u32);
+        if t >= all + self.timing.grace {
+            return View::Done;
+        }
+        if self
+            .last_frame
+            .is_some_and(|l| now.duration_since(l) > self.timing.stall)
+        {
+            return self.fail("the camera stopped giving frames".to_owned());
+        }
+        let dot = self.timing.dot().as_nanos().max(1);
+        let i = usize::try_from(t.as_nanos() / dot)
+            .unwrap_or(usize::MAX)
+            .min(self.dots() - 1);
+        // The benefit of the doubt for the first frames.
+        let seen = self.last_face.unwrap_or(first);
+        let first_line = if now.duration_since(seen) > self.timing.face_lost {
+            "Face not found: face the camera"
+        } else if i == 0 {
+            "Look at each dot until it moves"
+        } else {
+            "Look at the dot"
+        };
+        let caption = format!("{first_line}\n{} of {} · Esc cancels", i + 1, self.dots());
+        self.dot_view(i, caption)
+    }
+
+    fn fail(&mut self, why: String) -> View {
+        self.failed = Some(why.clone());
+        View::Failed(why)
+    }
+
+    fn dot_view(&self, i: usize, caption: String) -> View {
+        let p = &self.points[i];
+        let m = &self.monitors[p.monitor];
+        let (fx, fy) = p.at.fraction();
+        let (w, h) = (f64::from(m.size_px.0), f64::from(m.size_px.1));
+        View::Dot {
+            monitor: m.id,
+            at: Point::new((fx * w).round() as i32, (fy * h).round() as i32),
+            caption,
+        }
+    }
+
+    /// The newest sound whose time has passed since the last call.
+    fn sound(&mut self, now: Timestamp) -> Option<Sound> {
+        let first = self.first?;
+        let passed = self.sounds_by(now.duration_since(first));
+        if passed <= self.cued {
+            return None;
+        }
+        self.cued = passed;
+        Some(if passed % 2 == 1 {
+            Sound::Start
+        } else {
+            Sound::End
+        })
+    }
+
+    /// How many sounds' times are at or before `t` from the first frame:
+    /// each dot's samples' start and end.
+    fn sounds_by(&self, t: Duration) -> usize {
+        let (dot, settle) = (self.timing.dot().as_nanos(), self.timing.settle.as_nanos());
+        let all = 2 * self.dots();
+        if dot == 0 {
+            return all;
+        }
+        let i = usize::try_from(t.as_nanos() / dot).unwrap_or(usize::MAX);
+        if i >= self.dots() {
+            return all;
+        }
+        2 * i + usize::from(t.as_nanos() % dot >= settle)
+    }
+
+    /// The calibration, made at `made_unix_ms`, and its report. Err if no
+    /// camera was ever opened.
+    pub fn finish(self, made_unix_ms: u64) -> Result<Finished, String> {
+        let camera = self
+            .camera
+            .ok_or_else(|| "the camera was never opened".to_owned())?;
+        let calibration = Calibration {
+            made_unix_ms,
+            camera,
+            monitors: self.calibrated,
+            points: self.points,
+        };
+        let report = calibration.fit().map(|c| calibration.report(&c));
+        Ok(Finished {
+            calibration,
+            report,
+            names: self.names,
+        })
+    }
+}
+
+/// A calibration at its end.
+#[derive(Debug, PartialEq)]
+pub struct Finished {
+    pub calibration: Calibration,
+    /// The report, or why the samples can't be fitted. Only a calibration
+    /// that fits is saved.
+    pub report: Result<Report, FitError>,
+    /// Each monitor's name, in the calibration's order, such as "the left
+    /// monitor".
+    pub names: Vec<String>,
+}
+
+impl Finished {
+    /// The report in words, a line each, for the screen and the log.
+    pub fn lines(&self) -> Vec<String> {
+        let name = |i: usize| self.names.get(i).map_or("?", String::as_str);
+        let report = match &self.report {
+            Ok(r) => r,
+            Err(FitError::NoSamples(i)) => {
+                return vec![format!("No face was found at {}'s dots.", name(*i))];
+            }
+            Err(e) => return vec![format!("Its samples can't be used: {e}.")],
+        };
+        let mut lines = Vec::new();
+        if let Some(s) = report.closest {
+            let words = match s.verdict() {
+                Verdict::Plenty => "plenty",
+                Verdict::Enough => "enough",
+                Verdict::Unreliable => "it may be unreliable",
+            };
+            lines.push(format!(
+                "Separation {:.1} between {} and {}, the closest two: {words} \
+                 (3 or more is plenty, 2 or more is enough).",
+                s.distance,
+                name(s.a),
+                name(s.b)
+            ));
+        }
+        lines.push("Each dot's samples put on its own monitor:".to_owned());
+        for m in 0..self.calibration.monitors.len() {
+            let shares: Vec<String> = report
+                .points
+                .iter()
+                .filter(|p| p.monitor == m)
+                .map(|p| {
+                    let share = p
+                        .right_share()
+                        .map_or_else(|| "no face".to_owned(), |s| format!("{:.0}%", s * 100.0));
+                    format!("{} {share}", place(p.at))
+                })
+                .collect();
+            lines.push(format!("{}: {}", capitalised(name(m)), shares.join(", ")));
+        }
+        let weak: Vec<String> = report
+            .points
+            .iter()
+            .filter(|p| p.weak())
+            .map(|p| {
+                format!(
+                    "{}'s {} ({} of {} frames)",
+                    name(p.monitor),
+                    place(p.at),
+                    p.found,
+                    p.frames
+                )
+            })
+            .collect();
+        if !weak.is_empty() {
+            lines.push(format!(
+                "The face was found in under 4 of 10 frames at {}.",
+                weak.join("; ")
+            ));
+        }
+        lines
+    }
+}
+
+fn place(at: PointKind) -> &'static str {
+    match at {
+        PointKind::Centre => "centre",
+        PointKind::Left => "left edge",
+        PointKind::Right => "right edge",
+    }
+}
+
+fn capitalised(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
+}
+
+/// Each monitor's name, left to right: by its place, for 2 or 3 side by
+/// side; else by Windows' display number.
+fn names(monitors: &[Monitor]) -> Vec<String> {
+    let side_by_side = monitors
+        .windows(2)
+        .all(|w| w[1].origin.x >= w[0].origin.x + f64::from(w[0].size_px.0) - 1.0);
+    let places: &[&str] = match (monitors.len(), side_by_side) {
+        (2, true) => &["left", "right"],
+        (3, true) => &["left", "middle", "right"],
+        _ => &[],
+    };
+    if places.is_empty() {
+        monitors
+            .iter()
+            .map(|m| format!("display {}", m.id.0))
+            .collect()
+    } else {
+        places.iter().map(|p| format!("the {p} monitor")).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hootkey_core::GlobalPoint;
+
+    use super::*;
+    use crate::pose::Angles;
+
+    const MS: u64 = 1_000_000;
+
+    fn monitor(id: u32, x: f64, w: u32) -> Monitor {
+        Monitor {
+            id: MonitorId(id),
+            name: format!(r"\\.\DISPLAY{id}"),
+            size_px: (w, 1440),
+            scale: 1.0,
+            origin: GlobalPoint::new(x, 0.0),
+            px_per_global: 1.0,
+            primary: x == 0.0,
+        }
+    }
+
+    /// The desk, out of order: the middle monitor, the right, the laptop.
+    fn desk() -> Vec<(Monitor, String)> {
+        vec![
+            (monitor(6, 0.0, 2560), "dev-6".into()),
+            (monitor(5, 2560.0, 2560), "dev-5".into()),
+            (monitor(1, -2000.0, 2000), "dev-1".into()),
+        ]
+    }
+
+    fn pose(yaw: f64) -> Pose {
+        Pose::new(
+            Angles {
+                yaw,
+                pitch: 0.0,
+                roll: 0.0,
+            },
+            [0.0, 0.0, 650.0],
+        )
+    }
+
+    fn t(ms: u64) -> Timestamp {
+        Timestamp(1_000 * MS + ms * MS)
+    }
+
+    fn opened() -> CalibrationEvent {
+        CalibrationEvent::Opened {
+            camera: "cam".into(),
+            name: "C920".into(),
+        }
+    }
+
+    fn frame(ms: u64, yaw: Option<f64>) -> CalibrationEvent {
+        CalibrationEvent::Frame {
+            at: t(ms),
+            pose: yaw.map(pose),
+        }
+    }
+
+    /// A frame every 200 ms, the head at `yaw`, from `from` ms to `to`.
+    fn feed(f: &mut Flow, from: u64, to: u64, yaw: f64) {
+        for ms in (from..=to).step_by(200) {
+            f.event(frame(ms, Some(yaw)));
+        }
+    }
+
+    fn dot(v: &View) -> (MonitorId, Point) {
+        match v {
+            View::Dot { monitor, at, .. } => (*monitor, *at),
+            v => panic!("not a dot: {v:?}"),
+        }
+    }
+
+    fn caption(v: &View) -> &str {
+        match v {
+            View::Dot { caption, .. } => caption,
+            v => panic!("not a dot: {v:?}"),
+        }
+    }
+
+    /// The head at each monitor's yaw, a frame every 200 ms from `from` ms:
+    /// the laptop at 25°, the middle at 0°, the right at −30°, the edges
+    /// 6° to the sides.
+    fn run(f: &mut Flow, from: u64) {
+        let yaws = [25.0, 0.0, -30.0];
+        let mut ms = from;
+        while ms < from + 27_000 {
+            let i = ((ms - from) / 3000) as usize;
+            let edge = [0.0, 6.0, -6.0][i % 3];
+            f.event(frame(ms, Some(yaws[i / 3] + edge)));
+            ms += 200;
+        }
+    }
+
+    #[test]
+    fn the_dots_go_left_to_right_centre_then_edges() {
+        let mut f = Flow::new(&desk(), t(0), FlowTiming::DEFAULT).unwrap();
+        assert_eq!(f.dots(), 9);
+        let ids: Vec<u32> = f.monitors().iter().map(|m| m.id.0).collect();
+        assert_eq!(ids, [1, 6, 5]);
+        f.event(opened());
+        let mut seen = Vec::new();
+        for k in 0..9 {
+            let at = 1000 + 3000 * k + 100;
+            feed(&mut f, at - 100, at, 0.0);
+            seen.push(dot(&f.tick(t(at)).view));
+        }
+        let at = |id, x, y| (MonitorId(id), Point::new(x, y));
+        assert_eq!(seen[0], at(1, 1000, 720));
+        assert_eq!(seen[1], at(1, 120, 720));
+        assert_eq!(seen[2], at(1, 1880, 720));
+        assert_eq!(seen[3], at(6, 1280, 720));
+        assert_eq!(seen[5], at(6, 2406, 720));
+        assert_eq!(seen[8], at(5, 2406, 720));
+    }
+
+    #[test]
+    fn the_first_dot_waits_for_the_camera() {
+        let mut f = Flow::new(&desk(), t(0), FlowTiming::DEFAULT).unwrap();
+        let v = f.tick(t(500));
+        assert!(caption(&v.view).starts_with("Starting the camera"));
+        assert_eq!(v.sound, None);
+        f.event(CalibrationEvent::Lost(
+            "another app is using the camera".into(),
+        ));
+        let v = f.tick(t(2500)).view;
+        assert!(
+            caption(&v).starts_with("Waiting for the camera: another app"),
+            "{v:?}"
+        );
+        assert_eq!(dot(&v).0, MonitorId(1), "the first dot meanwhile");
+        // The camera opens at last; the dots' times start at its first frame.
+        f.event(opened());
+        f.event(frame(4000, Some(25.0)));
+        let v = f.tick(t(4100)).view;
+        assert!(caption(&v).starts_with("Look at each dot until it moves"));
+        assert!(caption(&v).contains("1 of 9"));
+        feed(&mut f, 4200, 7000, 25.0);
+        assert!(caption(&f.tick(t(7100)).view).contains("2 of 9"));
+    }
+
+    #[test]
+    fn a_camera_that_never_starts_fails() {
+        let mut f = Flow::new(&desk(), t(0), FlowTiming::DEFAULT).unwrap();
+        assert!(matches!(f.tick(t(9_000)).view, View::Dot { .. }));
+        assert_eq!(
+            f.tick(t(10_001)).view,
+            View::Failed("the camera gave no frame in 10 s".into())
+        );
+        let mut f = Flow::new(&desk(), t(0), FlowTiming::DEFAULT).unwrap();
+        f.event(CalibrationEvent::Lost("no camera matches \"C920\"".into()));
+        assert_eq!(
+            f.tick(t(10_001)).view,
+            View::Failed("the camera didn't start: no camera matches \"C920\"".into())
+        );
+    }
+
+    #[test]
+    fn a_camera_that_stops_fails() {
+        let mut f = Flow::new(&desk(), t(0), FlowTiming::DEFAULT).unwrap();
+        f.event(opened());
+        f.event(frame(1000, Some(25.0)));
+        f.event(frame(1200, Some(25.0)));
+        assert!(matches!(f.tick(t(4200)).view, View::Dot { .. }));
+        let v = f.tick(t(4201));
+        assert_eq!(
+            v.view,
+            View::Failed("the camera stopped giving frames".into())
+        );
+        assert_eq!(v.sound, None);
+
+        let mut f = Flow::new(&desk(), t(0), FlowTiming::DEFAULT).unwrap();
+        f.event(opened());
+        f.event(frame(1000, Some(25.0)));
+        f.event(CalibrationEvent::Lost("read failed".into()));
+        // Frames after it change nothing.
+        f.event(frame(1200, Some(25.0)));
+        assert_eq!(
+            f.tick(t(1300)).view,
+            View::Failed("the camera stopped: read failed".into())
+        );
+    }
+
+    #[test]
+    fn the_caption_says_when_the_face_is_lost() {
+        let mut f = Flow::new(&desk(), t(0), FlowTiming::DEFAULT).unwrap();
+        f.event(opened());
+        f.event(frame(1000, None));
+        // The benefit of the doubt for the first half second.
+        assert!(caption(&f.tick(t(1400)).view).starts_with("Look at"));
+        f.event(frame(1200, None));
+        f.event(frame(1400, None));
+        assert!(caption(&f.tick(t(1600)).view).starts_with("Face not found"));
+        f.event(frame(1600, Some(25.0)));
+        assert!(caption(&f.tick(t(1650)).view).starts_with("Look at"));
+        f.event(frame(1800, None));
+        assert!(
+            caption(&f.tick(t(1900)).view).starts_with("Look at"),
+            "one miss"
+        );
+        assert!(caption(&f.tick(t(2101)).view).starts_with("Face not found"));
+    }
+
+    #[test]
+    fn samples_count_only_after_the_settle() {
+        let mut f = Flow::new(&desk(), t(0), FlowTiming::DEFAULT).unwrap();
+        f.event(opened());
+        // The first frame at 0 ms of the dots' time; settling until 1500.
+        for ms in [0, 200, 1400, 1500, 1700, 2900, 3000] {
+            f.event(frame(1000 + ms, Some(25.0)));
+        }
+        f.event(frame(1000 + 2950, None));
+        let done = f.finish(1).unwrap();
+        let p = &done.calibration.points;
+        // 1500, 1700, 2900 and the faceless 2950 belong to the first dot.
+        assert_eq!((p[0].frames, p[0].samples.len()), (4, 3));
+        assert_eq!(p[0].samples[0].t_ms, 1500);
+        // 3000 is the second dot's, still settling.
+        assert_eq!(p[1].frames, 0);
+    }
+
+    #[test]
+    fn sounds_mark_each_dots_samples() {
+        let mut f = Flow::new(&desk(), t(0), FlowTiming::DEFAULT).unwrap();
+        f.event(opened());
+        f.event(frame(1000, Some(25.0)));
+        let mut heard = Vec::new();
+        let mut ms = 1000;
+        while ms < 1000 + 27_400 {
+            f.event(frame(ms, Some(25.0)));
+            if let Some(s) = f.tick(t(ms)).sound {
+                heard.push((ms - 1000, s));
+            }
+            ms += 50;
+        }
+        assert_eq!(heard.len(), 18);
+        assert_eq!(heard[0], (1500, Sound::Start));
+        assert_eq!(heard[1], (3000, Sound::End));
+        assert_eq!(heard[17], (27_000, Sound::End));
+        // A tick that comes late plays only the newest.
+        let mut f = Flow::new(&desk(), t(0), FlowTiming::DEFAULT).unwrap();
+        feed(&mut f, 1000, 7000, 25.0);
+        assert_eq!(f.tick(t(1000 + 6100)).sound, Some(Sound::End));
+        assert_eq!(f.tick(t(1000 + 6200)).sound, None);
+    }
+
+    #[test]
+    fn a_whole_run_makes_a_calibration_and_its_report() {
+        let mut f = Flow::new(&desk(), t(0), FlowTiming::DEFAULT).unwrap();
+        f.event(opened());
+        run(&mut f, 1000);
+        assert!(matches!(f.tick(t(1000 + 27_100)).view, View::Dot { .. }));
+        assert_eq!(f.tick(t(1000 + 27_300)).view, View::Done);
+        let done = f.finish(1_797_000_000_000).unwrap();
+        let c = &done.calibration;
+        assert_eq!(c.camera, "cam");
+        assert_eq!(c.made_unix_ms, 1_797_000_000_000);
+        let devices: Vec<&str> = c.monitors.iter().map(|m| m.device.as_str()).collect();
+        assert_eq!(devices, ["dev-1", "dev-6", "dev-5"]);
+        assert_eq!(c.monitors[0].x, -2000);
+        assert_eq!(c.points.len(), 9);
+        // 7 frames at 5 fps in each 1.5 s of samples.
+        assert!(
+            c.points
+                .iter()
+                .all(|p| p.frames == 7 && p.samples.len() == 7)
+        );
+        // It saves and reads back.
+        assert_eq!(
+            Calibration::from_json(&c.to_json().unwrap())
+                .unwrap()
+                .points
+                .len(),
+            9
+        );
+        let report = done.report.as_ref().unwrap();
+        assert!(report.points.iter().all(|p| p.right_share() == Some(1.0)));
+        let lines = done.lines();
+        assert!(
+            lines[0].contains("between the left monitor and the middle monitor"),
+            "{lines:?}"
+        );
+        assert!(lines[0].contains(": plenty"), "{lines:?}");
+        assert_eq!(
+            lines[2],
+            "The left monitor: centre 100%, left edge 100%, right edge 100%"
+        );
+        assert_eq!(lines.len(), 5, "no weak dots: {lines:?}");
+    }
+
+    #[test]
+    fn a_monitor_with_no_face_isnt_fitted() {
+        let mut f = Flow::new(&desk(), t(0), FlowTiming::DEFAULT).unwrap();
+        f.event(opened());
+        let mut ms = 1000;
+        while ms < 1000 + 27_000 {
+            // No face at the right monitor's dots.
+            let face = (ms - 1000) < 18_000;
+            f.event(frame(ms, face.then_some(0.0)));
+            ms += 200;
+        }
+        let done = f.finish(1).unwrap();
+        assert_eq!(done.report, Err(FitError::NoSamples(2)));
+        assert_eq!(
+            done.lines(),
+            ["No face was found at the right monitor's dots."]
+        );
+    }
+
+    #[test]
+    fn dots_with_few_faces_are_named() {
+        let mut f = Flow::new(&desk(), t(0), FlowTiming::DEFAULT).unwrap();
+        f.event(opened());
+        let yaws = [25.0, 0.0, -30.0];
+        let mut ms = 1000;
+        let mut k = 0;
+        while ms < 1000 + 27_000 {
+            let i = ((ms - 1000) / 3000) as usize;
+            // The right monitor's right edge finds the face 1 time in 4.
+            let face = i != 8 || k % 4 == 0;
+            f.event(frame(ms, face.then_some(yaws[i / 3])));
+            ms += 200;
+            k += 1;
+        }
+        let lines = f.finish(1).unwrap().lines();
+        let last = lines.last().unwrap();
+        assert!(
+            last.starts_with(
+                "The face was found in under 4 of 10 frames at the right monitor's right edge ("
+            ),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn one_monitor_is_too_few() {
+        assert_eq!(
+            Flow::new(&desk()[..1], t(0), FlowTiming::DEFAULT).unwrap_err(),
+            FlowError::TooFewMonitors(1)
+        );
+    }
+
+    #[test]
+    fn finishing_without_a_camera_is_an_error() {
+        let f = Flow::new(&desk(), t(0), FlowTiming::DEFAULT).unwrap();
+        assert!(f.finish(1).is_err());
+    }
+
+    #[test]
+    fn monitors_not_side_by_side_go_by_their_numbers() {
+        let mut stacked = desk();
+        stacked[1].0.origin = GlobalPoint::new(0.0, -1440.0);
+        let f = Flow::new(&stacked, t(0), FlowTiming::DEFAULT).unwrap();
+        assert_eq!(f.names, ["display 1", "display 5", "display 6"]);
+        let f = Flow::new(&desk()[..2], t(0), FlowTiming::DEFAULT).unwrap();
+        assert_eq!(f.names, ["the left monitor", "the right monitor"]);
+    }
+}

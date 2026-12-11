@@ -12,6 +12,10 @@
 //! suspended (really hidden), and a show then renders before showing the
 //! window.
 //!
+//! Calibration (M4) draws on the same windows: a dot with a caption under
+//! it, or a note at the middle of the monitor, in the labels' colours and
+//! font. Its text is laid out only when one is first shown.
+//!
 //! The process must be per-monitor DPI aware (v2) before [`monitors`] or
 //! [`WinOverlay::prepare`] runs, so all sizes are physical pixels.
 
@@ -31,7 +35,7 @@ use crate::{
     Hint, OverlayError, OverlayRenderer, Presented, SHADOW_BLUR, SHADOW_OFFSET, label_origin,
 };
 pub use gpu::OverlayDevice;
-use gpu::{Brush, Canvas, Text, outputs};
+use gpu::{Brush, Canvas, Layout, Text, outputs};
 use window::Window;
 pub use window::set_dpi_aware;
 
@@ -159,6 +163,8 @@ pub fn fullscreen_monitor(monitors: &[Monitor]) -> Option<(MonitorId, String)> {
 enum Command {
     Show(Vec<Hint>),
     Filter(Vec<PhysicalKey>),
+    /// Calibration's dot, if at a point, and its caption; a note without.
+    Target(Option<Point>, String),
     Hide,
     Suspend(bool),
     Raise,
@@ -347,7 +353,35 @@ impl OverlayRenderer for WinOverlay {
             t.send(Command::Hide);
         }
     }
+
+    fn show_target(
+        &mut self,
+        monitor: MonitorId,
+        at: Point,
+        caption: &str,
+    ) -> Result<(), OverlayError> {
+        self.thread(monitor)?
+            .send(Command::Target(Some(at), caption.to_owned()));
+        Ok(())
+    }
+
+    fn show_note(&mut self, monitor: MonitorId, text: &str) -> Result<(), OverlayError> {
+        self.thread(monitor)?
+            .send(Command::Target(None, text.to_owned()));
+        Ok(())
+    }
 }
+
+/// Calibration's caption and note text, in logical pixels.
+const CAPTION_SIZE: f32 = 18.0;
+/// The space round a caption's text, in logical pixels.
+const CAPTION_PAD: f32 = 10.0;
+/// From the dot's edge to its caption, in logical pixels.
+const CAPTION_GAP: f32 = 16.0;
+/// The dot's radius, without its ring, in logical pixels.
+const DOT_RADIUS: f32 = 14.0;
+/// The dark middle of the dot, for the eye to rest on.
+const DOT_PUPIL: f32 = 3.0;
 
 /// How a render thread draws.
 #[derive(Clone, Copy)]
@@ -403,8 +437,12 @@ struct Renderer {
     /// Rings of the shadow, the widest first.
     shadow: Option<[Brush; SHADOW_RINGS]>,
     text: Text,
+    /// Calibration's text, made when it is first needed.
+    captions: Option<Text>,
     hints: Vec<Hint>,
     typed: Vec<PhysicalKey>,
+    /// Calibration's dot, if any, and its caption, or a note.
+    target: Option<(Option<Point>, String)>,
     shown: bool,
     suspended: bool,
     /// The measuring marker's even and odd brushes, when it is on.
@@ -457,8 +495,10 @@ impl Renderer {
             size,
             scale,
             style,
+            captions: None,
             hints: Vec::new(),
             typed: Vec::new(),
+            target: None,
             shown: false,
             suspended: false,
             markers,
@@ -481,16 +521,27 @@ impl Renderer {
         presented: Option<&Sender<Presented>>,
     ) {
         let (mut dirty, mut showed, mut raise) = (false, false, false);
+        let mut targeted = false;
         for c in batch {
             match c {
                 Command::Show(hints) => {
                     self.hints = hints;
                     self.typed.clear();
+                    self.target = None;
                     self.shows += 1;
                     showed = true;
                 }
                 Command::Filter(typed) => self.typed = typed,
-                Command::Hide => self.hints.clear(),
+                Command::Target(at, text) => {
+                    self.hints.clear();
+                    self.typed.clear();
+                    self.target = Some((at, text));
+                    targeted = true;
+                }
+                Command::Hide => {
+                    self.hints.clear();
+                    self.target = None;
+                }
                 Command::Suspend(s) => self.suspended = s,
                 Command::Raise => {
                     raise = true;
@@ -500,15 +551,24 @@ impl Renderer {
             dirty = true;
         }
         if dirty {
-            self.refresh(showed, monitor, presented);
+            self.refresh(showed || targeted, monitor, presented);
         }
         if raise && !self.suspended {
             self.window.raise_if_covered();
         }
     }
 
-    /// Puts the current hints, or none, on screen.
+    /// Puts the current hints, calibration's target, or nothing, on screen.
     fn refresh(&mut self, showed: bool, monitor: MonitorId, presented: Option<&Sender<Presented>>) {
+        if let Some((at, text)) = self.target.clone() {
+            if self.render_target(at, &text).is_ok() {
+                if showed {
+                    self.window.raise_if_covered();
+                }
+                self.set_window_shown(true);
+            }
+            return;
+        }
         if self.hints.is_empty() {
             let _ = self.present_empty();
             // Suspended windows are really hidden between invokes.
@@ -663,6 +723,90 @@ impl Renderer {
 
     fn present_empty(&mut self) -> Result<(), OverlayError> {
         self.canvas.frame(|_| {})
+    }
+
+    /// Calibration's dot at `at`, if any, with `text` in a panel under it,
+    /// or above it near the monitor's bottom; without a dot, the panel at
+    /// the monitor's middle. In the labels' colours, so it reads on light
+    /// and dark screens alike.
+    fn render_target(&mut self, at: Option<Point>, text: &str) -> Result<(), OverlayError> {
+        let s = self.scale;
+        if self.captions.is_none() {
+            self.captions = Some(Text::new(CAPTION_SIZE * s, self.style.font)?);
+        }
+        let (mw, mh) = (self.size.0 as f32, self.size.1 as f32);
+        let layout = self
+            .captions
+            .as_ref()
+            .and_then(|t| t.wrapped_layout(text, mw * 0.8));
+        let pad = CAPTION_PAD * s;
+        let radius = self.style.radius * s;
+        let border_w = (self.style.border_width * s).max(1.0);
+        let dot_r = DOT_RADIUS * s;
+        let gap = dot_r + border_w + CAPTION_GAP * s;
+        let panel = layout
+            .as_ref()
+            .and_then(Layout::size)
+            .map(|(w, h)| (w + 2.0 * pad, h + 2.0 * pad));
+        let origin = panel.map(|(w, h)| {
+            let (x, y) = match at {
+                Some(p) => {
+                    let below = p.y as f32 + gap;
+                    let y = if below + h <= mh {
+                        below
+                    } else {
+                        p.y as f32 - gap - h
+                    };
+                    (p.x as f32 - w / 2.0, y)
+                }
+                None => ((mw - w) / 2.0, (mh - h) / 2.0),
+            };
+            let size = (w.ceil() as u32, h.ceil() as u32);
+            label_origin(
+                Point::new(x as i32, y as i32),
+                size.0,
+                size.1,
+                self.size.0,
+                self.size.1,
+            )
+        });
+        self.canvas.frame(|frame| {
+            if let Some(p) = at {
+                let circle = |r: f32| D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: p.x as f32 - r,
+                        top: p.y as f32 - r,
+                        right: p.x as f32 + r,
+                        bottom: p.y as f32 + r,
+                    },
+                    radiusX: r,
+                    radiusY: r,
+                };
+                frame.fill_rounded(&circle(dot_r + border_w), &self.border);
+                frame.fill_rounded(&circle(dot_r), &self.fill);
+                frame.fill_rounded(&circle(DOT_PUPIL * s), &self.ink);
+            }
+            if let (Some(layout), Some((w, h)), Some(o)) = (&layout, panel, origin) {
+                let rect = D2D_RECT_F {
+                    left: o.x as f32,
+                    top: o.y as f32,
+                    right: o.x as f32 + w,
+                    bottom: o.y as f32 + h,
+                };
+                let rounded = D2D1_ROUNDED_RECT {
+                    rect,
+                    radiusX: radius,
+                    radiusY: radius,
+                };
+                frame.fill_rounded(&rounded, &self.fill);
+                frame.stroke_rounded(&rounded, &self.border, border_w);
+                let text_at = Vector2 {
+                    X: rect.left + pad,
+                    Y: rect.top + pad,
+                };
+                frame.text(text_at, layout, &self.ink);
+            }
+        })
     }
 }
 

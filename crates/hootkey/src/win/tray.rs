@@ -33,6 +33,8 @@ pub enum Command {
     TogglePause,
     /// The vision item was clicked; its check mark says which way.
     ToggleVision,
+    /// "Calibrate camera" (M4).
+    Calibrate,
     OpenConfig,
     ReloadConfig,
     OpenLogs,
@@ -43,8 +45,13 @@ pub struct Tray {
     icon: TrayIcon,
     pause: CheckMenuItem,
     vision: CheckMenuItem,
+    calibrate: MenuItem,
     look: Cell<Look>,
 }
+
+/// The calibration item's words, and when asked to calibrate again.
+const CALIBRATE: &str = "Calibrate camera";
+const CALIBRATE_AGAIN: &str = "Calibrate camera again";
 
 fn err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
@@ -59,6 +66,7 @@ impl Tray {
     ) -> Result<Self, String> {
         let pause = CheckMenuItem::new("Pause hints", true, false, None);
         let vision = CheckMenuItem::new("Pause vision", true, false, None);
+        let calibrate = MenuItem::new(CALIBRATE, true, None);
         let open_config = MenuItem::new("Open config file", true, None);
         let reload = MenuItem::new("Reload config", true, None);
         let open_logs = MenuItem::new("Open log folder", true, None);
@@ -67,6 +75,7 @@ impl Tray {
         menu.append_items(&[
             &pause,
             &vision,
+            &calibrate,
             &PredefinedMenuItem::separator(),
             &open_config,
             &reload,
@@ -79,6 +88,7 @@ impl Tray {
         let ids = [
             (pause.id().clone(), Command::TogglePause),
             (vision.id().clone(), Command::ToggleVision),
+            (calibrate.id().clone(), Command::Calibrate),
             (open_config.id().clone(), Command::OpenConfig),
             (reload.id().clone(), Command::ReloadConfig),
             (open_logs.id().clone(), Command::OpenLogs),
@@ -104,6 +114,7 @@ impl Tray {
             icon,
             pause,
             vision,
+            calibrate,
             look: Cell::new(Look::On),
         })
     }
@@ -120,6 +131,15 @@ impl Tray {
     pub fn show_vision(&self, paused: bool, off_in_config: bool) {
         self.vision.set_checked(paused || off_in_config);
         self.vision.set_enabled(!off_in_config);
+    }
+
+    /// The calibration item: greyed while it can't start, as when hints are
+    /// paused or it is already running, and worded to ask when the camera
+    /// or the monitors changed since the last calibration.
+    pub fn show_calibrate(&self, enabled: bool, again: bool) {
+        self.calibrate.set_enabled(enabled);
+        self.calibrate
+            .set_text(if again { CALIBRATE_AGAIN } else { CALIBRATE });
     }
 
     /// Shows whether hints are paused, and why if something is wrong: a

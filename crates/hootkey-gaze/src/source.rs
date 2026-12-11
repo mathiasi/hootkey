@@ -1,0 +1,1092 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The gaze thread (M4, "How it works"). It owns the camera: it reads a
+//! frame at 5 fps, finds the face and fits it ([`Follower`]), solves the
+//! head's pose ([`HeadPose`]), picks the monitor ([`Tracker`]) and
+//! publishes the estimate in a lock-free slot ([`Slot`]). Each frame is
+//! dropped when the next comes.
+//!
+//! The camera and the models come through [`Platform`], so this file has
+//! no system calls and is tested everywhere with fakes. `win` gives the
+//! real ones.
+//!
+//! - **Off,** the default: the camera is never opened, and the models are
+//!   let go.
+//! - **Paused** from the tray, while the session is locked or asleep, and
+//!   after [`Timing::idle`] without input. The app tells [`GazeControl`].
+//!   The camera is closed after the frame being read: at 5 fps, within
+//!   0.2 s and the close.
+//! - **Uncalibrated:** no `gaze.json` for this camera and these monitors.
+//!   The camera isn't opened, so its light stays off, until a calibration
+//!   is there ([`GazeControl::reload_calibration`]).
+//! - **Calibrating** (M4's step 6): the camera is read without a
+//!   calibration, whether gaze is on or not, and each frame's pose goes to
+//!   the calibration's channel ([`GazeControl::calibrate`]). No estimate is
+//!   published. The session's lock and sleep still pause it.
+//! - **Lost:** no camera matches, it can't be opened, another app is
+//!   reading it (D-063), a read fails, or the models don't load. Tried
+//!   again after [`Timing::retry_first`], doubling up to
+//!   [`Timing::retry_max`]. A read that hangs shows as Lost after
+//!   [`Timing::stall`].
+//! - While off, paused or uncalibrated the thread waits on a condition
+//!   variable with no timeout: it uses no cycles until something changes.
+//! - **Once a minute,** while it is awake, a line in `hootkey.log`: frames
+//!   read, faces found, ms per frame at p50 and p95, and the state; and
+//!   one more when it goes to sleep. Counts and times only, never pixels.
+
+#![forbid(unsafe_code)]
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use hootkey_core::{Monitor, MonitorId, Timestamp};
+
+use crate::calibration::{CalibratedMonitor, Calibration, calibrated_monitor};
+use crate::camera::{Camera, CameraError, CameraInfo, pick_camera};
+use crate::face::{FaceShape, HeadPose};
+use crate::flow::CalibrationEvent;
+use crate::follow::{FaceModels, Follower, ModelError};
+use crate::frame::Frame;
+use crate::pose;
+use crate::slot::Slot;
+use crate::stats::{Every, Minute};
+use crate::track::{Tracker, Tuning};
+use crate::{GazeEstimate, GazeSource, GazeStatus};
+
+/// The camera's assumed field of view across, degrees (D-066). The
+/// calibration file's version changes with it (D-067).
+pub const HFOV_DEG: f64 = 60.0;
+
+/// What the gaze thread needs from the system.
+pub trait Platform {
+    type Camera: Camera;
+    type Models: FaceModels;
+
+    /// The cameras the system lists now.
+    fn cameras(&mut self) -> Result<Vec<CameraInfo>, CameraError>;
+
+    /// Opens a camera, at the format [`crate::camera::pick_format`] picks.
+    fn open(&mut self, camera: &CameraInfo) -> Result<Self::Camera, CameraError>;
+
+    fn load_models(&mut self) -> Result<Self::Models, ModelError>;
+
+    /// The monitor's stable device ID (D-068), or None if it has none.
+    fn monitor_device(&mut self, monitor: &Monitor) -> Option<String>;
+}
+
+/// The source's settings. Step 7's config fills them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GazeConfig {
+    /// The camera: its device ID, or a part of its name, ignoring case.
+    pub camera: String,
+    /// The calibration file, `%APPDATA%\Hootkey\gaze.json` in the app.
+    pub calibration: PathBuf,
+    pub tuning: Tuning,
+}
+
+impl GazeConfig {
+    /// The camera M4 was planned with.
+    pub const DEFAULT_CAMERA: &'static str = "C920";
+
+    pub fn new(calibration: PathBuf) -> Self {
+        Self {
+            camera: Self::DEFAULT_CAMERA.to_owned(),
+            calibration,
+            tuning: Tuning::START,
+        }
+    }
+}
+
+/// When gaze pauses and tries again (D-068).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timing {
+    /// Without input this long, gaze pauses (M4's open question 4).
+    pub idle: Duration,
+    /// The first wait before trying a lost camera again; each failure
+    /// doubles it, up to `retry_max`.
+    pub retry_first: Duration,
+    pub retry_max: Duration,
+    /// A camera read that gives no frame this long shows as Lost.
+    pub stall: Duration,
+    /// The log line's period.
+    pub log_every: Duration,
+    /// A frame this soon after the last one is dropped before the models.
+    pub frame_gap: Duration,
+    /// How long dropping a [`Gaze`] waits for its thread to end.
+    pub join: Duration,
+}
+
+impl Timing {
+    pub const DEFAULT: Self = Self {
+        idle: Duration::from_secs(5 * 60),
+        retry_first: Duration::from_secs(2),
+        retry_max: Duration::from_secs(60),
+        stall: Duration::from_secs(3),
+        log_every: Duration::from_secs(60),
+        frame_gap: Duration::from_millis(150),
+        join: Duration::from_secs(2),
+    };
+}
+
+/// Why gaze is paused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Pause {
+    Tray,
+    Locked,
+    Asleep,
+    Idle,
+}
+
+impl Pause {
+    fn words(self) -> &'static str {
+        match self {
+            Self::Tray => "from the tray",
+            Self::Locked => "the session is locked",
+            Self::Asleep => "the computer is going to sleep",
+            Self::Idle => "no input for 5 minutes",
+        }
+    }
+}
+
+/// What the app has told the source.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Inputs {
+    on: bool,
+    paused: bool,
+    locked: bool,
+    asleep: bool,
+    idle: bool,
+    calibrating: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Want {
+    Off,
+    Paused(Pause),
+    Run,
+    Calibrate,
+}
+
+fn want(i: &Inputs) -> Want {
+    // The user asked to calibrate: the camera is read whether gaze is on
+    // or not, through the tray's pause and the idle one. Not while the
+    // session is locked or the computer sleeps.
+    if i.calibrating {
+        return if i.locked {
+            Want::Paused(Pause::Locked)
+        } else if i.asleep {
+            Want::Paused(Pause::Asleep)
+        } else {
+            Want::Calibrate
+        };
+    }
+    let pause = [
+        (i.paused, Pause::Tray),
+        (i.locked, Pause::Locked),
+        (i.asleep, Pause::Asleep),
+        (i.idle, Pause::Idle),
+    ]
+    .into_iter()
+    .find_map(|(on, why)| on.then_some(why));
+    match (i.on, pause) {
+        (false, _) => Want::Off,
+        (true, Some(why)) => Want::Paused(why),
+        (true, None) => Want::Run,
+    }
+}
+
+const WANT_OFF: u8 = 0;
+const WANT_PAUSED: u8 = 1;
+const WANT_RUN: u8 = 2;
+const WANT_CALIBRATE: u8 = 3;
+
+fn want_code(w: Want) -> u8 {
+    match w {
+        Want::Off => WANT_OFF,
+        Want::Paused(_) => WANT_PAUSED,
+        Want::Run => WANT_RUN,
+        Want::Calibrate => WANT_CALIBRATE,
+    }
+}
+
+fn status_code(s: GazeStatus) -> u8 {
+    match s {
+        GazeStatus::Off => 0,
+        GazeStatus::Paused => 1,
+        GazeStatus::Starting => 2,
+        GazeStatus::Uncalibrated => 3,
+        GazeStatus::NoFace => 4,
+        GazeStatus::Tracking => 5,
+        GazeStatus::Lost => 6,
+    }
+}
+
+fn status_of(code: u8) -> GazeStatus {
+    match code {
+        1 => GazeStatus::Paused,
+        2 => GazeStatus::Starting,
+        3 => GazeStatus::Uncalibrated,
+        4 => GazeStatus::NoFace,
+        5 => GazeStatus::Tracking,
+        6 => GazeStatus::Lost,
+        _ => GazeStatus::Off,
+    }
+}
+
+/// The state's name in the log.
+pub fn status_name(s: GazeStatus) -> &'static str {
+    match s {
+        GazeStatus::Off => "off",
+        GazeStatus::Paused => "paused",
+        GazeStatus::Starting => "starting",
+        GazeStatus::Uncalibrated => "uncalibrated",
+        GazeStatus::NoFace => "no face",
+        GazeStatus::Tracking => "tracking",
+        GazeStatus::Lost => "lost",
+    }
+}
+
+/// The tracker for a calibration, if it is for this camera and these
+/// monitors (`same_setup`), each with the ID it has now; else why not.
+pub fn tracker_for(
+    calibration: &Calibration,
+    camera: &str,
+    monitors: &[(MonitorId, CalibratedMonitor)],
+    tuning: &Tuning,
+) -> Result<Tracker, String> {
+    if monitors.is_empty() {
+        return Err("the monitors aren't known yet".into());
+    }
+    if calibration.camera != camera {
+        return Err("it was made with another camera".into());
+    }
+    let now: Vec<CalibratedMonitor> = monitors.iter().map(|(_, m)| m.clone()).collect();
+    if !calibration.same_setup(camera, &now) {
+        return Err("it was made for other monitors, or they have moved".into());
+    }
+    let ids = calibration
+        .monitors
+        .iter()
+        .map(|c| monitors.iter().find(|(_, m)| m == c).map(|(id, _)| *id))
+        .collect::<Option<Vec<_>>>()
+        .ok_or("a calibrated monitor isn't there")?;
+    let classifier = calibration
+        .fit()
+        .map_err(|e| format!("its samples can't be fitted: {e}"))?;
+    Tracker::new(classifier, ids, tuning).map_err(|e| e.to_string())
+}
+
+/// Waits after a lost camera: `first`, doubling up to `max`.
+#[derive(Clone, Copy, Debug)]
+pub struct Backoff {
+    first: Duration,
+    max: Duration,
+    next: Duration,
+    until: Option<Instant>,
+}
+
+impl Backoff {
+    pub fn new(first: Duration, max: Duration) -> Self {
+        Self {
+            first,
+            max,
+            next: first,
+            until: None,
+        }
+    }
+
+    /// A try failed at `now`: the wait before the next.
+    pub fn failed(&mut self, now: Instant) -> Duration {
+        let wait = self.next;
+        self.until = Some(now + wait);
+        self.next = (wait * 2).min(self.max);
+        wait
+    }
+
+    /// The camera worked, or gaze was paused: the next loss starts over.
+    pub fn reset(&mut self) {
+        self.next = self.first;
+        self.until = None;
+    }
+
+    /// How long until the next try may be made; None if it may be now.
+    pub fn remaining(&self, now: Instant) -> Option<Duration> {
+        self.until
+            .map(|u| u.saturating_duration_since(now))
+            .filter(|d| !d.is_zero())
+    }
+}
+
+/// A calibration's channel, numbered so the thread can tell a new one
+/// from the one it is sending to.
+#[derive(Clone, Debug)]
+struct Calibrating {
+    number: u64,
+    events: Sender<CalibrationEvent>,
+}
+
+#[derive(Debug, Default)]
+struct Control {
+    inputs: Inputs,
+    monitors: Vec<Monitor>,
+    calibrating: Option<Calibrating>,
+    /// Calibrations started so far.
+    calibrations: u64,
+    stop: bool,
+}
+
+/// What the gaze thread and its handles share.
+#[derive(Debug)]
+struct Shared {
+    control: Mutex<Control>,
+    changed: Condvar,
+    /// Raised, under `control`'s lock, on each change the thread must see.
+    generation: AtomicU64,
+    /// [`want`]'s answer, for the lock-free read.
+    wanted: AtomicU8,
+    /// The thread's state.
+    status: AtomicU8,
+    /// When the thread last read a frame or started the camera,
+    /// [`Timestamp`] nanoseconds.
+    progress: AtomicU64,
+    slot: Slot,
+    min_confidence: f32,
+    idle_after: Duration,
+    stall: Duration,
+    ended: Mutex<bool>,
+    ended_changed: Condvar,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The control's state, as the thread reads it.
+struct Snapshot {
+    generation: u64,
+    want: Want,
+    monitors: Vec<Monitor>,
+    calibrating: Option<Calibrating>,
+    stop: bool,
+}
+
+impl Shared {
+    /// Applies `f`; the thread is woken if what it wants changed, or if `f`
+    /// says something else it must see changed.
+    fn update(&self, f: impl FnOnce(&mut Control) -> bool) {
+        let mut c = lock(&self.control);
+        let before = want(&c.inputs);
+        let forced = f(&mut c);
+        let after = want(&c.inputs);
+        if forced || before != after {
+            self.wanted.store(want_code(after), Ordering::SeqCst);
+            self.generation.fetch_add(1, Ordering::SeqCst);
+            self.changed.notify_all();
+        }
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        let c = lock(&self.control);
+        Snapshot {
+            generation: self.generation.load(Ordering::SeqCst),
+            want: want(&c.inputs),
+            monitors: c.monitors.clone(),
+            calibrating: c.calibrating.clone(),
+            stop: c.stop,
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    /// Waits until the generation moves on from `seen`, or `timeout`.
+    fn wait(&self, seen: u64, timeout: Option<Duration>) {
+        let c = lock(&self.control);
+        let same = |_: &mut Control| self.generation.load(Ordering::SeqCst) == seen;
+        match timeout {
+            None => drop(self.changed.wait_while(c, same)),
+            Some(t) => drop(self.changed.wait_timeout_while(c, t, same)),
+        }
+    }
+
+    fn set_status(&self, s: GazeStatus) {
+        self.status.store(status_code(s), Ordering::SeqCst);
+    }
+
+    fn progress(&self) {
+        self.progress.store(Timestamp::now().0, Ordering::SeqCst);
+    }
+}
+
+/// Switches and pauses the source. Cheap to clone. Step 7's app calls it:
+/// from the config and the tray, from the session's lock and sleep, and
+/// with the time since the last input on its one-second tick.
+#[derive(Clone, Debug)]
+pub struct GazeControl(Arc<Shared>);
+
+impl GazeControl {
+    /// The camera switch: off by default, and never opened while off.
+    pub fn set_on(&self, on: bool) {
+        self.0.update(|c| {
+            c.inputs.on = on;
+            false
+        });
+    }
+
+    /// The tray's pause.
+    pub fn set_paused(&self, paused: bool) {
+        self.0.update(|c| {
+            c.inputs.paused = paused;
+            false
+        });
+    }
+
+    pub fn set_locked(&self, locked: bool) {
+        self.0.update(|c| {
+            c.inputs.locked = locked;
+            false
+        });
+    }
+
+    /// True when the computer is about to sleep, false when it wakes.
+    pub fn set_asleep(&self, asleep: bool) {
+        self.0.update(|c| {
+            c.inputs.asleep = asleep;
+            false
+        });
+    }
+
+    /// The time since the last key or mouse input. Gaze pauses after
+    /// [`Timing::idle`], and input resumes it. The thread wakes only when
+    /// that changes, not at each call.
+    pub fn set_input_idle(&self, idle: Duration) {
+        let after = self.0.idle_after;
+        self.0.update(|c| {
+            c.inputs.idle = idle >= after;
+            false
+        });
+    }
+
+    /// The monitors now, as the engine has them. A calibration must be for
+    /// these.
+    pub fn set_monitors(&self, monitors: Vec<Monitor>) {
+        self.0.update(|c| {
+            let changed = c.monitors != monitors;
+            c.monitors = monitors;
+            changed
+        });
+    }
+
+    /// Reads the calibration file again, as after calibrating (step 6).
+    pub fn reload_calibration(&self) {
+        self.0.update(|_| true);
+    }
+
+    /// Reads the camera for a calibration, whether gaze is on or not, and
+    /// sends `events` the camera's ID when it opens, then each frame's pose,
+    /// or why the camera can't be read. No estimate is published meanwhile.
+    /// A calibration already running is ended: its channel gets no more.
+    pub fn calibrate(&self, events: Sender<CalibrationEvent>) {
+        self.0.update(|c| {
+            c.calibrations += 1;
+            c.calibrating = Some(Calibrating {
+                number: c.calibrations,
+                events,
+            });
+            c.inputs.calibrating = true;
+            true
+        });
+    }
+
+    /// Ends the calibration: the camera is closed unless gaze is on.
+    pub fn end_calibration(&self) {
+        self.0.update(|c| {
+            let was = c.calibrating.take().is_some();
+            c.inputs.calibrating = false;
+            was
+        });
+    }
+}
+
+/// The source: [`GazeSource`] for the engine, and [`GazeControl`] for the
+/// app. Dropping it stops the thread, which closes the camera.
+#[derive(Debug)]
+pub struct Gaze {
+    shared: Arc<Shared>,
+    thread: Option<JoinHandle<()>>,
+    join: Duration,
+}
+
+impl Gaze {
+    /// Starts the thread, off. `make` makes the platform on the thread,
+    /// so that it may hold what can't leave it, such as COM.
+    pub(crate) fn spawn<P, F>(make: F, config: GazeConfig, timing: Timing) -> std::io::Result<Self>
+    where
+        P: Platform,
+        F: FnOnce() -> P + Send + 'static,
+    {
+        let shared = Arc::new(Shared {
+            control: Mutex::new(Control::default()),
+            changed: Condvar::new(),
+            generation: AtomicU64::new(0),
+            wanted: AtomicU8::new(WANT_OFF),
+            status: AtomicU8::new(status_code(GazeStatus::Off)),
+            progress: AtomicU64::new(Timestamp::now().0),
+            slot: Slot::default(),
+            min_confidence: config.tuning.min_confidence,
+            idle_after: timing.idle,
+            stall: timing.stall,
+            ended: Mutex::new(false),
+            ended_changed: Condvar::new(),
+        });
+        let on_thread = Arc::clone(&shared);
+        let thread = std::thread::Builder::new()
+            .name("gaze".into())
+            .spawn(move || {
+                let worker = Worker::new(make(), Arc::clone(&on_thread), config, timing);
+                worker.run();
+                *lock(&on_thread.ended) = true;
+                on_thread.ended_changed.notify_all();
+            })?;
+        Ok(Self {
+            shared,
+            thread: Some(thread),
+            join: timing.join,
+        })
+    }
+
+    pub fn control(&self) -> GazeControl {
+        GazeControl(Arc::clone(&self.shared))
+    }
+}
+
+impl GazeSource for Gaze {
+    /// None while calibrating, too.
+    fn current(&self) -> Option<GazeEstimate> {
+        if self.shared.wanted.load(Ordering::Acquire) != WANT_RUN {
+            return None;
+        }
+        let (e, made_under) = self.shared.slot.read()?;
+        // Made before the monitors, the calibration or the switches last
+        // changed: its monitor may be another one now.
+        if made_under != self.shared.generation() {
+            return None;
+        }
+        e.usable(Timestamp::now(), self.shared.min_confidence)
+    }
+
+    fn status(&self) -> GazeStatus {
+        match self.shared.wanted.load(Ordering::Acquire) {
+            WANT_OFF => return GazeStatus::Off,
+            WANT_PAUSED => return GazeStatus::Paused,
+            _ => {}
+        }
+        let s = status_of(self.shared.status.load(Ordering::Acquire));
+        let since = Timestamp::now()
+            .duration_since(Timestamp(self.shared.progress.load(Ordering::Acquire)));
+        match s {
+            GazeStatus::Starting | GazeStatus::NoFace | GazeStatus::Tracking
+                if since > self.shared.stall =>
+            {
+                GazeStatus::Lost
+            }
+            // Switched on; the thread hasn't woken yet.
+            GazeStatus::Off | GazeStatus::Paused => GazeStatus::Starting,
+            s => s,
+        }
+    }
+}
+
+impl Drop for Gaze {
+    fn drop(&mut self) {
+        self.shared.update(|c| {
+            c.stop = true;
+            true
+        });
+        let ended = lock(&self.shared.ended);
+        let (ended, _) = self
+            .shared
+            .ended_changed
+            .wait_timeout_while(ended, self.join, |e| !*e)
+            .unwrap_or_else(PoisonError::into_inner);
+        if *ended {
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        } else {
+            // A camera read that never returns would hold the app here.
+            tracing::warn!(
+                "the gaze thread didn't end within {} ms; left to end by itself",
+                self.join.as_millis()
+            );
+        }
+    }
+}
+
+/// What the frames are for.
+enum Sink {
+    /// The estimate, from a calibration that fits. Boxed: a tracker is
+    /// ten times a calibration's channel.
+    Track(Box<Tracker>),
+    /// A calibration's samples.
+    Calibrate(Calibrating),
+}
+
+enum Ended {
+    /// The control changed: look again.
+    Changed,
+    /// No calibration fits; sleep until the control changes from this
+    /// generation.
+    Uncalibrated(u64),
+    Lost(String),
+    /// The models failed on every frame for [`Timing::stall`]: lost, and
+    /// they are loaded again on the next try.
+    ModelsFailed(String),
+}
+
+/// One frame's outcome.
+#[derive(Clone, Copy, Debug, Default)]
+struct Outcome {
+    ms: f32,
+    face: bool,
+    detected: bool,
+    /// The frame was refused, or a model failed on it.
+    error: bool,
+    /// A model failed on it.
+    model_failed: bool,
+}
+
+/// The thread's own state.
+struct Worker<P: Platform> {
+    platform: P,
+    shared: Arc<Shared>,
+    config: GazeConfig,
+    timing: Timing,
+    models: Option<P::Models>,
+    retry: Backoff,
+    minute: Minute,
+    every: Every,
+    /// The last state logged, and why, so each is said once.
+    said: Option<(GazeStatus, String)>,
+    /// The newest calibration seen: a new one tries the camera at once,
+    /// whatever the back-off.
+    calibration: u64,
+}
+
+impl<P: Platform> Worker<P> {
+    fn new(platform: P, shared: Arc<Shared>, config: GazeConfig, timing: Timing) -> Self {
+        Self {
+            platform,
+            shared,
+            config,
+            timing,
+            models: None,
+            retry: Backoff::new(timing.retry_first, timing.retry_max),
+            minute: Minute::default(),
+            every: Every::new(timing.log_every, Instant::now()),
+            said: None,
+            calibration: 0,
+        }
+    }
+
+    fn run(mut self) {
+        loop {
+            let snap = self.shared.snapshot();
+            if snap.stop {
+                break;
+            }
+            match snap.want {
+                Want::Off => {
+                    self.models = None;
+                    self.retry.reset();
+                    self.say(GazeStatus::Off, "the camera is switched off".into());
+                    self.sleep(GazeStatus::Off, snap.generation, None);
+                }
+                Want::Paused(why) => {
+                    self.retry.reset();
+                    self.say(GazeStatus::Paused, why.words().into());
+                    self.sleep(GazeStatus::Paused, snap.generation, None);
+                }
+                Want::Run | Want::Calibrate => {
+                    let number = snap.calibrating.as_ref().map_or(0, |c| c.number);
+                    if snap.want == Want::Calibrate && number != self.calibration {
+                        self.calibration = number;
+                        self.retry.reset();
+                    }
+                    if let Some(wait) = self.retry.remaining(Instant::now()) {
+                        self.sleep(GazeStatus::Lost, snap.generation, Some(wait));
+                        continue;
+                    }
+                    let calibrating = snap.calibrating.filter(|_| snap.want == Want::Calibrate);
+                    match self.attempt(snap.generation, &snap.monitors, calibrating.clone()) {
+                        Ended::Changed => {}
+                        Ended::Uncalibrated(generation) => {
+                            self.sleep(GazeStatus::Uncalibrated, generation, None);
+                        }
+                        Ended::Lost(why) | Ended::ModelsFailed(why) => {
+                            let wait = self.retry.failed(Instant::now());
+                            self.minute.error();
+                            self.shared.set_status(GazeStatus::Lost);
+                            if let Some(c) = &calibrating {
+                                let _ = c.events.send(CalibrationEvent::Lost(why.clone()));
+                            }
+                            self.say(
+                                GazeStatus::Lost,
+                                format!("{why}; trying again in {} s", wait.as_secs_f32()),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        self.shared.slot.clear();
+        self.shared.set_status(GazeStatus::Off);
+        self.flush(GazeStatus::Off);
+    }
+
+    /// Logs a change of state once, with why.
+    fn say(&mut self, status: GazeStatus, why: String) {
+        let new = Some((status, why));
+        if self.said == new {
+            return;
+        }
+        let Some((status, why)) = &new else {
+            return;
+        };
+        let state = status_name(*status);
+        if *status == GazeStatus::Lost {
+            tracing::warn!(state, "gaze: {why}");
+        } else {
+            tracing::info!(state, "gaze: {why}");
+        }
+        self.said = new;
+    }
+
+    /// Waits for the control to change from `generation`, or `timeout`.
+    /// Without a timeout, the minute so far is logged first, as no line
+    /// comes while asleep.
+    fn sleep(&mut self, status: GazeStatus, generation: u64, timeout: Option<Duration>) {
+        self.shared.set_status(status);
+        self.shared.slot.clear();
+        if timeout.is_some() {
+            self.maybe_log(status);
+        } else {
+            self.flush(status);
+        }
+        self.shared.wait(generation, timeout);
+        if timeout.is_none() {
+            self.every.restart(Instant::now());
+        }
+    }
+
+    fn log(&mut self, status: GazeStatus) {
+        let m = std::mem::take(&mut self.minute);
+        let round = |v: f64| (v * 100.0).round() / 100.0;
+        tracing::info!(
+            frames = m.frames,
+            faces = m.faces,
+            detections = m.detections,
+            errors = m.errors,
+            ms_p50 = round(m.ms_at(50.0)),
+            ms_p95 = round(m.ms_at(95.0)),
+            state = status_name(status),
+            "gaze in the last minute"
+        );
+    }
+
+    fn maybe_log(&mut self, status: GazeStatus) {
+        if self.every.due(Instant::now()) {
+            self.log(status);
+        }
+    }
+
+    fn flush(&mut self, status: GazeStatus) {
+        if !self.minute.is_empty() {
+            self.log(status);
+        }
+    }
+
+    /// The tracker for this camera and these monitors, if a calibration
+    /// fits them.
+    fn tracker(&mut self, camera: &CameraInfo, monitors: &[Monitor]) -> Result<Tracker, String> {
+        let path = &self.config.calibration;
+        let calibration = match Calibration::load(path) {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                return Err(format!(
+                    "no calibration yet ({} isn't there)",
+                    path.display()
+                ));
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+        // Every monitor must be known: one left out could be one the
+        // calibration never saw.
+        let mut now: Vec<(MonitorId, CalibratedMonitor)> = Vec::with_capacity(monitors.len());
+        for m in monitors {
+            let Some(device) = self.platform.monitor_device(m) else {
+                return Err(format!(
+                    "monitor {} ({}) has no device ID, so no calibration can be for it",
+                    m.id.0, m.name
+                ));
+            };
+            now.push((m.id, calibrated_monitor(device, m)));
+        }
+        tracker_for(&calibration, &camera.id, &now, &self.config.tuning)
+            .map_err(|why| format!("the calibration doesn't fit: {why}"))
+    }
+
+    /// Finds the camera and, unless calibrating, a calibration for it,
+    /// then reads it until the control changes or the camera is lost.
+    fn attempt(
+        &mut self,
+        generation: u64,
+        monitors: &[Monitor],
+        calibrating: Option<Calibrating>,
+    ) -> Ended {
+        let cameras = match self.platform.cameras() {
+            Ok(c) => c,
+            Err(e) => return Ended::Lost(format!("the cameras can't be listed: {e}")),
+        };
+        let Some(camera) = pick_camera(&cameras, &self.config.camera).cloned() else {
+            return Ended::Lost(CameraError::NotFound(self.config.camera.clone()).to_string());
+        };
+        let sink = match calibrating {
+            Some(c) => {
+                self.shared.slot.clear();
+                Sink::Calibrate(c)
+            }
+            None => match self.tracker(&camera, monitors) {
+                Ok(t) => Sink::Track(Box::new(t)),
+                Err(why) => {
+                    self.say(GazeStatus::Uncalibrated, why);
+                    return Ended::Uncalibrated(generation);
+                }
+            },
+        };
+        self.shared.set_status(GazeStatus::Starting);
+        self.shared.progress();
+        let mut models = match self.models.take() {
+            Some(m) => m,
+            None => match self.platform.load_models() {
+                Ok(m) => m,
+                Err(e) => return Ended::Lost(format!("the face models didn't load: {e}")),
+            },
+        };
+        // Off, a pause or new monitors while the models loaded: this try is
+        // stale, and the camera isn't opened for it.
+        if self.shared.generation() != generation {
+            self.models = Some(models);
+            return Ended::Changed;
+        }
+        let opened = Instant::now();
+        let ended = match self.platform.open(&camera) {
+            Ok(mut cam) => {
+                let why = match &sink {
+                    Sink::Track(_) => format!("opening {}", camera.name),
+                    Sink::Calibrate(c) => {
+                        let _ = c.events.send(CalibrationEvent::Opened {
+                            camera: camera.id.clone(),
+                            name: camera.name.clone(),
+                        });
+                        format!("opening {} to calibrate", camera.name)
+                    }
+                };
+                self.say(GazeStatus::Starting, why);
+                let ended = self.read(&mut cam, &mut models, &camera, generation, sink, opened);
+                let closing = Instant::now();
+                drop(cam);
+                tracing::info!(
+                    close_ms = closing.elapsed().as_millis() as u64,
+                    "gaze closed the camera"
+                );
+                ended
+            }
+            Err(e) => Ended::Lost(e.to_string()),
+        };
+        // Models that failed on every frame are loaded afresh next time.
+        if !matches!(ended, Ended::ModelsFailed(_)) {
+            self.models = Some(models);
+        }
+        ended
+    }
+
+    fn read(
+        &mut self,
+        camera: &mut P::Camera,
+        models: &mut P::Models,
+        info: &CameraInfo,
+        mut generation: u64,
+        mut sink: Sink,
+        opened: Instant,
+    ) -> Ended {
+        let mut follower = Follower::new();
+        let mut head: Option<((usize, usize), HeadPose)> = None;
+        let mut last: Option<Instant> = None;
+        let mut first = true;
+        let mut model_error_said = false;
+        // When the camera last gave a frame, and since when every frame's
+        // models have failed.
+        let mut last_frame = Instant::now();
+        let mut failing_since: Option<Instant> = None;
+        let stall = self.timing.stall;
+        loop {
+            if self.shared.generation() != generation {
+                let snap = self.shared.snapshot();
+                if snap.stop {
+                    return Ended::Changed;
+                }
+                match (&mut sink, snap.want) {
+                    (Sink::Track(tracker), Want::Run) => match self.tracker(info, &snap.monitors) {
+                        Ok(t) => **tracker = t,
+                        Err(why) => {
+                            self.say(GazeStatus::Uncalibrated, why);
+                            return Ended::Uncalibrated(snap.generation);
+                        }
+                    },
+                    // The same calibration goes on; a new one starts afresh.
+                    (Sink::Calibrate(c), Want::Calibrate)
+                        if snap.calibrating.as_ref().map(|n| n.number) == Some(c.number) => {}
+                    _ => return Ended::Changed,
+                }
+                generation = snap.generation;
+            }
+            let gap = self.timing.frame_gap;
+            let slot = &self.shared.slot;
+            // The estimate is for the setup of this generation.
+            let tag = generation;
+            let mut delivered = false;
+            let mut outcome: Option<Outcome> = None;
+            let mut model_error: Option<ModelError> = None;
+            let read = camera.read(&mut |frame: &Frame<'_>| {
+                delivered = true;
+                let start = Instant::now();
+                if last.is_some_and(|t| start.duration_since(t) < gap) {
+                    return;
+                }
+                last = Some(start);
+                let at = Timestamp::now();
+                let mut o = Outcome::default();
+                if frame.check().is_ok() {
+                    let size = (frame.width, frame.height);
+                    if head.as_ref().is_none_or(|(s, _)| *s != size) {
+                        let cam = pose::Camera::from_hfov(size.0 as f64, size.1 as f64, HFOV_DEG);
+                        head = Some((size, HeadPose::new(FaceShape::GENERIC, cam)));
+                    }
+                    let found = follower.next(frame, models);
+                    // YuNet may have run before the 3DMM failed.
+                    o.detected = follower.detected();
+                    let pose = match (found, head.as_mut()) {
+                        (Ok(Some(face)), Some((_, h))) => h.solve(&face.landmarks, face.face_box),
+                        (Err(e), _) => {
+                            o.error = true;
+                            o.model_failed = true;
+                            model_error = Some(e);
+                            None
+                        }
+                        _ => None,
+                    };
+                    if pose.is_none()
+                        && let Some((_, h)) = head.as_mut()
+                    {
+                        h.reset();
+                    }
+                    o.face = pose.is_some();
+                    match &mut sink {
+                        Sink::Track(tracker) => {
+                            slot.publish(pose.and_then(|p| tracker.update(at, p.angles())), tag);
+                        }
+                        Sink::Calibrate(c) => {
+                            let _ = c.events.send(CalibrationEvent::Frame { at, pose });
+                        }
+                    }
+                } else {
+                    // No face in this frame: the next finds it afresh.
+                    o.error = true;
+                    follower.reset();
+                    if let Some((_, h)) = head.as_mut() {
+                        h.reset();
+                    }
+                    match &sink {
+                        Sink::Track(_) => slot.clear(),
+                        Sink::Calibrate(c) => {
+                            let _ = c.events.send(CalibrationEvent::Frame { at, pose: None });
+                        }
+                    }
+                }
+                o.ms = start.elapsed().as_secs_f32() * 1000.0;
+                outcome = Some(o);
+            });
+            if let Err(e) = read {
+                // No estimate while the camera closes.
+                self.shared.slot.clear();
+                let why = match e {
+                    CameraError::Busy => e.to_string(),
+                    e if first => format!("the camera gave no first frame: {e}"),
+                    e => format!("the camera stopped: {e}"),
+                };
+                return Ended::Lost(why);
+            }
+            if delivered {
+                last_frame = Instant::now();
+            } else if last_frame.elapsed() >= stall {
+                // Reads that return without a frame, again and again.
+                self.shared.slot.clear();
+                return Ended::Lost(format!(
+                    "the camera gave no frame for {} s",
+                    stall.as_secs_f32()
+                ));
+            }
+            if let Some(o) = outcome {
+                if first {
+                    first = false;
+                    self.retry.reset();
+                    tracing::info!(
+                        first_frame_ms = opened.elapsed().as_millis() as u64,
+                        "gaze is reading {}",
+                        info.name
+                    );
+                }
+                if let Some(e) = &model_error
+                    && !model_error_said
+                {
+                    tracing::warn!("gaze: a face model failed on a frame: {e}");
+                    model_error_said = true;
+                }
+                if o.model_failed {
+                    let since = *failing_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= stall {
+                        self.shared.slot.clear();
+                        self.minute.error();
+                        let e = model_error.map(|e| e.0).unwrap_or_default();
+                        return Ended::ModelsFailed(format!(
+                            "the face models failed on every frame for {} s: {e}",
+                            stall.as_secs_f32()
+                        ));
+                    }
+                } else if !o.error {
+                    failing_since = None;
+                }
+                if o.error {
+                    self.minute.error();
+                }
+                self.minute.frame(o.ms, o.face, o.detected);
+                let status = if o.face {
+                    GazeStatus::Tracking
+                } else {
+                    GazeStatus::NoFace
+                };
+                self.shared.set_status(status);
+                self.shared.progress();
+                self.maybe_log(status);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
