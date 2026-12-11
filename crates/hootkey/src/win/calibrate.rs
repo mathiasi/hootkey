@@ -220,10 +220,16 @@ impl App {
 
     /// Every dot is done: the report, and the file if it fits.
     fn finish_calibration(&mut self) {
-        let Some(Calibrate::Dots(dots)) = self.calibrate.take() else {
+        let Some(Calibrate::Dots(mut dots)) = self.calibrate.take() else {
             return;
         };
+        // Ended, the gaze thread sends nothing more: events go out under the
+        // control's lock. So a loss sent since the last tick is here now,
+        // and the flow then refuses to finish.
         self.stop_dots();
+        for e in dots.events.try_iter() {
+            dots.flow.event(e);
+        }
         let ids: Vec<u32> = dots.flow.monitors().iter().map(|m| m.id.0).collect();
         let finished = match dots.flow.finish(exits::unix_ms()) {
             Ok(f) => f,
@@ -498,6 +504,7 @@ mod tests {
                 )
             });
             f.event(CalibrationEvent::Frame { at, pose });
+            f.tick(at);
         }
         f.finish(1).unwrap()
     }
