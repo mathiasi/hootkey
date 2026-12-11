@@ -25,7 +25,6 @@ use std::fs;
 use std::io::Write;
 use std::marker::PhantomData;
 use std::path::PathBuf;
-use std::process::Command;
 use std::ptr::{self, NonNull};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -369,18 +368,16 @@ fn agrees(client: &Client, mapping: &Mapping) -> bool {
 }
 
 /// Sets `mapping`, trying each way in turn until every keyboard reads it
-/// back, and says which way that was: the client-level call, the call on
-/// each keyboard service, or hidutil.
+/// back, and says which way that was: the client-level call, or the call on
+/// each keyboard service. Both are in this process, so nothing can set the
+/// mapping after it is gone: a hidutil child, the third way until #77's
+/// review, could have, after a watchdog had put the original back.
 pub fn apply(mapping: &Mapping) -> Result<&'static str, String> {
     let client = Client::new()?;
     let value = mapping.to_cf();
     let key = CFString::from_str(KEY);
     let mut tried = Vec::new();
-    for way in [
-        "the event system client",
-        "each keyboard service",
-        "hidutil",
-    ] {
+    for way in ["the event system client", "each keyboard service"] {
         let set = match way {
             // SAFETY: a live client, a CFString key and a CFArray value.
             "the event system client" => unsafe {
@@ -388,7 +385,7 @@ pub fn apply(mapping: &Mapping) -> Result<&'static str, String> {
             },
             // Every keyboard is tried, refused or not; the read-back says
             // whether it worked.
-            "each keyboard service" => {
+            _ => {
                 let keyboards = client.keyboards();
                 let refused = keyboards
                     .iter()
@@ -396,10 +393,6 @@ pub fn apply(mapping: &Mapping) -> Result<&'static str, String> {
                     .count();
                 refused == 0
             }
-            _ => Command::new("/usr/bin/hidutil")
-                .args(["property", "--set", &mapping.to_json()])
-                .output()
-                .is_ok_and(|o| o.status.success()),
         };
         if agrees(&client, mapping) {
             return Ok(way);
@@ -431,13 +424,31 @@ pub fn save(original: &Mapping) -> Result<(), String> {
     fs::rename(&temp, &path).map_err(|e| at(&path, e))
 }
 
-/// Whether any keyboard maps Caps Lock to F18 now.
+/// Whether any keyboard maps Caps Lock to F18 now. Not knowing is an
+/// error, not a no: with no keyboard to read, or one whose mapping can't be
+/// read, the saved original stays for a later try.
 pub fn still_mapped() -> Result<bool, String> {
     let client = Client::new()?;
-    Ok(client
-        .keyboards()
-        .iter()
-        .any(|k| k.mapping().is_ok_and(|m| m.has_remap())))
+    let keyboards = client.keyboards();
+    if keyboards.is_empty() {
+        return Err(
+            "no keyboard among the HID services, so whether Caps Lock is F18 isn't known".into(),
+        );
+    }
+    let mut unreadable = None;
+    for k in &keyboards {
+        match k.mapping() {
+            Ok(m) if m.has_remap() => return Ok(true),
+            Ok(_) => {}
+            Err(e) => unreadable = Some(e),
+        }
+    }
+    match unreadable {
+        Some(e) => Err(format!(
+            "a keyboard's mapping can't be read ({e}), so whether Caps Lock is F18 isn't known"
+        )),
+        None => Ok(false),
+    }
 }
 
 /// Puts back run `pid`'s saved original, if it has one and Caps Lock is
