@@ -1038,12 +1038,14 @@ impl<P: Platform> Worker<P> {
             let read = camera.read(timeout, &mut |frame: &Frame<'_>| {
                 delivered = true;
                 if frame.check().is_err() {
+                    // Refused, before the schedule: no estimate from it, and
+                    // the next frame finds the face afresh.
                     refused = true;
+                    // Unless it was asked for before the change: it sets
+                    // nothing (D-071).
                     if stale {
                         return;
                     }
-                    // Refused, before the schedule: no estimate from it, and
-                    // the next frame finds the face afresh.
                     follower.reset();
                     if let Some((_, h)) = head.as_mut() {
                         h.reset();
