@@ -83,6 +83,19 @@ pub fn calibrated_monitor(device: String, m: &Monitor) -> CalibratedMonitor {
     }
 }
 
+/// Every monitor as a calibration records it, with `device` giving each
+/// one's device ID; None if any has none, as a monitor without one could be
+/// one the calibration never saw (D-068).
+pub fn calibrated_monitors(
+    monitors: &[Monitor],
+    mut device: impl FnMut(&Monitor) -> Option<String>,
+) -> Option<Vec<CalibratedMonitor>> {
+    monitors
+        .iter()
+        .map(|m| Some(calibrated_monitor(device(m)?, m)))
+        .collect()
+}
+
 /// The head at one frame of the calibration.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HeadSample {
@@ -780,6 +793,29 @@ mod tests {
                 width: 2560,
                 height: 1440
             }
+        );
+    }
+
+    #[test]
+    fn a_monitor_without_a_device_id_leaves_none() {
+        let m = |id: u32, x: f64| Monitor {
+            id: hootkey_core::MonitorId(id),
+            name: format!(r"\\.\DISPLAY{id}"),
+            size_px: (2560, 1440),
+            scale: 1.0,
+            origin: hootkey_core::GlobalPoint::new(x, 0.0),
+            px_per_global: 1.0,
+            primary: x == 0.0,
+        };
+        let ms = [m(6, 0.0), m(5, 2560.0), m(7, 5120.0)];
+        let all = calibrated_monitors(&ms, |m| Some(format!("dev-{}", m.id.0))).unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[1].device, "dev-5");
+        // The two it knows match a calibration of those two, but the third
+        // could be any monitor: no list at all.
+        assert_eq!(
+            calibrated_monitors(&ms, |m| (m.id.0 != 7).then(|| format!("dev-{}", m.id.0))),
+            None
         );
     }
 

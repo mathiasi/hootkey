@@ -61,6 +61,7 @@ mod testing;
 pub use calibration::{
     CalibratedMonitor, Calibration, CalibrationPoint, Change, Check, FileError, HeadSample,
     PointKind, PointReport, Report, Separation, VERSION, Verdict, calibrated_monitor,
+    calibrated_monitors,
 };
 pub use classify::{Classifier, FLOORS, Features, FitError, Ranked, confidence};
 pub use face::{FaceBox, FaceShape, HeadPose, LANDMARKS, POSE_LANDMARKS, ShapeError, plausible};

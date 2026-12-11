@@ -12,7 +12,7 @@ use hootkey_core::Monitor;
 use known_folders::{KnownFolder, get_known_folder_path};
 use thiserror::Error;
 
-use crate::calibration::{CalibratedMonitor, Calibration, Check, calibrated_monitor};
+use crate::calibration::{Calibration, Change, Check, calibrated_monitors};
 use crate::camera::{CameraError, CameraInfo, pick_camera};
 use crate::files::{ModelFiles, NotFound, search_dirs};
 use crate::follow::ModelError;
@@ -64,10 +64,11 @@ pub fn check(config: &GazeConfig, monitors: &[Monitor]) -> Check {
         Ok(Some(c)) => c,
         Err(e) => return Check::Unusable(e.to_string()),
     };
-    let now: Vec<CalibratedMonitor> = monitors
-        .iter()
-        .filter_map(|m| Some(calibrated_monitor(monitor_device(&m.name)?, m)))
-        .collect();
+    // A monitor without a device ID is a change, not left out: the rest
+    // could match while it is one the calibration never saw.
+    let Some(now) = calibrated_monitors(monitors, |m| monitor_device(&m.name)) else {
+        return Check::Changed(Change::Monitors);
+    };
     let camera = std::thread::scope(|s| {
         std::thread::Builder::new()
             .name("gaze-check".into())
