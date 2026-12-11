@@ -205,6 +205,8 @@ enum State {
         labels: Vec<Label>,
         elements: Vec<Element>,
         typed: Vec<PhysicalKey>,
+        /// What each alphabet key printed when they were drawn.
+        printed: Vec<(PhysicalKey, char)>,
     },
 }
 
@@ -292,6 +294,33 @@ where
 
     pub fn is_showing(&self) -> bool {
         matches!(self.state, State::Showing { .. })
+    }
+
+    /// The hints up now, best-ranked first: each label as it was drawn,
+    /// and its element. Only those the keys typed so far still match, as
+    /// the overlay shows; empty while none are up. For a dump of what the
+    /// hints are on, which the user asks for.
+    pub fn hints_up(&self) -> Vec<(String, Element)> {
+        let State::Showing {
+            labels,
+            elements,
+            typed,
+            printed,
+        } = &self.state
+        else {
+            return Vec::new();
+        };
+        labels
+            .iter()
+            .zip(elements)
+            .filter(|(label, _)| label.keys().starts_with(typed))
+            .map(|(label, e)| {
+                let text = glyphs(label, printed)[..label.keys().len()]
+                    .iter()
+                    .collect();
+                (text, *e)
+            })
+            .collect()
     }
 
     /// Hides the hints and releases the keyboard, as Esc does.
@@ -413,15 +442,6 @@ where
                 (k, c.and_then(|c| c.to_uppercase().next()).unwrap_or('?'))
             })
             .collect();
-        let glyphs = |label: &Label| {
-            let mut out = ['?'; Label::MAX_LEN];
-            for (slot, k) in out.iter_mut().zip(label.keys()) {
-                if let Some(&(_, c)) = printed.iter().find(|(p, _)| p == k) {
-                    *slot = c;
-                }
-            }
-            out
-        };
         let labelled = Timestamp::now();
 
         self.vision.hints_shown();
@@ -432,7 +452,7 @@ where
                 .filter(|(_, e)| e.monitor == id)
                 .map(|(label, e)| Hint {
                     label: *label,
-                    glyphs: glyphs(label),
+                    glyphs: glyphs(label, &printed),
                     anchor: Point::new(e.bounds.x, e.bounds.y),
                     target: e.bounds,
                 })
@@ -451,6 +471,7 @@ where
             labels,
             elements,
             typed: Vec::new(),
+            printed,
         };
         let shown = Timestamp::now();
         self.last_invoke = Some(InvokeStats {
@@ -503,6 +524,7 @@ where
             labels,
             elements,
             typed,
+            ..
         } = &mut self.state
         else {
             return Ok(Outcome::Ignored);
@@ -578,6 +600,18 @@ where
         self.parts.keyboard.set_grabbed(false);
         self.state = State::Idle;
     }
+}
+
+/// What each of `label`'s keys prints, from `printed`; `?` for a key it
+/// doesn't hold, and past the label's end.
+fn glyphs(label: &Label, printed: &[(PhysicalKey, char)]) -> [char; Label::MAX_LEN] {
+    let mut out = ['?'; Label::MAX_LEN];
+    for (slot, k) in out.iter_mut().zip(label.keys()) {
+        if let Some(&(_, c)) = printed.iter().find(|(p, _)| p == k) {
+            *slot = c;
+        }
+    }
+    out
 }
 
 impl<A, I, O, K, G, L> fmt::Debug for Engine<A, I, O, K, G, L> {

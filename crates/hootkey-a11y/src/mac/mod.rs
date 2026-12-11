@@ -46,7 +46,7 @@ use crate::{A11yError, A11yEvent, A11ySnapshot, AccessibilityProvider};
 use desk::{Listed, Listing, NORMAL_LAYER, OVERVIEW_LAYER};
 pub use desk::{What, process_cycles};
 use observe::{Listener, Notice};
-pub use walk::{Limits, Woke};
+pub use walk::{Limits, Visit, Woke};
 
 /// Whether this process may use accessibility.
 pub fn is_trusted() -> bool {
@@ -185,6 +185,9 @@ pub struct WalkReport {
 #[derive(Clone, Debug)]
 pub struct Composed {
     pub monitors: Vec<(MonitorId, Arc<A11ySnapshot>)>,
+    /// The front window then, and its stored walk that the hints came
+    /// from: for a dump of them ([`MacA11y::walk_front`]).
+    pub front: Option<FrontWindow>,
     pub windows: usize,
     pub unwalked: usize,
     /// Open menus listed, and those of them with a walk.
@@ -276,6 +279,54 @@ pub struct Freshness {
     pub walk_time: Duration,
 }
 
+/// A window's stored walk, as compose took it for the hints.
+#[derive(Clone, Copy, Debug)]
+pub struct StoredWalk {
+    /// When that walk started.
+    pub taken_at: Timestamp,
+    /// The window's frame then.
+    pub window: ScreenRect,
+    /// The clickable elements it found.
+    pub items: usize,
+    /// False when the newest walk failed, so this one is older.
+    pub complete: bool,
+}
+
+impl StoredWalk {
+    fn of(s: &WindowSnapshot) -> Self {
+        Self {
+            taken_at: s.taken_at,
+            window: s.rect,
+            items: s.items.len(),
+            complete: s.complete,
+        }
+    }
+}
+
+/// The front window when the hints were composed.
+#[derive(Clone, Copy, Debug)]
+pub struct FrontWindow {
+    /// Its window server number.
+    pub id: u32,
+    /// Its stored walk that compose used; `None` when it had none.
+    pub stored: Option<StoredWalk>,
+}
+
+/// The front window, walked now with every element it read
+/// ([`MacA11y::walk_front`]).
+#[derive(Clone, Debug)]
+pub struct FrontWalk {
+    pub exe: String,
+    pub window: ScreenRect,
+    /// In walk order; each names its parent's index.
+    pub visits: Vec<Visit>,
+    /// The walk reached a limit, so some elements are missing.
+    pub truncated: bool,
+    /// Elements that couldn't be read, usually because they had just gone.
+    pub errors: usize,
+    pub walk_time: Duration,
+}
+
 impl Composed {
     fn get(&self, monitor: MonitorId) -> Option<Arc<A11ySnapshot>> {
         self.monitors
@@ -296,8 +347,11 @@ pub(crate) enum Target {
 enum Msg {
     Notice(Notice),
     Invalidate(Option<MonitorId>),
-    /// The monitors changed: list the windows again.
+    /// List the windows again.
     Relist,
+    /// The monitors changed: list the windows again, and walk the Dock
+    /// again over the next seconds.
+    Displays,
     Stop,
 }
 
@@ -513,7 +567,7 @@ impl MacA11y {
             monitors.iter().map(MonitorArea::from_monitor).collect();
         *lock(&self.last) = None;
         *lock(&self.background) = None;
-        let _ = self.tx.send(Msg::Relist);
+        let _ = self.tx.send(Msg::Displays);
     }
 
     /// The executable name of the app whose window is topmost at a point,
@@ -616,6 +670,12 @@ impl MacA11y {
         let thumbnails = thumbnails(listed, &listing.overviews, &snapshots, now);
         let thumbnail_count = thumbnails.len();
         snapshots.extend(thumbnails);
+        // The front window's snapshot as compose takes it: in Mission
+        // Control, its thumbnail's.
+        let front = front(listed).map(|f| FrontWindow {
+            id: f.id,
+            stored: snapshots.get(&f.id).map(|s| StoredWalk::of(s)),
+        });
         let Composition {
             monitors: per_monitor,
             unwalked,
@@ -633,6 +693,7 @@ impl MacA11y {
                 .into_iter()
                 .map(|(id, s)| (id, Arc::new(s)))
                 .collect(),
+            front,
             windows: windows.len(),
             unwalked,
             menus: menus.len(),
@@ -690,6 +751,48 @@ impl MacA11y {
             stored: stored.len(),
             fresh: fresh.len(),
             differ: worker::changed_count(&stored, &fresh),
+            walk_time,
+        })
+    }
+
+    /// Walks the hotkey's front window again now, on the calling thread,
+    /// recording every element it reads: for a dump of what the hints are
+    /// on, which the user asks for. The same window by its number, or an
+    /// error if it went. Never on the hotkey path.
+    pub fn walk_front(&self, at_hotkey: FrontWindow) -> Result<FrontWalk, String> {
+        // Accessibility finds a window by its app, frame and place among
+        // the app's windows with that frame, not by its number: where it
+        // was at both ends of the walk. Its place is counted with the
+        // frames matched as `find_window` matches them, within 2 units.
+        let place = |listed: &[Listed]| {
+            let f = listed.iter().find(|l| l.id == at_hotkey.id)?;
+            let nth = listed
+                .iter()
+                .take_while(|l| l.id != f.id)
+                .filter(|l| {
+                    l.what == What::Window && l.pid == f.pid && walk::same_rect(&l.rect, &f.rect)
+                })
+                .count();
+            Some((f.pid, f.rect, nth))
+        };
+        let (pid, rect, nth) = place(&desk::list()).ok_or("the hotkey's front window went")?;
+        let names = walk::Names::default();
+        let t = Instant::now();
+        let root = walk::find_window(pid, rect, nth, &names).map_err(|e| format!("{e:?}"))?;
+        let limits = Config::default().limits;
+        let (walked, visits) = walk::walk_recorded(&root, rect, Some(rect), 200, limits, &names)
+            .map_err(|e| format!("{e:?}"))?;
+        let walk_time = t.elapsed();
+        if place(&desk::list()) != Some((pid, rect, nth)) {
+            // Another window may have been found in its place.
+            return Err("the hotkey's front window moved or went during the walk".into());
+        }
+        Ok(FrontWalk {
+            exe: desk::exe_of(pid).to_string(),
+            window: rect,
+            visits,
+            truncated: walked.truncated,
+            errors: walked.errors,
             walk_time,
         })
     }
