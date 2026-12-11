@@ -46,12 +46,13 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CWPSTRUCT, CallNextHookEx, ChangeWindowMessageFilterEx, CreateWindowExW,
     DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DispatchMessageW, EVENT_SYSTEM_FOREGROUND,
-    FindWindowW, GetMessageW, HHOOK, KillTimer, MSG, MSGFLT_ALLOW, PBT_POWERSETTINGCHANGE,
-    PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSMICON, SW_SHOWNORMAL, SetTimer,
-    SetWindowsHookExW, TranslateMessage, WH_CALLWNDPROC, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
-    WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW,
-    WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+    FindWindowW, GetMessageW, HHOOK, KillTimer, MSG, MSGFLT_ALLOW, PBT_APMRESUMEAUTOMATIC,
+    PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE, PostMessageW, PostQuitMessage,
+    RegisterClassW, SM_CXSMICON, SW_SHOWNORMAL, SetTimer, SetWindowsHookExW, TranslateMessage,
+    WH_CALLWNDPROC, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_ENDSESSION, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMER,
+    WM_WTSSESSION_CHANGE, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOCK,
+    WTS_SESSION_UNLOCK,
 };
 use windows::core::{HSTRING, Owned, PCWSTR, PWSTR, h, w};
 
@@ -81,6 +82,10 @@ pub enum Message {
     /// The session locked (true) or unlocked, after
     /// [`AppWindow::watch_session`].
     Locked(bool),
+    /// The computer is going to sleep (true), or woke: `PBT_APMSUSPEND`,
+    /// then `PBT_APMRESUMEAUTOMATIC` or `PBT_APMRESUMESUSPEND`. Windows
+    /// gives about 2 s after the first before it sleeps.
+    Asleep(bool),
 }
 
 /// Battery saver's state, if `lparam` of a `PBT_POWERSETTINGCHANGE` is
@@ -131,6 +136,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         // SAFETY: for this message, lparam is null or a string valid for the
         // call.
         WM_SETTINGCHANGE if unsafe { colours_changed(lparam) } => Message::Colours,
+        WM_POWERBROADCAST if wparam.0 == PBT_APMSUSPEND as usize => Message::Asleep(true),
+        WM_POWERBROADCAST
+            if wparam.0 == PBT_APMRESUMEAUTOMATIC as usize
+                || wparam.0 == PBT_APMRESUMESUSPEND as usize =>
+        {
+            Message::Asleep(false)
+        }
         WM_POWERBROADCAST if wparam.0 == PBT_POWERSETTINGCHANGE as usize => {
             // SAFETY: for this message and event, lparam is a
             // POWERBROADCAST_SETTING valid for the call.
@@ -144,7 +156,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     };
     super::on_message(AppWindow(hwnd.0 as isize), message);
-    LRESULT(0)
+    // A power broadcast handled returns TRUE.
+    LRESULT(isize::from(msg == WM_POWERBROADCAST))
 }
 
 /// The app's hidden window, by its handle's value: plain data, so it is

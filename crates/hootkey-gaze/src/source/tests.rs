@@ -578,6 +578,60 @@ fn a_read_that_hangs_shows_as_lost() {
 }
 
 #[test]
+fn a_read_keeps_an_estimate_too_old_to_use_and_says_why() {
+    let (gaze, control, world, _file) = start("read");
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    let r = gaze.read();
+    assert!(r.usable && r.estimate().is_some(), "{r:?}");
+    assert_eq!(r.why_none(), None);
+    // Reads stop: the last estimate stays, too old to use.
+    world.hang.store(true, Ordering::SeqCst);
+    until("stale", || {
+        gaze.read().why_none() == Some(crate::NoEstimate::Stale)
+    });
+    assert!(gaze.read().newest.is_some());
+    assert_eq!(gaze.current(), None);
+    world.hang.store(false, Ordering::SeqCst);
+}
+
+#[test]
+fn a_read_keeps_an_estimate_too_unsure_to_use() {
+    let file = File::new("unsure");
+    file.write(&calibration(CAMERA));
+    let world = Arc::new(World::default());
+    *lock(&world.yaw) = Some(0.0);
+    let w = Arc::clone(&world);
+    let mut config = GazeConfig::new(file.0.clone());
+    // A floor no estimate reaches.
+    config.tuning.min_confidence = 1.5;
+    let gaze = Gaze::spawn(move || FakePlatform(w), config, TIMING).unwrap();
+    gaze.control().set_monitors(monitors());
+    gaze.control().set_on(true);
+    until("an estimate", || gaze.read().newest.is_some());
+    let r = gaze.read();
+    assert_eq!((r.usable, r.estimate()), (false, None));
+    assert_eq!(r.why_none(), Some(crate::NoEstimate::Unsure));
+    assert_eq!(r.newest.map(|e| e.monitor), Some(MonitorId(6)));
+    assert_eq!(gaze.current(), None);
+}
+
+#[test]
+fn a_reader_reads_as_the_source_does_and_off_once_it_is_dropped() {
+    let (gaze, control, _world, _file) = start("reader");
+    let reader = gaze.reader();
+    assert_eq!(reader.status(), GazeStatus::Off);
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    until("the reader too", || reader.current().is_some());
+    assert_eq!(reader.status(), GazeStatus::Tracking);
+    drop(gaze);
+    assert_eq!(reader.status(), GazeStatus::Off);
+    assert_eq!(reader.current(), None);
+    assert_eq!(reader.read().why_none(), Some(crate::NoEstimate::Off));
+}
+
+#[test]
 fn dropping_the_source_closes_the_camera() {
     let (gaze, control, world, _file) = start("drop");
     control.set_on(true);

@@ -36,6 +36,10 @@ macro_rules! by_platform {
     (alt) => {
         "Option"
     };
+    // Gaze is Windows' only, so far (M4).
+    (gaze) => {
+        ""
+    };
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -57,6 +61,18 @@ macro_rules! by_platform {
     };
     (alt) => {
         "Alt"
+    };
+    (gaze) => {
+        r##"
+# The camera: the monitor you face gets the shortest labels (M4). "off",
+# the default, never opens it. "on" reads it 5 times a second while you work,
+# once "Calibrate camera" in the tray menu has run. Frames stay in memory and
+# are never saved. The tray menu's "Camera" switches this and writes it here.
+gaze = "off"
+
+# Which camera: a part of its name, as Windows lists it, or its device ID.
+camera = "C920"
+"##
     };
 }
 
@@ -87,7 +103,9 @@ vision = "on"
 # At the hotkey, how long vision may read what changed, in ms from the
 # hotkey. Parts it hasn't read by then show what it found there before.
 vision_budget_ms = 10
-
+"##,
+    by_platform!(gaze),
+    r##"
 # How much goes into hootkey.log: "info", or for example
 # "info,hootkey_a11y=debug".
 log = "info"
@@ -135,6 +153,8 @@ pub struct File {
     pub snapshot_budget_ms: u64,
     pub vision: String,
     pub vision_budget_ms: u64,
+    pub gaze: String,
+    pub camera: String,
     pub log: String,
     pub actions: ActionsFile,
     pub style: StyleFile,
@@ -161,6 +181,8 @@ impl Default for File {
             snapshot_budget_ms: 5,
             vision: "on".into(),
             vision_budget_ms: 10,
+            gaze: "off".into(),
+            camera: DEFAULT_CAMERA.into(),
             log: "info".into(),
             actions: ActionsFile::default(),
             style: StyleFile::default(),
@@ -264,9 +286,25 @@ pub struct Settings {
         allow(dead_code, reason = "vision comes to the Mac in M3 Part B")
     )]
     pub vision: VisionMode,
+    /// The camera's switch (M4): off by default, and always off on the Mac.
+    #[cfg_attr(
+        not(windows),
+        allow(dead_code, reason = "gaze comes to the Mac in M4's Part B")
+    )]
+    pub gaze: bool,
+    /// Which camera gaze reads: a part of its name, or its device ID.
+    #[cfg_attr(
+        not(windows),
+        allow(dead_code, reason = "gaze comes to the Mac in M4's Part B")
+    )]
+    pub camera: String,
     /// A `tracing` filter, such as `info,hootkey_a11y=debug`.
     pub log: String,
 }
+
+/// The camera M4 was planned with: `hootkey_gaze::GazeConfig`'s default,
+/// which this crate can't name on the Mac.
+pub const DEFAULT_CAMERA: &str = "C920";
 
 impl Default for Settings {
     fn default() -> Self {
@@ -357,6 +395,28 @@ fn parse_vision(s: &str) -> Result<VisionMode, String> {
         "off" => Ok(VisionMode::Off),
         _ => Err(format!("{s:?} is not \"on\", \"on-demand\" or \"off\"")),
     }
+}
+
+/// `gaze`: "on" or "off". The Mac has no gaze yet, so "on" there is a note.
+fn parse_gaze(s: &str) -> Result<bool, String> {
+    parse_gaze_on(s, cfg!(target_os = "macos"))
+}
+
+fn parse_gaze_on(s: &str, mac: bool) -> Result<bool, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "on" if mac => Err("the camera works on Windows only, so far".into()),
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(format!("{s:?} is not \"on\" or \"off\"")),
+    }
+}
+
+fn parse_camera(s: &str) -> Result<String, String> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Err("it is empty".into());
+    }
+    Ok(s.to_owned())
 }
 
 /// A `tracing` filter, checked as the log reads it, so a bad one gets a
@@ -511,6 +571,8 @@ pub fn resolve(file: &File) -> (Settings, Vec<String>) {
         Err(format!("{} is over 100", file.vision_budget_ms))
     };
     let vision_budget_ms = or_default(n, "vision_budget_ms", vision_budget, d.vision_budget_ms);
+    let gaze = or_default(n, "gaze", parse_gaze(&file.gaze), false);
+    let camera = or_default(n, "camera", parse_camera(&file.camera), d.camera);
     let log = or_default(n, "log", parse_log(&file.log), d.log.clone());
 
     let settings = Settings {
@@ -524,9 +586,83 @@ pub fn resolve(file: &File) -> (Settings, Vec<String>) {
         },
         style,
         vision,
+        gaze,
+        camera,
         log,
     };
     (settings, notes)
+}
+
+/// `text`, a config file, with its top-level `key` set to `value`, a TOML
+/// value such as `"on"`, as the tray's "Camera" writes `gaze` (M4's step
+/// 7). The line that sets it is replaced, so the rest of the file and its
+/// comments stay as they are; without one, a line goes in before the first
+/// table. The result is parsed before it is given: an `Err` says why it
+/// can't be written, and nothing should be.
+pub fn set_top_level(text: &str, key: &str, value: &str) -> Result<String, String> {
+    let wanted: toml::Value = toml::from_str::<toml::Table>(&format!("v = {value}"))
+        .ok()
+        .and_then(|mut t| t.remove("v"))
+        .ok_or_else(|| format!("{value} is not a TOML value"))?;
+    if toml::from_str::<toml::Table>(text).is_err() {
+        return Err("the file doesn't parse; set it there by hand".into());
+    }
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let line = format!("{key} = {value}");
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let is_table = |l: &str| l.trim_start().starts_with('[');
+    let sets_key = |l: &str| {
+        l.split_once('=')
+            .is_some_and(|(k, _)| k.trim() == key && !l.trim_start().starts_with('#'))
+    };
+    let top = lines
+        .iter()
+        .position(|l| is_table(l))
+        .unwrap_or(lines.len());
+    match lines[..top].iter().position(|l| sets_key(l)) {
+        Some(i) => lines[i] = line,
+        None if top == lines.len() => lines.push(line),
+        // A blank line between it and the table.
+        None => {
+            lines.insert(top, String::new());
+            lines.insert(top, line);
+        }
+    }
+    let mut out = lines.join(newline);
+    if text.ends_with('\n') || text.is_empty() {
+        out.push_str(newline);
+    }
+    let parsed = toml::from_str::<toml::Table>(&out).map_err(|e| e.to_string())?;
+    if parsed.get(key) != Some(&wanted) {
+        return Err(format!(
+            "{key} couldn't be set in the file; set it there by hand"
+        ));
+    }
+    Ok(out)
+}
+
+/// Sets `gaze` in the config file at `path` (see [`set_top_level`]), by
+/// writing a whole new file and renaming it over the old one, so a failed
+/// write never leaves half a file.
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "gaze comes to the Mac in M4's Part B")
+)]
+pub fn write_gaze(path: &Path, on: bool) -> Result<(), String> {
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => DEFAULT_FILE.to_owned(),
+        Err(e) => return Err(e.to_string()),
+    };
+    let value = if on { "\"on\"" } else { "\"off\"" };
+    let out = set_top_level(&text, "gaze", value)?;
+    let part = path.with_extension("toml.part");
+    fs::write(&part, out)
+        .and_then(|()| fs::rename(&part, path))
+        .map_err(|e| {
+            let _ = fs::remove_file(&part);
+            e.to_string()
+        })
 }
 
 /// The target the config's notes are logged under. Each app's log lets it
@@ -667,6 +803,124 @@ mod tests {
         let (settings, problems) = parse("vision = \"sometimes\"\n");
         assert_eq!(settings.vision, VisionMode::On);
         assert_eq!(problems.len(), 1, "{problems:?}");
+    }
+
+    #[test]
+    fn gaze_is_off_by_default_and_on_only_on_windows() {
+        let d = Settings::default();
+        assert!(!d.gaze);
+        assert_eq!(d.camera, "C920");
+        assert_eq!(parse_gaze_on("On", false), Ok(true));
+        assert_eq!(parse_gaze_on("off", true), Ok(false));
+        assert_eq!(
+            parse_gaze_on("on", true),
+            Err("the camera works on Windows only, so far".into())
+        );
+        assert!(parse_gaze_on("yes", false).is_err());
+        let (settings, problems) = parse("gaze = \"on\"\ncamera = \" Integrated Camera \"\n");
+        assert_eq!(settings.camera, "Integrated Camera");
+        if cfg!(target_os = "macos") {
+            assert!(!settings.gaze);
+            assert_eq!(problems.len(), 1, "{problems:?}");
+        } else {
+            assert!(settings.gaze);
+            assert!(problems.is_empty(), "{problems:?}");
+        }
+        let (settings, problems) = parse("camera = \"\"\n");
+        assert_eq!(settings.camera, "C920");
+        assert_eq!(problems, ["camera: it is empty; using the default"]);
+    }
+
+    #[test]
+    fn the_trays_switch_sets_gaze_and_leaves_the_rest() {
+        let on = set_top_level(DEFAULT_FILE, "gaze", "\"on\"").unwrap();
+        let file: File = toml::from_str(&on).unwrap();
+        assert_eq!(file.gaze, "on");
+        assert_eq!(
+            File {
+                gaze: "off".into(),
+                ..file
+            },
+            File::default()
+        );
+        // Every other line is as it was.
+        let changed: Vec<(&str, &str)> = DEFAULT_FILE
+            .lines()
+            .zip(on.lines())
+            .filter(|(a, b)| a != b)
+            .collect();
+        if cfg!(target_os = "macos") {
+            // No gaze line in the Mac's file: one goes in before [actions].
+            assert_eq!(on.lines().count(), DEFAULT_FILE.lines().count() + 2);
+            assert!(on.contains("gaze = \"on\"\n\n[actions]"), "{on}");
+        } else {
+            assert_eq!(changed, [("gaze = \"off\"", "gaze = \"on\"")]);
+            assert!(on.ends_with('\n'));
+        }
+        let off = set_top_level(&on, "gaze", "\"off\"").unwrap();
+        assert_eq!(toml::from_str::<File>(&off).unwrap().gaze, "off");
+    }
+
+    #[test]
+    fn the_switch_goes_in_before_the_first_table_or_at_the_end() {
+        let text = "hotkey = \"F24\"\n\n[style]\nfont = \"System\"\n# gaze = \"no\"\n";
+        assert_eq!(
+            set_top_level(text, "gaze", "\"on\"").unwrap(),
+            "hotkey = \"F24\"\n\ngaze = \"on\"\n\n[style]\nfont = \"System\"\n# gaze = \"no\"\n"
+        );
+        assert_eq!(
+            set_top_level("log = \"info\"", "gaze", "\"on\"").unwrap(),
+            "log = \"info\"\ngaze = \"on\""
+        );
+        assert_eq!(
+            set_top_level("", "gaze", "\"on\"").unwrap(),
+            "gaze = \"on\"\n"
+        );
+        // Windows' line ends stay.
+        assert_eq!(
+            set_top_level(
+                "gaze=\"off\"  # mine\r\nlog = \"info\"\r\n",
+                "gaze",
+                "\"on\""
+            )
+            .unwrap(),
+            "gaze = \"on\"\r\nlog = \"info\"\r\n"
+        );
+    }
+
+    #[test]
+    fn a_file_the_switch_cant_set_is_left_alone() {
+        assert!(set_top_level("hotkey = ", "gaze", "\"on\"").is_err());
+        // A quoted key it doesn't recognise: a second gaze wouldn't parse.
+        assert!(set_top_level("\"gaze\" = \"off\"\n", "gaze", "\"on\"").is_err());
+        assert!(set_top_level("", "gaze", "on").is_err(), "not a TOML value");
+    }
+
+    #[test]
+    fn writing_gaze_replaces_the_file_whole() {
+        let dir = std::env::temp_dir().join(format!("hootkey-gaze-write-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("config.toml");
+        let _ = fs::remove_file(&path);
+        // Without a file, the default one, switched.
+        write_gaze(&path, true).unwrap();
+        assert_eq!(
+            toml::from_str::<File>(&fs::read_to_string(&path).unwrap())
+                .unwrap()
+                .gaze,
+            "on"
+        );
+        fs::write(&path, "# mine\nvision = \"off\"\n").unwrap();
+        write_gaze(&path, true).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "# mine\nvision = \"off\"\ngaze = \"on\"\n"
+        );
+        fs::write(&path, "hotkey = ").unwrap();
+        assert!(write_gaze(&path, true).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "hotkey = ");
+        assert!(!dir.join("config.toml.part").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

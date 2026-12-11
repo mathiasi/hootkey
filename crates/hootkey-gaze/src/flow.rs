@@ -153,12 +153,7 @@ impl Flow {
             return Err(FlowError::TooFewMonitors(monitors.len()));
         }
         let mut sorted: Vec<&(Monitor, String)> = monitors.iter().collect();
-        sorted.sort_by(|a, b| {
-            let key = |m: &Monitor| (m.origin.x, m.origin.y);
-            key(&a.0)
-                .partial_cmp(&key(&b.0))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        sorted.sort_by(|a, b| left_to_right(&a.0, &b.0));
         let calibrated = sorted
             .iter()
             .map(|(m, device)| calibrated_monitor(device.clone(), m))
@@ -462,6 +457,22 @@ fn capitalised(s: &str) -> String {
     c.next()
         .map(|f| f.to_uppercase().chain(c).collect())
         .unwrap_or_default()
+}
+
+fn left_to_right(a: &Monitor, b: &Monitor) -> std::cmp::Ordering {
+    let key = |m: &Monitor| (m.origin.x, m.origin.y);
+    key(a)
+        .partial_cmp(&key(b))
+        .unwrap_or(std::cmp::Ordering::Equal)
+}
+
+/// Each monitor's name as calibration's report has it, such as "the middle
+/// monitor" or "display 6", for the tray (M4's step 7). In any order.
+pub fn monitor_names(monitors: &[Monitor]) -> Vec<(MonitorId, String)> {
+    let mut sorted = monitors.to_vec();
+    sorted.sort_by(left_to_right);
+    let ids = sorted.iter().map(|m| m.id);
+    ids.zip(names(&sorted)).collect()
 }
 
 /// Each monitor's name, left to right: by its place, for 2 or 3 side by
@@ -841,5 +852,21 @@ mod tests {
         assert_eq!(f.names, ["display 1", "display 5", "display 6"]);
         let f = Flow::new(&desk()[..2], t(0), FlowTiming::DEFAULT).unwrap();
         assert_eq!(f.names, ["the left monitor", "the right monitor"]);
+    }
+
+    #[test]
+    fn the_trays_names_are_the_reports_in_any_order() {
+        let ms: Vec<Monitor> = desk().into_iter().map(|(m, _)| m).collect();
+        let names = monitor_names(&ms);
+        let name = |id: u32| {
+            names
+                .iter()
+                .find(|(m, _)| *m == MonitorId(id))
+                .map(|(_, n)| n.as_str())
+        };
+        assert_eq!(name(1), Some("the left monitor"));
+        assert_eq!(name(6), Some("the middle monitor"));
+        assert_eq!(name(5), Some("the right monitor"));
+        assert_eq!(names.len(), 3);
     }
 }

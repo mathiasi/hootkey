@@ -11,7 +11,9 @@
 //! The source, on Windows (M4's step 5): [`Gaze`], the gaze thread that
 //! reads the camera and publishes the estimate, and `win`, the camera, the
 //! models and the monitors' IDs it runs on. Elsewhere the thread is only
-//! tested, with fakes.
+//! tested, with fakes. At the hotkey the engine reads it once
+//! ([`GazeSource::read`], M4's step 7), and the invoke log keeps what it
+//! read.
 //!
 //! Every file forbids `unsafe` but the two in `win` that call Windows, which
 //! allow it with their reason (D-017).
@@ -63,12 +65,14 @@ pub use calibration::{
 pub use classify::{Classifier, FLOORS, Features, FitError, Ranked, confidence};
 pub use face::{FaceBox, FaceShape, HeadPose, LANDMARKS, POSE_LANDMARKS, ShapeError, plausible};
 pub use filter::{AngleFilter, OneEuro, OneEuroParams};
-pub use flow::{CalibrationEvent, Finished, Flow, FlowError, FlowTiming, Sound, Tick, View};
+pub use flow::{
+    CalibrationEvent, Finished, Flow, FlowError, FlowTiming, Sound, Tick, View, monitor_names,
+};
 pub use pose::{Angles, Camera, Pose};
 pub use track::{Tracker, TrackerError, Tuning};
 
 #[cfg(any(windows, test))]
-pub use source::{Gaze, GazeConfig, GazeControl, HFOV_DEG, Timing, status_name};
+pub use source::{Gaze, GazeConfig, GazeControl, GazeReader, HFOV_DEG, Timing, status_name};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GazeEstimate {
@@ -175,6 +179,101 @@ pub enum GazeStatus {
     Lost,
 }
 
+/// Why a read at the hotkey gave no estimate to use (M4's step 7), for the
+/// invoke log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NoEstimate {
+    Off,
+    Paused,
+    Starting,
+    Uncalibrated,
+    NoFace,
+    Lost,
+    /// Reading the camera with a face in view, but nothing published for
+    /// these monitors and this calibration yet.
+    Waiting,
+    /// The newest is older than [`GazeEstimate::MAX_AGE`].
+    Stale,
+    /// The newest is under the confidence floor (D-067).
+    Unsure,
+}
+
+impl NoEstimate {
+    /// Its name in `invokes.jsonl`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Paused => "paused",
+            Self::Starting => "starting",
+            Self::Uncalibrated => "uncalibrated",
+            Self::NoFace => "no face",
+            Self::Lost => "lost",
+            Self::Waiting => "waiting",
+            Self::Stale => "stale",
+            Self::Unsure => "unsure",
+        }
+    }
+}
+
+/// One read of gaze at the hotkey (M4's step 7): its state, the newest
+/// estimate, and whether that one may be used. The engine picks the
+/// monitor from it, and the invoke log keeps all of it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GazeRead {
+    /// When it was read.
+    pub at: Timestamp,
+    pub status: GazeStatus,
+    /// The newest estimate made for today's monitors and calibration, even
+    /// one too old or too unsure to use. None while off, paused or
+    /// calibrating, and with no face.
+    pub newest: Option<GazeEstimate>,
+    /// `newest` is fresh and sure enough: it is what
+    /// [`GazeSource::current`] gives.
+    pub usable: bool,
+}
+
+impl GazeRead {
+    /// Gaze is off: no camera, no estimate.
+    pub fn off(at: Timestamp) -> Self {
+        Self {
+            at,
+            status: GazeStatus::Off,
+            newest: None,
+            usable: false,
+        }
+    }
+
+    /// The estimate to use, if there is one.
+    pub fn estimate(&self) -> Option<GazeEstimate> {
+        self.newest.filter(|_| self.usable)
+    }
+
+    /// Why there is no estimate to use; None if there is one.
+    pub fn why_none(&self) -> Option<NoEstimate> {
+        if let Some(e) = self.newest {
+            return match (self.usable, self.at.duration_since(e.at)) {
+                (true, _) => None,
+                (false, age) if age > GazeEstimate::MAX_AGE => Some(NoEstimate::Stale),
+                (false, _) => Some(NoEstimate::Unsure),
+            };
+        }
+        Some(match self.status {
+            GazeStatus::Off => NoEstimate::Off,
+            GazeStatus::Paused => NoEstimate::Paused,
+            GazeStatus::Starting => NoEstimate::Starting,
+            GazeStatus::Uncalibrated => NoEstimate::Uncalibrated,
+            GazeStatus::NoFace => NoEstimate::NoFace,
+            GazeStatus::Lost => NoEstimate::Lost,
+            GazeStatus::Tracking => NoEstimate::Waiting,
+        })
+    }
+
+    /// How old the newest estimate was when read.
+    pub fn age(&self) -> Option<Duration> {
+        self.newest.map(|e| self.at.duration_since(e.at))
+    }
+}
+
 pub trait GazeSource: Send + Sync {
     /// Lock-free read of the newest estimate. `None` when off, paused,
     /// uncalibrated, with no face, unsure or stale.
@@ -182,6 +281,37 @@ pub trait GazeSource: Send + Sync {
 
     /// For the tray and the log.
     fn status(&self) -> GazeStatus;
+
+    /// The state and the newest estimate in one read, for the hotkey and
+    /// its log line. By default [`Self::current`] and [`Self::status`],
+    /// which knows no estimate it refuses.
+    fn read(&self) -> GazeRead {
+        let at = Timestamp::now();
+        let newest = self.current();
+        GazeRead {
+            at,
+            status: self.status(),
+            newest,
+            usable: newest.is_some(),
+        }
+    }
+}
+
+/// None is gaze off, as [`NoGaze`]: the app's source before the gaze
+/// thread is started.
+impl<G: GazeSource> GazeSource for Option<G> {
+    fn current(&self) -> Option<GazeEstimate> {
+        self.as_ref().and_then(GazeSource::current)
+    }
+
+    fn status(&self) -> GazeStatus {
+        self.as_ref().map_or(GazeStatus::Off, GazeSource::status)
+    }
+
+    fn read(&self) -> GazeRead {
+        self.as_ref()
+            .map_or_else(|| GazeRead::off(Timestamp::now()), GazeSource::read)
+    }
 }
 
 /// The camera is off.
@@ -245,5 +375,95 @@ mod tests {
     fn no_gaze_is_off() {
         assert_eq!(NoGaze.current(), None);
         assert_eq!(NoGaze.status(), GazeStatus::Off);
+        let read = NoGaze.read();
+        assert_eq!(
+            (read.status, read.newest, read.usable),
+            (GazeStatus::Off, None, false)
+        );
+        assert_eq!(read.why_none(), Some(NoEstimate::Off));
+        let none: Option<NoGaze> = None;
+        assert_eq!(none.read().why_none(), Some(NoEstimate::Off));
+        assert_eq!(Some(NoGaze).status(), GazeStatus::Off);
+    }
+
+    fn estimate(at_ms: u64, confidence: f32) -> GazeEstimate {
+        GazeEstimate {
+            monitor: MonitorId(6),
+            confidence,
+            yaw_deg: -12.5,
+            pitch_deg: 3.0,
+            at: Timestamp(at_ms * MS),
+            order: MonitorOrder::new(ids(&[6, 5, 1])),
+        }
+    }
+
+    fn read(status: GazeStatus, newest: Option<GazeEstimate>, usable: bool) -> GazeRead {
+        GazeRead {
+            at: Timestamp(1000 * MS),
+            status,
+            newest,
+            usable,
+        }
+    }
+
+    #[test]
+    fn a_read_says_why_it_has_no_estimate_to_use() {
+        let sure = estimate(900, 0.9);
+        let r = read(GazeStatus::Tracking, Some(sure), true);
+        assert_eq!((r.estimate(), r.why_none()), (Some(sure), None));
+        assert_eq!(r.age(), Some(Duration::from_millis(100)));
+        // Kept for the log, but not used.
+        let r = read(GazeStatus::Tracking, Some(estimate(600, 0.9)), false);
+        assert_eq!(
+            (r.estimate(), r.why_none()),
+            (None, Some(NoEstimate::Stale))
+        );
+        let r = read(GazeStatus::Tracking, Some(estimate(950, 0.55)), false);
+        assert_eq!(r.why_none(), Some(NoEstimate::Unsure));
+        assert!(r.newest.is_some());
+        for (status, why) in [
+            (GazeStatus::Off, NoEstimate::Off),
+            (GazeStatus::Paused, NoEstimate::Paused),
+            (GazeStatus::Starting, NoEstimate::Starting),
+            (GazeStatus::Uncalibrated, NoEstimate::Uncalibrated),
+            (GazeStatus::NoFace, NoEstimate::NoFace),
+            (GazeStatus::Lost, NoEstimate::Lost),
+            (GazeStatus::Tracking, NoEstimate::Waiting),
+        ] {
+            assert_eq!(
+                read(status, None, false).why_none(),
+                Some(why),
+                "{status:?}"
+            );
+        }
+        assert_eq!(NoEstimate::NoFace.name(), "no face");
+    }
+
+    /// A source with only the two methods every source has.
+    struct Fixed(Option<GazeEstimate>);
+
+    impl GazeSource for Fixed {
+        fn current(&self) -> Option<GazeEstimate> {
+            self.0
+        }
+
+        fn status(&self) -> GazeStatus {
+            GazeStatus::Tracking
+        }
+    }
+
+    #[test]
+    fn the_default_read_is_current_and_status() {
+        let sure = estimate(900, 0.9);
+        let r = Fixed(Some(sure)).read();
+        assert_eq!(
+            (r.newest, r.usable, r.status),
+            (Some(sure), true, GazeStatus::Tracking)
+        );
+        let r = Fixed(None).read();
+        assert_eq!(r.why_none(), Some(NoEstimate::Waiting));
+        let some = Some(Fixed(Some(sure)));
+        assert_eq!(some.current(), Some(sure));
+        assert_eq!(some.read().estimate(), Some(sure));
     }
 }

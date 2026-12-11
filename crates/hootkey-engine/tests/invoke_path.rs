@@ -14,7 +14,7 @@ use hootkey_core::{
     Element, GlobalPoint, Modifiers, Monitor, MonitorId, PhysicalKey, Point, Rect, Role, Source,
     Timestamp,
 };
-use hootkey_engine::{Action, Actions, Config, Engine, Outcome, Parts};
+use hootkey_engine::{Action, Actions, ChosenBy, Config, Engine, Outcome, Parts};
 use hootkey_gaze::mock::MockGaze;
 use hootkey_gaze::{GazeEstimate, MonitorOrder};
 use hootkey_input::mock::{InputCall, InputLog, MockInjector, MockKeyboard, QwertyLayout};
@@ -899,7 +899,7 @@ fn vision_alone_has_hints_to_show() {
 }
 
 #[test]
-fn the_cursors_monitor_is_refreshed_whatever_the_gaze_says() {
+fn the_gazed_monitor_is_refreshed_from_its_middle_when_the_cursor_is_elsewhere() {
     let mut rig = rig(3, 2, Some(LEFT));
     let seen = std::sync::Arc::new(Seen::default());
     rig.engine.set_vision(seen.clone());
@@ -910,7 +910,108 @@ fn the_cursors_monitor_is_refreshed_whatever_the_gaze_says() {
             target: LEFT
         })
     );
-    let asked = seen.asked.lock().unwrap();
-    assert_eq!(asked.len(), 1);
-    assert_eq!(asked[0].0, PRIMARY);
+    // Not the cursor's PRIMARY (M4's step 7).
+    assert_eq!(
+        *seen.asked.lock().unwrap(),
+        [(LEFT, None, Duration::from_millis(10))]
+    );
+}
+
+#[test]
+fn the_gazed_monitor_is_refreshed_from_the_cursor_when_it_is_there() {
+    // The cursor at LEFT's (100, 100).
+    let mut rig = rig_at(3, 2, Some(LEFT), GlobalPoint::new(-2460.0, 100.0));
+    let seen = std::sync::Arc::new(Seen::default());
+    rig.engine.set_vision(seen.clone());
+    rig.hotkey();
+    assert_eq!(
+        *seen.asked.lock().unwrap(),
+        [(LEFT, Some(Point::new(100, 100)), Duration::from_millis(10))]
+    );
+}
+
+fn estimate(monitor: MonitorId) -> GazeEstimate {
+    GazeEstimate {
+        monitor,
+        confidence: 0.55,
+        yaw_deg: 20.0,
+        pitch_deg: -4.0,
+        at: Timestamp::now(),
+        order: MonitorOrder::new([monitor, PRIMARY]),
+    }
+}
+
+#[test]
+fn an_invoke_records_what_chose_its_monitor_and_what_gaze_said() {
+    let mut rig = rig(3, 2, Some(LEFT));
+    rig.hotkey();
+    let c = rig.engine.last_invoke().unwrap().choice;
+    assert_eq!(
+        (c.by, c.target(), c.cursor),
+        (ChosenBy::Gaze, Some(LEFT), Some(PRIMARY))
+    );
+    assert_eq!(c.order.as_slice(), [LEFT]);
+    assert_eq!(c.gaze_unused(), None);
+    assert_eq!(c.gaze.estimate().map(|e| e.monitor), Some(LEFT));
+    rig.press(PhysicalKey::Escape);
+
+    // Too unsure to use: the cursor's monitor, and the estimate kept.
+    rig.engine.parts().gaze.set_unusable(estimate(LEFT));
+    assert_eq!(
+        rig.hotkey(),
+        Some(Outcome::Shown {
+            hints: 5,
+            target: PRIMARY
+        })
+    );
+    let c = rig.engine.last_invoke().unwrap().choice;
+    assert_eq!((c.by, c.gaze_unused()), (ChosenBy::Cursor, Some("unsure")));
+    assert_eq!(c.gaze.newest.map(|e| e.yaw_deg), Some(20.0));
+    rig.press(PhysicalKey::Escape);
+
+    // Sure, but of a monitor the engine doesn't have.
+    rig.engine.parts().gaze.set(Some(estimate(MonitorId(9))));
+    rig.hotkey();
+    let c = rig.engine.last_invoke().unwrap().choice;
+    assert_eq!(
+        (c.by, c.target(), c.gaze_unused()),
+        (ChosenBy::Cursor, Some(PRIMARY), Some("unknown monitor"))
+    );
+    rig.press(PhysicalKey::Escape);
+
+    // No face.
+    rig.engine.parts().gaze.set(None);
+    rig.hotkey();
+    let c = rig.engine.last_invoke().unwrap().choice;
+    assert_eq!(c.gaze_unused(), Some("no face"));
+}
+
+#[test]
+fn with_the_cursor_off_every_monitor_the_primary_gets_the_first_labels() {
+    let mut rig = rig_at(1, 3, None, GlobalPoint::new(-9000.0, 0.0));
+    assert_eq!(
+        rig.hotkey(),
+        Some(Outcome::Shown {
+            hints: 4,
+            target: PRIMARY
+        })
+    );
+    let c = rig.engine.last_invoke().unwrap().choice;
+    assert_eq!((c.by, c.cursor), (ChosenBy::Primary, None));
+    // PRIMARY's one button gets A.
+    assert_eq!(
+        rig.press(PhysicalKey::KeyA),
+        Some(Outcome::Clicked {
+            at: GlobalPoint::new(140.0, 115.0),
+            action: Action::Click,
+            source: Source::Accessibility,
+        })
+    );
+}
+
+#[test]
+fn the_gazed_monitor_is_shown_first() {
+    let mut rig = rig(3, 2, Some(LEFT));
+    rig.hotkey();
+    assert_eq!(rig.shown_on(), [(LEFT, 2), (PRIMARY, 3)]);
 }

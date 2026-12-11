@@ -2,11 +2,13 @@
 //! `invokes.jsonl`: one line per invoke with the time of each step, and
 //! `hootkey report`, which turns the file into p50, p95 and max per step.
 //! The lines hold executable names, counts and times: never titles, text or
-//! pixels.
+//! pixels. On Windows, since M4's step 7, also what chose the monitor with
+//! the shortest labels, and gaze's numbers: angles, never camera frames.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
+use hootkey_engine::Choice;
 use serde::{Deserialize, Serialize};
 
 /// One invoke, from the hotkey to its click or cancel. Times in ms.
@@ -17,7 +19,9 @@ pub struct InvokeRecord {
     pub unix_ms: u64,
     /// The foreground app's executable name.
     pub exe: String,
-    /// The cursor's monitor, which t1 and t2 are for, by display number.
+    /// The monitor that got the shortest labels, which t1 and t2 are for,
+    /// by display number. Before M4's step 7, the cursor's, as it is on the
+    /// Mac; since, [`ChoiceRecord`] says what chose it.
     pub monitor: Option<u32>,
     pub hints: usize,
     /// Every monitor's snapshot was complete.
@@ -56,7 +60,7 @@ pub struct InvokeRecord {
     /// Vision's boxes before the merge, over every monitor.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vision_boxes: Option<usize>,
-    /// What vision's refresh of the cursor's monitor did at the hotkey.
+    /// What vision's refresh of `monitor` did at the hotkey.
     #[serde(flatten)]
     pub refresh: RefreshRecord,
     /// How it ended: click, right_click, double_click, move, cancel, error
@@ -182,9 +186,97 @@ pub struct RefreshRecord {
     pub refresh_end_ms: Option<f64>,
 }
 
+/// What chose the monitor with the shortest labels, and what gaze said at
+/// the hotkey (M4's step 7). Windows' lines only, so far: the Mac has no
+/// gaze, and its lines and code leave this out. Each `None` without it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ChoiceRecord {
+    /// What chose [`InvokeRecord::monitor`]: `gaze`, `cursor` or `primary`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chosen_by: Option<String>,
+    /// The monitor under the cursor at the hotkey, by display number.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor_monitor: Option<u32>,
+    /// Gaze's newest estimate at the hotkey, whether it chose or not: its
+    /// monitor, every monitor likeliest first, its confidence (0.5 to 1),
+    /// its age, and the head's filtered yaw and pitch in degrees.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gaze_monitor: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gaze_order: Option<Vec<u32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gaze_confidence: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gaze_age_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gaze_yaw: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gaze_pitch: Option<f64>,
+    /// Why gaze didn't choose: `off`, `paused`, `starting`,
+    /// `uncalibrated`, `no face`, `lost`, `waiting`, `stale`, `unsure` or
+    /// `unknown monitor`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gaze_unused: Option<String>,
+}
+
+/// `v` to `places` decimal places, so the line stays short.
+fn rounded(v: f64, places: i32) -> f64 {
+    let k = 10f64.powi(places);
+    (v * k).round() / k
+}
+
+impl ChoiceRecord {
+    /// The engine's choice at the hotkey, for the log.
+    #[cfg_attr(
+        not(windows),
+        allow(dead_code, reason = "gaze comes to the Mac in M4's Part B")
+    )]
+    pub fn new(c: &Choice) -> Self {
+        let newest = c.gaze.newest;
+        Self {
+            chosen_by: Some(c.by.name().into()),
+            cursor_monitor: c.cursor.map(|m| m.0),
+            gaze_monitor: newest.map(|e| e.monitor.0),
+            gaze_order: newest.map(|e| e.order.as_slice().iter().map(|m| m.0).collect()),
+            gaze_confidence: newest.map(|e| rounded(f64::from(e.confidence), 3)),
+            gaze_age_ms: c.gaze.age().map(|d| rounded(d.as_secs_f64() * 1000.0, 1)),
+            gaze_yaw: newest.map(|e| rounded(f64::from(e.yaw_deg), 2)),
+            gaze_pitch: newest.map(|e| rounded(f64::from(e.pitch_deg), 2)),
+            gaze_unused: c.gaze_unused().map(Into::into),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct LineWith<'a> {
+    #[serde(flatten)]
+    record: &'a InvokeRecord,
+    #[serde(flatten)]
+    choice: &'a ChoiceRecord,
+}
+
 impl InvokeRecord {
+    /// The line, as the Mac writes it.
+    #[cfg_attr(
+        windows,
+        allow(dead_code, reason = "Windows' lines say what chose: `to_line_with`")
+    )]
     pub fn to_line(&self) -> String {
         serde_json::to_string(self).unwrap_or_default()
+    }
+
+    /// The line with what chose its monitor, as Windows writes it.
+    #[cfg_attr(
+        not(windows),
+        allow(dead_code, reason = "gaze comes to the Mac in M4's Part B")
+    )]
+    pub fn to_line_with(&self, choice: &ChoiceRecord) -> String {
+        serde_json::to_string(&LineWith {
+            record: self,
+            choice,
+        })
+        .unwrap_or_default()
     }
 }
 
@@ -255,7 +347,10 @@ struct Row {
 }
 
 fn row(records: &[&InvokeRecord], get: Get) -> Option<Row> {
-    let mut v: Vec<f64> = records.iter().filter_map(|r| get(r)).collect();
+    row_of(records.iter().filter_map(|r| get(r)).collect())
+}
+
+fn row_of(mut v: Vec<f64>) -> Option<Row> {
     if v.is_empty() {
         return None;
     }
@@ -306,6 +401,122 @@ fn push_sources(out: &mut String, shown: &[&InvokeRecord]) {
     row("all apps", (all, on_vision));
     for (exe, counts) in &apps {
         row(exe, *counts);
+    }
+}
+
+/// What chose the monitor with the shortest labels, why gaze didn't, and
+/// the share of actions on that monitor against the cursor's (M4's step
+/// 7). Only invokes logged since, which say what chose.
+fn push_choices(out: &mut String, lines: &[(&InvokeRecord, &ChoiceRecord)]) {
+    if lines.is_empty() {
+        return;
+    }
+    const CHOOSERS: [(&str, &str); 3] = [
+        ("gaze", "gaze"),
+        ("cursor", "the cursor"),
+        ("primary", "the primary"),
+    ];
+    let share = |k: usize, n: usize| 100.0 * k as f64 / n as f64;
+    let _ = writeln!(
+        out,
+        "\n{:<30} {:>8} {:>8}",
+        "Shortest labels chosen by", "invokes", "share"
+    );
+    for (name, words) in CHOOSERS {
+        let k = lines
+            .iter()
+            .filter(|(_, c)| c.chosen_by.as_deref() == Some(name))
+            .count();
+        if k > 0 {
+            let s = share(k, lines.len());
+            let _ = writeln!(out, "  {words:<28} {k:>8} {s:>7.0}%");
+        }
+    }
+    let mut why: BTreeMap<&str, usize> = BTreeMap::new();
+    for (_, c) in lines {
+        if let Some(w) = c.gaze_unused.as_deref() {
+            *why.entry(w).or_default() += 1;
+        }
+    }
+    if !why.is_empty() {
+        let mut most: Vec<(&str, usize)> = why.into_iter().collect();
+        most.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+        let words: Vec<String> = most.iter().map(|(w, n)| format!("{w} {n}")).collect();
+        let _ = writeln!(out, "  Gaze didn't choose: {}.", words.join(", "));
+    }
+    let gazed: Vec<&ChoiceRecord> = lines
+        .iter()
+        .map(|(_, c)| *c)
+        .filter(|c| c.gaze_monitor.is_some())
+        .collect();
+    let age = row_of(gazed.iter().filter_map(|c| c.gaze_age_ms).collect());
+    let confidence = row_of(gazed.iter().filter_map(|c| c.gaze_confidence).collect());
+    if age.is_some() || confidence.is_some() {
+        let _ = writeln!(
+            out,
+            "\n{:<30} {:>8} {:>8} {:>8} {:>6}",
+            "Gaze's estimate at the hotkey", "p50", "p95", "max", "n"
+        );
+        if let Some(r) = age {
+            push_row(out, "age, ms", &r);
+        }
+        if let Some(r) = confidence {
+            let _ = writeln!(
+                out,
+                "  {:<28} {:>8.2} {:>8.2} {:>8.2} {:>6}",
+                "confidence", r.p50, r.p95, r.max, r.n
+            );
+        }
+    }
+
+    struct Acted<'a> {
+        on: u32,
+        labels: Option<u32>,
+        cursor: Option<u32>,
+        by: Option<&'a str>,
+    }
+    let acted: Vec<Acted> = lines
+        .iter()
+        .filter(|(r, _)| ACTIONS.contains(&r.outcome.as_str()))
+        .filter_map(|(r, c)| {
+            Some(Acted {
+                on: r.target.target_monitor?,
+                labels: r.monitor,
+                cursor: c.cursor_monitor,
+                by: c.chosen_by.as_deref(),
+            })
+        })
+        .collect();
+    if acted.is_empty() {
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "\n{:<30} {:>8} {:>14} {:>14}",
+        "Actions on the monitor of", "actions", "short labels", "the cursor"
+    );
+    for (name, words) in [("", "all")].into_iter().chain(CHOOSERS) {
+        let rows: Vec<_> = acted
+            .iter()
+            .filter(|a| name.is_empty() || a.by == Some(name))
+            .collect();
+        let n = rows.len();
+        if n == 0 {
+            continue;
+        }
+        let labels = rows.iter().filter(|a| a.labels == Some(a.on)).count();
+        let cursor = rows.iter().filter(|a| a.cursor == Some(a.on)).count();
+        let words = if name.is_empty() {
+            words.to_owned()
+        } else {
+            format!("{words} chose")
+        };
+        let _ = writeln!(
+            out,
+            "  {words:<28} {n:>8} {labels:>7} {:>5.0}% {cursor:>7} {:>5.0}%",
+            share(labels, n),
+            share(cursor, n)
+        );
     }
 }
 
@@ -360,11 +571,24 @@ pub fn report(text: &str) -> String {
     let mut skipped = 0;
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         match serde_json::from_str::<InvokeRecord>(line) {
-            Ok(r) => records.push(r),
+            Ok(r) => {
+                // The Mac's lines, and older ones, have none of it.
+                let c = serde_json::from_str::<ChoiceRecord>(line).unwrap_or_default();
+                records.push((r, c));
+            }
             Err(_) => skipped += 1,
         }
     }
-    let shown: Vec<&InvokeRecord> = records.iter().filter(|r| r.hints > 0).collect();
+    let shown: Vec<&InvokeRecord> = records
+        .iter()
+        .map(|(r, _)| r)
+        .filter(|r| r.hints > 0)
+        .collect();
+    let chosen: Vec<(&InvokeRecord, &ChoiceRecord)> = records
+        .iter()
+        .filter(|(r, c)| r.hints > 0 && c.chosen_by.is_some())
+        .map(|(r, c)| (r, c))
+        .collect();
 
     let mut out = String::new();
     let _ = writeln!(out, "{} invokes with hints", shown.len());
@@ -454,6 +678,7 @@ pub fn report(text: &str) -> String {
     }
     push_targets(&mut out, &shown);
     push_sources(&mut out, &shown);
+    push_choices(&mut out, &chosen);
 
     let hints = row(&shown, |r| Some(r.hints as f64));
     let incomplete = shown.iter().filter(|r| !r.complete).count();
@@ -487,6 +712,10 @@ pub fn report(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use hootkey_core::{MonitorId, Timestamp};
+    use hootkey_engine::ChosenBy;
+    use hootkey_gaze::{GazeEstimate, GazeRead, GazeStatus, MonitorOrder};
+
     use super::*;
 
     fn rec(exe: &str, t1: f64, hints: usize) -> InvokeRecord {
@@ -596,6 +825,7 @@ mod tests {
         let text = report(old);
         assert!(!text.contains("Per monitor") && !text.contains("Acted on"));
         assert!(!text.contains("Vision at the hotkey") && !text.contains("vision hints"));
+        assert!(!text.contains("chosen by") && !text.contains("Actions on the monitor"));
         assert!(!r.to_line().contains("tiles_") && !r.to_line().contains("vision"));
     }
 
@@ -679,6 +909,143 @@ mod tests {
         assert_eq!(line("all apps"), "all apps 4 2 50%");
         assert_eq!(line("photoshop.exe 3"), "photoshop.exe 3 2 67%");
         assert_eq!(line("chrome.exe 1"), "chrome.exe 1 0 0%");
+    }
+
+    fn ids(v: &[u32]) -> MonitorOrder {
+        MonitorOrder::new(v.iter().map(|&i| MonitorId(i)))
+    }
+
+    #[test]
+    fn a_choice_is_logged_with_gazes_numbers_rounded() {
+        let at = Timestamp(10_000_000_000);
+        let newest = GazeEstimate {
+            monitor: MonitorId(1),
+            confidence: 0.554_32,
+            yaw_deg: 20.123_4,
+            pitch_deg: -4.567_8,
+            at: Timestamp(at.0 - 123_456_789),
+            order: ids(&[1, 6, 5]),
+        };
+        let choice = Choice {
+            order: ids(&[5]),
+            by: ChosenBy::Cursor,
+            cursor: Some(MonitorId(5)),
+            gaze: GazeRead {
+                at,
+                status: GazeStatus::Tracking,
+                newest: Some(newest),
+                usable: false,
+            },
+        };
+        let c = ChoiceRecord::new(&choice);
+        assert_eq!(
+            c,
+            ChoiceRecord {
+                chosen_by: Some("cursor".into()),
+                cursor_monitor: Some(5),
+                gaze_monitor: Some(1),
+                gaze_order: Some(vec![1, 6, 5]),
+                gaze_confidence: Some(0.554),
+                gaze_age_ms: Some(123.5),
+                gaze_yaw: Some(20.12),
+                gaze_pitch: Some(-4.57),
+                gaze_unused: Some("unsure".into()),
+            }
+        );
+
+        let r = rec("chrome.exe", 3.0, 150);
+        let line = r.to_line_with(&c);
+        assert!(!line.contains('\n'));
+        assert!(line.contains(r#""chosen_by":"cursor""#), "{line}");
+        let back: InvokeRecord = serde_json::from_str(&line).unwrap();
+        assert_eq!(back, r);
+        let back: ChoiceRecord = serde_json::from_str(&line).unwrap();
+        assert_eq!(back, c);
+    }
+
+    #[test]
+    fn with_gaze_off_the_line_says_only_what_chose_and_why() {
+        let choice = Choice {
+            order: ids(&[6]),
+            by: ChosenBy::Primary,
+            cursor: None,
+            gaze: GazeRead::off(Timestamp(1)),
+        };
+        let c = ChoiceRecord::new(&choice);
+        let line = rec("chrome.exe", 3.0, 150).to_line_with(&c);
+        assert!(
+            line.contains(r#""chosen_by":"primary""#) && line.contains(r#""gaze_unused":"off""#),
+            "{line}"
+        );
+        assert!(!line.contains("cursor_monitor") && !line.contains("gaze_monitor"));
+    }
+
+    fn chose(line: String, c: ChoiceRecord) -> String {
+        let r: InvokeRecord = serde_json::from_str(&line).unwrap();
+        r.to_line_with(&c)
+    }
+
+    fn gazed(confidence: f64, age_ms: f64) -> ChoiceRecord {
+        ChoiceRecord {
+            chosen_by: Some("gaze".into()),
+            cursor_monitor: Some(5),
+            gaze_monitor: Some(1),
+            gaze_order: Some(vec![1, 6, 5]),
+            gaze_confidence: Some(confidence),
+            gaze_age_ms: Some(age_ms),
+            gaze_yaw: Some(20.0),
+            gaze_pitch: Some(-4.0),
+            gaze_unused: None,
+        }
+    }
+
+    #[test]
+    fn the_report_has_what_chose_and_where_actions_went_against_the_cursor() {
+        let chrome = ("chrome.exe", "Chrome_WidgetWin_1");
+        let unsure = ChoiceRecord {
+            chosen_by: Some("cursor".into()),
+            gaze_unused: Some("unsure".into()),
+            ..gazed(0.55, 250.0)
+        };
+        let off = ChoiceRecord {
+            chosen_by: Some("primary".into()),
+            gaze_unused: Some("off".into()),
+            ..ChoiceRecord::default()
+        };
+        let lines = [
+            // Gaze chose the left; the click went there, not to the cursor's.
+            chose(acted("click", 1, 1, chrome.0, chrome.1), gazed(0.9, 40.0)),
+            // Gaze chose the left; the click went to the cursor's.
+            chose(acted("click", 1, 5, chrome.0, chrome.1), gazed(0.8, 60.0)),
+            chose(acted("click", 5, 5, chrome.0, chrome.1), unsure),
+            chose(acted("cancel", 6, 6, chrome.0, chrome.1), off),
+            // From before step 7, or the Mac: in none of it.
+            acted("click", 5, 5, chrome.0, chrome.1),
+        ];
+        let text = report(&lines.join("\n"));
+        let has = |want: &str| {
+            text.lines()
+                .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+                .any(|l| l == want)
+        };
+        for want in [
+            "Shortest labels chosen by invokes share",
+            "gaze 2 50%",
+            "the cursor 1 25%",
+            "the primary 1 25%",
+            "Gaze didn't choose: off 1, unsure 1.",
+            "age, ms 60.0 250.0 250.0 3",
+            "confidence 0.80 0.90 0.90 3",
+            "all 3 2 67% 2 67%",
+            "gaze chose 2 1 50% 1 50%",
+            "the cursor chose 1 1 100% 1 100%",
+        ] {
+            assert!(has(want), "{want:?} not in\n{text}");
+        }
+        assert!(
+            !text.contains("the primary chose"),
+            "a cancel acts on nothing"
+        );
     }
 
     #[test]
