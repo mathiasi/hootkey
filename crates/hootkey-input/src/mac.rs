@@ -414,10 +414,14 @@ struct TapContext {
     /// While Caps Lock is F18: where a press of it that the hotkey doesn't
     /// take asks for caps lock to be switched.
     caps_toggle: Option<Sender<()>>,
+    /// Whether Caps Lock is F18 now ([`CapsRemap::mapped`]): not while
+    /// secure input has lifted it, or a reapply was refused, when an F18 is
+    /// some other key's.
     /// A press of the remapped Caps Lock that switched caps lock is down:
     /// its repeats and its release are swallowed with it, whatever the
     /// modifiers do meanwhile, rather than going to `grab.rs`.
     caps_switching: Cell<bool>,
+    caps_mapped: Arc<AtomicBool>,
     /// For the age of events.
     timebase: (u32, u32),
 }
@@ -484,9 +488,11 @@ impl MacKeyboard {
     }
 
     /// Maps Caps Lock to F18, and starts the thread that switches caps lock
-    /// for the presses the hotkey doesn't take. Returns where the tap asks.
-    fn remap_caps_lock(&mut self) -> Result<Sender<()>, InputError> {
+    /// for the presses the hotkey doesn't take. Returns where the tap asks,
+    /// and whether Caps Lock is F18 now.
+    fn remap_caps_lock(&mut self) -> Result<(Sender<()>, Arc<AtomicBool>), InputError> {
         let mut remap = CapsRemap::apply(self.restore_file.clone()).map_err(InputError::Remap)?;
+        let mapped = remap.mapped();
         // On the lock screen, say, rather than at the watch thread's first
         // look.
         follow_secure_input(&mut remap, &mut None);
@@ -498,7 +504,7 @@ impl MacKeyboard {
         match spawned {
             Ok(handle) => {
                 self.caps = Some(handle);
-                Ok(toggle)
+                Ok((toggle, mapped))
             }
             Err(e) => {
                 self.end_remap();
@@ -638,12 +644,12 @@ impl KeyboardGrab for MacKeyboard {
         if !accessibility_trusted() {
             return Err(InputError::NotAllowed);
         }
-        let caps_toggle = if macremap::needs_remap(hotkey) {
+        let caps = if macremap::needs_remap(hotkey) {
             Some(self.remap_caps_lock()?)
         } else {
             None
         };
-        let started = self.start_tap(hotkey, events, caps_toggle);
+        let started = self.start_tap(hotkey, events, caps);
         if started.is_err() {
             self.end_remap();
         }
@@ -674,8 +680,12 @@ impl MacKeyboard {
         &mut self,
         hotkey: Hotkey,
         events: Sender<HookEvent>,
-        caps_toggle: Option<Sender<()>>,
+        caps: Option<(Sender<()>, Arc<AtomicBool>)>,
     ) -> Result<(), InputError> {
+        let (caps_toggle, caps_mapped) = match caps {
+            Some((toggle, mapped)) => (Some(toggle), mapped),
+            None => (None, Arc::new(AtomicBool::new(false))),
+        };
         self.status.stop.store(false, Ordering::Release);
         self.events = Some(events.clone());
         let grab = GrabState::new(hotkey, self.grabbed.clone());
@@ -697,6 +707,7 @@ impl MacKeyboard {
                     port: OnceCell::new(),
                     caps_toggle,
                     caps_switching: Cell::new(false),
+                    caps_mapped,
                     timebase: timebase(),
                 };
                 run_tap(&ctx, &ready_tx);
@@ -960,10 +971,12 @@ impl TapContext {
         let flags = CGEvent::flags(Some(e)).0;
         let code = CGEvent::integer_value_field(Some(e), CGEventField::KeyboardEventKeycode);
         let code = u16::try_from(code).unwrap_or(u16::MAX);
-        // Caps Lock, while it's F18 (D-072).
+        // Caps Lock, while it's F18 (D-072), and the rest of a press that
+        // began then.
         let remapped_caps = self.caps_toggle.is_some()
             && kind != CGEventType::FlagsChanged
-            && code == macremap::KVK_F18;
+            && code == macremap::KVK_F18
+            && (self.caps_mapped.load(Ordering::Acquire) || self.caps_switching.get());
         let keyboard_type =
             CGEvent::integer_value_field(Some(e), CGEventField::KeyboardEventKeyboardType);
         self.status

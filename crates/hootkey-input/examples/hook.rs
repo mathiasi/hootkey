@@ -25,6 +25,8 @@
 //! The same, without tones; Caps Lock is F18 while it runs (D-072), and is
 //! put back when it ends. A guard, this example started again in a process
 //! of its own, puts it back if it is killed, by the watchdog or Ctrl+C.
+//! It refuses to start while Hootkey, or another example, has Caps Lock
+//! remapped: one process remaps it at a time.
 //! The tap ends after `seconds`,
 //! and a shell started first kills the example 5 s after that if it hasn't
 //! ended. Never change Accessibility while it runs: input is reported to

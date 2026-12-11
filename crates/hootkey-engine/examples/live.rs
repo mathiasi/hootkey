@@ -9,7 +9,8 @@
 //! Runs the engine with the real accessibility provider, overlay, keyboard
 //! hook and layout. Press the hotkey, Caps Lock (on the Mac it is F18 while
 //! the example runs, D-072, and a guard, this example started again in a
-//! process of its own, puts it back if the example is killed): hints appear
+//! process of its own, puts it back if the example is killed; it refuses
+//! while Hootkey or another example has Caps Lock remapped): hints appear
 //! on the clickable elements of every window you can see. Type a label and the mouse cursor moves to that element's click
 //! point; nothing is clicked. Esc, or the hotkey again, cancels.
 //!

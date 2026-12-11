@@ -40,6 +40,8 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::ptr::{self, NonNull};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -59,6 +61,10 @@ const CAPS_STATE: &str = "HIDCapsLockState";
 /// A property every keyboard service has: one that answers it is there, so
 /// a mapping it doesn't answer is one it hasn't got.
 const ANSWERS: &str = "PrimaryUsagePage";
+
+/// How long the remap lock is waited for: one who holds it may just be
+/// putting a remap back, which takes about a second at most.
+const REMAP_LOCK_WAIT: Duration = Duration::from_secs(3);
 
 /// How long a new guard may take to hold its lock and say so.
 const GUARD_READY: Duration = Duration::from_secs(3);
@@ -195,14 +201,23 @@ impl Keyboard<'_> {
     }
 
     /// No value is no mapping only if the keyboard still answers: a read
-    /// that failed gives no value too, and taking that for "no mapping"
-    /// could count a keyboard as put back while Caps Lock is still F18.
+    /// that failed gives no value too. Good enough to plan from, never to
+    /// prove a write: [`Keyboard::written`] is for that.
     fn mapping(&self) -> Result<Mapping, String> {
         let value = self.property(KEY);
         if value.is_none() && self.property(ANSWERS).is_none() {
             return Err("the keyboard doesn't answer".into());
         }
         mapping_from_cf(value)
+    }
+
+    /// Whether the keyboard reads `want` back as a value. A mapping that was
+    /// written reads back as one, an empty one too, whichever way it was
+    /// set (measured 2026-12-12 on both keyboards here), so no value, which
+    /// a failed read also gives, never counts as written.
+    fn written(&self, want: &Mapping) -> bool {
+        self.property(KEY)
+            .is_some_and(|value| mapping_from_cf(Some(value)).is_ok_and(|m| m == *want))
     }
 
     fn set(&self, key: &str, value: Ref) -> bool {
@@ -244,14 +259,9 @@ fn reads_back(client: &Client, want: &[(Keyboard<'_>, Mapping)], all: Option<&Ma
         let done = match all {
             Some(mapping) => {
                 let keyboards = client.keyboards();
-                !keyboards.is_empty()
-                    && keyboards
-                        .iter()
-                        .all(|k| k.mapping().is_ok_and(|m| m == *mapping))
+                !keyboards.is_empty() && keyboards.iter().all(|k| k.written(mapping))
             }
-            None => want
-                .iter()
-                .all(|(k, mapping)| k.mapping().is_ok_and(|m| m == *mapping)),
+            None => want.iter().all(|(k, mapping)| k.written(mapping)),
         };
         if done {
             return true;
@@ -388,6 +398,7 @@ pub fn restore_leftover(path: &Path) -> Result<Option<String>, String> {
         Leftover::Before(before) => (before, String::new()),
         Leftover::Unreadable(e) => (None, format!(", since the saved file can't be read ({e})")),
     };
+    let _remapper = take_remap_lock()?;
     let what = match rewrite(|live| undo(live, before))? {
         None => "Caps Lock wasn't F18 any more, so nothing was put back".to_string(),
         Some(way) => format!(
@@ -420,6 +431,11 @@ fn adopt(
 /// Caps Lock mapped to F18 until [`CapsRemap::restore`], or until dropped.
 #[derive(Debug)]
 pub struct CapsRemap {
+    /// Held for as long as Caps Lock is this process's to remap.
+    _remapper: FileLock,
+    /// Whether Caps Lock is known to be F18 now: not lifted, and not after
+    /// a failed reapply. The tap takes F18 for Caps Lock only then.
+    mapped: Arc<AtomicBool>,
     /// Where `before` waits, for a guard to put back.
     file: Option<PathBuf>,
     /// Where Caps Lock went before the remap.
@@ -439,6 +455,7 @@ impl CapsRemap {
     /// where it went before ([`crate::macremap::plan`]). Planned and saved
     /// from the mappings the write is built from ([`adopt`]).
     pub fn apply(file: Option<PathBuf>) -> Result<Self, String> {
+        let remapper = take_remap_lock()?;
         let mut saved = match &file {
             Some(path) => read_saved(path)?.map(|bytes| read_form(&bytes)),
             None => None,
@@ -456,6 +473,8 @@ impl CapsRemap {
             return Err(done.err().unwrap_or_default());
         };
         let remap = Self {
+            _remapper: remapper,
+            mapped: Arc::new(AtomicBool::new(false)),
             file,
             before,
             lifted: false,
@@ -464,8 +483,15 @@ impl CapsRemap {
         };
         // On an error, `remap` is dropped and undoes whatever got set.
         let way = done?.unwrap_or("nothing to change");
+        remap.mapped.store(true, Ordering::Release);
         tracing::info!(before = describe(remap.before), way, "Caps Lock is F18");
         Ok(remap)
+    }
+
+    /// Whether Caps Lock is known to be F18 now, kept up to date: for the
+    /// tap, which takes F18 for Caps Lock only then.
+    pub fn mapped(&self) -> Arc<AtomicBool> {
+        self.mapped.clone()
     }
 
     /// Whether the mapping is known to follow `secure`: put back while
@@ -479,6 +505,7 @@ impl CapsRemap {
     /// keyboards.
     pub fn lift(&mut self) -> Result<(), String> {
         self.lifted = true;
+        self.mapped.store(false, Ordering::Release);
         let done = rewrite(|live| undo(live, self.before)).map(drop);
         self.unsure = done.is_err();
         done
@@ -492,6 +519,7 @@ impl CapsRemap {
         self.lifted = false;
         let done = self.redo_live();
         self.unsure = done.is_err();
+        self.mapped.store(done.is_ok(), Ordering::Release);
         done
     }
 
@@ -523,6 +551,7 @@ impl CapsRemap {
     /// A keyboard that can't be read is an error, and keeps the file: no
     /// mapping is written on a guess.
     fn put_back(&self) -> Result<&'static str, String> {
+        self.mapped.store(false, Ordering::Release);
         let way = rewrite(|live| undo(live, self.before))?.unwrap_or("nothing to undo");
         if let Some(path) = &self.file {
             remove(path)?;
@@ -584,24 +613,53 @@ impl FileLock {
     }
 }
 
+/// Takes the lock at `path`, waiting up to `wait` for it: `None` if it's
+/// still held then.
+fn wait_lock(path: &Path, wait: Duration) -> Result<Option<FileLock>, String> {
+    let start = Instant::now();
+    loop {
+        if let Some(lock) = FileLock::try_take(path)? {
+            return Ok(Some(lock));
+        }
+        if start.elapsed() > wait {
+            return Ok(None);
+        }
+        sleep(Duration::from_millis(50));
+    }
+}
+
 /// Waits up to `wait` for the guard of the run that saved `file` to be done,
 /// and returns its lock, held. An error if it's still at work then: the
 /// caller mustn't write the mapping while it may.
 pub fn wait_for_guard(file: &Path, wait: Duration) -> Result<FileLock, String> {
-    let path = guard_lock_path(file);
-    let start = Instant::now();
-    loop {
-        if let Some(lock) = FileLock::try_take(&path)? {
-            return Ok(lock);
-        }
-        if start.elapsed() > wait {
-            return Err(format!(
-                "its guard is still putting Caps Lock back after {} s",
-                wait.as_secs()
-            ));
-        }
-        sleep(Duration::from_millis(50));
-    }
+    wait_lock(&guard_lock_path(file), wait)?.ok_or_else(|| {
+        format!(
+            "its guard is still putting Caps Lock back after {} s",
+            wait.as_secs()
+        )
+    })
+}
+
+/// The lock that whoever has Caps Lock remapped holds, Hootkey or one of
+/// its examples, in Hootkey's support folder: the mapping is the whole
+/// system's, so one process remaps it at a time, and a leftover is put back
+/// only while none does.
+fn remap_lock_path() -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .ok_or("no home folder, so no lock for the remap")?;
+    Ok(PathBuf::from(home).join("Library/Application Support/Hootkey/caps-remap.lock"))
+}
+
+/// Takes the remap lock, waiting up to [`REMAP_LOCK_WAIT`].
+fn take_remap_lock() -> Result<FileLock, String> {
+    let path = remap_lock_path()?;
+    wait_lock(&path, REMAP_LOCK_WAIT)?.ok_or_else(|| {
+        format!(
+            "another process, Hootkey or one of its examples, has Caps Lock remapped ({} is held)",
+            path.display()
+        )
+    })
 }
 
 /// The running guard. Its stdin is the pipe it watches; its stdout said it
