@@ -1,0 +1,598 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The calibration (M4, "Calibration"): a dot at each monitor's centre and
+//! its left and right edges, the head's samples at each, the classifier
+//! fitted on them, the report at the end, and the file that keeps them.
+//!
+//! The file is JSON, numbers only (D-067): the camera's ID, each monitor's
+//! stable device ID and rectangle, and each point's samples of angles and
+//! position. No images, no landmarks. It holds no fitted model: the
+//! classifier is fitted again from the samples at each load, so new floors
+//! apply to old calibrations. A file of another version is refused and the
+//! user calibrates again; it isn't converted (prior art, 6). A change to
+//! how poses are computed, such as the face shape or the camera's assumed
+//! field of view, is a new version.
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::classify::{Classifier, FLOORS, Features, FitError};
+use crate::pose::Pose;
+
+/// The file format's version.
+pub const VERSION: u32 = 1;
+
+/// A dot of the calibration on a monitor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PointKind {
+    Centre,
+    Left,
+    Right,
+}
+
+impl PointKind {
+    /// In the order M4 shows them on each monitor.
+    pub const ALL: [Self; 3] = [Self::Centre, Self::Left, Self::Right];
+
+    /// Where the dot sits, as fractions of the monitor's width and height
+    /// from its top-left corner. The edges at 6% and 94%, as Spike N had
+    /// them.
+    pub fn fraction(self) -> (f64, f64) {
+        match self {
+            Self::Centre => (0.5, 0.5),
+            Self::Left => (0.06, 0.5),
+            Self::Right => (0.94, 0.5),
+        }
+    }
+}
+
+/// A monitor as calibrated.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CalibratedMonitor {
+    /// The monitor's stable device ID: display numbers don't outlive a
+    /// change of display configuration, and the calibration must.
+    pub device: String,
+    /// Its rectangle in the desktop's coordinates.
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The head at one frame of the calibration.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HeadSample {
+    /// Since the calibration started.
+    pub t_ms: u32,
+    /// Degrees, as [`crate::Angles`].
+    pub yaw: f64,
+    pub pitch: f64,
+    pub roll: f64,
+    /// The nose tip in the camera's frame, mm. Not a feature (D-066); kept
+    /// for tuning.
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+impl HeadSample {
+    pub fn new(t_ms: u32, pose: &Pose) -> Self {
+        let a = pose.angles();
+        let [x, y, z] = pose.position;
+        Self {
+            t_ms,
+            yaw: a.yaw,
+            pitch: a.pitch,
+            roll: a.roll,
+            x,
+            y,
+            z,
+        }
+    }
+
+    pub fn features(&self) -> Features {
+        [self.yaw, self.pitch]
+    }
+
+    fn is_finite(&self) -> bool {
+        [self.yaw, self.pitch, self.roll, self.x, self.y, self.z]
+            .iter()
+            .all(|v| v.is_finite())
+    }
+}
+
+/// One dot's sampling window.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CalibrationPoint {
+    /// The monitor, by its place in [`Calibration::monitors`].
+    pub monitor: usize,
+    pub at: PointKind,
+    /// Frames read while sampling, with a face or without.
+    pub frames: u32,
+    /// The frames that gave a pose.
+    pub samples: Vec<HeadSample>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Calibration {
+    /// When it was made, ms since the Unix epoch.
+    pub made_unix_ms: u64,
+    /// The camera's device ID: a moved or other camera needs a new
+    /// calibration.
+    pub camera: String,
+    pub monitors: Vec<CalibratedMonitor>,
+    pub points: Vec<CalibrationPoint>,
+}
+
+#[derive(Debug, Error)]
+pub enum FileError {
+    #[error("the calibration file isn't valid JSON for its version: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error(
+        "the calibration file is version {found}, and this Hootkey reads version {VERSION}: calibrate again"
+    )]
+    Version { found: u32 },
+    #[error("the calibration file is inconsistent: {0}")]
+    Invalid(&'static str),
+}
+
+#[derive(Serialize)]
+struct Versioned<'a> {
+    version: u32,
+    #[serde(flatten)]
+    calibration: &'a Calibration,
+}
+
+#[derive(Deserialize)]
+struct Owned {
+    #[serde(flatten)]
+    calibration: Calibration,
+}
+
+#[derive(Deserialize)]
+struct Probe {
+    #[serde(default)]
+    version: u32,
+}
+
+impl Calibration {
+    /// The classifier, with M4's floors.
+    pub fn fit(&self) -> Result<Classifier, FitError> {
+        self.fit_with(FLOORS)
+    }
+
+    /// The classifier: each monitor's samples over all its points.
+    pub fn fit_with(&self, floors: Features) -> Result<Classifier, FitError> {
+        let mut per_monitor: Vec<Vec<Features>> = vec![Vec::new(); self.monitors.len()];
+        for p in &self.points {
+            if let Some(v) = per_monitor.get_mut(p.monitor) {
+                v.extend(p.samples.iter().map(HeadSample::features));
+            }
+        }
+        Classifier::fit(&per_monitor, floors)
+    }
+
+    /// M4's report, for `classifier` fitted on this calibration.
+    pub fn report(&self, classifier: &Classifier) -> Report {
+        let n = classifier.monitors();
+        let closest = (0..n)
+            .flat_map(|a| (a + 1..n).map(move |b| (a, b)))
+            .filter_map(|(a, b)| {
+                Some(Separation {
+                    a,
+                    b,
+                    distance: classifier.separation(a, b)?,
+                })
+            })
+            .filter(|s| !s.distance.is_nan())
+            .min_by(|x, y| x.distance.total_cmp(&y.distance));
+        let points = self
+            .points
+            .iter()
+            .map(|p| PointReport {
+                monitor: p.monitor,
+                at: p.at,
+                frames: p.frames,
+                found: u32::try_from(p.samples.len()).unwrap_or(u32::MAX),
+                right: u32::try_from(
+                    p.samples
+                        .iter()
+                        .filter(|s| classifier.nearest(s.features()) == Some(p.monitor))
+                        .count(),
+                )
+                .unwrap_or(u32::MAX),
+            })
+            .collect();
+        Report { closest, points }
+    }
+
+    /// Whether this calibration is for this camera and these monitors, in
+    /// any order. If not, gaze gives no estimate until the user calibrates
+    /// again.
+    pub fn same_setup(&self, camera: &str, monitors: &[CalibratedMonitor]) -> bool {
+        self.camera == camera
+            && self.monitors.len() == monitors.len()
+            && monitors.iter().all(|m| self.monitors.contains(m))
+    }
+
+    /// The file's text, pretty-printed JSON.
+    pub fn to_json(&self) -> Result<String, FileError> {
+        self.check()?;
+        Ok(serde_json::to_string_pretty(&Versioned {
+            version: VERSION,
+            calibration: self,
+        })?)
+    }
+
+    /// Reads a file's text: [`FileError::Version`] for another version.
+    pub fn from_json(text: &str) -> Result<Self, FileError> {
+        let Probe { version } = serde_json::from_str(text)?;
+        if version != VERSION {
+            return Err(FileError::Version { found: version });
+        }
+        let Owned { calibration } = serde_json::from_str(text)?;
+        calibration.check()?;
+        Ok(calibration)
+    }
+
+    fn check(&self) -> Result<(), FileError> {
+        if self.camera.is_empty() {
+            return Err(FileError::Invalid("no camera ID"));
+        }
+        if self.monitors.len() < 2 {
+            return Err(FileError::Invalid("fewer than 2 monitors"));
+        }
+        for (i, m) in self.monitors.iter().enumerate() {
+            if m.device.is_empty() {
+                return Err(FileError::Invalid("a monitor has no device ID"));
+            }
+            if self.monitors[..i].iter().any(|o| o.device == m.device) {
+                return Err(FileError::Invalid("two monitors have the same device ID"));
+            }
+        }
+        for p in &self.points {
+            if p.monitor >= self.monitors.len() {
+                return Err(FileError::Invalid(
+                    "a point is on a monitor that isn't listed",
+                ));
+            }
+            if p.samples.len() > p.frames as usize {
+                return Err(FileError::Invalid("a point has more samples than frames"));
+            }
+            if !p.samples.iter().all(HeadSample::is_finite) {
+                return Err(FileError::Invalid(
+                    "a sample has a value that isn't a finite number",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What M4's report shows when calibration ends.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Report {
+    /// The two monitors whose means are closest. In a row of monitors that
+    /// is always a pair of neighbours. None if the classifier has fewer
+    /// than 2 monitors.
+    pub closest: Option<Separation>,
+    /// Each point, in the calibration's order.
+    pub points: Vec<PointReport>,
+}
+
+/// Two monitors' means, and the Mahalanobis distance between them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Separation {
+    pub a: usize,
+    pub b: usize,
+    pub distance: f64,
+}
+
+/// GazeSwitch's words for a separation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Verdict {
+    /// 3 or more.
+    Plenty,
+    /// 2 or more.
+    Enough,
+    /// Under 2: may be unreliable.
+    Unreliable,
+}
+
+impl Separation {
+    pub fn verdict(&self) -> Verdict {
+        if self.distance >= 3.0 {
+            Verdict::Plenty
+        } else if self.distance >= 2.0 {
+            Verdict::Enough
+        } else {
+            Verdict::Unreliable
+        }
+    }
+}
+
+/// One point of the report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PointReport {
+    pub monitor: usize,
+    pub at: PointKind,
+    /// Frames read while sampling.
+    pub frames: u32,
+    /// Of those, frames with a face and a pose.
+    pub found: u32,
+    /// Of those, samples the classifier puts on this point's monitor.
+    pub right: u32,
+}
+
+impl PointReport {
+    /// The share of the point's samples put on its own monitor; None
+    /// without samples.
+    pub fn right_share(&self) -> Option<f64> {
+        (self.found > 0).then(|| f64::from(self.right) / f64::from(self.found))
+    }
+
+    /// The face was found in fewer than 4 of 10 frames, or no frame was
+    /// read: the head was likely turned too far for the camera.
+    pub fn weak(&self) -> bool {
+        u64::from(self.found) * 10 < u64::from(self.frames) * 4 || self.frames == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pose::Angles;
+
+    fn monitor(device: &str, x: i32) -> CalibratedMonitor {
+        CalibratedMonitor {
+            device: device.into(),
+            x,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        }
+    }
+
+    /// Samples around `yaw` and `pitch`, with a little deterministic jitter.
+    fn samples(t0: u32, n: usize, yaw: f64, pitch: f64) -> Vec<HeadSample> {
+        (0..n)
+            .map(|k| {
+                let j = (k as f64 * 1.7).sin();
+                let pose = Pose::new(
+                    Angles {
+                        yaw: yaw + 1.5 * j,
+                        pitch: pitch - 0.8 * j,
+                        roll: 1.0,
+                    },
+                    [10.0, -20.0, 650.0],
+                );
+                HeadSample::new(t0 + 200 * k as u32, &pose)
+            })
+            .collect()
+    }
+
+    /// Three monitors in a row; the left one's right edge is where the head
+    /// stopped short, close to the middle's left edge.
+    fn calibration() -> Calibration {
+        let monitors = vec![
+            monitor("laptop", -2560),
+            monitor("middle", 0),
+            monitor("right", 2560),
+        ];
+        let mut points = Vec::new();
+        let yaws = [[25.0, 32.0, 4.0], [0.0, 6.0, -6.0], [-30.0, -22.0, -36.0]];
+        let mut t = 0;
+        for (m, row) in yaws.iter().enumerate() {
+            for (k, at) in PointKind::ALL.into_iter().enumerate() {
+                points.push(CalibrationPoint {
+                    monitor: m,
+                    at,
+                    frames: 8,
+                    samples: samples(t, 8, row[k], if m == 0 { -4.0 } else { 0.0 }),
+                });
+                t += 3000;
+            }
+        }
+        Calibration {
+            made_unix_ms: 1_796_990_000_000,
+            camera: "usb#vid_046d&pid_082d".into(),
+            monitors,
+            points,
+        }
+    }
+
+    #[test]
+    fn the_fit_pools_each_monitors_points() {
+        let cal = calibration();
+        let c = cal.fit().unwrap();
+        assert_eq!(c.monitors(), 3);
+        let m = c.mean(0).unwrap();
+        assert!((m[0] - (25.0 + 32.0 + 4.0) / 3.0).abs() < 0.5, "{m:?}");
+        assert!((m[1] + 4.0).abs() < 0.5, "{m:?}");
+        assert_eq!(c.nearest([-28.0, 0.0]), Some(2));
+    }
+
+    #[test]
+    fn a_monitor_without_samples_cant_be_fitted() {
+        let mut cal = calibration();
+        for p in cal.points.iter_mut().filter(|p| p.monitor == 2) {
+            p.samples.clear();
+        }
+        assert_eq!(cal.fit(), Err(FitError::NoSamples(2)));
+    }
+
+    #[test]
+    fn the_report_finds_the_closest_pair_and_the_misses() {
+        let cal = calibration();
+        let c = cal.fit().unwrap();
+        let r = cal.report(&c);
+        let s = r.closest.unwrap();
+        // The laptop and the middle monitor: their means are 20.3° apart in
+        // yaw, the middle and the right 29.3°.
+        assert_eq!((s.a, s.b), (0, 1));
+        assert!((s.distance - c.separation(0, 1).unwrap()).abs() < 1e-12);
+        assert!(s.distance < c.separation(1, 2).unwrap());
+        assert_eq!(r.points.len(), 9);
+        // The middle monitor's centre is all right; the laptop's right edge,
+        // at 4° of yaw, is nearer the middle monitor's mean.
+        let point = |m: usize, at: PointKind| {
+            *r.points
+                .iter()
+                .find(|p| p.monitor == m && p.at == at)
+                .unwrap()
+        };
+        assert_eq!(point(1, PointKind::Centre).right_share(), Some(1.0));
+        assert!(point(0, PointKind::Right).right_share().unwrap() < 0.5);
+        assert!(r.points.iter().all(|p| p.found == 8 && !p.weak()));
+    }
+
+    #[test]
+    fn verdicts_follow_gazeswitchs_words() {
+        let s = |distance| Separation {
+            a: 0,
+            b: 1,
+            distance,
+        };
+        assert_eq!(s(3.0).verdict(), Verdict::Plenty);
+        assert_eq!(s(2.99).verdict(), Verdict::Enough);
+        assert_eq!(s(2.0).verdict(), Verdict::Enough);
+        assert_eq!(s(1.99).verdict(), Verdict::Unreliable);
+    }
+
+    #[test]
+    fn a_point_with_the_face_in_under_4_of_10_frames_is_weak() {
+        let p = |frames, found| PointReport {
+            monitor: 0,
+            at: PointKind::Left,
+            frames,
+            found,
+            right: 0,
+        };
+        assert!(!p(10, 4).weak());
+        assert!(p(10, 3).weak());
+        assert!(!p(8, 4).weak());
+        assert!(p(8, 3).weak());
+        assert!(p(0, 0).weak());
+        assert_eq!(p(10, 0).right_share(), None);
+    }
+
+    #[test]
+    fn the_file_round_trips() {
+        let cal = calibration();
+        let text = cal.to_json().unwrap();
+        assert!(text.starts_with("{\n  \"version\": 1,"), "{}", &text[..40]);
+        assert!(text.contains("\"at\": \"centre\""));
+        // serde_json may read a float back a unit in the last place off.
+        let back = Calibration::from_json(&text).unwrap();
+        let strip = |c: &Calibration| {
+            let mut c = c.clone();
+            c.points.iter_mut().for_each(|p| p.samples.clear());
+            c
+        };
+        assert_eq!(strip(&back), strip(&cal));
+        let pairs = back
+            .points
+            .iter()
+            .zip(&cal.points)
+            .flat_map(|(a, b)| a.samples.iter().zip(&b.samples));
+        for (a, b) in pairs {
+            assert_eq!(a.t_ms, b.t_ms);
+            let (a, b) = (
+                [a.yaw, a.pitch, a.roll, a.x, a.y, a.z],
+                [b.yaw, b.pitch, b.roll, b.x, b.y, b.z],
+            );
+            assert!(
+                a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-9),
+                "{a:?} {b:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn version_1_reads_as_documented() {
+        let text = r#"{
+          "version": 1,
+          "made_unix_ms": 1796990000000,
+          "camera": "cam",
+          "monitors": [
+            {"device": "a", "x": -2560, "y": 160, "width": 2560, "height": 1600},
+            {"device": "b", "x": 0, "y": 0, "width": 2560, "height": 1440}
+          ],
+          "points": [
+            {"monitor": 1, "at": "left", "frames": 8, "samples": [
+              {"t_ms": 1500, "yaw": 6.5, "pitch": -1.0, "roll": 0.5, "x": 12.0, "y": -30.0, "z": 655.0}
+            ]}
+          ]
+        }"#;
+        let cal = Calibration::from_json(text).unwrap();
+        assert_eq!(cal.monitors[0].y, 160);
+        assert_eq!(cal.points[0].at, PointKind::Left);
+        assert_eq!(cal.points[0].samples[0].z, 655.0);
+    }
+
+    #[test]
+    fn another_version_is_refused() {
+        let text = calibration()
+            .to_json()
+            .unwrap()
+            .replacen("\"version\": 1", "\"version\": 2", 1);
+        assert!(matches!(
+            Calibration::from_json(&text),
+            Err(FileError::Version { found: 2 })
+        ));
+        assert!(matches!(
+            Calibration::from_json(r#"{"camera": "cam"}"#),
+            Err(FileError::Version { found: 0 })
+        ));
+        assert!(matches!(
+            Calibration::from_json("not json"),
+            Err(FileError::Json(_))
+        ));
+        assert!(matches!(
+            Calibration::from_json(r#"{"version": 1, "camera": "cam"}"#),
+            Err(FileError::Json(_))
+        ));
+    }
+
+    #[test]
+    fn inconsistent_calibrations_are_refused() {
+        let invalid = |f: &dyn Fn(&mut Calibration)| {
+            let mut cal = calibration();
+            f(&mut cal);
+            matches!(cal.to_json(), Err(FileError::Invalid(_)))
+        };
+        assert!(invalid(&|c| c.camera.clear()));
+        assert!(invalid(&|c| c.monitors.truncate(1)));
+        assert!(invalid(&|c| c.monitors[1].device = "laptop".into()));
+        assert!(invalid(&|c| c.points[0].monitor = 3));
+        assert!(invalid(&|c| c.points[0].frames = 7));
+        assert!(invalid(&|c| c.points[0].samples[0].yaw = f64::NAN));
+        // A file edited by hand is checked the same way.
+        let text = calibration()
+            .to_json()
+            .unwrap()
+            .replacen("\"monitor\": 0", "\"monitor\": 9", 1);
+        assert!(matches!(
+            Calibration::from_json(&text),
+            Err(FileError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn the_setup_must_match_in_any_order() {
+        let cal = calibration();
+        let mut now = cal.monitors.clone();
+        now.reverse();
+        assert!(cal.same_setup("usb#vid_046d&pid_082d", &now));
+        assert!(!cal.same_setup("another camera", &now));
+        now[0].x += 100;
+        assert!(!cal.same_setup("usb#vid_046d&pid_082d", &now));
+        assert!(!cal.same_setup("usb#vid_046d&pid_082d", &cal.monitors[..2]));
+    }
+
+    #[test]
+    fn the_dots_sit_at_the_centre_and_edges() {
+        assert_eq!(PointKind::Centre.fraction(), (0.5, 0.5));
+        assert!(PointKind::Left.fraction().0 < 0.1 && PointKind::Right.fraction().0 > 0.9);
+    }
+}

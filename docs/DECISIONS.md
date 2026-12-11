@@ -2,6 +2,39 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-067 · 2026-12-11 · The gaze core solves the pose on Spike N's generic face, gives no estimate under a confidence of 0.6, and saves the calibration's samples only
+
+- **Context:** M4's step 4 is the platform-free core in `hootkey-gaze`: our PnP, the One Euro filter, the classifier with floors, the confidence, hysteresis, the monitors' order, and the calibration's model, report and file ([M4.md](plans/M4.md)). M4 and D-066 left some of its numbers and the file's schema open. The step's brief also said PnP would use the 3DMM's own mean face, read from `meanFace.npy` at run time, while Spike N's numbers came from a generic face.
+- **Options:**
+  - The 3D face for PnP: Spike N's generic face, 10 points from rough anthropometric sizes; or the 3DMM's mean face at the same 10 landmarks.
+  - The confidence: the gap between the two nearest monitors' distances; or the share the picked monitor would get of the two, as Gaussians with the pooled covariance. And a floor on it, from 0.5 (none) to 0.9.
+  - The report's smallest separation: between monitors whose rectangles touch, or between any two.
+  - The file: the fitted model, or the samples alone.
+- **Measurements:** a replay of Spike N's three passes through the new crate, on the i7-12700H, 2026-12-11. Qualcomm's 10 landmarks as the spike logged them, about 1,350 sample frames per pass. Calibrated as you sit on one pass, tested on all 45 dots of another, over the 6 ordered pairs of passes, as in D-066. The replay was a throwaway program, not committed.
+  - **The port is faithful.** The crate's PnP gave Spike N's logged yaw and pitch within 0.005° at p50 and 0.014° at p95. The replay gave Spike N's numbers back: 86.9% of frames on the right monitor (84.7 in the lowest pair), 95.0 at the middle column of dots, 74.7 at the side edges.
+  - **The 3DMM's mean face was worse:** 83.9% (77.1 in the lowest pair), 92.2 at the middle column, 71.5 at the edges. Its yaw differed from the generic face's by 4.4–5.2° at p50, and its pitch by 2.3–2.9° on average.
+  - **A floor on the confidence,** frame by frame, generic face, n = 8,090 test frames:
+
+    | Floor | Frames with an estimate | Of those, right: all / middle column / side edges |
+    | --- | --- | --- |
+    | none | 100% | 86.9 / 95.0 / 74.7 |
+    | 0.6 | 92.5% | 89.7 / 96.9 / 78.0 |
+    | 0.7 | 83.8% | 91.2 / 97.9 / 79.5 |
+    | 0.8 | 74.2% | 92.9 / 98.5 / 82.2 |
+    | 0.9 | 57.8% | 94.6 / 99.0 / 86.3 |
+
+  - **The whole tracker at 5 fps,** replayed as every other frame of the 10 fps passes (n = 4,048 test frames), with the filter, hysteresis of 0.5 and the floor at 0.6: an estimate on 91.2% of frames, 89.6% of those right; 97.1 at the middle column and 77.7 at the edges. With no floor and no hysteresis: 86.8% right. The hysteresis changed the share right by 0.0–0.3 points at each floor.
+- **Decision:**
+  - **PnP uses Spike N's generic face** (`FaceShape::GENERIC`), not the 3DMM's mean face. It was 3.0 points better across passes, and 7.6 in the lowest pair. This departs from the step's brief. The core takes the face as an input, so `FaceShape::from_3dmm_mean` stays, tested, for tuning.
+  - **The plausibility check is in the core,** beside PnP, with D-066's limits.
+  - **The floors are 1° for yaw and 5° for pitch,** GazeSwitch's, as Spike N's analysis used them.
+  - **The confidence is the share the picked monitor gets of the two nearest:** 1 / (1 + e^−(d₂² − d₁²)/2), with d₁ the picked monitor's distance and d₂ its nearest rival's. It is 0.5 when they are equally near, and 0.88 at one monitor's mean with the other 2 units away. **Under 0.6, `current()` gives None and the cursor decides.** A monitor the hysteresis holds while another is nearer is under 0.5, so it gives None too. The estimate still carries its confidence for the log.
+  - **Hysteresis of 0.5 Mahalanobis units, and the One Euro filter at 1 Hz with beta 0.3 per °/s:** Spike N's delay runs' values, which cost 0–80 ms at p50 after the head turned. Both start afresh after 500 ms without a face.
+  - **The order** is the picked monitor, then the rest by distance: up to 8, in a `MonitorOrder` that is `Copy`. `GazeSource` gets `status()`, with M4's seven states.
+  - **The report's smallest separation is between any two monitors,** not only neighbours. In a row of monitors the closest two are always neighbours, and it needs no rule for which rectangles touch.
+  - **The file, version 1,** is JSON with `version`, `made_unix_ms`, `camera`, `monitors` (each `device`, `x`, `y`, `width` and `height`) and `points` (each `monitor`, `at`: `centre`, `left` or `right`, `frames`, and `samples`, each `t_ms`, `yaw`, `pitch`, `roll`, `x`, `y` and `z`). It holds no model: the classifier is fitted again at each load, so new floors apply to old calibrations. A file of another version is refused, and you calibrate again. A change to how poses are computed, such as the face or the camera's assumed field of view, makes a new version.
+- **Not measured:** any of this on real invokes, which step 8's check does; flicker at a shared edge, since the replay's frames are from a still head in each dot's window; the 3DMM's mean face with more than these 10 landmarks, since Spike N's logs kept 12 of the 68; which floor is best for the fallback. In the gaze check the cursor sits on a random monitor, right 1 time in 3. In daily use it was right on 85% of actions.
+
 ## D-066 · 2026-12-11 · Gaze finds the face with YuNet and fits it with Qualcomm's 3DMM, and reads yaw and pitch at 5 fps
 
 - **Context:** M4's gaze turns camera frames into a monitor ([M4.md](plans/M4.md)): a face detector, landmarks, our PnP, then the nearest calibrated monitor. Step 2, Spike N ([N-headpose.md](spikes/N-headpose.md)), was to pick the models, the features and the frame rate, with the user at the desk. M4 allows Hootkey 3% of a core at 10 fps with a face in view (open question 4), and wants the gazed monitor on 95% of invokes.

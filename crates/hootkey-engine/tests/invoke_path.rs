@@ -15,8 +15,8 @@ use hootkey_core::{
     Timestamp,
 };
 use hootkey_engine::{Action, Actions, Config, Engine, Outcome, Parts};
-use hootkey_gaze::GazeEstimate;
 use hootkey_gaze::mock::MockGaze;
+use hootkey_gaze::{GazeEstimate, MonitorOrder};
 use hootkey_input::mock::{InputCall, InputLog, MockInjector, MockKeyboard, QwertyLayout};
 use hootkey_input::{HookEvent, Hotkey, KeyboardGrab, MouseButton};
 use hootkey_overlay::mock::{MockOverlay, OverlayCall, OverlayLog};
@@ -120,6 +120,7 @@ fn rig_full(
         yaw_deg: 0.0,
         pitch_deg: 0.0,
         at: Timestamp::now(),
+        order: MonitorOrder::new([monitor]),
     }));
 
     let monitors = vec![monitor(LEFT, -2560.0, false), monitor(PRIMARY, 0.0, true)];
