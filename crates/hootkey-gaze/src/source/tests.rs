@@ -918,6 +918,13 @@ fn stick(world: &World) {
     until("a read waiting", || world.waiting.load(Ordering::SeqCst));
 }
 
+/// The thread set Lost for the activation now. The status shown isn't
+/// asked: its watchdog goes by the time since the last frame.
+fn lost_now(gaze: &Gaze) -> bool {
+    let (made_for, s) = gaze.shared.worker_status();
+    s == GazeStatus::Lost && made_for == gaze.shared.activation.load(Ordering::SeqCst)
+}
+
 /// The monitors, each numbered `by` higher.
 fn renumbered(by: u32) -> Vec<Monitor> {
     monitors()
@@ -1205,7 +1212,7 @@ fn a_failed_frame_asked_for_before_an_off_and_on_doesnt_delay_the_open() {
     // (D-071).
     until("the next open", || world.opening.load(Ordering::SeqCst));
     assert_eq!(world.closes.load(Ordering::SeqCst), 1);
-    assert_ne!(gaze.status(), GazeStatus::Lost);
+    assert!(!lost_now(&gaze));
     world.failing.store(false, Ordering::SeqCst);
     world.open_gate.store(false, Ordering::SeqCst);
     until("tracking again", || tracking(&gaze));
@@ -1277,7 +1284,7 @@ fn a_timeout_on_a_frame_asked_for_before_an_off_and_on_doesnt_delay_the_open() {
     // not after the minute's back-off, and this one isn't Lost (D-071).
     until("the next open", || world.opening.load(Ordering::SeqCst));
     assert_eq!(world.closes.load(Ordering::SeqCst), 1);
-    assert_ne!(gaze.status(), GazeStatus::Lost);
+    assert!(!lost_now(&gaze));
     world.stuck.store(false, Ordering::SeqCst);
     world.open_gate.store(false, Ordering::SeqCst);
     until("tracking again", || tracking(&gaze));
@@ -1303,12 +1310,15 @@ fn a_frame_come_by_the_stall_counts_when_new_monitors_end_the_read() {
     queue.put(());
     sleep(timing.stall);
     let delivered = world.delivered.load(Ordering::SeqCst);
+    let progress = gaze.shared.progress.load(Ordering::SeqCst);
     world.wake_gate.store(false, Ordering::SeqCst);
     // The read the change ended makes no stall: the next takes the frame,
     // which keeps the camera open but gives no estimate for the new
-    // monitors (D-071).
-    until("the frame that came", || {
+    // monitors (D-071). The watchdog shows Lost until the thread counts
+    // the frame as its progress, after the camera has lent it.
+    until("the frame that came, counted", || {
         world.delivered.load(Ordering::SeqCst) > delivered
+            && gaze.shared.progress.load(Ordering::SeqCst) > progress
     });
     assert_eq!(world.closes.load(Ordering::SeqCst), 0);
     assert_ne!(gaze.status(), GazeStatus::Lost);
