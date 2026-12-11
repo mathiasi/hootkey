@@ -17,9 +17,10 @@
 //!
 //! Calibration needs hints running: it draws on their overlays and grabs
 //! the keyboard through their hook. A pause, the lock, new displays or a
-//! full-screen app in front end it. Its samples are for the dots drawn: each dot's time starts when its
-//! overlay says it was drawn, a dot that can't be drawn ends it, and the
-//! displays are read again before it is saved.
+//! full-screen app in front end it. Its samples are for the dots drawn:
+//! each dot's time starts when its overlay says it was drawn, a dot that
+//! can't be drawn ends it, and the displays are read again before it is
+//! saved.
 
 #![forbid(unsafe_code)]
 
