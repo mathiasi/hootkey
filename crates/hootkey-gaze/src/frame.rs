@@ -219,12 +219,16 @@ impl Crop {
             (w * 1.1).floor(),
             (h * 1.1).floor(),
         );
+        // Only if it fits and holds every pixel of the clamped crop: a box
+        // under 10 pixels would lose its last row and column.
         if bw >= 1.0
             && bh >= 1.0
             && bl >= 0.0
             && bt >= 0.0
             && bw - 1.0 + bl < iw
             && bh - 1.0 + bt < ih
+            && bw - 1.0 + bl >= r
+            && bh - 1.0 + bt >= bo
         {
             (l, t, r, bo) = (bl, bt, bw - 1.0 + bl, bh - 1.0 + bt);
         }
@@ -438,6 +442,19 @@ mod tests {
         let edge = FaceBox { x: -10.0, ..b };
         let c = Crop::of(edge, 640, 480).unwrap();
         assert_eq!((c.left, c.right), (0.0, 190.0));
+        // A small box keeps its pixels: 100 to 108 stays 100 to 108, where
+        // the rule alone would end at 107.
+        let small = FaceBox {
+            x: 100.0,
+            y: 100.0,
+            width: 8.0,
+            height: 8.0,
+        };
+        let c = Crop::of(small, 640, 480).unwrap();
+        assert_eq!(
+            (c.left, c.right, c.top, c.bottom),
+            (100.0, 108.0, 100.0, 108.0)
+        );
         // Wholly outside, or not numbers: no crop.
         let out = FaceBox { x: 700.0, ..b };
         assert_eq!(Crop::of(out, 640, 480), None);

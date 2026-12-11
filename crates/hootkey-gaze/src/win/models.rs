@@ -20,7 +20,7 @@ use crate::face::FaceBox;
 use crate::files::ModelFiles;
 use crate::follow::{FaceModels, Landmarks, ModelError};
 use crate::frame::{Crop, Frame, crop_rgb, half_bgr, half_size};
-use crate::landmarks::{Face3dmm, SIZE, npy_f32};
+use crate::landmarks::{Face3dmm, Npy, SIZE, npy_f32};
 
 /// The process's one environment: `ort` allows one, ever, so it is kept
 /// once built.
@@ -102,7 +102,7 @@ impl Net {
     }
 }
 
-fn read_npy(path: &Path) -> Result<Vec<f32>, ModelError> {
+fn read_npy(path: &Path) -> Result<Npy, ModelError> {
     let bytes = std::fs::read(path).map_err(|e| ModelError(format!("{}: {e}", path.display())))?;
     npy_f32(&bytes).map_err(|e| ModelError(format!("{}: {e}", path.display())))
 }
@@ -120,7 +120,7 @@ pub struct OrtModels {
 
 impl OrtModels {
     pub fn load(files: &ModelFiles) -> Result<Self, ModelError> {
-        let face = Face3dmm::new(
+        let face = Face3dmm::from_npy(
             read_npy(&files.mean_face)?,
             read_npy(&files.shape_basis)?,
             read_npy(&files.blend_shape)?,

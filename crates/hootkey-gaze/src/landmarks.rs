@@ -38,9 +38,9 @@ pub enum NpyError {
     Length { want: usize, have: usize },
 }
 
-/// The number of values a .npy header's shape declares: `(204,)` is 204,
-/// `(2, 3)` is 6, `()` is 1.
-fn npy_count(head: &str) -> Option<usize> {
+/// The shape a .npy header declares: `(204,)` is `[204]`, `(2, 3)` is
+/// `[2, 3]`, `()` is `[]`.
+fn npy_shape(head: &str) -> Option<Vec<usize>> {
     let rest = head.get(head.find("'shape':")? + 8..)?;
     let open = rest.find('(')? + 1;
     let close = open + rest.get(open..)?.find(')')?;
@@ -48,12 +48,20 @@ fn npy_count(head: &str) -> Option<usize> {
         .split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .try_fold(1usize, |acc, d| acc.checked_mul(d.parse().ok()?))
+        .map(|d| d.parse().ok())
+        .collect()
 }
 
-/// The values of a version 1 .npy file of little-endian f32 in C order.
-/// The payload must be exactly what the shape declares.
-pub fn npy_f32(bytes: &[u8]) -> Result<Vec<f32>, NpyError> {
+/// A .npy file's shape and values.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Npy {
+    pub shape: Vec<usize>,
+    pub values: Vec<f32>,
+}
+
+/// A version 1 .npy file of little-endian f32 in C order. The payload
+/// must be exactly what the shape declares.
+pub fn npy_f32(bytes: &[u8]) -> Result<Npy, NpyError> {
     if bytes.len() < 10 || &bytes[..6] != b"\x93NUMPY" || bytes[6] != 1 {
         return Err(NpyError::Header);
     }
@@ -63,7 +71,11 @@ pub fn npy_f32(bytes: &[u8]) -> Result<Vec<f32>, NpyError> {
     if !head.contains("'<f4'") || !head.contains("'fortran_order': False") {
         return Err(NpyError::Type(head.trim().to_owned()));
     }
-    let n = npy_count(&head).ok_or_else(|| NpyError::Shape(head.trim().to_owned()))?;
+    let shape = npy_shape(&head).ok_or_else(|| NpyError::Shape(head.trim().to_owned()))?;
+    let n = shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| NpyError::Shape(head.trim().to_owned()))?;
     let body = &bytes[10 + len..];
     let want = n
         .checked_mul(4)
@@ -74,12 +86,13 @@ pub fn npy_f32(bytes: &[u8]) -> Result<Vec<f32>, NpyError> {
             have: body.len(),
         });
     }
-    Ok(body
+    let values = body
         .as_chunks::<4>()
         .0
         .iter()
         .map(|c| f32::from_le_bytes(*c))
-        .collect())
+        .collect();
+    Ok(Npy { shape, values })
 }
 
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
@@ -92,6 +105,28 @@ pub enum BasesError {
     },
     #[error("{0} has a value that isn't a finite number")]
     NotFinite(&'static str),
+    #[error("{name}'s shape is {shape:?}; it should be [{rows}, {cols}], or [{}] flat", rows * cols)]
+    Layout {
+        name: &'static str,
+        shape: Vec<usize>,
+        rows: usize,
+        cols: usize,
+    },
+}
+
+/// `rows` rows of `cols`, in C order: so shaped, or flat. Another shape of
+/// as many values, such as the two swapped, would read wrongly.
+fn layout(name: &'static str, npy: Npy, rows: usize, cols: usize) -> Result<Vec<f32>, BasesError> {
+    if npy.shape == [rows, cols] || npy.shape == [rows * cols] {
+        Ok(npy.values)
+    } else {
+        Err(BasesError::Layout {
+            name,
+            shape: npy.shape,
+            rows,
+            cols,
+        })
+    }
 }
 
 /// The 3D face the parameters weigh: its mean and its two bases.
@@ -124,6 +159,17 @@ impl Face3dmm {
             }
         }
         Ok(Self { mean, shape, blend })
+    }
+
+    /// From the three .npy files, each checked for its layout: the mean as
+    /// 68 points of 3, the bases as 204 rows of 219 and 39 weights.
+    /// Qualcomm's files are flat.
+    pub fn from_npy(mean: Npy, shape: Npy, blend: Npy) -> Result<Self, BasesError> {
+        Self::new(
+            layout("meanFace", mean, LANDMARKS, 3)?,
+            layout("shapeBasis", shape, VALUES, IDENTITY)?,
+            layout("blendShape", blend, VALUES, EXPRESSION)?,
+        )
     }
 
     /// The 68 points for the model's parameters, in its input's pixels
@@ -233,14 +279,13 @@ mod tests {
     fn npy_files_are_read_by_their_shape() {
         assert_eq!(
             npy_f32(&npy("(3,)", &[1.0, -2.5, 3.0])).unwrap(),
-            [1.0, -2.5, 3.0]
+            Npy {
+                shape: vec![3],
+                values: vec![1.0, -2.5, 3.0]
+            }
         );
-        assert_eq!(
-            npy_f32(&npy("(2, 2)", &[1.0, 2.0, 3.0, 4.0]))
-                .unwrap()
-                .len(),
-            4
-        );
+        let square = npy_f32(&npy("(2, 2)", &[1.0, 2.0, 3.0, 4.0])).unwrap();
+        assert_eq!((square.shape, square.values.len()), (vec![2, 2], 4));
         assert_eq!(
             npy_f32(&npy("(3,)", &[1.0, 2.0])),
             Err(NpyError::Length { want: 12, have: 8 })
@@ -250,8 +295,9 @@ mod tests {
         let at = f8.windows(3).position(|w| w == b"<f4").unwrap();
         f8[at + 2] = b'8';
         assert!(matches!(npy_f32(&f8), Err(NpyError::Type(_))));
-        assert_eq!(npy_count("{'shape': (), }"), Some(1));
-        assert_eq!(npy_count("{'shape': )(204, }"), None);
+        assert_eq!(npy_shape("{'shape': (), }"), Some(vec![]));
+        assert_eq!(npy_shape("{'shape': )(204, }"), None);
+        assert_eq!(npy_shape("{'shape': (2, x), }"), None);
     }
 
     /// A 3DMM whose bases are zero, so its points are the mean's.
@@ -343,6 +389,39 @@ mod tests {
                 vec![0.0; VALUES * EXPRESSION]
             ),
             Err(BasesError::NotFinite("meanFace"))
+        );
+    }
+
+    #[test]
+    fn the_bases_are_flat_or_rows_of_weights_never_swapped() {
+        let npy = |shape: &[usize], n: usize| Npy {
+            shape: shape.to_vec(),
+            values: vec![0.0; n],
+        };
+        let (s, b) = (VALUES * IDENTITY, VALUES * EXPRESSION);
+        // Qualcomm's files are flat.
+        assert!(Face3dmm::from_npy(npy(&[VALUES], VALUES), npy(&[s], s), npy(&[b], b)).is_ok());
+        assert!(
+            Face3dmm::from_npy(
+                npy(&[LANDMARKS, 3], VALUES),
+                npy(&[VALUES, IDENTITY], s),
+                npy(&[VALUES, EXPRESSION], b)
+            )
+            .is_ok()
+        );
+        // As many values, the dimensions swapped.
+        assert_eq!(
+            Face3dmm::from_npy(
+                npy(&[VALUES], VALUES),
+                npy(&[IDENTITY, VALUES], s),
+                npy(&[b], b)
+            ),
+            Err(BasesError::Layout {
+                name: "shapeBasis",
+                shape: vec![IDENTITY, VALUES],
+                rows: VALUES,
+                cols: IDENTITY
+            })
         );
     }
 }

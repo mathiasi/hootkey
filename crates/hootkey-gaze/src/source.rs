@@ -522,10 +522,13 @@ impl GazeSource for Gaze {
         if self.shared.wanted.load(Ordering::Acquire) != WANT_RUN {
             return None;
         }
-        self.shared
-            .slot
-            .read()
-            .and_then(|e| e.usable(Timestamp::now(), self.shared.min_confidence))
+        let (e, made_under) = self.shared.slot.read()?;
+        // Made before the monitors, the calibration or the switches last
+        // changed: its monitor may be another one now.
+        if made_under != self.shared.generation() {
+            return None;
+        }
+        e.usable(Timestamp::now(), self.shared.min_confidence)
     }
 
     fn status(&self) -> GazeStatus {
@@ -583,6 +586,9 @@ enum Ended {
     /// generation.
     Uncalibrated(u64),
     Lost(String),
+    /// The models failed on every frame for [`Timing::stall`]: lost, and
+    /// they are loaded again on the next try.
+    ModelsFailed(String),
 }
 
 /// One frame's outcome.
@@ -591,7 +597,10 @@ struct Outcome {
     ms: f32,
     face: bool,
     detected: bool,
+    /// The frame was refused, or a model failed on it.
     error: bool,
+    /// A model failed on it.
+    model_failed: bool,
 }
 
 /// The thread's own state.
@@ -651,7 +660,7 @@ impl<P: Platform> Worker<P> {
                         Ended::Uncalibrated(generation) => {
                             self.sleep(GazeStatus::Uncalibrated, generation, None);
                         }
-                        Ended::Lost(why) => {
+                        Ended::Lost(why) | Ended::ModelsFailed(why) => {
                             let wait = self.retry.failed(Instant::now());
                             self.minute.error();
                             self.shared.set_status(GazeStatus::Lost);
@@ -664,7 +673,7 @@ impl<P: Platform> Worker<P> {
                 }
             }
         }
-        self.shared.slot.publish(None);
+        self.shared.slot.clear();
         self.shared.set_status(GazeStatus::Off);
         self.flush(GazeStatus::Off);
     }
@@ -692,7 +701,7 @@ impl<P: Platform> Worker<P> {
     /// comes while asleep.
     fn sleep(&mut self, status: GazeStatus, generation: u64, timeout: Option<Duration>) {
         self.shared.set_status(status);
-        self.shared.slot.publish(None);
+        self.shared.slot.clear();
         if timeout.is_some() {
             self.maybe_log(status);
         } else {
@@ -746,15 +755,18 @@ impl<P: Platform> Worker<P> {
             Err(e) => return Err(format!("can't read {}: {e}", path.display())),
         };
         let calibration = Calibration::from_json(&text).map_err(|e| e.to_string())?;
-        let now: Vec<(MonitorId, CalibratedMonitor)> = monitors
-            .iter()
-            .filter_map(|m| {
-                Some((
-                    m.id,
-                    calibrated_monitor(self.platform.monitor_device(m)?, m),
-                ))
-            })
-            .collect();
+        // Every monitor must be known: one left out could be one the
+        // calibration never saw.
+        let mut now: Vec<(MonitorId, CalibratedMonitor)> = Vec::with_capacity(monitors.len());
+        for m in monitors {
+            let Some(device) = self.platform.monitor_device(m) else {
+                return Err(format!(
+                    "monitor {} ({}) has no device ID, so no calibration can be for it",
+                    m.id.0, m.name
+                ));
+            };
+            now.push((m.id, calibrated_monitor(device, m)));
+        }
         tracker_for(&calibration, &camera.id, &now, &self.config.tuning)
             .map_err(|why| format!("the calibration doesn't fit: {why}"))
     }
@@ -785,6 +797,12 @@ impl<P: Platform> Worker<P> {
                 Err(e) => return Ended::Lost(format!("the face models didn't load: {e}")),
             },
         };
+        // Off, a pause or new monitors while the models loaded: this try is
+        // stale, and the camera isn't opened for it.
+        if self.shared.generation() != generation {
+            self.models = Some(models);
+            return Ended::Changed;
+        }
         let opened = Instant::now();
         let ended = match self.platform.open(&camera) {
             Ok(mut cam) => {
@@ -800,7 +818,10 @@ impl<P: Platform> Worker<P> {
             }
             Err(e) => Ended::Lost(e.to_string()),
         };
-        self.models = Some(models);
+        // Models that failed on every frame are loaded afresh next time.
+        if !matches!(ended, Ended::ModelsFailed(_)) {
+            self.models = Some(models);
+        }
         ended
     }
 
@@ -818,6 +839,11 @@ impl<P: Platform> Worker<P> {
         let mut last: Option<Instant> = None;
         let mut first = true;
         let mut model_error_said = false;
+        // When the camera last gave a frame, and since when every frame's
+        // models have failed.
+        let mut last_frame = Instant::now();
+        let mut failing_since: Option<Instant> = None;
+        let stall = self.timing.stall;
         loop {
             if self.shared.generation() != generation {
                 let snap = self.shared.snapshot();
@@ -835,9 +861,13 @@ impl<P: Platform> Worker<P> {
             }
             let gap = self.timing.frame_gap;
             let slot = &self.shared.slot;
+            // The estimate is for the setup of this generation.
+            let tag = generation;
+            let mut delivered = false;
             let mut outcome: Option<Outcome> = None;
             let mut model_error: Option<ModelError> = None;
             let read = camera.read(&mut |frame: &Frame<'_>| {
+                delivered = true;
                 let start = Instant::now();
                 if last.is_some_and(|t| start.duration_since(t) < gap) {
                     return;
@@ -851,21 +881,18 @@ impl<P: Platform> Worker<P> {
                         let cam = pose::Camera::from_hfov(size.0 as f64, size.1 as f64, HFOV_DEG);
                         head = Some((size, HeadPose::new(FaceShape::GENERIC, cam)));
                     }
-                    let pose = match (follower.next(frame, models), head.as_mut()) {
-                        (Ok(Some(face)), Some((_, h))) => {
-                            o.detected = face.detected;
-                            h.solve(&face.landmarks, face.face_box)
-                        }
-                        (Ok(None), _) => {
-                            o.detected = true;
-                            None
-                        }
+                    let found = follower.next(frame, models);
+                    // YuNet may have run before the 3DMM failed.
+                    o.detected = follower.detected();
+                    let pose = match (found, head.as_mut()) {
+                        (Ok(Some(face)), Some((_, h))) => h.solve(&face.landmarks, face.face_box),
                         (Err(e), _) => {
                             o.error = true;
+                            o.model_failed = true;
                             model_error = Some(e);
                             None
                         }
-                        (Ok(Some(_)), None) => None,
+                        _ => None,
                     };
                     if pose.is_none()
                         && let Some((_, h)) = head.as_mut()
@@ -873,21 +900,38 @@ impl<P: Platform> Worker<P> {
                         h.reset();
                     }
                     o.face = pose.is_some();
-                    slot.publish(pose.and_then(|p| tracker.update(at, p.angles())));
+                    slot.publish(pose.and_then(|p| tracker.update(at, p.angles())), tag);
                 } else {
+                    // No face in this frame: the next finds it afresh.
                     o.error = true;
-                    slot.publish(None);
+                    follower.reset();
+                    if let Some((_, h)) = head.as_mut() {
+                        h.reset();
+                    }
+                    slot.clear();
                 }
                 o.ms = start.elapsed().as_secs_f32() * 1000.0;
                 outcome = Some(o);
             });
             if let Err(e) = read {
+                // No estimate while the camera closes.
+                self.shared.slot.clear();
                 let why = match e {
                     CameraError::Busy => e.to_string(),
                     e if first => format!("the camera gave no first frame: {e}"),
                     e => format!("the camera stopped: {e}"),
                 };
                 return Ended::Lost(why);
+            }
+            if delivered {
+                last_frame = Instant::now();
+            } else if last_frame.elapsed() >= stall {
+                // Reads that return without a frame, again and again.
+                self.shared.slot.clear();
+                return Ended::Lost(format!(
+                    "the camera gave no frame for {} s",
+                    stall.as_secs_f32()
+                ));
             }
             if let Some(o) = outcome {
                 if first {
@@ -899,9 +943,25 @@ impl<P: Platform> Worker<P> {
                         info.name
                     );
                 }
-                if let Some(e) = model_error.filter(|_| !model_error_said) {
+                if let Some(e) = &model_error
+                    && !model_error_said
+                {
                     tracing::warn!("gaze: a face model failed on a frame: {e}");
                     model_error_said = true;
+                }
+                if o.model_failed {
+                    let since = *failing_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= stall {
+                        self.shared.slot.clear();
+                        self.minute.error();
+                        let e = model_error.map(|e| e.0).unwrap_or_default();
+                        return Ended::ModelsFailed(format!(
+                            "the face models failed on every frame for {} s: {e}",
+                            stall.as_secs_f32()
+                        ));
+                    }
+                } else if !o.error {
+                    failing_since = None;
                 }
                 if o.error {
                     self.minute.error();

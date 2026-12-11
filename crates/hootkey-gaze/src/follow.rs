@@ -97,11 +97,18 @@ pub struct Follower {
     relation: Option<Relation>,
     /// The last frame's points, while they are plausible.
     last: Option<Landmarks>,
+    /// YuNet ran on the last frame, and gave an answer.
+    detected: bool,
 }
 
 impl Follower {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Whether YuNet ran on the last frame, even if the 3DMM then failed.
+    pub fn detected(&self) -> bool {
+        self.detected
     }
 
     /// Forgets the face: the next frame runs YuNet.
@@ -129,6 +136,7 @@ impl Follower {
         frame: &Frame<'_>,
         models: &mut M,
     ) -> Result<Option<Face>, ModelError> {
+        self.detected = false;
         let (w, h) = (frame.width as f32, frame.height as f32);
         // Follow while the box stays mostly in the frame.
         let inside = |b: &FaceBox| {
@@ -148,6 +156,7 @@ impl Follower {
             Some(b) => (b, false),
             None => {
                 let found = models.detect(frame)?;
+                self.detected = true;
                 let Some(d) = largest(&found) else {
                     return Ok(None);
                 };
@@ -313,9 +322,15 @@ mod tests {
         assert!(f.next(&frame(), &mut m).unwrap().unwrap().detected);
         m.fail_fit = true;
         m.frame = 13;
+        // Followed: YuNet didn't run before the 3DMM failed.
         assert!(f.next(&frame(), &mut m).is_err());
-        m.fail_fit = false;
+        assert!(!f.detected());
+        // Forgotten, so YuNet runs, then the 3DMM fails: YuNet still ran.
         m.frame = 14;
+        assert!(f.next(&frame(), &mut m).is_err());
+        assert!(f.detected());
+        m.fail_fit = false;
+        m.frame = 15;
         assert!(f.next(&frame(), &mut m).unwrap().unwrap().detected);
     }
 
