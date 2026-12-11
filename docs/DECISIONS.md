@@ -17,7 +17,7 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **The Mac:** `mackeys.rs` gives F13 to F20 their `kVK_` codes. The menu bar's `State` has `bad_config`, and its tooltip says "a value in config.toml is wrong; the log says which". Accessibility being off, and hints that couldn't start, come first.
   - The default file's help says F1 to F24 on Windows, and F1 to F20 on the Mac.
 
-  Proposed; to be accepted by the user.
+  Accepted by the user on 2026-12-11.
 - **Measurements:**
   - `MapVirtualKeyExW(VK, MAPVK_VK_TO_VSC_EX)` on the Windows PC, 2026-12-11: F13 to F23 are 0x64 to 0x6E, and F24 is 0x76.
   - Before the change, `parse("hotkey = \"F24\"")` gave `hotkey: unknown key "F24"; using the default`: the reported bug, reproduced as a test.
