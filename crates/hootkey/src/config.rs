@@ -618,43 +618,57 @@ pub fn set_top_level(text: &str, key: &str, value: &str) -> Result<String, Strin
             .find(|(k, _)| &**k.get_ref() == key)
             .map(|(_, v)| v.span())
     });
-    let out = match at {
-        Some(span) => match (text.get(..span.start), text.get(span.end..)) {
-            (Some(head), Some(tail)) => format!("{head}{value}{tail}"),
-            _ => return Err(format!("{key} couldn't be found in the file")),
-        },
-        None => with_line(text, &format!("{key} = {value}")),
-    };
-    let mut after = toml::from_str::<toml::Table>(&out).map_err(|e| e.to_string())?;
-    let set = after.remove(key);
     before.remove(key);
-    if set.as_ref() != Some(&wanted) || after != before {
-        return Err(format!(
-            "{key} couldn't be set in the file; set it there by hand"
-        ));
+    // The new value, and every other value as it was.
+    let fits = |out: &str| {
+        toml::from_str::<toml::Table>(out)
+            .is_ok_and(|mut after| after.remove(key).as_ref() == Some(&wanted) && after == before)
+    };
+    let refused = || format!("{key} couldn't be set in the file; set it there by hand");
+    match at {
+        Some(span) => {
+            let (Some(head), Some(tail)) = (text.get(..span.start), text.get(span.end..)) else {
+                return Err(refused());
+            };
+            let out = format!("{head}{value}{tail}");
+            if fits(&out) { Ok(out) } else { Err(refused()) }
+        }
+        // The first place the check takes is before the first table: a
+        // line inside a string or an array that only looks like a table's
+        // header changes that value, and after a table the key is the
+        // table's.
+        None => insertions(text, &format!("{key} = {value}"))
+            .find(|out| fits(out))
+            .ok_or_else(refused),
     }
-    Ok(out)
 }
 
-/// `text` with `line` before its first table, a blank line between, or at
-/// the end. Its line ends stay as they are.
-fn with_line(text: &str, line: &str) -> String {
+/// `text` with `line` put in before each line that starts with `[`, a
+/// blank line between, then at the end: where the top level could end.
+/// Its line ends stay as they are.
+fn insertions<'a>(text: &'a str, line: &'a str) -> impl Iterator<Item = String> + 'a {
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut lines: Vec<&str> = text.lines().collect();
-    let top = lines
+    let lines: Vec<&str> = text.lines().collect();
+    let ends: Vec<usize> = lines
         .iter()
-        .position(|l| l.trim_start().starts_with('['))
-        .unwrap_or(lines.len());
-    if top == lines.len() {
-        lines.push(line);
-    } else {
-        lines.splice(top..top, [line, ""]);
-    }
-    let mut out = lines.join(newline);
-    if text.ends_with('\n') || text.is_empty() {
-        out.push_str(newline);
-    }
-    out
+        .enumerate()
+        .filter(|(_, l)| l.trim_start().starts_with('['))
+        .map(|(i, _)| i)
+        .chain([lines.len()])
+        .collect();
+    ends.into_iter().map(move |at| {
+        let mut with = lines.clone();
+        if at == lines.len() {
+            with.push(line);
+        } else {
+            with.splice(at..at, [line, ""]);
+        }
+        let mut out = with.join(newline);
+        if text.ends_with('\n') || text.is_empty() {
+            out.push_str(newline);
+        }
+        out
+    })
 }
 
 /// Sets `gaze` in the config file at `path` (see [`set_top_level`]), by
@@ -1023,6 +1037,23 @@ mod tests {
         assert_eq!(
             set_top_level(text, "gaze", "\"off\"").unwrap(),
             "camera = '''\ngaze = \"off\"\n'''\ngaze = \"off\"\n"
+        );
+        // Without it, a line inside a value that looks like a table's
+        // header isn't the first table.
+        let text = "camera = '''\n[Logitech] C920\n'''\n";
+        assert_eq!(
+            set_top_level(text, "gaze", "\"on\"").unwrap(),
+            "camera = '''\n[Logitech] C920\n'''\ngaze = \"on\"\n"
+        );
+        let text = "camera = '''\n[Logitech] C920\n'''\n\n[style]\nfont = \"System\"\n";
+        assert_eq!(
+            set_top_level(text, "gaze", "\"on\"").unwrap(),
+            "camera = '''\n[Logitech] C920\n'''\n\ngaze = \"on\"\n\n[style]\nfont = \"System\"\n"
+        );
+        let text = "alphabet = [\n[\"a\"],\n]\n[style]\n";
+        assert_eq!(
+            set_top_level(text, "gaze", "\"on\"").unwrap(),
+            "alphabet = [\n[\"a\"],\n]\ngaze = \"on\"\n\n[style]\n"
         );
     }
 
