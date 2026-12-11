@@ -997,6 +997,9 @@ impl<P: Platform> Worker<P> {
         let mut failing_since: Option<Instant> = None;
         let stall = self.timing.stall;
         let _reading = Reading::new(&self.shared, camera.waker());
+        // The next frame was asked for before the control last changed: a
+        // change ended the read that asked for it (D-071).
+        let mut stale = false;
         loop {
             if self.shared.generation() != generation {
                 let snap = self.shared.snapshot();
@@ -1028,6 +1031,7 @@ impl<P: Platform> Worker<P> {
             let mut model_error: Option<ModelError> = None;
             // A read waits no longer than the stall allows (D-071).
             let timeout = stall.saturating_sub(last_frame.elapsed());
+            let asked_before = stale;
             let read = camera.read(timeout, &mut |frame: &Frame<'_>| {
                 delivered = true;
                 if frame.check().is_err() {
@@ -1042,6 +1046,11 @@ impl<P: Platform> Worker<P> {
                     return;
                 }
                 usable = true;
+                // From before the change: no estimate or state from it, as
+                // a frame read across a change gave none before (D-071).
+                if asked_before {
+                    return;
+                }
                 let start = Instant::now();
                 if !cadence.take(start) {
                     return;
@@ -1085,6 +1094,13 @@ impl<P: Platform> Worker<P> {
                 };
                 return Ended::Lost(why);
             }
+            // No frame, and the control changed: the frame this read asked
+            // for may still come, to the next read.
+            stale = if delivered {
+                false
+            } else {
+                stale || self.shared.generation() != generation
+            };
             if delivered {
                 first = false;
                 self.minute.frame_read();

@@ -978,6 +978,10 @@ fn new_monitors_during_a_read_that_never_returns_keep_the_camera() {
     control.set_on(true);
     until("tracking", || tracking(&gaze));
     stick(&world);
+    // The frame it asked for will come to the read after the wake, held
+    // there.
+    world.stuck.store(false, Ordering::SeqCst);
+    world.hang.store(true, Ordering::SeqCst);
     let woken = world.woken.load(Ordering::SeqCst);
     let renumbered: Vec<Monitor> = monitors()
         .into_iter()
@@ -988,16 +992,27 @@ fn new_monitors_during_a_read_that_never_returns_keep_the_camera() {
         .collect();
     control.set_monitors(renumbered);
     // The wait ends, the tracker is made anew, and the next read waits for
-    // the frame still to come.
+    // that frame. The camera stays open.
     until("the wait ended", || {
         world.woken.load(Ordering::SeqCst) > woken
     });
-    until("waiting again", || world.waiting.load(Ordering::SeqCst));
+    until("the next read held", || world.held.load(Ordering::SeqCst));
     assert_eq!(world.opens.load(Ordering::SeqCst), 1);
     assert_eq!(world.closes.load(Ordering::SeqCst), 0);
-    // Another change ends that wait; this time frames come.
-    world.stuck.store(false, Ordering::SeqCst);
-    control.reload_calibration();
+    // A frame asked for before the change gives no estimate for the new
+    // monitors (D-071).
+    let delivered = world.delivered.load(Ordering::SeqCst);
+    *lock(&world.passes) = 1;
+    until("the frame asked for before the change", || {
+        world.delivered.load(Ordering::SeqCst) > delivered
+    });
+    until("the read after it held", || {
+        world.held.load(Ordering::SeqCst)
+    });
+    let tag = gaze.shared.slot.read().map(|(_, tag)| tag);
+    assert_ne!(tag, Some(gaze.shared.generation()), "an estimate from it");
+    assert_eq!(gaze.current(), None);
+    world.hang.store(false, Ordering::SeqCst);
     until("the new number", || {
         gaze.current().is_some_and(|e| e.monitor == MonitorId(16))
     });
