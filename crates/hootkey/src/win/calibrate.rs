@@ -277,7 +277,10 @@ impl App {
             }
             // A check started before this would answer for the old file.
             self.checks += 1;
+            // Made for this camera and these monitors, it fits; the check
+            // says otherwise if another camera has taken the name since.
             self.gaze_check = Some(Check::Fits);
+            self.check_calibration();
         }
         self.show_calibration_note(&report_note(&finished, &saved));
     }

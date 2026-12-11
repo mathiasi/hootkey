@@ -820,7 +820,7 @@ impl App {
         self.check_fullscreen();
         self.apply_power(false);
         // The time since the last input, and what gaze is doing now.
-        self.feed_gaze();
+        self.follow_sleep();
         self.show_state();
     }
 
@@ -1123,14 +1123,14 @@ fn on_message(window: AppWindow, message: Message) {
             // If the app is busy, the next tick applies it.
             with_app(App::follow_lock);
         }
-        // Gaze closes the camera before the computer sleeps. Hints and
-        // vision are left as they are.
+        // Gaze closes the camera before the computer sleeps, and a
+        // calibration ends. Hints and vision are left as they are.
         Message::Asleep(asleep) => {
             if ASLEEP.swap(asleep, Ordering::Relaxed) != asleep {
                 tracing::info!(asleep, "the computer is going to sleep, or woke");
             }
             // If the app is busy, the next tick applies it.
-            with_app(|app| app.feed_gaze());
+            with_app(App::follow_sleep);
         }
     }
 }

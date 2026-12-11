@@ -140,6 +140,17 @@ impl App {
         c.set_on(self.settings.gaze);
     }
 
+    /// Sleep ends a calibration as the lock does (D-069): its dots, its
+    /// timer and its grab go, and it is begun again from the tray. Then
+    /// gaze is told, and closes the camera. On sleep's message, and on the
+    /// tick in case the app was busy then.
+    pub(super) fn follow_sleep(&mut self) {
+        if ASLEEP.load(Ordering::Relaxed) {
+            self.cancel_calibration("the computer is going to sleep");
+        }
+        self.feed_gaze();
+    }
+
     /// The tray's "Camera": switches gaze and writes it to the config. If
     /// the config can't be written, the switch still holds until Hootkey
     /// quits, and the owl's dot says so until a switch is saved.

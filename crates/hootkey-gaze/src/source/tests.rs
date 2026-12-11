@@ -883,8 +883,16 @@ fn a_read_keeps_an_estimate_too_unsure_to_use() {
     let gaze = Gaze::spawn(move || FakePlatform(w), config, TIMING).unwrap();
     gaze.control().set_monitors(monitors());
     gaze.control().set_on(true);
-    until("an estimate", || gaze.read().newest.is_some());
-    let r = gaze.read();
+    // The estimate goes out before the status says tracking: the read
+    // checked is one that has both.
+    let seen = std::cell::RefCell::new(None);
+    until("an estimate while tracking", || {
+        let r = gaze.read();
+        let both = r.status == GazeStatus::Tracking && r.newest.is_some();
+        *seen.borrow_mut() = Some(r);
+        both
+    });
+    let r = seen.into_inner().unwrap();
     assert_eq!((r.usable, r.estimate()), (false, None));
     assert_eq!(r.why_none(), Some(crate::NoEstimate::Unsure));
     assert_eq!(r.newest.map(|e| e.monitor), Some(MonitorId(6)));

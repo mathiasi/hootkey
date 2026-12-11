@@ -489,8 +489,9 @@ where
         );
 
         let deadline = at.saturating_add(self.config.snapshot_budget);
-        // In the choice's order, so the target's hints reach the screen
-        // first; the rest as the monitors are listed.
+        // In the choice's order, so the target's hints are sent first; each
+        // overlay draws on its own thread, so which screen shows them first
+        // isn't settled here. The rest as the monitors are listed.
         let mut order: Vec<MonitorId> = self.monitors.iter().map(|m| m.id).collect();
         let ranked = choice.order;
         order.sort_by_key(|id| {
