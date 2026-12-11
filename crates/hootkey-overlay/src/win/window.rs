@@ -221,19 +221,21 @@ pub fn thread_id() -> u32 {
     unsafe { GetCurrentThreadId() }
 }
 
-fn post(tid: u32, msg: u32) {
+fn post(tid: u32, msg: u32) -> Result<(), String> {
     // SAFETY: a message without pointers; it fails if the thread is gone.
-    let _ = unsafe { PostThreadMessageW(tid, msg, WPARAM(0), LPARAM(0)) };
+    unsafe { PostThreadMessageW(tid, msg, WPARAM(0), LPARAM(0)) }
+        .map_err(|e| format!("PostThreadMessageW: {e}"))
 }
 
-/// Has that thread's [`message_loop`] look at its commands.
-pub fn wake(tid: u32) {
-    post(tid, WM_APP_COMMANDS);
+/// Has that thread's [`message_loop`] look at its commands; an error if it
+/// can't be told, such as when it has gone.
+pub fn wake(tid: u32) -> Result<(), String> {
+    post(tid, WM_APP_COMMANDS)
 }
 
 /// Ends that thread's [`message_loop`].
 pub fn quit(tid: u32) {
-    post(tid, WM_QUIT);
+    let _ = post(tid, WM_QUIT);
 }
 
 /// This thread's message loop, until [`quit`]. `on_wake` runs for each

@@ -16,17 +16,18 @@
 //! the cameras takes a moment.
 //!
 //! Calibration needs hints running: it draws on their overlays and grabs
-//! the keyboard through their hook. A pause, the lock or new displays end
-//! it. Its samples are for the dots drawn: each dot's time starts when its
+//! the keyboard through their hook. A pause, the lock, new displays or a
+//! full-screen app in front end it. Its samples are for the dots drawn: each dot's time starts when its
 //! overlay says it was drawn, a dot that can't be drawn ends it, and the
 //! displays are read again before it is saved.
 
 #![forbid(unsafe_code)]
 
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 
-use hootkey_core::{Monitor, PhysicalKey, Timestamp};
+use hootkey_core::{Monitor, MonitorId, PhysicalKey, Timestamp};
 use hootkey_gaze::win::monitor_device;
 use hootkey_gaze::{
     Calibration, CalibrationEvent, Change, Check, Finished, Flow, FlowTiming, Sound, View,
@@ -36,7 +37,7 @@ use hootkey_input::{HookEvent, KeyboardGrab};
 use hootkey_overlay::OverlayRenderer;
 use hootkey_overlay::win::monitors;
 
-use super::{App, TIMER_CALIBRATE, TIMER_NOTE, sys};
+use super::{App, DISPLAY_MESSAGES, TIMER_CALIBRATE, TIMER_NOTE, TIMER_NOTE_DRAWN, sys};
 use crate::exits;
 use crate::invokes::Target;
 
@@ -44,6 +45,8 @@ use crate::invokes::Target;
 pub const TICK_MS: u32 = 50;
 /// How long a note or the report stays up, unless a key closes it.
 pub const NOTE_FOR_MS: u32 = 30_000;
+/// How long a note has to be drawn, as a dot has: the keyboard waits on it.
+pub const NOTE_DRAWN_MS: u32 = 3_000;
 
 /// The last line of every note.
 const CLOSE: &str = "Any key closes this.";
@@ -62,6 +65,18 @@ pub struct Dots {
     events: Receiver<CalibrationEvent>,
     /// The dot last sent to the overlay, so only a change is sent.
     sent: Option<View>,
+    /// [`DISPLAY_MESSAGES`] at the start: a display change since, even one
+    /// undone before Hootkey looked, means nothing is saved.
+    displays: u64,
+}
+
+/// The monitor a note goes on: the primary, or the first.
+fn note_monitor(monitors: &[Monitor]) -> Option<MonitorId> {
+    monitors
+        .iter()
+        .find(|m| m.primary)
+        .or(monitors.first())
+        .map(|m| m.id)
 }
 
 /// The tone for a sound: higher for the samples' start, as Spike N's
@@ -162,6 +177,7 @@ impl App {
             g.control().calibrate(tx);
         }
         self.window.kill_timer(TIMER_NOTE);
+        self.window.kill_timer(TIMER_NOTE_DRAWN);
         self.grab(true);
         let names: Vec<u32> = flow.monitors().iter().map(|m| m.id.0).collect();
         tracing::info!(monitors = ?names, dots = flow.dots(), "gaze: calibrating");
@@ -169,6 +185,7 @@ impl App {
             flow,
             events,
             sent: None,
+            displays: DISPLAY_MESSAGES.load(Ordering::SeqCst),
         })));
         self.calibration_tick();
         self.show_state();
@@ -182,6 +199,10 @@ impl App {
             self.window.kill_timer(TIMER_CALIBRATE);
             return;
         };
+        // The tick's time, read before the overlay is asked: a dot drawn by
+        // then is seen, as the overlay times a draw under the lock it is
+        // read under, so a dot drawn in time isn't timed out.
+        let now = Timestamp::now();
         // Whether the dot is up yet, before the frames read since: those
         // read after it was drawn then count for it.
         if let Some(View::Dot { monitor, at, .. }) = &dots.sent
@@ -192,7 +213,7 @@ impl App {
         for e in dots.events.try_iter() {
             dots.flow.event(e);
         }
-        let tick = dots.flow.tick(Timestamp::now());
+        let tick = dots.flow.tick(now);
         if let Some(s) = tick.sound {
             let (hz, ms) = tone(s);
             sys::beep(hz, ms);
@@ -256,8 +277,13 @@ impl App {
         };
         let saved = match &finished.report {
             // A display change is handled 500 ms late, so the dots can end
-            // first: their samples may be for monitors that have moved.
-            Ok(_) if !displays_unchanged(&finished.calibration) => {
+            // first: their samples may be for monitors that have moved. One
+            // undone within those 500 ms is never handled, so any change
+            // Windows sent counts, not only one still there.
+            Ok(_)
+                if DISPLAY_MESSAGES.load(Ordering::SeqCst) != dots.displays
+                    || !displays_unchanged(&finished.calibration) =>
+            {
                 Err("the displays changed during it".to_owned())
             }
             Ok(_) => {
@@ -299,28 +325,35 @@ impl App {
 
     /// Shows `text` on the primary monitor, with the keyboard grabbed so
     /// that any key closes it, for [`NOTE_FOR_MS`] at most. A note the
-    /// overlay refuses lets the keyboard go: a key would close a note that
-    /// isn't there.
+    /// overlay refuses, or one whose timer Windows refuses, lets the
+    /// keyboard go: a key would close a note that isn't there, and nothing
+    /// would take it down but a key. So does one not drawn in
+    /// [`NOTE_DRAWN_MS`], as [`App::check_calibration_note`] finds.
     fn show_calibration_note(&mut self, text: &str) {
         let Some(r) = self.running.as_mut() else {
             self.calibrate = None;
             return;
         };
-        let primary = r
-            .engine
-            .monitors()
-            .iter()
-            .find(|m| m.primary)
-            .or(r.engine.monitors().first())
-            .map(|m| m.id);
+        let primary = note_monitor(r.engine.monitors());
         let overlay = &mut r.engine.parts_mut().overlay;
         overlay.hide_all();
-        let shown = primary.map_or_else(
+        let mut shown = primary.map_or_else(
             || Err("there is no monitor".to_owned()),
             |m| overlay.show_note(m, text).map_err(|e| e.to_string()),
         );
+        for (timer, ms) in [(TIMER_NOTE, NOTE_FOR_MS), (TIMER_NOTE_DRAWN, NOTE_DRAWN_MS)] {
+            if shown.is_ok() {
+                shown = self
+                    .window
+                    .try_set_timer(timer, ms)
+                    .map_err(|e| format!("its timer couldn't start: {e}"));
+            }
+        }
         if let Err(e) = shown {
             tracing::warn!("gaze: the calibration's note: {e}");
+            self.window.kill_timer(TIMER_NOTE);
+            self.window.kill_timer(TIMER_NOTE_DRAWN);
+            overlay.hide_all();
             self.calibrate = None;
             self.grab(false);
             self.show_state();
@@ -328,13 +361,32 @@ impl App {
         }
         self.grab(true);
         self.calibrate = Some(Calibrate::Note);
-        self.window.set_timer(TIMER_NOTE, NOTE_FOR_MS);
         self.show_state();
+    }
+
+    /// [`NOTE_DRAWN_MS`] after a note went up: one not drawn by then, such
+    /// as one its render thread couldn't lay out, lets the keyboard go.
+    pub(super) fn check_calibration_note(&mut self) {
+        if !matches!(self.calibrate, Some(Calibrate::Note)) {
+            return;
+        }
+        let drawn = self.running.as_ref().and_then(|r| {
+            let m = note_monitor(r.engine.monitors())?;
+            r.engine.parts().overlay.note_drawn(m)
+        });
+        if drawn.is_none() {
+            tracing::warn!(
+                "gaze: the calibration's note wasn't drawn in {} s",
+                NOTE_DRAWN_MS / 1000
+            );
+            self.close_calibration_note();
+        }
     }
 
     /// Takes the note down and lets the keyboard go.
     pub(super) fn close_calibration_note(&mut self) {
         self.window.kill_timer(TIMER_NOTE);
+        self.window.kill_timer(TIMER_NOTE_DRAWN);
         if !matches!(self.calibrate, Some(Calibrate::Note)) {
             return;
         }
@@ -359,6 +411,7 @@ impl App {
             None => return,
         }
         self.window.kill_timer(TIMER_NOTE);
+        self.window.kill_timer(TIMER_NOTE_DRAWN);
         if let Some(r) = self.running.as_mut() {
             r.engine.parts_mut().overlay.hide_all();
         }

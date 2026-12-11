@@ -173,6 +173,15 @@ pub trait OverlayRenderer {
         let _ = (monitor, at);
         None
     }
+
+    /// When the note [`OverlayRenderer::show_note`] last put on `monitor`
+    /// was handed to the compositor. None until then, if it couldn't be
+    /// drawn, once it has been replaced or taken down, and on a backend
+    /// without notes. A note the keyboard waits on is checked here.
+    fn note_drawn(&self, monitor: MonitorId) -> Option<Timestamp> {
+        let _ = monitor;
+        None
+    }
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -283,6 +292,7 @@ mod tests {
             Err(OverlayError::Unsupported(m))
         );
         assert_eq!(HintsOnly.target_drawn(m, Point::new(1, 2)), None);
+        assert_eq!(HintsOnly.note_drawn(m), None);
     }
 
     #[test]

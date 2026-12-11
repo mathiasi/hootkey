@@ -1545,6 +1545,17 @@ fn dropping_the_source_closes_the_camera() {
     control.set_paused(true);
 }
 
+/// Clears a gate of the fake camera's when dropped. Made after the
+/// [`Gaze`], it drops first, so an assertion that fails with the gate set
+/// doesn't leave the thread held in it while the test unwinds.
+struct Gate<'a>(&'a AtomicBool);
+
+impl Drop for Gate<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Waits up to 5 s for `n` frames on a calibration's channel, and gives
 /// every event read on the way.
 fn events(rx: &Receiver<CalibrationEvent>, n: usize) -> Vec<CalibrationEvent> {
@@ -1632,15 +1643,25 @@ fn calibrating_goes_through_the_trays_pause_but_not_the_lock() {
     let (tx, rx) = channel();
     control.calibrate(tx);
     events(&rx, 2);
+    // Each resume opens the camera again, and its frames come from that
+    // open: the first event after the resume says so, as nothing read
+    // before the pause is left.
+    let resumed = |opens: u32| {
+        let got = events(&rx, 2);
+        assert!(matches!(got[0], CalibrationEvent::Opened { .. }), "{got:?}");
+        assert_eq!(world.opens.load(Ordering::SeqCst), opens);
+    };
     control.set_locked(true);
     assert_eq!(gaze.status(), GazeStatus::Paused);
     until("closed", || !world.open_now.load(Ordering::SeqCst));
+    while rx.try_recv().is_ok() {}
     control.set_locked(false);
-    events(&rx, 2);
+    resumed(2);
     control.set_asleep(true);
     until("closed", || !world.open_now.load(Ordering::SeqCst));
+    while rx.try_recv().is_ok() {}
     control.set_asleep(false);
-    events(&rx, 2);
+    resumed(3);
     // Ended, it goes back to the tray's pause.
     control.end_calibration();
     assert_eq!(gaze.status(), GazeStatus::Paused);
@@ -1689,6 +1710,7 @@ fn a_new_calibration_gets_the_frames_and_the_old_one_none() {
 #[test]
 fn a_replaced_calibration_gets_no_frame_from_a_read_under_way() {
     let (_gaze, control, world, _file) = start("calibrate-late-frame");
+    let _gate = Gate(&world.hang);
     let (tx1, rx1) = channel();
     control.calibrate(tx1);
     events(&rx1, 1);
@@ -1714,8 +1736,41 @@ fn a_replaced_calibration_gets_no_frame_from_a_read_under_way() {
 }
 
 #[test]
+fn a_paused_calibration_gets_no_frame_from_a_read_under_way() {
+    let (_gaze, control, world, _file) = start("calibrate-paused-frame");
+    let _gate = Gate(&world.hang);
+    let (tx, rx) = channel();
+    control.calibrate(tx);
+    events(&rx, 1);
+    // A read is under way when the lock pauses the calibration.
+    world.hang.store(true, Ordering::SeqCst);
+    until("held", || world.held.load(Ordering::SeqCst));
+    control.set_locked(true);
+    while rx.try_recv().is_ok() {}
+    let delivered = world.delivered.load(Ordering::SeqCst);
+    *lock(&world.passes) += 1;
+    until("the held frame", || {
+        world.delivered.load(Ordering::SeqCst) > delivered
+    });
+    world.hang.store(false, Ordering::SeqCst);
+    until("closed", || !world.open_now.load(Ordering::SeqCst));
+    // Its frame went nowhere, though the calibration goes on.
+    let left: Vec<_> = rx.try_iter().collect();
+    assert!(
+        !left
+            .iter()
+            .any(|e| matches!(e, CalibrationEvent::Frame { .. })),
+        "{left:?}"
+    );
+    control.set_locked(false);
+    events(&rx, 2);
+    control.end_calibration();
+}
+
+#[test]
 fn a_calibration_hears_of_a_lost_camera_before_it_closes() {
     let (_gaze, control, world, _file) = start("calibrate-lost-early");
+    let _gate = Gate(&world.close_gate);
     let (tx, rx) = channel();
     control.calibrate(tx);
     events(&rx, 1);

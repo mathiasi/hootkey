@@ -50,8 +50,9 @@ impl OverlayLog {
 pub struct MockOverlay {
     prepared: Vec<MonitorId>,
     log: OverlayLog,
-    /// Each monitor's dot, and when it was drawn: at once, here.
-    drawn: HashMap<MonitorId, (Point, Timestamp)>,
+    /// Each monitor's dot, or its note (None), and when it was drawn: at
+    /// once, here.
+    drawn: HashMap<MonitorId, (Option<Point>, Timestamp)>,
 }
 
 impl MockOverlay {
@@ -109,8 +110,8 @@ impl OverlayRenderer for MockOverlay {
             at,
             caption: caption.to_owned(),
         });
-        if self.drawn.get(&monitor).is_none_or(|&(p, _)| p != at) {
-            self.drawn.insert(monitor, (at, Timestamp::now()));
+        if self.drawn.get(&monitor).is_none_or(|&(p, _)| p != Some(at)) {
+            self.drawn.insert(monitor, (Some(at), Timestamp::now()));
         }
         Ok(())
     }
@@ -123,14 +124,22 @@ impl OverlayRenderer for MockOverlay {
             monitor,
             text: text.to_owned(),
         });
-        self.drawn.remove(&monitor);
+        // Each note is drawn afresh.
+        self.drawn.insert(monitor, (None, Timestamp::now()));
         Ok(())
     }
 
     fn target_drawn(&self, monitor: MonitorId, at: Point) -> Option<Timestamp> {
         self.drawn
             .get(&monitor)
-            .filter(|&&(p, _)| p == at)
+            .filter(|&&(p, _)| p == Some(at))
+            .map(|&(_, t)| t)
+    }
+
+    fn note_drawn(&self, monitor: MonitorId) -> Option<Timestamp> {
+        self.drawn
+            .get(&monitor)
+            .filter(|&&(p, _)| p.is_none())
             .map(|&(_, t)| t)
     }
 }
@@ -189,9 +198,12 @@ mod tests {
             .unwrap();
         assert_eq!(overlay.target_drawn(MonitorId(1), at), drawn);
         assert_eq!(overlay.target_drawn(MonitorId(1), Point::new(1, 1)), None);
+        assert_eq!(overlay.note_drawn(MonitorId(1)), None);
         overlay.show_note(MonitorId(1), "Saved").unwrap();
         assert_eq!(overlay.target_drawn(MonitorId(1), at), None);
+        assert!(overlay.note_drawn(MonitorId(1)).is_some());
         overlay.hide_all();
+        assert_eq!(overlay.note_drawn(MonitorId(1)), None);
         assert_eq!(
             overlay.log().calls(),
             [
