@@ -358,6 +358,10 @@ impl Backoff {
 
 #[derive(Debug, Default)]
 struct Control {
+    /// The open camera's [`Wake`](crate::camera::Wake), while the thread
+    /// reads it: each change the thread must see ends its wait for a frame
+    /// (D-071).
+    waker: Option<Arc<dyn crate::camera::Wake>>,
     inputs: Inputs,
     monitors: Vec<Monitor>,
     stop: bool,
@@ -384,10 +388,6 @@ struct Shared {
     /// When the thread last read a frame or started the camera,
     /// [`Timestamp`] nanoseconds.
     progress: AtomicU64,
-    /// The open camera's [`Wake`](crate::camera::Wake), while the thread
-    /// reads it: each change the thread must see ends its wait for a frame
-    /// (D-071).
-    waker: Mutex<Option<Arc<dyn crate::camera::Wake>>>,
     slot: Slot,
     min_confidence: f32,
     idle_after: Duration,
@@ -426,7 +426,7 @@ impl Shared {
             self.wanted.store(want_code(after), Ordering::SeqCst);
             self.generation.fetch_add(1, Ordering::SeqCst);
             self.changed.notify_all();
-            if let Some(w) = lock(&self.waker).as_ref() {
+            if let Some(w) = &c.waker {
                 w.wake();
             }
         }
@@ -567,7 +567,6 @@ impl Gaze {
             status: AtomicU64::new(u64::from(status_code(GazeStatus::Off))),
             progress: AtomicU64::new(Timestamp::now().0),
             activated_at: AtomicU64::new(Timestamp::now().0),
-            waker: Mutex::new(None),
             slot: Slot::default(),
             min_confidence: config.tuning.min_confidence,
             idle_after: timing.idle,
@@ -680,21 +679,21 @@ enum Ended {
     ModelsFailed(String),
 }
 
-/// The camera's [`Wake`](crate::camera::Wake), in [`Shared`] while the
+/// The camera's [`Wake`](crate::camera::Wake), in the control while the
 /// thread reads it, so a change ends the read's wait at once (D-071).
 /// Taken out when the read ends, before the camera closes.
 struct Reading(Arc<Shared>);
 
 impl Reading {
     fn new(shared: &Arc<Shared>, wake: Arc<dyn crate::camera::Wake>) -> Self {
-        *lock(&shared.waker) = Some(wake);
+        lock(&shared.control).waker = Some(wake);
         Self(Arc::clone(shared))
     }
 }
 
 impl Drop for Reading {
     fn drop(&mut self) {
-        *lock(&self.0.waker) = None;
+        lock(&self.0.control).waker = None;
     }
 }
 
