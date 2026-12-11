@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.2.1](https://github.com/mathiasi/hootkey/compare/v0.2.0...v0.2.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* end a hint session on a mouse click or scroll, or when another app or Space comes to the front (D-064) ([#67](https://github.com/mathiasi/hootkey/issues/67)) ([9aab6e0](https://github.com/mathiasi/hootkey/commit/9aab6e0132ed12727e2df72e4ad6000fd253e7fe))
+* F13 to F24 as the hotkey (F13 to F20 on the Mac), and the owl's dot for a bad config value (D-065) ([#68](https://github.com/mathiasi/hootkey/issues/68)) ([8d2123d](https://github.com/mathiasi/hootkey/commit/8d2123db67867183985bca2aafd9be1c94782ae6))
+* **mac:** the Dock's hints after a display change, and saving hints for reports ([#65](https://github.com/mathiasi/hootkey/issues/65)) ([d76e4d3](https://github.com/mathiasi/hootkey/commit/d76e4d3c20aebe816ecd47810189a6143247dcd1))
+* the Mac's hints with ⌘⇧5's screenshot UI up and in Mission Control (D-062) ([#64](https://github.com/mathiasi/hootkey/issues/64)) ([03083c7](https://github.com/mathiasi/hootkey/commit/03083c785bc85092668186279ec229070c6617f5))
+
 ## [0.2.0](https://github.com/mathiasi/hootkey/compare/v0.1.0...v0.2.0) (2026-12-10)
 
 

@@ -305,7 +305,7 @@ checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 
 [[package]]
 name = "hootkey"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "block2",
  "dispatch2",
@@ -342,7 +342,7 @@ dependencies = [
 
 [[package]]
 name = "hootkey-a11y"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hootkey-core",
  "libc",
@@ -357,7 +357,7 @@ dependencies = [
 
 [[package]]
 name = "hootkey-bench"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hootkey-a11y",
  "hootkey-core",
@@ -371,7 +371,7 @@ dependencies = [
 
 [[package]]
 name = "hootkey-capture"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hootkey-core",
  "hootkey-overlay",
@@ -382,14 +382,14 @@ dependencies = [
 
 [[package]]
 name = "hootkey-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "hootkey-engine"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "enigo",
  "hootkey-a11y",
@@ -411,14 +411,14 @@ dependencies = [
 
 [[package]]
 name = "hootkey-gaze"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hootkey-core",
 ]
 
 [[package]]
 name = "hootkey-input"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "enigo",
  "hootkey-core",
@@ -431,7 +431,7 @@ dependencies = [
 
 [[package]]
 name = "hootkey-overlay"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hootkey-core",
  "hootkey-input",
@@ -449,7 +449,7 @@ dependencies = [
 
 [[package]]
 name = "hootkey-tilecache"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hootkey-core",
  "hootkey-vision",
@@ -459,7 +459,7 @@ dependencies = [
 
 [[package]]
 name = "hootkey-vision"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hootkey-core",
  "thiserror",
