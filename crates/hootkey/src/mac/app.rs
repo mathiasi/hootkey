@@ -39,7 +39,7 @@ use hootkey_input::mac::{
     ClickSeen, ClickWatch, GrabRelease, MacInjector, MacKeyboard, MacLayout, TapState,
     accessibility_trusted, secure_input,
 };
-use hootkey_input::{HookEvent, KeyboardGrab, KeyboardLayout};
+use hootkey_input::{HookEvent, InputError, KeyboardGrab, KeyboardLayout, macremap};
 use hootkey_overlay::mac::{MacOverlay, monitors};
 use hootkey_overlay::{LabelFont, Presented, Style, label_texts};
 use objc2::MainThreadMarker;
@@ -56,6 +56,7 @@ use super::access::AccessWindow;
 use super::clicks::{self, Checks};
 use super::displays::{self, SETTLE, Settle, Watch};
 use super::front::{self, Front};
+use super::guard::{self, Guard};
 use super::hint_dump;
 use super::measure::{self, MarkerSeen, Measure};
 use super::menu::{Command, MenuBar, State};
@@ -190,6 +191,29 @@ struct App {
     watchdog: Option<Thread>,
     /// Providers being ended.
     stopping: Vec<JoinHandle<()>>,
+    /// Puts Caps Lock back if Hootkey ends without doing so (D-072).
+    /// Started with the first remap, and again if it ended.
+    caps_guard: Option<Guard>,
+    /// Whether this run holds the instance lock. Without it another Hootkey
+    /// may be running, whose remap a leftover scan could take for an ended
+    /// run's, so neither the scan nor a remap is done.
+    instance_held: bool,
+}
+
+/// Logs what was done with each remap of Caps Lock left over. Says whether
+/// any is still left.
+fn log_leftovers(done: Vec<Result<String, String>>) -> bool {
+    let mut left = false;
+    for done in done {
+        match done {
+            Ok(what) => tracing::warn!("a remap of Caps Lock was left over: {what}"),
+            Err(e) => {
+                left = true;
+                tracing::error!("a remap of Caps Lock was left over and couldn't be put back: {e}");
+            }
+        }
+    }
+    left
 }
 
 fn action_name(a: Action) -> &'static str {
@@ -263,6 +287,22 @@ impl App {
             }
             return;
         }
+        let needs_remap = macremap::needs_remap(self.settings.hotkey);
+        // Before the guard: one started now would share an unresolved
+        // leftover's name if that run had this process's ID.
+        let leftovers = if needs_remap {
+            self.resolve_leftovers()
+        } else {
+            Ok(())
+        };
+        if needs_remap && leftovers.is_ok() && !self.caps_guard.as_mut().is_some_and(Guard::alive) {
+            match Guard::spawn(&self.paths.caps_lock_remap()) {
+                Ok(guard) => self.caps_guard = Some(guard),
+                Err(e) => tracing::warn!(
+                    "couldn't start the Caps Lock guard, so a crash would leave Caps Lock as F18 until the next start: {e}"
+                ),
+            }
+        }
         let monitors = monitors(self.mtm);
         let a11y = match kept {
             Some(a11y) => {
@@ -274,7 +314,8 @@ impl App {
                 .map_err(|e| format!("accessibility: {e}")),
         };
         let built = a11y.and_then(|a11y| {
-            self.build(monitors, a11y.clone())
+            leftovers
+                .and_then(|()| self.build(monitors, a11y.clone()))
                 .inspect_err(|_| self.retire(a11y))
         });
         match built {
@@ -296,6 +337,33 @@ impl App {
         }
     }
 
+    /// Before each remap and its guard: puts back what other runs left,
+    /// since the start's scan too, as an example may have left one since,
+    /// and refuses the remap while any is left. Until this run's first guard
+    /// starts, a file with its process ID is an earlier run's; after, it's
+    /// this run's, and skipped. A hotkey without Caps Lock doesn't come here.
+    fn resolve_leftovers(&self) -> Result<(), String> {
+        if !self.instance_held {
+            return Err(
+                "keyboard tap: without the instance lock, another Hootkey may be remapping Caps Lock, \
+                 so this one doesn't; hotkey = \"Cmd+Shift+Space\" in the config needs no remap"
+                    .into(),
+            );
+        }
+        if log_leftovers(guard::restore_leftovers(
+            &self.paths,
+            self.caps_guard.is_some(),
+        )) {
+            return Err(
+                "keyboard tap: another run's Caps Lock remap, left over or still going, couldn't \
+                 be put back, so Caps Lock isn't remapped until it is (see above); \
+                 hotkey = \"Cmd+Shift+Space\" in the config needs no remap"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
     fn build(&self, monitors: Vec<Monitor>, a11y: Arc<MacA11y>) -> Result<Running, String> {
         let dog = self.watchdog.clone();
         let waker = move || {
@@ -305,9 +373,15 @@ impl App {
             }
         };
         let mut keyboard = MacKeyboard::with_waker(waker).map_err(|e| format!("keyboard: {e}"))?;
+        keyboard.set_restore_file(self.paths.caps_lock_remap());
         keyboard
             .start(self.settings.hotkey, self.hook_tx.clone())
-            .map_err(|e| format!("keyboard tap: {e}"))?;
+            .map_err(|e| match e {
+                InputError::Remap(_) => format!(
+                    "keyboard tap: {e}; hotkey = \"Cmd+Shift+Space\" in the config needs no remap"
+                ),
+                e => format!("keyboard tap: {e}"),
+            })?;
         let layout = MacLayout::new(keyboard.last_keyboard())
             .map_err(|e| format!("keyboard layout: {e}"))?;
         let glyphs: Vec<char> = self
@@ -1071,6 +1145,14 @@ pub fn run(measure: bool) -> ExitCode {
     // Only for the one instance that runs: these files are its record.
     exits::install_panic_hook(paths.exits());
     let run_file = begin_run(&paths);
+    // Before anything maps Caps Lock: remaps that runs, and their guards,
+    // ended without putting back.
+    // Only with the instance lock: without it, a running Hootkey's remap
+    // could be taken for one left over.
+    let instance_held = _instance.is_some();
+    if instance_held {
+        log_leftovers(guard::restore_leftovers(&paths, false));
+    }
     if measure && !measure::allowed() {
         // Lists Hootkey under Screen Recording, switched off.
         measure::ask();
@@ -1133,6 +1215,8 @@ pub fn run(measure: bool) -> ExitCode {
         watched,
         watchdog,
         stopping: Vec::new(),
+        caps_guard: None,
+        instance_held,
     };
     APP.with(|a| *a.borrow_mut() = Some(app));
 
@@ -1167,6 +1251,9 @@ pub fn run(measure: bool) -> ExitCode {
         // The tap and the panels go, then the item in the menu bar.
         app.shut();
         app.join_stopping();
+        if let Some(guard) = app.caps_guard.take() {
+            guard.end();
+        }
         app.log_walks();
         drop(app.menu.take());
         app.access.hide();

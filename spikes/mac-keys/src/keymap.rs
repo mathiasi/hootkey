@@ -7,6 +7,8 @@ use hootkey_input::scancode;
 
 pub const CAPS_LOCK: u16 = 0x39;
 pub const ESCAPE: u16 = 0x35;
+/// `kVK_F18`: what Caps Lock becomes in `remap`.
+pub const F18: u16 = 0x4F;
 /// The two keys that ISO and ANSI keyboards swap; see [`table`].
 pub const ISO_SECTION: u16 = 0x0A;
 pub const ANSI_GRAVE: u16 = 0x32;

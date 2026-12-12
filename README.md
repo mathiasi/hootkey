@@ -28,7 +28,7 @@ Download the zip for your system from [Releases](https://github.com/mathiasi/hoo
 
 ## Using it
 
-1. Press the **hotkey**.
+1. Press the **hotkey**: **Caps Lock** by default. On macOS, Hootkey maps Caps Lock to F18 while it listens and puts it back when it stops, so **Shift + Caps Lock** switches caps lock. A config written by Hootkey 0.2 on macOS says `hotkey = "Cmd+Shift+Space"`; change it to `"CapsLock"` to switch.
 2. Type a label to click it. Hold **Shift** on its last key for a right click, **Ctrl** for a double click, or **Alt** (**Option** on macOS) to only move the cursor there.
 3. **Esc** cancels. So does clicking or scrolling, or another app, Space or desktop coming to the front. Just after the hints show, Hootkey notes the window under each label. If that window has since moved or gone, or another is over it, typing the label clicks nothing.
 

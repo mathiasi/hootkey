@@ -8,7 +8,12 @@
 //!   mac-keys caps   [--swallow]   what Caps Lock sends, and whether
 //!                                 dropping it stops the toggle
 //!   mac-keys grab [HOTKEY]        M1's grab.rs on real keys: caps,
-//!                                 cmd-shift-space or ctrl-option-space
+//!                                 cmd-shift-space, ctrl-option-space or f18
+//!   mac-keys remap                Caps Lock remapped to F18 at the HID level,
+//!                                 then the grab with F18 as the hotkey
+//!   mac-keys unmap                puts back a mapping a remap left behind
+//!   mac-keys mapping              the HID-level key mapping now
+//!   mac-keys caps-set             each way of switching caps lock by hand
 //!   mac-keys inject               1,000 injected keys while grabbed
 //!   mac-keys slow                 how slow a callback may be
 //!   mac-keys secure               what a tap sees in a password field
@@ -25,6 +30,10 @@
 //! system-wide when Accessibility is revoked while an active tap runs, so
 //! never change Accessibility while this runs.
 //!
+//! `remap` changes a system-wide setting that outlives this process. It
+//! saves the original first, and puts it back when it ends; its watchdog
+//! puts it back if this process dies, and `unmap` if both do.
+//!
 //! No typed key is printed or written: only counts, times, and which events
 //! Caps Lock and the modifiers send. `swap` keeps the code of two keys
 //! only, `kVK_ISO_Section` and `kVK_ANSI_Grave`, and counts the rest.
@@ -37,6 +46,8 @@ mod carbon;
 mod clicks;
 #[cfg(target_os = "macos")]
 mod clock;
+#[cfg(target_os = "macos")]
+mod hid;
 #[cfg(target_os = "macos")]
 mod keymap;
 #[cfg(target_os = "macos")]
@@ -55,7 +66,8 @@ fn main() -> ExitCode {
 #[cfg(target_os = "macos")]
 const USAGE: &str = "usage: mac-keys check [--prompt] | taps | layout
        mac-keys caps   [--swallow] [--seconds N]
-       mac-keys grab   [caps|cmd-shift-space|ctrl-option-space] [--seconds N]
+       mac-keys grab   [caps|cmd-shift-space|ctrl-option-space|f18] [--seconds N]
+       mac-keys remap  [--seconds N] | unmap | mapping | caps-set
        mac-keys inject [--count N]
        mac-keys slow   [--seconds N]
        mac-keys secure [--seconds N]
@@ -121,6 +133,76 @@ fn main() -> ExitCode {
     if o.command == "watchdog" {
         tap::watchdog(&o.rest);
         return ExitCode::SUCCESS;
+    }
+    // These two only talk to the HID system.
+    if o.command == "unmap" {
+        // A remap holds this while it runs, whichever build it is: one from
+        // another binary wouldn't pass `is_spike`, and its file would look
+        // abandoned.
+        let _no_remap = match hid::RunLock::take() {
+            Ok(lock) => lock,
+            Err(e) => {
+                eprintln!("{e}; its mapping is left to it");
+                return ExitCode::FAILURE;
+            }
+        };
+        // Hootkey's: while it or an example has Caps Lock, this leaves it.
+        let remapper = match hid::RemapLock::take() {
+            Ok(lock) => lock,
+            Err(e) => {
+                eprintln!("{e}; its mapping is left to it");
+                return ExitCode::FAILURE;
+            }
+        };
+        let (done, running) = match hid::restore_abandoned(&remapper, |pid| {
+            i32::try_from(pid).is_ok_and(tap::is_spike)
+        }) {
+            Ok(found) => found,
+            Err(e) => {
+                eprintln!("couldn't look for originals to put back: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        for what in &done {
+            println!("{what}");
+        }
+        for pid in &running {
+            println!("run {pid} still runs; its mapping is left to it");
+        }
+        if done.is_empty() && running.is_empty() {
+            println!("nothing to put back");
+        }
+        return if done.iter().any(|d| d.contains("couldn't")) {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        };
+    }
+    if o.command == "mapping" {
+        return match hid::describe() {
+            Ok(text) => {
+                print!("{text}");
+                match hid::restore_files() {
+                    Ok(files) => {
+                        for (pid, file) in files {
+                            println!(
+                                "run {pid}'s original waits to be put back in {}",
+                                file.display()
+                            );
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("couldn't look for originals to put back: {e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
     }
     let Some(mtm) = MainThreadMarker::new() else {
         return ExitCode::FAILURE;
