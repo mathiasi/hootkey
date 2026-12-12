@@ -197,22 +197,10 @@ impl Keyboard<'_> {
         owned(unsafe { IOHIDServiceClientCopyProperty(raw(&*self.service), raw(&*key)) })
     }
 
-    /// No value is no mapping only if the keyboard filter, which keeps the
-    /// mapping, answers for caps lock's state right after: a read that
-    /// failed gives no value too, and taken for "no mapping" it would let
-    /// a put-back skip a keyboard still on F18 and delete the saved file.
-    /// Caps lock's state comes from the filter each time, about 0.2 ms here
-    /// as the mapping does; a property such as `PrimaryUsagePage` comes
-    /// from the client's copy, in 0.01 ms, and proves nothing. Never proof
-    /// of a write: [`Keyboard::written`] is for that.
+    /// Its mapping now ([`read_mapping`]). Never proof of a write:
+    /// [`Keyboard::written`] is for that.
     fn mapping(&self) -> Result<Mapping, String> {
-        let value = self.property(KEY);
-        if value.is_none() && self.property(CAPS_STATE).is_none() {
-            return Err(
-                "the keyboard's mapping can't be read, and its filter doesn't answer".into(),
-            );
-        }
-        mapping_from_cf(value)
+        read_mapping(|key| self.property(key))
     }
 
     /// Whether the keyboard reads `want` back as a value. A mapping that was
@@ -228,6 +216,35 @@ impl Keyboard<'_> {
         let key = CFString::from_str(key);
         // SAFETY: a live service client, a CFString key and a CF value.
         unsafe { IOHIDServiceClientSetProperty(raw(&*self.service), raw(&*key), value) != 0 }
+    }
+}
+
+/// A keyboard's mapping through `read`, its property reads. No value is no
+/// mapping only if the keyboard filter, which keeps the mapping, answers for
+/// caps lock's state, and the mapping, read again after that, still gives
+/// none; anything else is an error, so nothing is written and a saved file
+/// stays. A read that failed gives no value too, and taken for "no mapping"
+/// it would let a put-back skip a keyboard still on F18 and delete the
+/// file; a failed read passing would take two failed mapping reads either
+/// side of one that answered. Caps lock's state comes from the filter each
+/// time, about 0.2 ms here as the mapping does; `PrimaryUsagePage` comes
+/// from the client's copy in 0.01 ms and proves nothing.
+///
+/// No value can't simply count as unproven: a keyboard connected after the
+/// remap reads none (Spike I), and a put-back that could never finish
+/// would keep its file, and so refuse the remap, for good.
+fn read_mapping(
+    mut read: impl FnMut(&str) -> Option<CFRetained<CFType>>,
+) -> Result<Mapping, String> {
+    if let Some(value) = read(KEY) {
+        return mapping_from_cf(Some(value));
+    }
+    if read(CAPS_STATE).is_none() {
+        return Err("the keyboard's mapping can't be read, and its filter doesn't answer".into());
+    }
+    match read(KEY) {
+        Some(value) => mapping_from_cf(Some(value)),
+        None => Ok(Mapping::default()),
     }
 }
 
@@ -865,4 +882,61 @@ pub fn set_caps_lock(on: bool) -> Result<&'static str, String> {
         ));
     }
     Ok("each keyboard service")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use objc2_core_foundation::Type;
+
+    use super::*;
+
+    type Read = Option<CFRetained<CFType>>;
+
+    /// Property reads that answer from `answers` in turn, and note which
+    /// keys were asked.
+    fn reads(answers: Vec<Read>) -> (impl FnMut(&str) -> Read, Rc<RefCell<Vec<String>>>) {
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let log = asked.clone();
+        let mut answers = answers.into_iter();
+        let read = move |key: &str| {
+            log.borrow_mut().push(key.to_string());
+            answers.next().flatten()
+        };
+        (read, asked)
+    }
+
+    fn state() -> Read {
+        let value: &CFType = CFBoolean::new(false);
+        Some(value.retain())
+    }
+
+    fn array(mapping: &Mapping) -> Read {
+        let value: &CFType = &mapping_to_cf(mapping);
+        Some(value.retain())
+    }
+
+    #[test]
+    fn no_mapping_value_counts_only_when_the_filter_answers_and_it_reads_none_again() {
+        let f18 = Mapping::default().merged();
+        // A value is read as it is.
+        let (read, asked) = reads(vec![array(&f18)]);
+        assert_eq!(read_mapping(read), Ok(f18.clone()));
+        assert_eq!(*asked.borrow(), [KEY]);
+        // None, the filter answers, none again: no mapping.
+        let (read, asked) = reads(vec![None, state(), None]);
+        assert_eq!(read_mapping(read), Ok(Mapping::default()));
+        assert_eq!(*asked.borrow(), [KEY, CAPS_STATE, KEY]);
+        // The first mapping read failed and the second gives F18: still on
+        // F18, not taken for put back.
+        let (read, _) = reads(vec![None, state(), array(&f18)]);
+        assert_eq!(read_mapping(read), Ok(f18));
+        // The filter doesn't answer: an error, so nothing is written and
+        // the saved file stays.
+        let (read, asked) = reads(vec![None, None]);
+        assert!(read_mapping(read).is_err());
+        assert_eq!(*asked.borrow(), [KEY, CAPS_STATE]);
+    }
 }
