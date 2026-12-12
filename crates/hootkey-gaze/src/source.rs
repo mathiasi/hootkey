@@ -882,6 +882,8 @@ struct Outcome {
     detected: bool,
     /// A model failed on it.
     model_failed: bool,
+    /// It gave an estimate sure enough for the engine to use.
+    sure: bool,
 }
 
 /// The thread's own state.
@@ -1221,6 +1223,10 @@ impl<P: Platform> Worker<P> {
         // frame: a try that fails again is the next warning's to say.
         let mut quiet = matches!(self.said, Some((GazeStatus::Lost, _)));
         let mut first_logged = false;
+        // The first estimate the engine could use since the camera opened
+        // is logged once, for the toggle check (M4's step 8).
+        let mut sure_logged = false;
+        let min_confidence = self.config.tuning.min_confidence;
         // When the camera last gave a frame gaze can use, and since when
         // every frame's models have failed.
         let mut last_frame = Instant::now();
@@ -1335,7 +1341,9 @@ impl<P: Platform> Worker<P> {
                 o.face = pose.is_some();
                 match &mut sink {
                     Sink::Track(tracker) => {
-                        slot.publish(pose.and_then(|p| tracker.update(at, p.angles())), tag);
+                        let estimate = pose.and_then(|p| tracker.update(at, p.angles()));
+                        o.sure = estimate.is_some_and(|e| e.confidence >= min_confidence);
+                        slot.publish(estimate, tag);
                     }
                     Sink::Calibrate(n) => {
                         shared.tell_frame(
@@ -1421,6 +1429,13 @@ impl<P: Platform> Worker<P> {
                         first_frame_ms = opened.elapsed().as_millis() as u64,
                         "gaze is reading {}",
                         info.name
+                    );
+                }
+                if o.sure && !sure_logged {
+                    sure_logged = true;
+                    tracing::info!(
+                        first_estimate_ms = opened.elapsed().as_millis() as u64,
+                        "gaze has its first estimate since opening the camera"
                     );
                 }
                 if let Some(e) = &model_error

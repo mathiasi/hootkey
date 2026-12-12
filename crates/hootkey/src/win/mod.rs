@@ -369,8 +369,10 @@ impl App {
             Command::TogglePause => {
                 self.paused = !self.paused;
                 if self.paused {
-                    self.stop();
+                    // Before hints stop, so the line marks the click: the
+                    // toggle check times the camera's release from it.
                     tracing::info!("paused");
+                    self.stop();
                 } else {
                     self.start();
                 }
