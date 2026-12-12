@@ -347,17 +347,27 @@ impl App {
     /// would take it down but a key. So does one not drawn in
     /// [`NOTE_DRAWN_MS`], as [`App::check_calibration_note`] finds.
     fn show_calibration_note(&mut self, text: &str) {
+        // A full-screen app that came to the front while this thread was
+        // busy, as during a slow save, isn't handled yet: its foreground
+        // event waits for this thread. Checked afresh, it keeps the note
+        // off, as the note would cover it.
+        self.check_fullscreen();
         let Some(r) = self.running.as_mut() else {
             self.calibrate = None;
             return;
         };
+        let fullscreen = r.fullscreen.is_some();
         let primary = note_monitor(r.engine.monitors());
         let overlay = &mut r.engine.parts_mut().overlay;
         overlay.hide_all();
-        let mut shown = primary.map_or_else(
-            || Err("there is no monitor".to_owned()),
-            |m| overlay.show_note(m, text).map_err(|e| e.to_string()),
-        );
+        let mut shown = if fullscreen {
+            Err("not shown, as a full-screen app is in front".to_owned())
+        } else {
+            primary.map_or_else(
+                || Err("there is no monitor".to_owned()),
+                |m| overlay.show_note(m, text).map_err(|e| e.to_string()),
+            )
+        };
         for (timer, ms) in [(TIMER_NOTE, NOTE_FOR_MS), (TIMER_NOTE_DRAWN, NOTE_DRAWN_MS)] {
             if shown.is_ok() {
                 shown = self
