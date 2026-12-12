@@ -2,6 +2,31 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-073 · 2026-12-12 · On Windows, the watchdog gives back a grab the main thread stops answering in, and hides the hints with it, from its own thread; nothing ends the process
+
+- **Context:** D-033 gave the Mac a watchdog and left Windows "until M2 ends". Windows' keyboard hook has a thread of its own too, and grabs at the hotkey before the main thread has done anything, so a hung main thread swallowed every key until the process ended. `exits.rs`'s stall watch only logged `stuck` and `unstuck`, after 15 s. Issue #80, from the code review of `main` at 0726eab.
+- **Options:**
+  - With hints up: end the process, as the Mac does, through `TerminateProcess`; or hide them from the watchdog's thread. Windows allows that, as each monitor's overlay has a render thread of its own that takes its commands through a channel.
+  - When to hide them: after 12 checks (3 s), where the Mac ends; or with the release, after 4 (1 s). Once the grab is released, keys go to the app under the hints, so the labels can't be used.
+  - The main thread's answer: the one-second timer that raised the beat; or a message posted for each question. Windows makes `WM_TIMER` only when the queue is empty, so at 250 ms the timer would miss checks during an ordinary grab, and the watchdog would release it.
+- **Measurements:**
+  - **The hang check,** 2026-12-12, a release build with `--features stall` and the user's config, with the user's OK. A script injected Caps Lock, and asked Windows every 50 ms whether an injected left Shift went down: a key the hook swallows never does. One run of each case.
+    - Hints up, then `hootkey stall`: Shift got through 1,246 ms after `hootkey stall` was started, counting that process's own start. `exits.jsonl` had `stuck`, then `released` 265 ms later ("the keyboard and the hints, after 4 checks without an answer"), then `unstuck` ("after 7 checks") 20.0 s after that. A screenshot after Shift got through, with the main thread still held, showed no hints. Once the main thread answered, the invoke ended with the outcome `released`.
+    - `hootkey stall`, then the hotkey 1 s later: Shift was swallowed at first and got through 1,091 ms after the hotkey. `released` said "the keyboard", and `unstuck` came 20.0 s later. The hints the held-up hotkey put up once the main thread answered were cancelled with the outcome `released`.
+    - Caps Lock's state was the same after both.
+  - **Unit tests,** run on Windows, and linted for Linux and the Mac. The watchdog's tests run with both ways of taking hints down: a main thread that answers is left alone. With `Hints::Hide`, a hung one with the keyboard grabbed and hints up is logged `stuck` after 3 checks and released, keyboard and hints, after 4; it is never ended, and once the main thread answers, `unstuck` is logged. Hints up without a grab are released alone after 4. With `Hints::End`, the Mac's results are as before. `GrabRelease` ends a `WinKeyboard`'s grab, and the overlay's `Hider` says when hints, a dot or a note are up, and sends each render thread a hide.
+- **Decision:**
+  - **The grab goes as on the Mac (D-033):** after 4 checks at 250 ms without an answer (1 s), the watchdog releases it, and again at each check if the hotkey grabs again during the stall. The hook's waker wakes the watchdog when a grab starts. Idle, a stall is only logged, after 3 checks at 5 s.
+  - **Hints, calibration's dot and its note are hidden in the same check,** from the watchdog's thread: the overlay's `Hider` sends a hide straight to each monitor's render thread. Nothing ends the process, so a Hootkey whose main thread comes back goes on. The line in `exits.jsonl` is `released`, which says what went: the keyboard, the keyboard and the hints, or the hints. Windows writes no `ended`. Hiding, and hiding with the release, chosen by the user on 2026-12-12.
+  - **The platform-free watchdog takes the platform's way with hints:** `Hints::End` for the Mac, `Hints::Hide` for Windows. `Watched::end` became `take_down`, which ends the process on the Mac and hides the hints on Windows.
+  - **The main thread answers a posted `WM_APP` message** in the window procedure, so it answers in a nested loop such as the tray menu too. The timer no longer raises the beat.
+  - **Once the main thread answers again,** at the end of its next pump, after the key presses waiting: unless the hotkey has grabbed again since, a calibration ends, and hints up are cancelled with the invoke outcome `released`. That includes hints a hotkey pressed during the stall put up without a grab.
+  - **`exits::Stall` is gone:** the watchdog does its work on both platforms.
+  - **`hootkey stall`, with the `stall` feature,** asks the running Hootkey to hold its main thread for 20 s, as SIGUSR1 does on the Mac. It is never in a build for use.
+
+  Accepted by the user on 2026-12-12.
+- **Not measured:** a real hang, rather than a main thread held in a sleep; whether 1 s feels right on Windows; how long the hints a held-up hotkey puts up stay before they go. A main thread that never comes back leaves a Hootkey whose tray doesn't answer, and whose hotkey swallows keys until the next check, at most 250 ms; `stuck` in `exits.jsonl` says so.
+
 ## D-072 · 2026-12-11 · Caps Lock is the hotkey on every platform: on the Mac, Hootkey maps it to F18 in `UserKeyMapping` while its tap listens, and puts it back however it ends
 
 - **Context:** D-032 made ⌘⇧Space the Mac's hotkey, because an event tap can't stop Caps Lock switching caps lock. Spike I's run 8 ([I-keys.md](spikes/I-keys.md), "Caps Lock remapped") found that Caps Lock mapped to F18 in `UserKeyMapping` passes the rule's two counts: macOS applies the mapping before it delays Caps Lock and switches caps lock, and an ordinary signed app can set it. On 2026-12-11 you chose Caps Lock, remapped, as the Mac's default. Left open: who owns the mapping, which outlives the process; how it is put back when Hootkey dies; what Caps Lock does where Hootkey can't see keys; and what Shift + Caps Lock does.
@@ -1524,7 +1549,7 @@ Chosen by the user on 2026-12-02, and the rule's numbers accepted the same day.
 - **Options:** release the grab only while hints are up; release it whenever it's grabbed; end the process in either case.
 - **Measurements:** none of a real hang, and the times are still a first guess. The watchdog's tests, 2026-11-27, on Linux and the Mac: a main thread that answers is left alone; a hung one with the keyboard grabbed and hints up is logged `stuck` after 3 checks, released after 4 and ended after 12; a grab that starts while the watchdog sleeps its idle pace wakes it.
 - **Decision:** after 4 checks at 250 ms without an answer (1 s), the grab is released whenever it's held, and again at each check if the hotkey grabs again during the hang. After 12 (3 s) with hints up, the process ends through `_exit`: a normal exit runs cleanup that might wait on the hung main thread, and an abort may bring up macOS's crash dialog. Idle, a stall is only logged, after 3 checks at 5 s, as on Windows. Checks are counted, not timed, so standby doesn't look like a hang. The tap's waker wakes the watchdog when a grab starts. Chosen by the user on 2026-11-27.
-- **Not measured:** a real hang; whether 1 s and 3 s feel right in use. Windows has the same risk, since its hook has a thread of its own too; left until M2 ends.
+- **Not measured:** a real hang; whether 1 s and 3 s feel right in use. Windows has the same risk, since its hook has a thread of its own too; left until M2 ends. (D-073 gave Windows the watchdog, which hides the hints rather than ending the process.)
 
 ## D-032 · 2026-11-26 · On macOS, keys come from an event tap; the hotkey is ⌘⇧Space
 

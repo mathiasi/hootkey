@@ -10,7 +10,9 @@
 //! off, one capture thread per monitor and vision's worker
 //! ([`hootkey_engine::vision`]). With `--measure`, the capture threads also
 //! watch for the overlay's marker. With `gaze` on, or once the camera was
-//! calibrated, the gaze thread ([`gaze`]).
+//! calibrated, the gaze thread ([`gaze`]). The watchdog ([`watched`]),
+//! which gives back the keyboard and hides the hints if the main thread
+//! stops answering.
 
 mod calibrate;
 mod gaze;
@@ -18,6 +20,7 @@ mod measure;
 mod sys;
 mod tray;
 mod walks;
+mod watched;
 
 use std::cell::{Cell, RefCell};
 use std::fs::{File, OpenOptions};
@@ -27,8 +30,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::thread::{self, JoinHandle, Thread};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use hootkey_a11y::win::{
     Composed, Config as A11yConfig, WalkReport, WinA11y, foreground_exe, foreground_window,
@@ -52,7 +55,7 @@ use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::prelude::*;
 
 use crate::config::{self, HintFont, HintStyle, Settings};
-use crate::exits::{self, ExitLine, RunFile, Stall, StallChange};
+use crate::exits::{self, RunFile};
 use crate::invokes::{ChoiceRecord, InvokeRecord, RefreshRecord, Target};
 use crate::paths::Paths;
 use calibrate::Calibrate;
@@ -102,12 +105,6 @@ static ASLEEP: AtomicBool = AtomicBool::new(false);
 /// Whether [`LOCKED`] is the session's state now: read once registered for
 /// its changes ([`App::watch_session`]), or a change reported since.
 static LOCK_KNOWN: AtomicBool = AtomicBool::new(false);
-
-/// Raised by the one-second timer, so it stands still if the main thread
-/// stops handling messages.
-static BEAT: AtomicU64 = AtomicU64::new(0);
-/// How often the stall check looks at [`BEAT`].
-const STALL_CHECK: Duration = Duration::from_secs(5);
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -216,6 +213,10 @@ struct App {
     checks_rx: Receiver<(u64, Check)>,
     /// Checks of `gaze.json` started, so only the newest one's answer counts.
     checks: u64,
+    /// What the watchdog checks: the running engine's keyboard and overlay.
+    watched: watched::Slot,
+    /// The watchdog's thread, for the hook's waker to wake at a grab.
+    watchdog: Option<Thread>,
 }
 
 fn style(s: &HintStyle) -> Style {
@@ -339,6 +340,35 @@ impl App {
         let checks: Vec<(u64, Check)> = self.checks_rx.try_iter().collect();
         for (n, check) in checks {
             self.apply_check(n, check);
+        }
+        // After the key presses, which may have shown hints the watchdog's
+        // release left without a grab.
+        if watched::take_released() {
+            self.released();
+        }
+    }
+
+    /// The watchdog released the grab, or hid the hints, while the main
+    /// thread didn't answer (D-073). Keys reach the apps again, so hints or
+    /// a calibration still going end, unless the hotkey has grabbed again
+    /// since.
+    fn released(&mut self) {
+        let Some(r) = &self.running else {
+            return;
+        };
+        if r.engine.parts().keyboard.is_grabbed() {
+            return;
+        }
+        if self.calibrate.is_some() {
+            self.cancel_calibration("the main thread stopped answering");
+        }
+        let Some(r) = &mut self.running else {
+            return;
+        };
+        if r.engine.is_showing() {
+            r.engine.cancel();
+            tracing::warn!("the keyboard was released with hints up; they're taken down");
+            self.finish_invoke("released", Timestamp::now(), Target::default());
         }
     }
 
@@ -473,7 +503,13 @@ impl App {
         overlay.set_readable(vision_wanted && READ_ON_OVERLAY);
 
         let window = self.window;
-        let mut keyboard = WinKeyboard::with_waker(move || window.wake());
+        let dog = self.watchdog.clone();
+        let mut keyboard = WinKeyboard::with_waker(move || {
+            window.wake();
+            if let Some(dog) = &dog {
+                dog.unpark();
+            }
+        });
         keyboard
             .start(self.settings.hotkey, self.hook_tx.clone())
             .map_err(|e| format!("keyboard hook: {e}"))?;
@@ -491,6 +527,11 @@ impl App {
         let mut engine = Engine::new(self.settings.engine.clone(), monitors, parts)
             .map_err(|e| e.to_string())?;
         tracing::info!(monitors = count, "engine started");
+        // After `Engine::new`, which started the hook and the render threads.
+        self.watched.set(Some(watched::Watching {
+            grab: engine.parts().keyboard.grab_release(),
+            hints: engine.parts().overlay.hider(),
+        }));
         // Hints work without vision: capture failing isn't a problem to show.
         let vision = vision_wanted.then(|| {
             let measure = self.measure.then_some(&self.seen_tx);
@@ -517,6 +558,8 @@ impl App {
     fn stop(&mut self) {
         // It draws on the overlays and grabs through the hook, which go now.
         self.cancel_calibration("hints stopped");
+        // Before them: its handles reach their threads.
+        self.watched.set(None);
         if let Some(mut r) = self.running.take() {
             let vision = r.vision.take();
             drop(r);
@@ -1039,36 +1082,6 @@ fn log_traffic(t: &sys::Traffic) {
     );
 }
 
-/// Logs when the main thread stops handling messages, and when it resumes.
-/// It only watches, and ends with the process.
-fn watch_main_thread(exits_path: std::path::PathBuf) {
-    let spawned = thread::Builder::new()
-        .name("hootkey-watch".into())
-        .spawn(move || {
-            let mut stall = Stall::default();
-            loop {
-                thread::sleep(STALL_CHECK);
-                let Some(change) = stall.check(BEAT.load(Ordering::Relaxed)) else {
-                    continue;
-                };
-                let line = match change {
-                    StallChange::Stuck => ExitLine::new(
-                        "stuck",
-                        format!("no message handled for {} checks", Stall::LIMIT),
-                    ),
-                    StallChange::Unstuck(n) => {
-                        ExitLine::new("unstuck", format!("after {n} checks"))
-                    }
-                };
-                let _ = line.append(&exits_path);
-                tracing::warn!(kind = %line.kind, "the main thread: {}", line.message);
-            }
-        });
-    if let Err(e) = spawned {
-        tracing::warn!("can't watch the main thread: {e}");
-    }
-}
-
 /// What the app window is told, on the main thread.
 fn on_message(window: AppWindow, message: Message) {
     match message {
@@ -1085,8 +1098,12 @@ fn on_message(window: AppWindow, message: Message) {
                 let _ = window.quit();
             }
         }
+        // Answered here, not in the app: the main thread is alive while a
+        // nested loop has it.
+        Message::Beat => watched::answer(),
+        #[cfg(feature = "stall")]
+        Message::Stall => stall(),
         Message::Timer(TIMER_TICK) => {
-            BEAT.fetch_add(1, Ordering::Relaxed);
             with_app(App::tick);
         }
         Message::Timer(TIMER_WALKS) => {
@@ -1197,6 +1214,32 @@ pub fn quit_running() -> Result<bool, String> {
     }
 }
 
+/// How long `hootkey stall` holds the main thread, with the `stall` feature.
+#[cfg(feature = "stall")]
+pub const STALL: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Asks a running Hootkey to hold its main thread for [`STALL`], as a hung
+/// one would. `Ok(false)` if none is running.
+#[cfg(feature = "stall")]
+pub fn stall_running() -> Result<bool, String> {
+    match AppWindow::find() {
+        Some(window) => window.stall().map(|()| true),
+        None => Ok(false),
+    }
+}
+
+/// The `stall` feature: `hootkey stall` holds the main thread for [`STALL`],
+/// to see the watchdog give back the keyboard and hide the hints (D-073).
+#[cfg(feature = "stall")]
+fn stall() {
+    tracing::warn!(
+        seconds = STALL.as_secs(),
+        "`hootkey stall`: holding the main thread"
+    );
+    thread::sleep(STALL);
+    tracing::info!("the main thread goes on after `hootkey stall`");
+}
+
 /// Starts this run's record, and logs it if the run before never ended.
 fn begin_run(paths: &Paths) -> Option<RunFile> {
     match RunFile::begin(&paths.run(), std::process::id(), exits::unix_ms()) {
@@ -1292,6 +1335,11 @@ pub fn run(measure: bool) -> ExitCode {
     let (walks_tx, walks_rx) = channel();
     let (seen_tx, seen_rx) = channel();
     let (checks_tx, checks_rx) = channel();
+    // Before the first start, whose hook wakes it.
+    let watched = watched::Slot::default();
+    let watchdog = watched::start(exits_path, watched.clone(), window);
+    #[cfg(feature = "stall")]
+    tracing::warn!("built with the stall feature: `hootkey stall` holds the main thread");
     let mut app = App {
         window,
         paths,
@@ -1329,6 +1377,8 @@ pub fn run(measure: bool) -> ExitCode {
         checks_tx,
         checks_rx,
         checks: 0,
+        watched,
+        watchdog,
     };
     // Before the first start, so Hootkey never starts on a locked session.
     app.watch_session();
@@ -1350,7 +1400,6 @@ pub fn run(measure: bool) -> ExitCode {
     if sent.is_none() {
         tracing::warn!("can't count the messages sent to the main thread");
     }
-    watch_main_thread(exits_path);
     sys::message_loop();
     drop(sent);
     drop(foreground);

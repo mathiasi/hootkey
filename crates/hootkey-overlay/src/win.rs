@@ -12,6 +12,10 @@
 //! suspended (really hidden), and a show then renders before showing the
 //! window.
 //!
+//! [`WinOverlay::hider`] takes them down from another thread, as the app's
+//! watchdog does when the main thread stops answering (D-073): each render
+//! thread takes the hide straight from it.
+//!
 //! Calibration (M4) draws on the same windows: a dot with a caption under
 //! it, or a note at the middle of the monitor, in the labels' font and
 //! colours, made opaque, with their keyline if they have one: a style with
@@ -24,6 +28,7 @@
 pub(crate) mod gpu;
 mod window;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -226,6 +231,39 @@ pub struct WinOverlay {
     threads: Vec<OverlayThread>,
     /// The last [`Command::Target`]'s number, on any monitor.
     requests: u64,
+    /// Whether hints, a dot or a note were sent and not taken down since.
+    shown: Arc<AtomicBool>,
+}
+
+/// Takes down what a [`WinOverlay`] shows from any thread, as
+/// [`OverlayRenderer::hide_all`] does, and says whether anything is up.
+/// The render threads take the hide straight from it, so it works while the
+/// overlay's own thread is busy.
+///
+/// Good until the overlay's next [`OverlayRenderer::prepare`] or its drop,
+/// which end the threads it knows: drop it first.
+#[derive(Clone, Debug)]
+pub struct Hider {
+    shown: Arc<AtomicBool>,
+    /// Each render thread's commands, and its id to wake it.
+    threads: Vec<(Sender<Command>, u32)>,
+}
+
+impl Hider {
+    /// Whether hints, a calibration dot or a note were sent and not taken
+    /// down since.
+    pub fn shown(&self) -> bool {
+        self.shown.load(Ordering::Acquire)
+    }
+
+    pub fn hide(&self) {
+        self.shown.store(false, Ordering::Release);
+        for (commands, tid) in &self.threads {
+            if commands.send(Command::Hide).is_ok() {
+                let _ = window::wake(*tid);
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for WinOverlay {
@@ -252,6 +290,21 @@ impl WinOverlay {
             readable: false,
             threads: Vec::new(),
             requests: 0,
+            shown: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// For another thread to take the hints down. Take it after
+    /// [`OverlayRenderer::prepare`], which starts the render threads it
+    /// reaches.
+    pub fn hider(&self) -> Hider {
+        Hider {
+            shown: Arc::clone(&self.shown),
+            threads: self
+                .threads
+                .iter()
+                .map(|t| (t.commands.clone(), t.tid))
+                .collect(),
         }
     }
 
@@ -312,6 +365,7 @@ impl WinOverlay {
     }
 
     fn stop(&mut self) {
+        self.shown.store(false, Ordering::Release);
         for t in self.threads.drain(..) {
             // Its window goes with it.
             window::quit(t.tid);
@@ -383,6 +437,7 @@ impl OverlayRenderer for WinOverlay {
         let t = self.thread_mut(monitor)?;
         t.sent = None;
         t.send(Command::Show(hints.to_vec()));
+        self.shown.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -394,6 +449,7 @@ impl OverlayRenderer for WinOverlay {
     }
 
     fn hide_all(&mut self) {
+        self.shown.store(false, Ordering::Release);
         for t in &mut self.threads {
             t.sent = None;
             t.send(Command::Hide);
@@ -418,6 +474,7 @@ impl OverlayRenderer for WinOverlay {
         t.sent = Some((Some(at), request));
         let sent = t.try_send(Command::Target(Some(at), caption.to_owned(), request));
         self.requests = self.requests.max(request);
+        self.shown.store(true, Ordering::Release);
         sent
     }
 
@@ -426,7 +483,9 @@ impl OverlayRenderer for WinOverlay {
         let request = self.requests;
         let t = self.thread_mut(monitor)?;
         t.sent = Some((None, request));
-        t.try_send(Command::Target(None, text.to_owned(), request))
+        let sent = t.try_send(Command::Target(None, text.to_owned(), request));
+        self.shown.store(true, Ordering::Release);
+        sent
     }
 
     /// The dot last sent to that monitor, if it is at `at` and was drawn:
@@ -1034,6 +1093,40 @@ mod tests {
             assert!(!can_be_fullscreen(class), "{class}");
         }
         assert!(can_be_fullscreen("Chrome_WidgetWin_1"));
+    }
+
+    /// An overlay with one monitor, whose render thread is a channel the
+    /// test reads. Its thread id is no thread's, so wakes fail.
+    fn one_monitor() -> (WinOverlay, Receiver<Command>) {
+        let mut overlay = WinOverlay::new(Style::default(), None);
+        let (commands, rx) = channel();
+        overlay.threads.push(OverlayThread {
+            monitor: MonitorId(1),
+            tid: 0,
+            commands,
+            handle: thread::spawn(|| {}),
+            device: None,
+            drawn: Drawn::default(),
+            sent: None,
+        });
+        (overlay, rx)
+    }
+
+    #[test]
+    fn the_hider_says_what_is_up_and_takes_it_down() {
+        let (mut overlay, commands) = one_monitor();
+        let hider = overlay.hider();
+        assert!(!hider.shown());
+        overlay.show(MonitorId(1), &[]).unwrap();
+        assert!(hider.shown());
+        hider.hide();
+        assert!(!hider.shown());
+        let got: Vec<Command> = commands.try_iter().collect();
+        assert!(matches!(got[..], [Command::Show(_), Command::Hide]));
+
+        overlay.show(MonitorId(1), &[]).unwrap();
+        overlay.hide_all();
+        assert!(!hider.shown(), "the overlay's own hide counts too");
     }
 
     #[test]

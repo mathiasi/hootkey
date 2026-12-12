@@ -10,7 +10,9 @@
 //!   hootkey quit             asks the running Hootkey to quit
 //!
 //! On the Mac, `hootkey caps-lock-guard <file>` is the process the app
-//! starts to put Caps Lock back if it ends without doing so (D-072).
+//! starts to put Caps Lock back if it ends without doing so (D-072). On
+//! Windows, a build with the `stall` feature also has `hootkey stall`, which
+//! holds the running Hootkey's main thread for 20 s (D-073).
 //!
 //! A release build is a Windows GUI app, so it never opens a console. For
 //! `report` it borrows the console of the terminal it was started from.
@@ -38,8 +40,9 @@ mod invokes;
 mod mac;
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 mod paths;
-// The Mac app's (D-033), and platform-free so that it is tested everywhere.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+// The apps' on Windows and the Mac (D-033, D-073), and platform-free so
+// that it is tested everywhere.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 mod watchdog;
 #[cfg(windows)]
 mod win;
@@ -91,6 +94,25 @@ fn report(file: Option<&String>) -> ExitCode {
 #[cfg(windows)]
 fn quit() -> ExitCode {
     match win::quit_running() {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => {
+            out("Hootkey isn't running.");
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            out(&format!(
+                "Hootkey is running, but didn't take the message: {e}"
+            ));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `hootkey stall`: the running Hootkey holds its main thread, as a hung
+/// one would, to see the watchdog at work (D-073).
+#[cfg(all(windows, feature = "stall"))]
+fn stall() -> ExitCode {
+    match win::stall_running() {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => {
             out("Hootkey isn't running.");
@@ -166,6 +188,8 @@ fn main() -> ExitCode {
         None => run(false),
         Some("--measure") => run(true),
         Some("quit") => quit(),
+        #[cfg(all(windows, feature = "stall"))]
+        Some("stall") => stall(),
         #[cfg(target_os = "macos")]
         Some(mac::guard::ARG) => mac::guard::run(args.get(1)),
         Some("report") => report(args.get(1)),
