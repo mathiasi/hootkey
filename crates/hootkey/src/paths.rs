@@ -56,6 +56,22 @@ impl Paths {
     pub fn instance(&self) -> PathBuf {
         self.config.with_file_name("hootkey.pid")
     }
+
+    /// The folder of the Caps Lock remap's files, the config's (D-072):
+    /// each run's saved file, the remap's lock and its owner record.
+    #[cfg(target_os = "macos")]
+    pub fn caps_lock_dir(&self) -> PathBuf {
+        self.config
+            .parent()
+            .map_or_else(PathBuf::new, std::path::Path::to_path_buf)
+    }
+
+    /// Where this run's Caps Lock remap saves the original mapping until
+    /// it's put back ([`hootkey_input::machid::run_file`]).
+    #[cfg(target_os = "macos")]
+    pub fn caps_lock_remap(&self) -> PathBuf {
+        hootkey_input::machid::run_file(&self.caps_lock_dir())
+    }
 }
 
 /// Hootkey's own folder for the config, and the log folder.

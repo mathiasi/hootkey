@@ -9,6 +9,9 @@
 //!                            invokes.jsonl in the log folder by default
 //!   hootkey quit             asks the running Hootkey to quit
 //!
+//! On the Mac, `hootkey caps-lock-guard <file>` is the process the app
+//! starts to put Caps Lock back if it ends without doing so (D-072).
+//!
 //! A release build is a Windows GUI app, so it never opens a console. For
 //! `report` it borrows the console of the terminal it was started from.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
@@ -163,6 +166,8 @@ fn main() -> ExitCode {
         None => run(false),
         Some("--measure") => run(true),
         Some("quit") => quit(),
+        #[cfg(target_os = "macos")]
+        Some(mac::guard::ARG) => mac::guard::run(args.get(1)),
         Some("report") => report(args.get(1)),
         Some("help" | "-h" | "--help") => {
             out(USAGE);

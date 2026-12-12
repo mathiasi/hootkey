@@ -18,6 +18,7 @@ use crate::Options;
 use crate::carbon::{self, Layout};
 use crate::clicks;
 use crate::clock::{self, row};
+use crate::hid;
 use crate::keymap;
 use crate::tap::{self, Log, Mode};
 use crate::ui;
@@ -29,6 +30,8 @@ pub fn dispatch(o: &Options) -> Result<(), String> {
         "layout" => layout(),
         "caps" => caps(o.seconds, o.swallow),
         "grab" => grab(o.seconds, o.rest.first().map_or("caps", String::as_str)),
+        "remap" => remap(o.seconds),
+        "caps-set" => caps_set(),
         "inject" => inject(o.count),
         "slow" => slow(o.seconds),
         "secure" => secure(o.seconds),
@@ -349,6 +352,12 @@ fn grab(seconds: u64, hotkey: &str) -> Result<(), String> {
         .map_err(|_| "the log is poisoned")?
         .clone();
     summary(&log);
+    print_grab(&log, &changes);
+    Ok(())
+}
+
+/// What a grab saw: hotkeys, label keys, the timeline, and what's left down.
+fn print_grab(log: &Log, changes: &CapsChanges) {
     println!(
         "hotkeys {}, label keys reported {}, Alt/Cmd releases disguised {}",
         log.hotkeys, log.reports, log.disguises
@@ -369,7 +378,240 @@ fn grab(seconds: u64, hotkey: &str) -> Result<(), String> {
     );
     sleep(Duration::from_millis(200));
     println!("keys still down by the system's count: {:?}", tap::stuck());
+}
+
+/// A way of setting caps lock tried, whether it was accepted, and caps lock
+/// after it (HID system, session).
+type Try = (&'static str, Result<(), String>, (bool, bool));
+
+/// One Shift + Caps Lock: when it was asked, caps lock before, and each way
+/// tried.
+struct Toggle {
+    at_ns: u64,
+    before: (bool, bool),
+    tries: Vec<Try>,
+}
+
+/// Switches caps lock by hand, trying each way until the HID system's state
+/// follows.
+fn toggle(at_ns: u64) -> Toggle {
+    let before = tap::caps_on();
+    let want = !before.0;
+    let mut tries = Vec::new();
+    for way in hid::CAPS_WAYS {
+        let set = hid::set_caps(way, want);
+        sleep(Duration::from_millis(200));
+        let after = tap::caps_on();
+        tries.push((way, set, after));
+        if after.0 == want {
+            break;
+        }
+    }
+    Toggle {
+        at_ns,
+        before,
+        tries,
+    }
+}
+
+/// Each way of switching caps lock by hand, on and then off again, with
+/// caps lock as the HID system and the session see it after each.
+fn caps_set() -> Result<(), String> {
+    let word = |b: bool| if b { "on" } else { "off" };
+    let start = tap::caps_on();
+    println!(
+        "caps lock at the start: HID {}, session {}",
+        word(start.0),
+        word(start.1)
+    );
+    for way in hid::CAPS_WAYS {
+        for on in [true, false] {
+            let set = hid::set_caps(way, on);
+            sleep(Duration::from_millis(300));
+            let (hid, session) = tap::caps_on();
+            println!(
+                "  {way}, {}: {}; then HID {}, session {}",
+                word(on),
+                match set {
+                    Ok(()) => "accepted".to_string(),
+                    Err(e) => format!("refused: {e}"),
+                },
+                word(hid),
+                word(session)
+            );
+        }
+    }
     Ok(())
+}
+
+/// Spike I, run 8: Caps Lock remapped to F18 at the HID level (`UserKeyMapping`),
+/// below the layer where macOS delays it and toggles caps lock, then the
+/// grab with F18 as the hotkey. Shift + Caps Lock asks for a toggle, which
+/// this sets by hand. The original mapping is saved before anything changes
+/// and put back at the end, by the watchdog, or by `unmap`.
+fn remap(seconds: u64) -> Result<(), String> {
+    needs_trust()?;
+    if tap::caps_on().0 {
+        return Err("caps lock is on; switch it off first".into());
+    }
+    let _only_run = hid::RunLock::take()?;
+    // Hootkey's, held for the whole run: neither remaps while the other has.
+    let remapper = hid::RemapLock::take()?;
+    let (put_back, running) =
+        hid::restore_abandoned(&remapper, |pid| i32::try_from(pid).is_ok_and(tap::is_spike))
+            .map_err(|e| format!("couldn't look for originals to put back: {e}"))?;
+    for what in put_back {
+        eprintln!("an earlier run left a mapping behind; {what}");
+    }
+    if let Some(pid) = running.first() {
+        return Err(format!(
+            "another remap (process {pid}) is running; wait for it to end"
+        ));
+    }
+    let original = hid::current()?;
+    if original.has_remap() {
+        return Err(format!(
+            "Caps Lock is already F18 ({original}), and no original is saved; \
+             put it back with hidutil first"
+        ));
+    }
+    // F18 stands for Caps Lock during the run, so another key going to F18
+    // would start grabs too.
+    if let Some((src, _)) = original.0.iter().find(|&&(_, dst)| dst == hid::F18) {
+        return Err(format!(
+            "0x{src:X} is already mapped to F18 ({original}), which the run needs for Caps Lock"
+        ));
+    }
+    let seconds = seconds.clamp(1, tap::MOST_SECONDS);
+    // Before anything changes, so the original is on screen whatever the
+    // restore file comes to.
+    println!("mapping before: {original}");
+    eprintln!(
+        "to put it back by hand: hidutil property --set '{}'",
+        original.to_json()
+    );
+    tap::spawn_restoring_watchdog(seconds)?;
+    hid::save(&original)?;
+    remapper.set_owner(&hid::run_name(std::process::id()))?;
+    let remapped = hid::Remapped::new(remapper);
+    let way = hid::apply(&original.merged())?;
+    println!("Caps Lock remapped to F18 through {way}");
+    let iso = iso();
+    ui::on_main(ui::open_text)?;
+    sleep(Duration::from_millis(800));
+    if !ui::on_main(ui::text_has_keyboard)? {
+        eprintln!("note: our text window doesn't have the keyboard; click into it first");
+    }
+    eprintln!(
+        "for {seconds} s: Caps Lock, then two letters or Esc; Shift + Caps Lock \
+         toggles caps lock"
+    );
+    let (out, changes) = watch_caps(|| -> Result<_, String> {
+        let running = tap::start_remap(seconds, iso)?;
+        let mut toggles = Vec::new();
+        while !running.finished() {
+            sleep(Duration::from_millis(20));
+            let asked: Vec<u64> = running
+                .shared
+                .log
+                .lock()
+                .map(|l| l.toggles[toggles.len().min(l.toggles.len())..].to_vec())
+                .unwrap_or_default();
+            toggles.extend(asked.into_iter().map(toggle));
+        }
+        // Asked for between the last look and the tap's end: served late,
+        // so that every request asked is in the report.
+        let shared = running.join()?;
+        let late: Vec<u64> = shared
+            .log
+            .lock()
+            .map(|l| l.toggles[toggles.len().min(l.toggles.len())..].to_vec())
+            .unwrap_or_default();
+        toggles.extend(late.into_iter().map(toggle));
+        Ok((shared, toggles))
+    });
+    let typed = ui::on_main(ui::text_length);
+    let _ = ui::on_main(ui::close_text);
+    let restored = remapped.restore();
+    let (shared, toggles) = out?;
+    let log = shared
+        .log
+        .lock()
+        .map_err(|_| "the log is poisoned")?
+        .clone();
+
+    summary(&log);
+    let plain = log.f18_downs.saturating_sub(log.toggles.len());
+    println!(
+        "F18: {} key-downs ({plain} plain, {} with Shift), {} repeats, {} key-ups",
+        log.f18_downs,
+        log.toggles.len(),
+        log.f18_repeats,
+        log.f18_ups
+    );
+    println!(
+        "Caps Lock itself: {} raw presses (subtype 211), {} modifier changes",
+        log.raw_caps, log.caps_flags
+    );
+    print_grab(&log, &changes);
+    let start = changes.first().map_or(0, |c| c.0);
+    let t = |ns: u64| ns.saturating_sub(start) as f64 / 1e9;
+    let word = |b: bool| if b { "on" } else { "off" };
+    println!("\ncaps lock changes:");
+    for (at, (hid, session)) in changes.iter().skip(1) {
+        let asked = toggles
+            .iter()
+            .any(|g| g.at_ns <= *at && *at <= g.at_ns + 1_500_000_000);
+        println!(
+            "  {:6.2} s: HID {}, session {}{}",
+            t(*at),
+            word(*hid),
+            word(*session),
+            if asked { ", asked" } else { ", UNASKED" }
+        );
+    }
+    println!("\nShift + Caps Lock, by hand:");
+    for g in &toggles {
+        println!("  {:6.2} s: caps lock was {}", t(g.at_ns), word(g.before.0));
+        for (way, set, (hid, session)) in &g.tries {
+            let set = match set {
+                Ok(()) => "accepted".to_string(),
+                Err(e) => format!("refused: {e}"),
+            };
+            println!(
+                "      {way}: {set}; then HID {}, session {}",
+                word(*hid),
+                word(*session)
+            );
+        }
+    }
+    if toggles.is_empty() {
+        println!("  none");
+    }
+    match typed {
+        Ok(n) => println!("\ncharacters that reached our window: {n} (not recorded)"),
+        Err(e) => println!("\ncharacters that reached our window: unknown ({e})"),
+    }
+    println!(
+        "mapping now: {}",
+        hid::current().map_or_else(|e| e, |m| m.to_string())
+    );
+    // The run's numbers are printed either way; the command fails unless
+    // the mapping is known to be back.
+    match restored {
+        Ok(Some(what)) => {
+            println!("{what}");
+            Ok(())
+        }
+        Ok(None) => Err(
+            "the run's original was gone before the end, which is wrong; \
+             check the mapping above, and run: mac-keys unmap"
+                .into(),
+        ),
+        Err(e) => Err(format!(
+            "COULDN'T PUT THE MAPPING BACK: {e}; run: mac-keys unmap"
+        )),
+    }
 }
 
 /// Presses `n` keys of the home row at the HID level.

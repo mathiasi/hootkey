@@ -27,6 +27,13 @@
 //! - The tap counts its events, its own time, how old events are when it
 //!   gets them, and its hotkeys, for the app's minute line
 //!   ([`MacKeyboard::take_stats`]).
+//! - With Caps Lock in the hotkey, Caps Lock is mapped to F18 while the tap
+//!   runs (D-072, [`machid`]). macOS switches caps lock before any tap sees
+//!   Caps Lock, but it applies the mapping first, so the tap gets F18 and
+//!   gives `grab.rs` Caps Lock. A remapped Caps Lock that the hotkey doesn't
+//!   take, such as Shift + Caps Lock, is swallowed too, and a thread of its
+//!   own switches caps lock by hand. The callback itself makes no call to
+//!   another process for it.
 //! - Once a second, a thread of its own checks that Hootkey is still allowed
 //!   under Accessibility, and removes the tap as soon as it isn't. Input is
 //!   reported to freeze system-wide when Accessibility is revoked while an
@@ -44,6 +51,9 @@
 //!
 //! With secure input on (a password field has the keyboard), macOS shows a
 //! tap almost no keys, so the hotkey can't work; [`secure_input`] says when.
+//! A remapped Caps Lock would do nothing there either. So the same thread
+//! checks four times a second, and puts the mapping back until secure input
+//! goes off. It also puts the mapping back when Accessibility goes.
 
 #![allow(
     unsafe_code,
@@ -52,10 +62,11 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::ptr::{self, NonNull};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -73,7 +84,9 @@ use objc2_core_graphics::{
 };
 
 use crate::grab::{GrabState, RawKey};
+use crate::machid::{self, CapsRemap};
 use crate::mackeys::{self, KeyboardKind, KindTable};
+use crate::macremap;
 use crate::scancode::ModifierKey;
 use crate::{
     HookEvent, Hotkey, InputError, InputInjector, KeyboardGrab, KeyboardLayout, MouseButton,
@@ -389,6 +402,13 @@ unsafe impl Send for RunLoopRef {}
 
 type Waker = Arc<dyn Fn() + Send + Sync>;
 
+/// What the tap needs of a remap of Caps Lock ([`MacKeyboard::remap_caps_lock`]).
+struct CapsLink {
+    toggle: Sender<u64>,
+    mapped: Arc<AtomicBool>,
+    lifts: Arc<AtomicU64>,
+}
+
 /// What the tap's callback works with. It lives on the tap's thread only.
 struct TapContext {
     grab: RefCell<GrabState>,
@@ -398,6 +418,24 @@ struct TapContext {
     status: Arc<Status>,
     /// The tap itself, to switch it on again from its callback.
     port: OnceCell<CFRetained<CFMachPort>>,
+    /// While Caps Lock is F18: where a press of it that the hotkey doesn't
+    /// take asks for caps lock to be switched, with the remap's lift count
+    /// ([`CapsRemap::asked_now`]).
+    caps_toggle: Option<Sender<u64>>,
+    /// A press of the remapped Caps Lock that switched caps lock is down:
+    /// its repeats and its release are swallowed with it, whatever the
+    /// modifiers do meanwhile, rather than going to `grab.rs`.
+    caps_switching: Cell<bool>,
+    /// A press of the remapped Caps Lock is down, whatever was done with
+    /// it: its release is Caps Lock to `grab.rs` too, even if the mapping
+    /// was lifted meanwhile, or `grab.rs` would keep Caps Lock held.
+    caps_held: Cell<bool>,
+    /// Whether Caps Lock is F18 now ([`CapsRemap::mapped`]): not while
+    /// secure input has lifted it, or a reapply was refused, when an F18 is
+    /// some other key's.
+    caps_mapped: Arc<AtomicBool>,
+    /// How many times the remap was lifted ([`CapsRemap::lifts`]).
+    caps_lifts: Arc<AtomicU64>,
     /// For the age of events.
     timebase: (u32, u32),
 }
@@ -413,6 +451,15 @@ pub struct MacKeyboard {
     thread: Option<(RunLoopRef, JoinHandle<()>)>,
     /// The Accessibility check's thread, which ends when its sender goes.
     trust: Option<(Sender<()>, JoinHandle<()>)>,
+    /// Where a remap saves the original mapping, for the app's guard to put
+    /// back if Hootkey can't.
+    restore_file: Option<PathBuf>,
+    /// Caps Lock mapped to F18, while a hotkey with Caps Lock runs. Shared
+    /// with the Accessibility check's thread, which follows secure input.
+    remap: Arc<Mutex<Option<CapsRemap>>>,
+    /// The thread that switches caps lock for the tap; it ends when the
+    /// tap's sender goes.
+    caps: Option<JoinHandle<()>>,
 }
 
 impl std::fmt::Debug for MacKeyboard {
@@ -441,7 +488,60 @@ impl MacKeyboard {
             status: Arc::new(Status::new()),
             thread: None,
             trust: None,
+            restore_file: None,
+            remap: Arc::new(Mutex::new(None)),
+            caps: None,
         })
+    }
+
+    /// Where a Caps Lock remap saves where Caps Lock went before it changes
+    /// anything ([`CapsRemap::apply`]). Without one, only this process puts
+    /// it back.
+    pub fn set_restore_file(&mut self, path: PathBuf) {
+        self.restore_file = Some(path);
+    }
+
+    /// Maps Caps Lock to F18, and starts the thread that switches caps lock
+    /// for the presses the hotkey doesn't take. Returns what the tap needs.
+    fn remap_caps_lock(&mut self) -> Result<CapsLink, InputError> {
+        let mut remap = CapsRemap::apply(self.restore_file.clone()).map_err(InputError::Remap)?;
+        let (mapped, lifts) = (remap.mapped(), remap.lifts());
+        // On the lock screen, say, rather than at the watch thread's first
+        // look.
+        follow_secure_input(&mut remap, &mut None);
+        *lock(&self.remap) = Some(remap);
+        let (toggle, requests) = channel();
+        let held = self.remap.clone();
+        let spawned = thread::Builder::new()
+            .name("hootkey-caps".into())
+            .spawn(move || switch_caps_lock(&requests, &held));
+        match spawned {
+            Ok(handle) => {
+                self.caps = Some(handle);
+                Ok(CapsLink {
+                    toggle,
+                    mapped,
+                    lifts,
+                })
+            }
+            Err(e) => {
+                self.end_remap();
+                Err(InputError::Os(format!(
+                    "spawning the caps lock thread: {e}"
+                )))
+            }
+        }
+    }
+
+    /// Once the tap's thread is gone: ends the caps lock thread, and puts
+    /// Caps Lock back.
+    fn end_remap(&mut self) {
+        if let Some(handle) = self.caps.take() {
+            let _ = handle.join();
+        }
+        if let Some(remap) = lock(&self.remap).take() {
+            put_back(remap);
+        }
     }
 
     /// `waker` runs on the tap's thread after each event is sent, for
@@ -562,6 +662,48 @@ impl KeyboardGrab for MacKeyboard {
         if !accessibility_trusted() {
             return Err(InputError::NotAllowed);
         }
+        let caps = if macremap::needs_remap(hotkey) {
+            Some(self.remap_caps_lock()?)
+        } else {
+            None
+        };
+        let started = self.start_tap(hotkey, events, caps);
+        if started.is_err() {
+            self.end_remap();
+        }
+        started
+    }
+
+    fn set_grabbed(&self, grabbed: bool) {
+        self.grabbed.store(grabbed, Ordering::Release);
+    }
+
+    fn stop(&mut self) {
+        if let Some((quit, handle)) = self.trust.take() {
+            drop(quit);
+            let _ = handle.join();
+        }
+        if let Some((run_loop, handle)) = self.thread.take() {
+            self.status.stop.store(true, Ordering::Release);
+            run_loop.0.stop();
+            let _ = handle.join();
+        }
+        self.end_remap();
+        self.grabbed.store(false, Ordering::Release);
+    }
+}
+
+impl MacKeyboard {
+    fn start_tap(
+        &mut self,
+        hotkey: Hotkey,
+        events: Sender<HookEvent>,
+        caps: Option<CapsLink>,
+    ) -> Result<(), InputError> {
+        let (caps_toggle, caps_mapped, caps_lifts) = match caps {
+            Some(link) => (Some(link.toggle), link.mapped, link.lifts),
+            None => (None, Arc::default(), Arc::default()),
+        };
         self.status.stop.store(false, Ordering::Release);
         self.events = Some(events.clone());
         let grab = GrabState::new(hotkey, self.grabbed.clone());
@@ -581,6 +723,11 @@ impl KeyboardGrab for MacKeyboard {
                     kinds,
                     status,
                     port: OnceCell::new(),
+                    caps_toggle,
+                    caps_switching: Cell::new(false),
+                    caps_held: Cell::new(false),
+                    caps_mapped,
+                    caps_lifts,
                     timebase: timebase(),
                 };
                 run_tap(&ctx, &ready_tx);
@@ -592,9 +739,10 @@ impl KeyboardGrab for MacKeyboard {
                 let (quit, quitting) = channel();
                 let status = self.status.clone();
                 let grabbed = self.grabbed.clone();
+                let remap = self.remap.clone();
                 let trust = thread::Builder::new()
                     .name("hootkey-keys-trust".into())
-                    .spawn(move || watch_trust(&status, &grabbed, &run_loop, &quitting));
+                    .spawn(move || watch(&status, &grabbed, &run_loop, &remap, &quitting));
                 match trust {
                     Ok(handle) => {
                         self.trust = Some((quit, handle));
@@ -618,23 +766,6 @@ impl KeyboardGrab for MacKeyboard {
             }
         }
     }
-
-    fn set_grabbed(&self, grabbed: bool) {
-        self.grabbed.store(grabbed, Ordering::Release);
-    }
-
-    fn stop(&mut self) {
-        if let Some((quit, handle)) = self.trust.take() {
-            drop(quit);
-            let _ = handle.join();
-        }
-        if let Some((run_loop, handle)) = self.thread.take() {
-            self.status.stop.store(true, Ordering::Release);
-            run_loop.0.stop();
-            let _ = handle.join();
-        }
-        self.grabbed.store(false, Ordering::Release);
-    }
 }
 
 impl Drop for MacKeyboard {
@@ -643,26 +774,119 @@ impl Drop for MacKeyboard {
     }
 }
 
-/// How often Accessibility is checked while the tap runs.
-const TRUST_EVERY: Duration = Duration::from_secs(1);
+/// How often secure input is checked while Caps Lock is F18.
+const WATCH_EVERY: Duration = Duration::from_millis(250);
+/// Accessibility is checked at every fourth look: once a second.
+const TRUST_EVERY: u32 = 4;
 
-/// The Accessibility check's thread: once a second until `quit` goes. When
-/// Hootkey is no longer allowed, the grab ends and the tap's thread is
-/// stopped, which removes the tap.
-fn watch_trust(status: &Status, grabbed: &AtomicBool, tap: &RunLoopRef, quit: &Receiver<()>) {
-    while let Err(RecvTimeoutError::Timeout) = quit.recv_timeout(TRUST_EVERY) {
-        let start = Instant::now();
-        let trusted = accessibility_trusted();
-        status
-            .counts
-            .trust_max_us
-            .fetch_max(us(start.elapsed()), Ordering::Relaxed);
-        if !trusted {
-            grabbed.store(false, Ordering::Release);
-            status.set(TapState::LostAccess);
-            status.stop.store(true, Ordering::Release);
-            tap.0.stop();
-            return;
+/// The Accessibility check's thread, until `quit` goes.
+/// - Once a second it checks Accessibility. When Hootkey is no longer
+///   allowed, the grab ends, the tap's thread is stopped, which removes the
+///   tap, and Caps Lock is put back.
+/// - Four times a second, while Caps Lock is F18, it puts Caps Lock back
+///   while secure input is on, and maps it again after.
+fn watch(
+    status: &Status,
+    grabbed: &AtomicBool,
+    tap: &RunLoopRef,
+    remap: &Mutex<Option<CapsRemap>>,
+    quit: &Receiver<()>,
+) {
+    let mut looks = 0u32;
+    let mut failed = None;
+    while let Err(RecvTimeoutError::Timeout) = quit.recv_timeout(WATCH_EVERY) {
+        looks = looks.wrapping_add(1);
+        if looks.is_multiple_of(TRUST_EVERY) {
+            let start = Instant::now();
+            let trusted = accessibility_trusted();
+            status
+                .counts
+                .trust_max_us
+                .fetch_max(us(start.elapsed()), Ordering::Relaxed);
+            if !trusted {
+                grabbed.store(false, Ordering::Release);
+                status.set(TapState::LostAccess);
+                status.stop.store(true, Ordering::Release);
+                tap.0.stop();
+                if let Some(remap) = lock(remap).take() {
+                    put_back(remap);
+                }
+                return;
+            }
+        }
+        if let Some(remap) = lock(remap).as_mut() {
+            follow_secure_input(remap, &mut failed);
+        }
+    }
+}
+
+/// Puts Caps Lock back while secure input is on, so that Caps Lock switches
+/// caps lock where the tap sees no keys, and maps it to F18 again after.
+/// A lift or reapply that failed, perhaps on some keyboards only, is tried
+/// again at each look until it holds, even if secure input went back
+/// meanwhile. An error is logged once until something changes.
+fn follow_secure_input(remap: &mut CapsRemap, failed: &mut Option<String>) {
+    let secure = secure_input();
+    if remap.settled(secure) {
+        return;
+    }
+    let done = if secure {
+        remap.lift()
+    } else {
+        remap.reapply()
+    };
+    match done {
+        Ok(()) => {
+            *failed = None;
+            let caps_lock = if secure { "itself" } else { "F18 again" };
+            tracing::info!(secure, "secure input: Caps Lock is {caps_lock}");
+        }
+        Err(e) if failed.as_ref() != Some(&e) => {
+            tracing::warn!(secure, "secure input: Caps Lock: {e}");
+            *failed = Some(e);
+        }
+        Err(_) => {}
+    }
+}
+
+fn put_back(remap: CapsRemap) {
+    match remap.restore() {
+        Ok(way) => tracing::info!(way, "Caps Lock put back"),
+        Err(e) => tracing::error!("couldn't put Caps Lock back: {e}"),
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// How long the system takes to show a switch of caps lock, at most: a
+/// request sooner than this after the last switch starts from the state
+/// that switch set. Run 8 saw 20–40 ms from request to change.
+const CAPS_SETTLE: Duration = Duration::from_millis(300);
+
+/// The caps lock thread: one switch for each request from the tap, until
+/// the tap's sender goes. Each is done under `remap`'s lock, and only while
+/// the remap is there and hasn't been lifted since the press
+/// ([`CapsRemap::asked_now`]). So a request still queued when secure input
+/// lifts the mapping is dropped, even if it's mapped again by the time the
+/// request is read, and one queued when losing Accessibility takes the
+/// remap to put back, which lets go of the remap lock, is dropped too, so
+/// caps lock isn't switched after another process may have Caps Lock.
+fn switch_caps_lock(requests: &Receiver<u64>, remap: &Mutex<Option<CapsRemap>>) {
+    let mut last: Option<(bool, Instant)> = None;
+    while let Ok(lifts) = requests.recv() {
+        let held = lock(remap);
+        if !held.as_ref().is_some_and(|r| r.asked_now(lifts)) {
+            continue;
+        }
+        let was = match last {
+            Some((on, at)) if at.elapsed() < CAPS_SETTLE => on,
+            _ => machid::caps_lock_on(),
+        };
+        match machid::set_caps_lock(!was) {
+            Ok(_) => last = Some((!was, Instant::now())),
+            Err(e) => tracing::warn!("couldn't switch caps lock: {e}"),
         }
     }
 }
@@ -777,14 +1001,36 @@ impl TapContext {
         let flags = CGEvent::flags(Some(e)).0;
         let code = CGEvent::integer_value_field(Some(e), CGEventField::KeyboardEventKeycode);
         let code = u16::try_from(code).unwrap_or(u16::MAX);
+        // Caps Lock, while it's F18 (D-072), and the rest of a press that
+        // began then.
+        // Before `caps_mapped`: a lift clears that, then counts.
+        let lifts = self.caps_lifts.load(Ordering::Acquire);
+        let remapped_caps = self.caps_toggle.is_some()
+            && kind != CGEventType::FlagsChanged
+            && code == macremap::KVK_F18
+            && (self.caps_mapped.load(Ordering::Acquire) || self.caps_held.get());
+        if remapped_caps {
+            if kind == CGEventType::KeyDown {
+                self.caps_held.set(true);
+            } else if kind == CGEventType::KeyUp {
+                self.caps_held.set(false);
+            }
+        }
         let keyboard_type =
             CGEvent::integer_value_field(Some(e), CGEventField::KeyboardEventKeyboardType);
         self.status
             .keyboard_type
             .store(keyboard_type, Ordering::Relaxed);
+        if remapped_caps && self.caps_switching.get() {
+            if kind == CGEventType::KeyUp {
+                self.caps_switching.set(false);
+            }
+            return true;
+        }
         let key = if kind == CGEventType::FlagsChanged {
             // Only the eight modifiers. Caps Lock and fn change the flags
             // too, and pass: macOS toggles caps lock whatever a tap does.
+            // A remapped Caps Lock comes as F18 instead.
             let Some(m) = mackeys::modifier(code) else {
                 return false;
             };
@@ -795,8 +1041,13 @@ impl TapContext {
                 at,
             }
         } else if kind == CGEventType::KeyDown || kind == CGEventType::KeyUp {
+            let scan = if remapped_caps {
+                macremap::CAPS_LOCK_SCAN
+            } else {
+                mackeys::to_scan(code, self.kinds.get(keyboard_type))
+            };
             RawKey {
-                scan: mackeys::to_scan(code, self.kinds.get(keyboard_type)),
+                scan,
                 down: kind == CGEventType::KeyDown,
                 at,
             }
@@ -833,7 +1084,20 @@ impl TapContext {
         }
         // `grab.rs` wants the hotkey's own ⌘ or ⌥ release disguised, as
         // Windows needs; the Mac lets it through.
-        decision.swallow && !decision.disguise_release
+        let swallow = decision.swallow && !decision.disguise_release;
+        if remapped_caps {
+            let repeat =
+                CGEvent::integer_value_field(Some(e), CGEventField::KeyboardEventAutorepeat) != 0;
+            if macremap::toggles_caps_lock(swallow, kind == CGEventType::KeyDown, repeat)
+                && let Some(toggle) = &self.caps_toggle
+            {
+                self.caps_switching.set(true);
+                // A closed channel means the keyboard is stopping.
+                let _ = toggle.send(lifts);
+            }
+            return true;
+        }
+        swallow
     }
 }
 

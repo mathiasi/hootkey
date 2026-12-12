@@ -1,20 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The event tap, on a thread of its own, as Hootkey's hook would be. It
 //! ends itself after its time, and a watchdog process kills this one if it
-//! doesn't.
+//! doesn't. For `remap`, the watchdog also puts the Caps Lock mapping back.
 
 use std::ffi::c_void;
+use std::io::Write;
 use std::process::{Command, Stdio};
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle, sleep};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hootkey_core::{Modifiers, PhysicalKey, Timestamp};
 use hootkey_input::grab::{GrabState, RawKey};
-use hootkey_input::scancode::ModifierKey;
+use hootkey_input::scancode::{self, ModifierKey};
 use hootkey_input::{HookEvent, Hotkey};
 use objc2_app_kit::NSEvent;
 use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, kCFRunLoopDefaultMode};
@@ -25,7 +26,8 @@ use objc2_core_graphics::{
 
 use crate::carbon;
 use crate::clock;
-use crate::keymap::{self, CAPS_LOCK, ESCAPE};
+use crate::hid;
+use crate::keymap::{self, CAPS_LOCK, ESCAPE, F18};
 
 /// No tap lives longer, whatever is asked.
 pub const MOST_SECONDS: u64 = 55;
@@ -43,6 +45,10 @@ pub enum Mode {
     Grab,
     /// Grabbed from the start, for injected keys. Only the test ends it.
     Forced,
+    /// Grab's, with Caps Lock remapped to F18 at the HID level and F18 as
+    /// the hotkey. Shift + F18 asks for a caps lock toggle, which the test
+    /// serves off this thread.
+    Remap,
     /// Sleeps longer and longer on each key-down until macOS disables it.
     Slow,
     /// Passes everything; counts what arrives with secure input on.
@@ -102,6 +108,16 @@ pub struct Log {
     pub timeline: Vec<(u64, &'static str, bool)>,
     /// What the timestamps are in: "ticks" or "ns", or None if neither fits.
     pub unit: Option<&'static str>,
+    /// Caps Lock's own presses, by its raw system event (subtype 211).
+    pub raw_caps: usize,
+    /// Caps Lock's modifier changes (FlagsChanged, 0x39).
+    pub caps_flags: usize,
+    /// F18's key-downs, repeats and key-ups, Shift + F18 included.
+    pub f18_downs: usize,
+    pub f18_repeats: usize,
+    pub f18_ups: usize,
+    /// In remap mode: when each Shift + F18 asked for a caps lock toggle.
+    pub toggles: Vec<u64>,
 }
 
 pub struct Shared {
@@ -115,6 +131,9 @@ pub struct Shared {
     run_loop: AtomicPtr<CFRunLoop>,
     /// The slow mode's next delay, in ms; 0 once it is done.
     delay_ms: AtomicU64,
+    /// In remap mode: the F18 press that is down is Shift + Caps Lock's, a
+    /// toggle, so its repeats and key-up are swallowed too.
+    shift_f18: AtomicBool,
 }
 
 impl std::fmt::Debug for Shared {
@@ -140,6 +159,11 @@ impl Running {
         }
     }
 
+    /// Whether the tap has ended, by its time or by [`Running::stop`].
+    pub fn finished(&self) -> bool {
+        self.thread.is_finished()
+    }
+
     /// Waits for the tap to end.
     pub fn join(self) -> Result<Arc<Shared>, String> {
         self.thread
@@ -150,21 +174,89 @@ impl Running {
 }
 
 /// Kills `args[0]` after `args[1]` seconds if it is still this program.
+/// With `args[2]` "restore", it also puts the Caps Lock mapping back once
+/// that process is gone, however it went.
 pub fn watchdog(args: &[String]) {
     let pid: i32 = args.first().and_then(|a| a.parse().ok()).unwrap_or(0);
     let seconds: u64 = args.get(1).and_then(|a| a.parse().ok()).unwrap_or(60);
-    let me = std::env::current_exe().ok();
-    sleep(Duration::from_secs(seconds));
-    // SAFETY: signal 0 only asks whether the process exists.
-    if pid <= 0 || unsafe { libc::kill(pid, 0) } != 0 {
+    if args.get(2).is_some_and(|a| a == "restore") {
+        restoring_watchdog(pid, seconds);
         return;
     }
-    let path = executable(pid);
-    if me.is_some_and(|me| me.to_string_lossy() == path) {
+    sleep(Duration::from_secs(seconds));
+    if is_spike(pid) {
         eprintln!("watchdog: the spike was still running after {seconds} s; killing it");
         // SAFETY: a plain signal to a process that is this program.
         unsafe { libc::kill(pid, libc::SIGKILL) };
     }
+}
+
+/// Puts the mapping back once the spike is gone, killing it first if it
+/// outlives `seconds`. Its stderr is a log file, and it writes with
+/// `writeln!`, which can't panic on a closed pipe as `eprintln!` would.
+fn restoring_watchdog(pid: i32, seconds: u64) {
+    // Ctrl-C, a closed terminal or a plain kill end the spike, not this.
+    // SAFETY: plain signal dispositions, set before any other thread runs.
+    unsafe {
+        libc::signal(libc::SIGINT, libc::SIG_IGN);
+        libc::signal(libc::SIGHUP, libc::SIG_IGN);
+        libc::signal(libc::SIGTERM, libc::SIG_IGN);
+    }
+    let start = Instant::now();
+    let log = |what: String| {
+        let at = start.elapsed().as_secs_f64();
+        let _ = writeln!(std::io::stderr(), "watchdog for {pid}, {at:6.2} s: {what}");
+    };
+    let alive = || is_spike(pid);
+    let deadline = start + Duration::from_secs(seconds);
+    log(format!("watching, for {seconds} s at most"));
+    loop {
+        if !alive() {
+            log("the spike is gone".into());
+            break;
+        }
+        if Instant::now() >= deadline {
+            log(format!(
+                "the spike was still running after {seconds} s; killing it"
+            ));
+            // SAFETY: a plain signal to a process that is this program.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            sleep(Duration::from_millis(200));
+            break;
+        }
+        sleep(Duration::from_millis(100));
+    }
+    // Only this run's own file: another run's is that run's to put back.
+    // Under Hootkey's remap lock, which the run held until it ended.
+    let remapper = match hid::RemapLock::take() {
+        Ok(lock) => lock,
+        Err(e) => {
+            log(format!(
+                "couldn't put the mapping back: {e}; run: mac-keys unmap"
+            ));
+            return;
+        }
+    };
+    match u32::try_from(pid).map(|pid| hid::restore_run(pid, &remapper)) {
+        Ok(Ok(Some(what))) => log(what),
+        Ok(Ok(None)) => log("nothing to put back".into()),
+        Err(_) => log(format!("no run {pid}")),
+        Ok(Err(e)) => log(format!(
+            "couldn't put the mapping back: {e}; run: mac-keys unmap"
+        )),
+    }
+}
+
+/// Whether `pid` is a running process of this program. Both paths are
+/// canonical: `proc_pidpath` gives the binary's real path, and the spike
+/// may have been started through a link.
+pub fn is_spike(pid: i32) -> bool {
+    let me = std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // SAFETY: signal 0 only asks whether the process exists.
+    pid > 0 && unsafe { libc::kill(pid, 0) } == 0 && !me.is_empty() && executable(pid) == me
 }
 
 fn executable(pid: i32) -> String {
@@ -195,6 +287,37 @@ pub fn spawn_watchdog(seconds: u64) -> Result<(), String> {
         .map_err(|e| format!("no watchdog, so no tap: {e}"))
 }
 
+/// A watchdog for `remap`: it kills this process after `seconds` + 10, and
+/// puts the mapping back as soon as this process is gone. In a process group
+/// of its own, so Ctrl-C in a terminal doesn't reach it.
+pub fn spawn_restoring_watchdog(seconds: u64) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let path = hid::watchdog_log();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let log = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Command::new(exe)
+        .args([
+            "watchdog".to_string(),
+            std::process::id().to_string(),
+            (seconds + 10).to_string(),
+            "restore".to_string(),
+        ])
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log))
+        .spawn()
+        .map(drop)
+        .map_err(|e| format!("no watchdog, so no remap: {e}"))
+}
+
 /// The hotkeys the grab can be tried with.
 pub fn hotkey(name: &str) -> Result<Hotkey, String> {
     let with = |ctrl, alt, shift, meta| Modifiers {
@@ -216,9 +339,14 @@ pub fn hotkey(name: &str) -> Result<Hotkey, String> {
             modifiers: with(true, true, false, false),
             key: PhysicalKey::Space,
         },
+        // F18 has no name, so it is the Mac code above any PC scan code.
+        "f18" => Hotkey {
+            modifiers: Modifiers::NONE,
+            key: scancode::to_physical(keymap::scan(F18, false)),
+        },
         _ => {
             return Err(format!(
-                "no hotkey {name}: caps, cmd-shift-space or ctrl-option-space"
+                "no hotkey {name}: caps, cmd-shift-space, ctrl-option-space or f18"
             ));
         }
     })
@@ -230,8 +358,18 @@ pub fn start(mode: Mode, seconds: u64, iso: bool) -> Result<Running, String> {
 }
 
 pub fn start_with(mode: Mode, seconds: u64, iso: bool, hotkey: Hotkey) -> Result<Running, String> {
+    spawn_watchdog(seconds.clamp(1, MOST_SECONDS))?;
+    begin(mode, seconds, iso, hotkey)
+}
+
+/// The remap mode's tap, with F18 as the hotkey. The caller has already
+/// started [`spawn_restoring_watchdog`], which also kills this process.
+pub fn start_remap(seconds: u64, iso: bool) -> Result<Running, String> {
+    begin(Mode::Remap, seconds, iso, hotkey("f18")?)
+}
+
+fn begin(mode: Mode, seconds: u64, iso: bool, hotkey: Hotkey) -> Result<Running, String> {
     let seconds = seconds.clamp(1, MOST_SECONDS);
-    spawn_watchdog(seconds)?;
     let grabbed = Arc::new(AtomicBool::new(mode == Mode::Forced));
     let shared = Arc::new(Shared {
         mode,
@@ -242,6 +380,7 @@ pub fn start_with(mode: Mode, seconds: u64, iso: bool, hotkey: Hotkey) -> Result
         port: AtomicPtr::new(ptr::null_mut()),
         run_loop: AtomicPtr::new(ptr::null_mut()),
         delay_ms: AtomicU64::new(if mode == Mode::Slow { 100 } else { 0 }),
+        shift_f18: AtomicBool::new(false),
     });
     let (ready, started) = mpsc::channel();
     let inner = shared.clone();
@@ -409,7 +548,10 @@ unsafe extern "C-unwind" fn callback(
                 system: decoded,
             });
         }
-        if shared.mode == Mode::Grab {
+        if decoded.is_some_and(|d| d.0 == 211 && d.3 == 1) {
+            log.raw_caps += 1;
+        }
+        if matches!(shared.mode, Mode::Grab | Mode::Remap) {
             let what = match decoded {
                 Some((211, _, _, 1)) => Some("Caps Lock pressed (raw)"),
                 Some((211, _, _, 0)) => Some("Caps Lock released (raw)"),
@@ -435,6 +577,17 @@ unsafe extern "C-unwind" fn callback(
     }
     let flags = CGEvent::flags(Some(e));
     let caps = kind == CGEventType::FlagsChanged && code == CAPS_LOCK;
+    if caps {
+        log.caps_flags += 1;
+    }
+    if code == F18 {
+        match kind {
+            CGEventType::KeyDown if repeat => log.f18_repeats += 1,
+            CGEventType::KeyDown => log.f18_downs += 1,
+            CGEventType::KeyUp => log.f18_ups += 1,
+            _ => {}
+        }
+    }
 
     match shared.mode {
         Mode::Observe | Mode::SwallowCaps => {
@@ -503,7 +656,34 @@ unsafe extern "C-unwind" fn callback(
             }
             pass
         }
-        Mode::Grab | Mode::Forced => {
+        Mode::Grab | Mode::Forced | Mode::Remap => {
+            if shared.mode == Mode::Remap && code == F18 {
+                // Shift + Caps Lock: a caps lock toggle, asked for here and
+                // served by the test, since it is IPC to the HID system.
+                // The press picks its owner, the toggle or the grab, and
+                // keeps it through its repeats and its release, whatever
+                // Shift does meanwhile.
+                let down = kind == CGEventType::KeyDown;
+                if down && !repeat {
+                    let shift = flags.contains(CGEventFlags::MaskShift);
+                    shared.shift_f18.store(shift, Ordering::Release);
+                    if shift {
+                        log.toggles.push(clock::now_ns());
+                        log.timeline.push((
+                            clock::now_ns(),
+                            "Shift + Caps Lock: toggle asked",
+                            true,
+                        ));
+                    }
+                }
+                if shared.shift_f18.load(Ordering::Acquire) {
+                    if !down {
+                        shared.shift_f18.store(false, Ordering::Release);
+                    }
+                    log.swallowed += 1;
+                    return ptr::null_mut();
+                }
+            }
             let at = Timestamp(clock::now_ns());
             let scan = keymap::scan(code, shared.iso);
             // Caps Lock sends one flags change per press and none on release.
@@ -554,7 +734,9 @@ unsafe extern "C-unwind" fn callback(
                     log.reports += 1;
                     log.this_grab += 1;
                     // As the engine: a two-key label, or Esc, ends the grab.
-                    if shared.mode == Mode::Grab && (code == ESCAPE || log.this_grab == 2) {
+                    if matches!(shared.mode, Mode::Grab | Mode::Remap)
+                        && (code == ESCAPE || log.this_grab == 2)
+                    {
                         shared.grabbed.store(false, Ordering::Release);
                     }
                 }
@@ -571,7 +753,7 @@ unsafe extern "C-unwind" fn callback(
                     .push((clock::now_ns(), "hotkey modifier released, passed", false));
                 return pass;
             }
-            if shared.mode == Mode::Grab {
+            if matches!(shared.mode, Mode::Grab | Mode::Remap) {
                 let what = match (&first.report, kind) {
                     (Some(HookEvent::Hotkey { .. }), _) => "HOTKEY",
                     (Some(HookEvent::Key(_)), _) => "label key down",

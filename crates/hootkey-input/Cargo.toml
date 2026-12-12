@@ -12,6 +12,7 @@ mock = []
 
 [dependencies]
 hootkey-core.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(windows)'.dependencies]
@@ -26,8 +27,10 @@ windows = { workspace = true, features = [
 
 [target.'cfg(target_os = "macos")'.dependencies]
 enigo.workspace = true
+libc.workspace = true
 objc2-application-services = { workspace = true, features = ["AXUIElement"] }
 objc2-core-foundation = { workspace = true, features = [
+    "CFArray",
     "CFBase",
     "CFCGTypes",
     "CFDate",
@@ -43,6 +46,7 @@ objc2-core-graphics = { workspace = true, features = [
     "CGEventTypes",
     "CGRemoteOperation",
 ] }
+tracing.workspace = true
 
 # The `hook` example beeps when the grab starts and ends.
 [target.'cfg(windows)'.dev-dependencies]
