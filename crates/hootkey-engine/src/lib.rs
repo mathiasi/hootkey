@@ -7,10 +7,12 @@
 //! merges in vision results: its background loop is in [`vision`], and
 //! when it runs in [`power`].
 //!
-//! At the hotkey (PLAN.md, "Invoke path"), vision is asked first, so its
-//! worker reads the cursor's monitor while accessibility is composed. Its
-//! boxes are taken at `vision_budget` from the hotkey, merged with
-//! accessibility's elements per monitor ([`hootkey_core::merge`]), and
+//! At the hotkey (PLAN.md, "Invoke path"), the monitors are put in the
+//! order they get labels ([`choose`]): gaze's, when it is sure, else the
+//! cursor's monitor first (M4's step 7). Vision is asked first, so its
+//! worker reads the first of them, the target, while accessibility is
+//! composed. Its boxes are taken at `vision_budget` from the hotkey, merged
+//! with accessibility's elements per monitor ([`hootkey_core::merge`]), and
 //! ranked with them. Hints never change once shown.
 //!
 //! The screen can change under them, though (D-064). The user's mouse ends
@@ -34,7 +36,7 @@ use hootkey_core::{
     DEFAULT_ALPHABET, Element, GlobalPoint, Label, Modifiers, Monitor, MonitorId, PhysicalKey,
     Point, Role, Source, Timestamp, rank,
 };
-use hootkey_gaze::GazeSource;
+use hootkey_gaze::{GazeRead, GazeSource, MonitorOrder, NoEstimate};
 use hootkey_input::{
     HookEvent, InputError, InputInjector, KeyboardGrab, KeyboardLayout, MouseButton,
 };
@@ -136,8 +138,94 @@ impl Actions {
     }
 }
 
+/// What picked the monitor with the shortest labels (M4's step 7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ChosenBy {
+    /// Gaze's estimate, fresh, sure, and for a monitor the engine has.
+    Gaze,
+    /// Without one, the monitor under the cursor.
+    Cursor,
+    /// With neither, the primary monitor, or the first if none is.
+    Primary,
+}
+
+impl ChosenBy {
+    /// Its name in `invokes.jsonl`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Gaze => "gaze",
+            Self::Cursor => "cursor",
+            Self::Primary => "primary",
+        }
+    }
+}
+
+/// The monitors in the order they get labels at one hotkey, what put the
+/// first one first, and what gaze said (M4's step 7).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Choice {
+    /// The first gets the shortest labels. Gaze's every monitor, likeliest
+    /// first; else the cursor's or the primary alone, with the rest after
+    /// it as one group ([`rank::rank`]).
+    pub order: MonitorOrder,
+    pub by: ChosenBy,
+    /// The monitor under the cursor, if any.
+    pub cursor: Option<MonitorId>,
+    /// Gaze's read at the hotkey.
+    pub gaze: GazeRead,
+}
+
+impl Choice {
+    /// The monitor with the shortest labels.
+    pub fn target(&self) -> Option<MonitorId> {
+        self.order.first()
+    }
+
+    /// Why gaze didn't choose, for the log: None when it did. Its estimate
+    /// may have been usable but for a monitor the engine doesn't have.
+    pub fn gaze_unused(&self) -> Option<&'static str> {
+        if self.by == ChosenBy::Gaze {
+            return None;
+        }
+        Some(
+            self.gaze
+                .why_none()
+                .map_or("unknown monitor", NoEstimate::name),
+        )
+    }
+}
+
+/// Orders `monitors` for labels: gaze's estimate if it may be used and is
+/// for one of them; else the cursor's monitor; else the primary. None
+/// without monitors.
+pub fn choose(monitors: &[Monitor], gaze: GazeRead, cursor: Option<GlobalPoint>) -> Option<Choice> {
+    let known = |id: &MonitorId| monitors.iter().any(|m| m.id == *id);
+    let under_cursor = cursor.and_then(|c| monitors.iter().find(|m| m.to_local(c).is_some()));
+    let cursor_monitor = under_cursor.map(|m| m.id);
+    let (order, by) = match gaze.estimate().filter(|e| known(&e.monitor)) {
+        Some(e) => {
+            let rest = e.order.as_slice().iter().copied();
+            let order = std::iter::once(e.monitor).chain(rest.filter(known));
+            (MonitorOrder::new(order), ChosenBy::Gaze)
+        }
+        None => match cursor_monitor {
+            Some(id) => (MonitorOrder::new([id]), ChosenBy::Cursor),
+            None => {
+                let primary = monitors.iter().find(|m| m.primary).or(monitors.first())?;
+                (MonitorOrder::new([primary.id]), ChosenBy::Primary)
+            }
+        },
+    };
+    Some(Choice {
+        order,
+        by,
+        cursor: cursor_monitor,
+        gaze,
+    })
+}
+
 /// When each step of the newest invoke finished, for the latency log.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct InvokeStats {
     /// When the hook saw the hotkey.
     pub at: Timestamp,
@@ -159,9 +247,12 @@ pub struct InvokeStats {
     pub vision_hints: usize,
     /// Vision's boxes before the merge, over every monitor.
     pub vision_boxes: usize,
-    /// What vision's refresh of the cursor's monitor did, if it had one.
+    /// What vision's refresh of the target did, if it had one.
     pub refresh: Option<Refresh>,
+    /// The monitor with the shortest labels, `choice`'s first.
     pub target: MonitorId,
+    /// How the monitors were ordered for labels, and why.
+    pub choice: Choice,
     /// Every monitor's snapshot was complete.
     pub complete: bool,
     /// The oldest `taken_at` among the snapshots read.
@@ -376,29 +467,40 @@ where
         }
 
         let started = Timestamp::now();
-        let target = self.target_monitor()?;
         let cursor = self.parts.injector.cursor().ok();
+        let choice = choose(&self.monitors, self.parts.gaze.read(), cursor)
+            .ok_or(EngineError::NoMonitors)?;
+        let target = choice.target().ok_or(EngineError::NoMonitors)?;
 
         // Vision first, so its worker reads while accessibility is composed.
-        // Only the cursor's monitor: the others give what they had.
-        let (refreshed, local) = cursor
-            .and_then(|c| {
-                self.monitors
-                    .iter()
-                    .find_map(|m| m.to_local(c).map(|p| (m.id, Some(p))))
-            })
-            .unwrap_or((target, None));
+        // Only the target: the others give what they had. Nearest the
+        // cursor first if it is there, else from the target's middle.
+        let local = cursor.and_then(|c| {
+            self.monitors
+                .iter()
+                .find(|m| m.id == target)
+                .and_then(|m| m.to_local(c))
+        });
         self.vision.refresh(
-            refreshed,
+            target,
             local,
             at,
             at.saturating_add(self.config.vision_budget),
         );
 
         let deadline = at.saturating_add(self.config.snapshot_budget);
-        // The target monitor is shown first, so its hints reach the screen first.
+        // In the choice's order, so the target's hints are sent first; each
+        // overlay draws on its own thread, so which screen shows them first
+        // isn't settled here. The rest as the monitors are listed.
         let mut order: Vec<MonitorId> = self.monitors.iter().map(|m| m.id).collect();
-        order.sort_by_key(|&id| id != target);
+        let ranked = choice.order;
+        order.sort_by_key(|id| {
+            ranked
+                .as_slice()
+                .iter()
+                .position(|o| o == id)
+                .unwrap_or(MonitorOrder::MAX)
+        });
 
         let mut found = Vec::new();
         let mut snapshots = Vec::with_capacity(order.len());
@@ -425,7 +527,7 @@ where
         let refresh = order
             .iter()
             .zip(&seen)
-            .find_map(|(&id, v)| (id == refreshed).then_some(v.refresh).flatten());
+            .find_map(|(&id, v)| (id == target).then_some(v.refresh).flatten());
         let vision_boxes = seen.iter().map(|v| v.boxes.len()).sum();
         for ((&id, snapshot), v) in order.iter().zip(&snapshots).zip(&seen) {
             let kept = keep_vision(
@@ -452,7 +554,7 @@ where
         }
 
         // Best-ranked first, so they get the shortest labels.
-        let elements: Vec<Element> = rank::rank(&found, &self.monitors, target, cursor)
+        let elements: Vec<Element> = rank::rank(&found, &self.monitors, ranked.as_slice(), cursor)
             .into_iter()
             .map(|i| found[i])
             .collect();
@@ -523,6 +625,7 @@ where
             vision_boxes,
             refresh,
             target,
+            choice,
             complete,
             oldest_snapshot,
         });
@@ -531,29 +634,11 @@ where
             hints,
             vision_hints,
             monitor = target.0,
+            by = choice.by.name(),
             elapsed_us,
             "hints shown"
         );
         Ok(Outcome::Shown { hints, target })
-    }
-
-    /// Gaze estimate, else the monitor under the cursor, else the primary.
-    fn target_monitor(&self) -> Result<MonitorId, EngineError> {
-        let known = |id: MonitorId| self.monitors.iter().any(|m| m.id == id);
-        if let Some(gaze) = self.parts.gaze.current().filter(|g| known(g.monitor)) {
-            return Ok(gaze.monitor);
-        }
-        if let Ok(cursor) = self.parts.injector.cursor()
-            && let Some(m) = self.monitors.iter().find(|m| m.to_local(cursor).is_some())
-        {
-            return Ok(m.id);
-        }
-        self.monitors
-            .iter()
-            .find(|m| m.primary)
-            .or(self.monitors.first())
-            .map(|m| m.id)
-            .ok_or(EngineError::NoMonitors)
     }
 
     /// The user's mouse at `at`: what it does may change what is under the
@@ -691,5 +776,95 @@ impl<A, I, O, K, G, L> fmt::Debug for Engine<A, I, O, K, G, L> {
             .field("monitors", &self.monitors)
             .field("showing", &matches!(self.state, State::Showing { .. }))
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hootkey_gaze::{GazeEstimate, GazeStatus};
+
+    use super::*;
+
+    /// The desk: the laptop on the left, the primary, and the right.
+    fn desk() -> Vec<Monitor> {
+        let m = |id: u32, x: f64| Monitor {
+            id: MonitorId(id),
+            name: format!(r"\\.\DISPLAY{id}"),
+            size_px: (2560, 1440),
+            scale: 1.0,
+            origin: GlobalPoint::new(x, 0.0),
+            px_per_global: 1.0,
+            primary: x == 0.0,
+        };
+        vec![m(1, -2560.0), m(6, 0.0), m(5, 2560.0)]
+    }
+
+    fn ids(v: &[u32]) -> Vec<MonitorId> {
+        v.iter().map(|&i| MonitorId(i)).collect()
+    }
+
+    fn read(order: &[u32], usable: bool) -> GazeRead {
+        let at = Timestamp::now();
+        GazeRead {
+            at,
+            status: GazeStatus::Tracking,
+            newest: order.first().map(|&m| GazeEstimate {
+                monitor: MonitorId(m),
+                confidence: 0.9,
+                yaw_deg: 0.0,
+                pitch_deg: 0.0,
+                at,
+                order: MonitorOrder::new(ids(order)),
+            }),
+            usable,
+        }
+    }
+
+    const ON_THE_RIGHT: Option<GlobalPoint> = Some(GlobalPoint {
+        x: 3000.0,
+        y: 100.0,
+    });
+
+    #[test]
+    fn a_sure_gaze_orders_every_monitor() {
+        let c = choose(&desk(), read(&[1, 6, 5], true), ON_THE_RIGHT).unwrap();
+        assert_eq!((c.by, c.cursor), (ChosenBy::Gaze, Some(MonitorId(5))));
+        assert_eq!(c.order.as_slice(), ids(&[1, 6, 5]));
+        assert_eq!(c.target(), Some(MonitorId(1)));
+        assert_eq!(c.gaze_unused(), None);
+        // Monitors gaze knows and the engine doesn't are left out.
+        let c = choose(&desk(), read(&[6, 9, 1], true), ON_THE_RIGHT).unwrap();
+        assert_eq!(c.order.as_slice(), ids(&[6, 1]));
+    }
+
+    #[test]
+    fn without_a_sure_gaze_the_cursors_monitor_goes_first() {
+        let c = choose(&desk(), read(&[1, 6, 5], false), ON_THE_RIGHT).unwrap();
+        assert_eq!((c.by, c.target()), (ChosenBy::Cursor, Some(MonitorId(5))));
+        assert_eq!(c.order.as_slice(), ids(&[5]));
+        assert_eq!(c.gaze_unused(), Some("unsure"));
+        let c = choose(&desk(), read(&[9, 6], true), ON_THE_RIGHT).unwrap();
+        assert_eq!(c.by, ChosenBy::Cursor);
+        assert_eq!(c.gaze_unused(), Some("unknown monitor"));
+        let c = choose(&desk(), GazeRead::off(Timestamp::now()), ON_THE_RIGHT).unwrap();
+        assert_eq!((c.by, c.gaze_unused()), (ChosenBy::Cursor, Some("off")));
+    }
+
+    #[test]
+    fn without_a_cursor_on_a_monitor_the_primary_goes_first() {
+        let off = GazeRead::off(Timestamp::now());
+        let away = Some(GlobalPoint::new(-9000.0, 0.0));
+        for cursor in [None, away] {
+            let c = choose(&desk(), off, cursor).unwrap();
+            assert_eq!((c.by, c.cursor), (ChosenBy::Primary, None));
+            assert_eq!(c.order.as_slice(), ids(&[6]));
+        }
+        // With no primary, the first.
+        let mut desk = desk();
+        desk[1].primary = false;
+        let c = choose(&desk, off, None).unwrap();
+        assert_eq!(c.target(), Some(MonitorId(1)));
+        assert!(choose(&[], off, None).is_none());
+        assert_eq!(ChosenBy::Primary.name(), "primary");
     }
 }

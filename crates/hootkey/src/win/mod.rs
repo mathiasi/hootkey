@@ -9,9 +9,11 @@
 //! accessibility worker with its WinEvent listener, and unless `vision` is
 //! off, one capture thread per monitor and vision's worker
 //! ([`hootkey_engine::vision`]). With `--measure`, the capture threads also
-//! watch for the overlay's marker.
+//! watch for the overlay's marker. With `gaze` on, or once the camera was
+//! calibrated, the gaze thread ([`gaze`]).
 
 mod calibrate;
+mod gaze;
 mod measure;
 mod sys;
 mod tray;
@@ -38,7 +40,7 @@ use hootkey_core::{GlobalPoint, Monitor, MonitorId, Source, Timestamp};
 use hootkey_engine::power::{self, PowerInputs, VisionMode};
 use hootkey_engine::vision::{Options as VisionOptions, Vision};
 use hootkey_engine::{Action, Engine, InvokeStats, Outcome, Parts};
-use hootkey_gaze::{Check, Gaze, NoGaze};
+use hootkey_gaze::{Check, Gaze, GazeReader};
 use hootkey_input::win::{WinInjector, WinKeyboard, WinLayout};
 use hootkey_input::{HookEvent, KeyboardGrab, KeyboardLayout};
 use hootkey_overlay::win::{Style, WinOverlay, fullscreen_monitor, monitors};
@@ -51,7 +53,7 @@ use tracing_subscriber::prelude::*;
 
 use crate::config::{self, HintFont, HintStyle, Settings};
 use crate::exits::{self, ExitLine, RunFile, Stall, StallChange};
-use crate::invokes::{InvokeRecord, RefreshRecord, Target};
+use crate::invokes::{ChoiceRecord, InvokeRecord, RefreshRecord, Target};
 use crate::paths::Paths;
 use calibrate::Calibrate;
 use measure::{MarkerSeen, marker_tap};
@@ -60,7 +62,9 @@ use sys::{AppWindow, Message};
 use tray::{Command, Tray};
 use walks::WalkStats;
 
-type HootEngine = Engine<Arc<WinA11y>, WinInjector, WinOverlay, WinKeyboard, NoGaze, WinLayout>;
+/// Gaze is None until its thread starts ([`gaze`]).
+type HootEngine =
+    Engine<Arc<WinA11y>, WinInjector, WinOverlay, WinKeyboard, Option<GazeReader>, WinLayout>;
 
 /// Every second: is a full-screen app in front, and the power plan.
 const TIMER_TICK: usize = 1;
@@ -90,6 +94,10 @@ static LOCKED: AtomicBool = AtomicBool::new(false);
 /// How many display changes Windows has sent ([`Message::Displays`]), for
 /// the same reason: calibration saves nothing if one came while it ran.
 static DISPLAY_MESSAGES: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the computer is going to sleep, from [`Message::Asleep`], for
+/// the same reason.
+static ASLEEP: AtomicBool = AtomicBool::new(false);
 
 /// Whether [`LOCKED`] is the session's state now: read once registered for
 /// its changes ([`App::watch_session`]), or a change reported since.
@@ -192,15 +200,18 @@ struct App {
     run_file: Option<RunFile>,
     /// Why the app is quitting, for the log and the run file.
     quit_why: &'static str,
-    /// The gaze thread, started for the first calibration and off unless
-    /// calibrating. M4's step 7 starts it for hints too, and hands the
-    /// engine its reads.
+    /// The gaze thread: started when gaze is on, or for the first
+    /// calibration. The engine reads it at each hotkey ([`gaze`]).
     gaze: Option<Gaze>,
+    /// Why gaze is on and its thread couldn't start, for the tray.
+    gaze_problem: Option<String>,
+    /// Why the tray's last camera switch wasn't written to the config.
+    gaze_unsaved: Option<String>,
     /// Calibrating the camera, or its note up.
     calibrate: Option<Calibrate>,
-    /// Why the camera should be calibrated again, for the tray: the camera
-    /// or the monitors changed since `gaze.json` was made.
-    gaze_ask: Option<String>,
+    /// Whether `gaze.json` fits the camera and these monitors, once
+    /// checked: the tray asks for a calibration while gaze is on.
+    gaze_check: Option<Check>,
     checks_tx: Sender<(u64, Check)>,
     checks_rx: Receiver<(u64, Check)>,
     /// Checks of `gaze.json` started, so only the newest one's answer counts.
@@ -332,18 +343,25 @@ impl App {
     }
 
     fn show_state(&self) {
+        let on = self.settings.gaze;
+        let ask = gaze::calibration_ask(on, self.gaze_check.as_ref());
         let problem = self
             .problem
             .as_deref()
             .or(self.config_problem.as_deref())
-            .or(self.gaze_ask.as_deref());
-        self.tray.show_state(self.paused, problem);
+            .or(self.gaze_unsaved.as_deref())
+            .or(self.gaze_problem.as_deref())
+            .or(ask.as_deref());
+        let camera = self.camera_words();
+        self.tray
+            .show_state(self.paused, problem, on.then_some(camera.as_str()));
+        self.tray.show_camera(on, &camera);
         let off = self.settings.vision == VisionMode::Off;
         self.tray.show_vision(self.vision_paused, off);
         let can_calibrate =
             self.running.is_some() && !matches!(self.calibrate, Some(Calibrate::Dots(_)));
-        self.tray
-            .show_calibrate(can_calibrate, self.gaze_ask.is_some());
+        let again = gaze::asks_again(on, self.gaze_check.as_ref());
+        self.tray.show_calibrate(can_calibrate, again);
     }
 
     fn command(&mut self, c: Command) {
@@ -356,8 +374,10 @@ impl App {
                 } else {
                     self.start();
                 }
+                self.feed_gaze();
                 self.show_state();
             }
+            Command::ToggleCamera => self.toggle_camera(),
             Command::ToggleVision => {
                 self.vision_paused = !self.vision_paused;
                 tracing::info!(paused = self.vision_paused, "vision switched from the tray");
@@ -373,12 +393,22 @@ impl App {
                 if settings.log != self.settings.log {
                     tracing::info!("the log setting applies from the next start");
                 }
+                let camera_changed = settings.camera != self.settings.camera;
                 self.settings = settings;
+                // The file says whether gaze is on now.
+                self.gaze_unsaved = None;
                 tracing::info!("config reloaded");
                 if !self.paused {
                     self.stop();
+                }
+                // Gaze's camera is chosen when its thread starts.
+                if camera_changed {
+                    self.drop_gaze();
+                }
+                if !self.paused {
                     self.start();
                 }
+                self.apply_gaze();
                 self.show_state();
             }
             Command::OpenLogs => sys::open(&self.paths.logs, false),
@@ -400,6 +430,7 @@ impl App {
             Ok(r) => {
                 self.running = Some(r);
                 self.problem = None;
+                self.feed_gaze();
                 self.check_fullscreen();
                 self.apply_power(false);
                 tracing::info!("hints are ready");
@@ -453,7 +484,7 @@ impl App {
             injector,
             overlay,
             keyboard,
-            gaze: NoGaze,
+            gaze: self.gaze.as_ref().map(Gaze::reader),
             layout,
         };
         let count = monitors.len();
@@ -647,7 +678,8 @@ impl App {
             return;
         };
         let s = p.stats;
-        // This invoke's frame on the cursor's monitor, not an older one.
+        // This invoke's frame on the monitor with the shortest labels, not
+        // an older one.
         let frame = presented
             .iter()
             .filter(|x| x.monitor == s.target && x.at >= s.labelled)
@@ -720,9 +752,12 @@ impl App {
             total_ms: ms_between(s.at, end),
             target,
         };
+        let choice = ChoiceRecord::new(&s.choice);
         tracing::info!(
             exe = %record.exe,
             hints = record.hints,
+            monitor = record.monitor,
+            by = s.choice.by.name(),
             vision_hints = record.vision_hints,
             t1_ms = record.t1_ms.map(|t| format!("{t:.1}")),
             t2_ms = record.t2_ms.map(|t| format!("{t:.1}")),
@@ -740,7 +775,7 @@ impl App {
             }
         }
         if let Some(f) = &mut self.invokes
-            && writeln!(f, "{}", record.to_line()).is_err()
+            && writeln!(f, "{}", record.to_line_with(&choice)).is_err()
         {
             self.invokes = None;
         }
@@ -795,6 +830,9 @@ impl App {
         self.follow_lock();
         self.check_fullscreen();
         self.apply_power(false);
+        // The time since the last input, and what gaze is doing now.
+        self.follow_sleep();
+        self.show_state();
     }
 
     /// Registers for the session's lock and unlock, then reads whether it is
@@ -859,6 +897,7 @@ impl App {
             tracing::info!("the session is unlocked");
             self.start();
         }
+        self.feed_gaze();
     }
 
     /// Another app came to the front, and a taskbar may have come above the
@@ -1103,6 +1142,15 @@ fn on_message(window: AppWindow, message: Message) {
             // If the app is busy, the next tick applies it.
             with_app(App::follow_lock);
         }
+        // Gaze closes the camera before the computer sleeps, and a
+        // calibration ends. Hints and vision are left as they are.
+        Message::Asleep(asleep) => {
+            if ASLEEP.swap(asleep, Ordering::Relaxed) != asleep {
+                tracing::info!(asleep, "the computer is going to sleep, or woke");
+            }
+            // If the app is busy, the next tick applies it.
+            with_app(App::follow_sleep);
+        }
     }
 }
 
@@ -1274,8 +1322,10 @@ pub fn run(measure: bool) -> ExitCode {
         run_file,
         quit_why: "",
         gaze: None,
+        gaze_problem: None,
+        gaze_unsaved: None,
         calibrate: None,
-        gaze_ask: None,
+        gaze_check: None,
         checks_tx,
         checks_rx,
         checks: 0,
@@ -1283,6 +1333,10 @@ pub fn run(measure: bool) -> ExitCode {
     // Before the first start, so Hootkey never starts on a locked session.
     app.watch_session();
     app.start();
+    // After the start, so that gaze has the monitors before it opens the
+    // camera. It hands the engine its reads.
+    app.apply_gaze();
+    app.show_state();
     APP.with(|a| *a.borrow_mut() = Some(app));
 
     window.set_timer(TIMER_TICK, 1000);

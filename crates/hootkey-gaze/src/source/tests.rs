@@ -1415,6 +1415,125 @@ fn dropping_the_source_during_a_read_that_never_returns_closes_the_camera() {
 }
 
 #[test]
+fn a_read_keeps_an_estimate_too_old_to_use_and_says_why() {
+    // A stall longer than an estimate's 300 ms, so the camera isn't lost
+    // before the estimate is too old.
+    let timing = Timing {
+        stall: Duration::from_secs(5),
+        ..TIMING
+    };
+    let (gaze, control, world, _file) = start_timed("read", timing);
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    let r = gaze.read();
+    assert!(r.usable && r.estimate().is_some(), "{r:?}");
+    assert_eq!(r.why_none(), None);
+    // Reads stop: the last estimate stays, too old to use.
+    world.hang.store(true, Ordering::SeqCst);
+    until("stale", || {
+        gaze.read().why_none() == Some(crate::NoEstimate::Stale)
+    });
+    assert!(gaze.read().newest.is_some());
+    assert_eq!(gaze.current(), None);
+    world.hang.store(false, Ordering::SeqCst);
+}
+
+#[test]
+fn a_read_keeps_an_estimate_too_unsure_to_use() {
+    let file = File::new("unsure");
+    file.write(&calibration(CAMERA));
+    let world = Arc::new(World::default());
+    *lock(&world.yaw) = Some(0.0);
+    let w = Arc::clone(&world);
+    let mut config = GazeConfig::new(file.0.clone());
+    // A floor no estimate reaches.
+    config.tuning.min_confidence = 1.5;
+    let gaze = Gaze::spawn(move || FakePlatform(w), config, TIMING).unwrap();
+    gaze.control().set_monitors(monitors());
+    gaze.control().set_on(true);
+    // The estimate goes out before the status says tracking: the read
+    // checked is one that has both.
+    let seen = std::cell::RefCell::new(None);
+    until("an estimate while tracking", || {
+        let r = gaze.read();
+        let both = r.status == GazeStatus::Tracking && r.newest.is_some();
+        *seen.borrow_mut() = Some(r);
+        both
+    });
+    let r = seen.into_inner().unwrap();
+    assert_eq!((r.usable, r.estimate()), (false, None));
+    assert_eq!(r.why_none(), Some(crate::NoEstimate::Unsure));
+    assert_eq!(r.newest.map(|e| e.monitor), Some(MonitorId(6)));
+    assert_eq!(gaze.current(), None);
+}
+
+#[test]
+fn a_reader_reads_as_the_source_does_and_off_once_it_is_dropped() {
+    let (gaze, control, _world, _file) = start("reader");
+    let reader = gaze.reader();
+    assert_eq!(reader.status(), GazeStatus::Off);
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    until("the reader too", || reader.current().is_some());
+    assert_eq!(reader.status(), GazeStatus::Tracking);
+    drop(gaze);
+    assert_eq!(reader.status(), GazeStatus::Off);
+    assert_eq!(reader.current(), None);
+    assert_eq!(reader.read().why_none(), Some(crate::NoEstimate::Off));
+    // A control left over changes nothing now.
+    control.set_on(true);
+    control.calibrate(channel().0);
+    assert_eq!(reader.status(), GazeStatus::Off);
+}
+
+/// A source with no thread, on, for reads alone.
+fn shared() -> Shared {
+    Shared {
+        control: Mutex::new(Control::default()),
+        changed: Condvar::new(),
+        generation: AtomicU64::new(0),
+        wanted: AtomicU8::new(WANT_RUN),
+        activation: AtomicU64::new(0),
+        activated_at: AtomicU64::new(Timestamp::now().0),
+        status: AtomicU64::new(u64::from(status_code(GazeStatus::Tracking))),
+        progress: AtomicU64::new(Timestamp::now().0),
+        slot: Slot::default(),
+        min_confidence: Tuning::START.min_confidence,
+        idle_after: TIMING.idle,
+        stall: Duration::from_secs(60),
+        ended: Mutex::new(false),
+        ended_changed: Condvar::new(),
+    }
+}
+
+#[test]
+fn an_estimate_is_used_only_while_the_status_says_tracking() {
+    let s = shared();
+    let e = GazeEstimate {
+        monitor: MonitorId(5),
+        confidence: 0.9,
+        yaw_deg: -30.0,
+        pitch_deg: 0.0,
+        at: Timestamp::now(),
+        order: crate::MonitorOrder::new([MonitorId(5), MonitorId(6)]),
+    };
+    s.slot.publish(Some(e), 0);
+    let r = s.read();
+    assert_eq!((r.status, r.estimate()), (GazeStatus::Tracking, Some(e)));
+    assert_eq!(s.current(), Some(e));
+    // The thread has said no face and not yet cleared the estimate, or
+    // found the face again and not yet said so.
+    s.set_status(GazeStatus::NoFace, 0);
+    let r = s.read();
+    assert_eq!(
+        (r.status, r.newest, r.estimate()),
+        (GazeStatus::NoFace, Some(e), None)
+    );
+    assert_eq!(r.why_none(), Some(crate::NoEstimate::NoFace));
+    assert_eq!(s.current(), None);
+}
+
+#[test]
 fn dropping_the_source_closes_the_camera() {
     let (gaze, control, world, _file) = start("drop");
     control.set_on(true);

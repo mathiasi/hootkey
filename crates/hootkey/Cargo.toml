@@ -122,6 +122,10 @@ windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# The invoke log's tests build gaze's reads on every OS.
+[dev-dependencies]
+hootkey-gaze.workspace = true
+
 # The `drive` example, M3 step 7's run driver: accessibility, the window
 # list and injected keys.
 [target.'cfg(target_os = "macos")'.dev-dependencies]

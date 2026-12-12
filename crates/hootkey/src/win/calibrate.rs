@@ -11,9 +11,9 @@
 //! [`NOTE_FOR_MS`].
 //!
 //! When the camera or the monitors change, a saved calibration no longer
-//! fits: the tray asks for another ([`ask_again`]). That is checked off the
-//! main thread at each start of hints, as listing the cameras takes a
-//! moment.
+//! fits: while gaze is on, the tray asks for another ([`ask_again`]).
+//! That is checked off the main thread at each start of hints, as listing
+//! the cameras takes a moment.
 //!
 //! Calibration needs hints running: it draws on their overlays and grabs
 //! the keyboard through their hook. A pause, the lock, new displays or a
@@ -24,16 +24,15 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 
-use std::sync::atomic::Ordering;
-
 use hootkey_core::{Monitor, MonitorId, PhysicalKey, Timestamp};
-use hootkey_gaze::win::{monitor_device, start as start_gaze};
+use hootkey_gaze::win::monitor_device;
 use hootkey_gaze::{
-    Calibration, CalibrationEvent, Change, Check, Finished, Flow, FlowTiming, GazeConfig, Sound,
-    View, calibrated_monitors,
+    Calibration, CalibrationEvent, Change, Check, Finished, Flow, FlowTiming, Sound, View,
+    calibrated_monitors,
 };
 use hootkey_input::{HookEvent, KeyboardGrab};
 use hootkey_overlay::OverlayRenderer;
@@ -170,15 +169,11 @@ impl App {
                 return;
             }
         };
-        if self.gaze.is_none() {
-            match start_gaze(GazeConfig::new(self.paths.gaze())) {
-                Ok(g) => self.gaze = Some(g),
-                Err(e) => {
-                    tracing::warn!("gaze: can't calibrate: {e}");
-                    self.show_calibration_note(&stopped_note(&e.to_string()));
-                    return;
-                }
-            }
+        // The same thread as for hints when gaze is on.
+        if let Err(e) = self.ensure_gaze() {
+            tracing::warn!("gaze: can't calibrate: {e}");
+            self.show_calibration_note(&stopped_note(&e));
+            return;
         }
         // Only the timer moves the dots on and ends them: without it, the
         // camera and the keyboard would stay taken until Esc.
@@ -323,7 +318,10 @@ impl App {
             }
             // A check started before this would answer for the old file.
             self.checks += 1;
-            self.gaze_ask = None;
+            // Made for this camera and these monitors, it fits; the check
+            // says otherwise if another camera has taken the name since.
+            self.gaze_check = Some(Check::Fits);
+            self.check_calibration();
         }
         self.show_calibration_note(&report_note(&finished, &saved));
     }
@@ -478,7 +476,7 @@ impl App {
     }
 
     /// Whether a saved calibration still fits the camera and these
-    /// monitors, off the main thread. Without a file nothing is asked.
+    /// monitors, off the main thread. Without a file, it is missing.
     pub(super) fn check_calibration(&mut self) {
         let path = self.paths.gaze();
         self.checks += 1;
@@ -493,7 +491,7 @@ impl App {
         };
         let monitors = r.engine.monitors().to_vec();
         let (n, tx, window) = (self.checks, self.checks_tx.clone(), self.window);
-        let config = GazeConfig::new(path);
+        let config = self.gaze_config();
         let spawned = thread::Builder::new()
             .name("hootkey-gaze-check".into())
             .spawn(move || {
@@ -507,24 +505,24 @@ impl App {
         }
     }
 
-    /// A check's answer, if it is the newest.
+    /// A check's answer, if it is the newest. The tray asks for a
+    /// calibration from it while gaze is on.
     pub(super) fn apply_check(&mut self, n: u64, check: Check) {
-        if n != self.checks {
+        if n != self.checks || self.gaze_check.as_ref() == Some(&check) {
             return;
         }
-        if let Check::Unchecked(why) = &check {
-            tracing::warn!("gaze: the calibration's camera wasn't checked: {why}");
-        }
-        let ask = ask_again(&check);
-        if ask == self.gaze_ask {
-            return;
-        }
-        match (&check, &ask) {
+        match (&check, ask_again(&check)) {
             (Check::Unusable(why), Some(ask)) => tracing::warn!("gaze: {ask}: {why}"),
             (_, Some(ask)) => tracing::warn!("gaze: {ask}"),
-            (_, None) => tracing::info!("gaze: the calibration fits again, or is gone"),
+            (Check::Missing, None) => tracing::info!("gaze: no calibration yet"),
+            // No ask: gaze checks the file again as it opens the camera,
+            // and the camera item says if it can't be used.
+            (Check::Unchecked(why), None) => {
+                tracing::warn!("gaze: the calibration's camera wasn't checked: {why}");
+            }
+            (_, None) => tracing::info!("gaze: the calibration fits"),
         }
-        self.gaze_ask = ask;
+        self.gaze_check = Some(check);
         self.show_state();
     }
 }

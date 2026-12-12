@@ -56,7 +56,7 @@ use crate::pose;
 use crate::slot::Slot;
 use crate::stats::{Every, Minute};
 use crate::track::{Tracker, Tuning};
-use crate::{GazeEstimate, GazeSource, GazeStatus};
+use crate::{GazeEstimate, GazeRead, GazeSource, GazeStatus};
 
 /// The camera's assumed field of view across, degrees (D-066). The
 /// calibration file's version changes with it (D-067).
@@ -439,8 +439,13 @@ struct Snapshot {
 impl Shared {
     /// Applies `f`; the thread is woken if what it wants changed, or if `f`
     /// says something else it must see changed.
+    /// Once the source is dropped, nothing changes it: a reader left over
+    /// reads off.
     fn update(&self, f: impl FnOnce(&mut Control) -> bool) {
         let mut c = lock(&self.control);
+        if c.stop {
+            return;
+        }
         let before = want(&c.inputs);
         let forced = f(&mut c);
         let after = want(&c.inputs);
@@ -528,6 +533,80 @@ impl Shared {
 
     fn progress(&self) {
         self.progress.store(Timestamp::now().0, Ordering::SeqCst);
+    }
+
+    /// The newest estimate for today's setup, fresh or not, sure or not.
+    /// None unless running: off, paused or calibrating publish none.
+    fn newest(&self) -> Option<GazeEstimate> {
+        if self.wanted.load(Ordering::Acquire) != WANT_RUN {
+            return None;
+        }
+        let (e, made_under) = self.slot.read()?;
+        // Made before the monitors, the calibration or the switches last
+        // changed: its monitor may be another one now.
+        (made_under == self.generation()).then_some(e)
+    }
+
+    fn current(&self) -> Option<GazeEstimate> {
+        self.read().estimate()
+    }
+
+    fn status(&self) -> GazeStatus {
+        match self.wanted.load(Ordering::Acquire) {
+            WANT_OFF => return GazeStatus::Off,
+            WANT_PAUSED => return GazeStatus::Paused,
+            _ => {}
+        }
+        let (made_for, s) = self.worker_status();
+        // Set before gaze was last switched on, as by a frame read across
+        // an off and on: not this activation's state.
+        let s = if made_for == self.activation.load(Ordering::Acquire) {
+            s
+        } else {
+            GazeStatus::Starting
+        };
+        // Since the thread last made progress, or since gaze was last
+        // switched on, whichever came later: a long pause doesn't count.
+        let last = self.progress.load(Ordering::Acquire);
+        let on = self.activated_at.load(Ordering::Acquire);
+        let since = Timestamp::now().duration_since(Timestamp(last.max(on)));
+        match s {
+            GazeStatus::Starting | GazeStatus::NoFace | GazeStatus::Tracking
+                if since > self.stall =>
+            {
+                GazeStatus::Lost
+            }
+            // Switched on; the thread hasn't woken yet.
+            GazeStatus::Off | GazeStatus::Paused => GazeStatus::Starting,
+            s => s,
+        }
+    }
+
+    /// The status and the estimate, as one. The thread publishes or clears
+    /// the estimate, then sets the status, so the status is read before
+    /// and after the estimate: if it changed between, all is read again.
+    /// The estimate is used only while tracking, and not at all if the
+    /// status keeps changing.
+    fn read(&self) -> GazeRead {
+        const TRIES: u32 = 4;
+        let mut tries = 0;
+        loop {
+            let at = Timestamp::now();
+            let status = self.status();
+            let newest = self.newest();
+            let after = self.status();
+            tries += 1;
+            let settled = status == after;
+            if settled || tries == TRIES {
+                let sure = newest.is_some_and(|e| e.usable(at, self.min_confidence).is_some());
+                return GazeRead {
+                    at,
+                    status: after,
+                    newest,
+                    usable: settled && after == GazeStatus::Tracking && sure,
+                };
+            }
+        }
     }
 }
 
@@ -673,58 +752,55 @@ impl Gaze {
     pub fn control(&self) -> GazeControl {
         GazeControl(Arc::clone(&self.shared))
     }
+
+    /// Reads the estimate, for the engine (M4's step 7). Cheap to clone.
+    /// It keeps no thread going: once this [`Gaze`] is dropped, it reads
+    /// off.
+    pub fn reader(&self) -> GazeReader {
+        GazeReader(Arc::clone(&self.shared))
+    }
 }
 
 impl GazeSource for Gaze {
     /// None while calibrating, too.
     fn current(&self) -> Option<GazeEstimate> {
-        if self.shared.wanted.load(Ordering::Acquire) != WANT_RUN {
-            return None;
-        }
-        let (e, made_under) = self.shared.slot.read()?;
-        // Made before the monitors, the calibration or the switches last
-        // changed: its monitor may be another one now.
-        if made_under != self.shared.generation() {
-            return None;
-        }
-        e.usable(Timestamp::now(), self.shared.min_confidence)
+        self.shared.current()
     }
 
     fn status(&self) -> GazeStatus {
-        match self.shared.wanted.load(Ordering::Acquire) {
-            WANT_OFF => return GazeStatus::Off,
-            WANT_PAUSED => return GazeStatus::Paused,
-            _ => {}
-        }
-        let (made_for, s) = self.shared.worker_status();
-        // Set before gaze was last switched on, as by a frame read across
-        // an off and on: not this activation's state.
-        let s = if made_for == self.shared.activation.load(Ordering::Acquire) {
-            s
-        } else {
-            GazeStatus::Starting
-        };
-        // Since the thread last made progress, or since gaze was last
-        // switched on, whichever came later: a long pause doesn't count.
-        let last = self.shared.progress.load(Ordering::Acquire);
-        let on = self.shared.activated_at.load(Ordering::Acquire);
-        let since = Timestamp::now().duration_since(Timestamp(last.max(on)));
-        match s {
-            GazeStatus::Starting | GazeStatus::NoFace | GazeStatus::Tracking
-                if since > self.shared.stall =>
-            {
-                GazeStatus::Lost
-            }
-            // Switched on; the thread hasn't woken yet.
-            GazeStatus::Off | GazeStatus::Paused => GazeStatus::Starting,
-            s => s,
-        }
+        self.shared.status()
+    }
+
+    fn read(&self) -> GazeRead {
+        self.shared.read()
+    }
+}
+
+/// [`Gaze`]'s estimate, for the engine: lock-free reads, and no say over
+/// the thread, which stops when its [`Gaze`] is dropped.
+#[derive(Clone, Debug)]
+pub struct GazeReader(Arc<Shared>);
+
+impl GazeSource for GazeReader {
+    fn current(&self) -> Option<GazeEstimate> {
+        self.0.current()
+    }
+
+    fn status(&self) -> GazeStatus {
+        self.0.status()
+    }
+
+    fn read(&self) -> GazeRead {
+        self.0.read()
     }
 }
 
 impl Drop for Gaze {
     fn drop(&mut self) {
+        // Off, so that a reader left over reads off from now.
         self.shared.update(|c| {
+            c.inputs = Inputs::default();
+            c.calibrating = None;
             c.stop = true;
             true
         });

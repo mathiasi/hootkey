@@ -4,7 +4,9 @@
 //! a typo never stops the app.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use hootkey_core::{DEFAULT_ALPHABET, Modifiers, PhysicalKey};
 use hootkey_engine::power::VisionMode;
@@ -34,6 +36,10 @@ macro_rules! by_platform {
     (alt) => {
         "Option"
     };
+    // Gaze is Windows' only, so far (M4).
+    (gaze) => {
+        ""
+    };
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -52,6 +58,19 @@ macro_rules! by_platform {
     };
     (alt) => {
         "Alt"
+    };
+    (gaze) => {
+        r##"
+# The camera: the monitor you face gets the shortest labels (M4). "off",
+# the default, doesn't use it for labels: only "Calibrate camera" in the tray
+# menu opens it then, while its dots are up. "on" reads it 5 times a second
+# while you work, once that has run. Frames stay in memory and are never
+# saved. The tray menu's "Camera" switches this and writes it here.
+gaze = "off"
+
+# Which camera: a part of its name, as Windows lists it, or its device ID.
+camera = "C920"
+"##
     };
 }
 
@@ -80,7 +99,9 @@ vision = "on"
 # At the hotkey, how long vision may read what changed, in ms from the
 # hotkey. Parts it hasn't read by then show what it found there before.
 vision_budget_ms = 10
-
+"##,
+    by_platform!(gaze),
+    r##"
 # How much goes into hootkey.log: "info", or for example
 # "info,hootkey_a11y=debug".
 log = "info"
@@ -128,6 +149,8 @@ pub struct File {
     pub snapshot_budget_ms: u64,
     pub vision: String,
     pub vision_budget_ms: u64,
+    pub gaze: String,
+    pub camera: String,
     pub log: String,
     pub actions: ActionsFile,
     pub style: StyleFile,
@@ -154,6 +177,8 @@ impl Default for File {
             snapshot_budget_ms: 5,
             vision: "on".into(),
             vision_budget_ms: 10,
+            gaze: "off".into(),
+            camera: DEFAULT_CAMERA.into(),
             log: "info".into(),
             actions: ActionsFile::default(),
             style: StyleFile::default(),
@@ -257,9 +282,25 @@ pub struct Settings {
         allow(dead_code, reason = "vision comes to the Mac in M3 Part B")
     )]
     pub vision: VisionMode,
+    /// The camera's switch (M4): off by default, and always off on the Mac.
+    #[cfg_attr(
+        not(windows),
+        allow(dead_code, reason = "gaze comes to the Mac in M4's Part B")
+    )]
+    pub gaze: bool,
+    /// Which camera gaze reads: a part of its name, or its device ID.
+    #[cfg_attr(
+        not(windows),
+        allow(dead_code, reason = "gaze comes to the Mac in M4's Part B")
+    )]
+    pub camera: String,
     /// A `tracing` filter, such as `info,hootkey_a11y=debug`.
     pub log: String,
 }
+
+/// The camera M4 was planned with: `hootkey_gaze::GazeConfig`'s default,
+/// which this crate can't name on the Mac.
+pub const DEFAULT_CAMERA: &str = "C920";
 
 impl Default for Settings {
     fn default() -> Self {
@@ -350,6 +391,28 @@ fn parse_vision(s: &str) -> Result<VisionMode, String> {
         "off" => Ok(VisionMode::Off),
         _ => Err(format!("{s:?} is not \"on\", \"on-demand\" or \"off\"")),
     }
+}
+
+/// `gaze`: "on" or "off". The Mac has no gaze yet, so "on" there is a note.
+fn parse_gaze(s: &str) -> Result<bool, String> {
+    parse_gaze_on(s, cfg!(target_os = "macos"))
+}
+
+fn parse_gaze_on(s: &str, mac: bool) -> Result<bool, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "on" if mac => Err("the camera works on Windows only, so far".into()),
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(format!("{s:?} is not \"on\" or \"off\"")),
+    }
+}
+
+fn parse_camera(s: &str) -> Result<String, String> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Err("it is empty".into());
+    }
+    Ok(s.to_owned())
 }
 
 /// A `tracing` filter, checked as the log reads it, so a bad one gets a
@@ -504,6 +567,8 @@ pub fn resolve(file: &File) -> (Settings, Vec<String>) {
         Err(format!("{} is over 100", file.vision_budget_ms))
     };
     let vision_budget_ms = or_default(n, "vision_budget_ms", vision_budget, d.vision_budget_ms);
+    let gaze = or_default(n, "gaze", parse_gaze(&file.gaze), false);
+    let camera = or_default(n, "camera", parse_camera(&file.camera), d.camera);
     let log = or_default(n, "log", parse_log(&file.log), d.log.clone());
 
     let settings = Settings {
@@ -517,9 +582,199 @@ pub fn resolve(file: &File) -> (Settings, Vec<String>) {
         },
         style,
         vision,
+        gaze,
+        camera,
         log,
     };
     (settings, notes)
+}
+
+/// `text`, a config file, with its top-level `key` set to `value`, a TOML
+/// value such as `"on"`, as the tray's "Camera" writes `gaze` (M4's step
+/// 7). The key's value is replaced where TOML reads it, a quoted key or a
+/// value over several lines included, so the rest of the file and its
+/// comments stay as they are; without one, a line goes in before the first
+/// table. The result is parsed before it is given, and must set `key` to
+/// `value` and every other value as before. An `Err` says why it can't be
+/// written, and nothing should be.
+pub fn set_top_level(text: &str, key: &str, value: &str) -> Result<String, String> {
+    let wanted: toml::Value = toml::from_str::<toml::Table>(&format!("v = {value}"))
+        .ok()
+        .and_then(|mut t| t.remove("v"))
+        .ok_or_else(|| format!("{value} is not a TOML value"))?;
+    let Ok(mut before) = toml::from_str::<toml::Table>(text) else {
+        return Err("the file doesn't parse; set it there by hand".into());
+    };
+    let at = toml::de::DeTable::parse(text).ok().and_then(|doc| {
+        doc.get_ref()
+            .iter()
+            .find(|(k, _)| &**k.get_ref() == key)
+            .map(|(_, v)| v.span())
+    });
+    before.remove(key);
+    // The new value, and every other value as it was.
+    let fits = |out: &str| {
+        toml::from_str::<toml::Table>(out)
+            .is_ok_and(|mut after| after.remove(key).as_ref() == Some(&wanted) && after == before)
+    };
+    let refused = || format!("{key} couldn't be set in the file; set it there by hand");
+    match at {
+        Some(span) => {
+            let (Some(head), Some(tail)) = (text.get(..span.start), text.get(span.end..)) else {
+                return Err(refused());
+            };
+            let out = format!("{head}{value}{tail}");
+            if fits(&out) { Ok(out) } else { Err(refused()) }
+        }
+        // The first place the check takes is before the first table: a
+        // line inside a string or an array that only looks like a table's
+        // header changes that value, and after a table the key is the
+        // table's.
+        None => insertions(text, &format!("{key} = {value}"))
+            .find(|out| fits(out))
+            .ok_or_else(refused),
+    }
+}
+
+/// `text` with `line` put in before each line that starts with `[`, a
+/// blank line between, then at the end: where the top level could end.
+/// Its line ends stay as they are.
+fn insertions<'a>(text: &'a str, line: &'a str) -> impl Iterator<Item = String> + 'a {
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let lines: Vec<&str> = text.lines().collect();
+    let ends: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.trim_start().starts_with('['))
+        .map(|(i, _)| i)
+        .chain([lines.len()])
+        .collect();
+    ends.into_iter().map(move |at| {
+        let mut with = lines.clone();
+        if at == lines.len() {
+            with.push(line);
+        } else {
+            with.splice(at..at, [line, ""]);
+        }
+        let mut out = with.join(newline);
+        if text.ends_with('\n') || text.is_empty() {
+            out.push_str(newline);
+        }
+        out
+    })
+}
+
+/// Sets `gaze` in the config file at `path` (see [`set_top_level`]), by
+/// writing a whole new file and renaming it over the old one (see
+/// [`replace`]). The result must be one Hootkey loads: a file it can't
+/// load, it starts with every default, so the switch wouldn't hold.
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "gaze comes to the Mac in M4's Part B")
+)]
+pub fn write_gaze(path: &Path, on: bool) -> Result<(), String> {
+    let read = match fs::read_to_string(path) {
+        Ok(t) => Some(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.to_string()),
+    };
+    let value = if on { "\"on\"" } else { "\"off\"" };
+    let out = set_top_level(read.as_deref().unwrap_or(DEFAULT_FILE), "gaze", value)?;
+    if let Err(e) = toml::from_str::<File>(&out) {
+        return Err(format!("Hootkey can't load the file: {}", e.message()));
+    }
+    replace(path, read.as_deref(), &out)
+}
+
+/// Writes `out` to a staging file of its own beside `path` (see
+/// [`staging`]) and renames it over `path`, so a failed write never leaves
+/// half a file. `read` is the file as it was read, None if there was none:
+/// if it has changed since, as an editor or another Hootkey may have saved
+/// it, nothing is written, as the rename would undo that change. That
+/// narrows the window to the time between the check and the rename; it
+/// can't close it, as an editor takes no lock Hootkey could share. Staging
+/// files left behind are removed first (see [`remove_abandoned`]).
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "gaze comes to the Mac in M4's Part B")
+)]
+fn replace(path: &Path, read: Option<&str>, out: &str) -> Result<(), String> {
+    remove_abandoned(path);
+    let part = staging(path);
+    let written = fs::write(&part, out)
+        .map_err(|e| e.to_string())
+        .and_then(|()| {
+            let now = match fs::read_to_string(path) {
+                Ok(t) => Some(t),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.to_string()),
+            };
+            if now.as_deref() != read {
+                return Err("the file changed as the switch wrote it".into());
+            }
+            fs::rename(&part, path).map_err(|e| e.to_string())
+        });
+    if written.is_err() {
+        let _ = fs::remove_file(&part);
+    }
+    written
+}
+
+/// A staging file beside `path` for one write: this process's and this
+/// write's own. Each Windows session can run a Hootkey, and they share the
+/// config's folder.
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "gaze comes to the Mac in M4's Part B")
+)]
+fn staging(path: &Path) -> PathBuf {
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    let n = WRITES.fetch_add(1, Ordering::Relaxed);
+    let mut part = path.as_os_str().to_owned();
+    part.push(format!(".{}-{n}.part", std::process::id()));
+    PathBuf::from(part)
+}
+
+/// How old a staging file is before it counts as left behind, by a
+/// Hootkey stopped between its write and its rename: far longer than one
+/// write takes.
+const ABANDONED: Duration = Duration::from_secs(60);
+
+/// Removes the staging files beside `path` that are [`ABANDONED`] old,
+/// as [`staging`] names them: no other file. Best effort.
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "gaze comes to the Mac in M4's Part B")
+)]
+fn remove_abandoned(path: &Path) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let prefix = format!("{}.", name.to_string_lossy());
+    let is_staging = |file: &str| {
+        file.strip_prefix(&prefix)
+            .and_then(|f| f.strip_suffix(".part"))
+            .and_then(|middle| middle.split_once('-'))
+            .is_some_and(|(pid, n)| {
+                [pid, n]
+                    .iter()
+                    .all(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+            })
+    };
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|m| SystemTime::now().duration_since(m).ok())
+            .is_some_and(|age| age >= ABANDONED);
+        if old && is_staging(&entry.file_name().to_string_lossy()) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// The target the config's notes are logged under. Each app's log lets it
@@ -660,6 +915,256 @@ mod tests {
         let (settings, problems) = parse("vision = \"sometimes\"\n");
         assert_eq!(settings.vision, VisionMode::On);
         assert_eq!(problems.len(), 1, "{problems:?}");
+    }
+
+    #[test]
+    fn gaze_is_off_by_default_and_on_only_on_windows() {
+        let d = Settings::default();
+        assert!(!d.gaze);
+        assert_eq!(d.camera, "C920");
+        assert_eq!(parse_gaze_on("On", false), Ok(true));
+        assert_eq!(parse_gaze_on("off", true), Ok(false));
+        assert_eq!(
+            parse_gaze_on("on", true),
+            Err("the camera works on Windows only, so far".into())
+        );
+        assert!(parse_gaze_on("yes", false).is_err());
+        let (settings, problems) = parse("gaze = \"on\"\ncamera = \" Integrated Camera \"\n");
+        assert_eq!(settings.camera, "Integrated Camera");
+        if cfg!(target_os = "macos") {
+            assert!(!settings.gaze);
+            assert_eq!(problems.len(), 1, "{problems:?}");
+        } else {
+            assert!(settings.gaze);
+            assert!(problems.is_empty(), "{problems:?}");
+        }
+        let (settings, problems) = parse("camera = \"\"\n");
+        assert_eq!(settings.camera, "C920");
+        assert_eq!(problems, ["camera: it is empty; using the default"]);
+    }
+
+    #[test]
+    fn the_trays_switch_sets_gaze_and_leaves_the_rest() {
+        let on = set_top_level(DEFAULT_FILE, "gaze", "\"on\"").unwrap();
+        let file: File = toml::from_str(&on).unwrap();
+        assert_eq!(file.gaze, "on");
+        assert_eq!(
+            File {
+                gaze: "off".into(),
+                ..file
+            },
+            File::default()
+        );
+        // Every other line is as it was.
+        let changed: Vec<(&str, &str)> = DEFAULT_FILE
+            .lines()
+            .zip(on.lines())
+            .filter(|(a, b)| a != b)
+            .collect();
+        if cfg!(target_os = "macos") {
+            // No gaze line in the Mac's file: one goes in before [actions].
+            assert_eq!(on.lines().count(), DEFAULT_FILE.lines().count() + 2);
+            assert!(on.contains("gaze = \"on\"\n\n[actions]"), "{on}");
+        } else {
+            assert_eq!(changed, [("gaze = \"off\"", "gaze = \"on\"")]);
+            assert!(on.ends_with('\n'));
+        }
+        let off = set_top_level(&on, "gaze", "\"off\"").unwrap();
+        assert_eq!(toml::from_str::<File>(&off).unwrap().gaze, "off");
+    }
+
+    #[test]
+    fn the_switch_goes_in_before_the_first_table_or_at_the_end() {
+        let text = "hotkey = \"F24\"\n\n[style]\nfont = \"System\"\n# gaze = \"no\"\n";
+        assert_eq!(
+            set_top_level(text, "gaze", "\"on\"").unwrap(),
+            "hotkey = \"F24\"\n\ngaze = \"on\"\n\n[style]\nfont = \"System\"\n# gaze = \"no\"\n"
+        );
+        assert_eq!(
+            set_top_level("log = \"info\"", "gaze", "\"on\"").unwrap(),
+            "log = \"info\"\ngaze = \"on\""
+        );
+        assert_eq!(
+            set_top_level("", "gaze", "\"on\"").unwrap(),
+            "gaze = \"on\"\n"
+        );
+        // Windows' line ends stay, and so does a comment after the value.
+        assert_eq!(
+            set_top_level(
+                "gaze=\"off\"  # mine\r\nlog = \"info\"\r\n",
+                "gaze",
+                "\"on\""
+            )
+            .unwrap(),
+            "gaze=\"on\"  # mine\r\nlog = \"info\"\r\n"
+        );
+        assert_eq!(
+            set_top_level("[style]\nfont = \"System\"\r\n", "gaze", "\"on\"").unwrap(),
+            "gaze = \"on\"\r\n\r\n[style]\r\nfont = \"System\"\r\n"
+        );
+    }
+
+    #[test]
+    fn the_switch_sets_gaze_however_it_is_written() {
+        // A quoted key.
+        assert_eq!(
+            set_top_level("\"gaze\" = \"off\"\nlog = \"info\"\n", "gaze", "\"on\"").unwrap(),
+            "\"gaze\" = \"on\"\nlog = \"info\"\n"
+        );
+        assert_eq!(
+            set_top_level("'gaze' = 'off'\n", "gaze", "\"on\"").unwrap(),
+            "'gaze' = \"on\"\n"
+        );
+        // A value over several lines, all of it.
+        assert_eq!(
+            set_top_level(
+                "gaze = \"\"\"\noff\n\"\"\"\nlog = \"info\"\n",
+                "gaze",
+                "\"on\""
+            )
+            .unwrap(),
+            "gaze = \"on\"\nlog = \"info\"\n"
+        );
+        // A line like it inside a multi-line string isn't it.
+        let text = "camera = '''\ngaze = \"off\"\n'''\ngaze = \"on\"\n";
+        assert_eq!(
+            set_top_level(text, "gaze", "\"off\"").unwrap(),
+            "camera = '''\ngaze = \"off\"\n'''\ngaze = \"off\"\n"
+        );
+        // Without it, a line inside a value that looks like a table's
+        // header isn't the first table.
+        let text = "camera = '''\n[Logitech] C920\n'''\n";
+        assert_eq!(
+            set_top_level(text, "gaze", "\"on\"").unwrap(),
+            "camera = '''\n[Logitech] C920\n'''\ngaze = \"on\"\n"
+        );
+        let text = "camera = '''\n[Logitech] C920\n'''\n\n[style]\nfont = \"System\"\n";
+        assert_eq!(
+            set_top_level(text, "gaze", "\"on\"").unwrap(),
+            "camera = '''\n[Logitech] C920\n'''\n\ngaze = \"on\"\n\n[style]\nfont = \"System\"\n"
+        );
+        let text = "alphabet = [\n[\"a\"],\n]\n[style]\n";
+        assert_eq!(
+            set_top_level(text, "gaze", "\"on\"").unwrap(),
+            "alphabet = [\n[\"a\"],\n]\ngaze = \"on\"\n\n[style]\n"
+        );
+    }
+
+    #[test]
+    fn a_file_the_switch_cant_set_is_left_alone() {
+        assert!(set_top_level("hotkey = ", "gaze", "\"on\"").is_err());
+        assert!(set_top_level("", "gaze", "on").is_err(), "not a TOML value");
+        // Set by a dotted key: setting it there would change the table.
+        assert!(set_top_level("gaze.on = true\n", "gaze", "\"on\"").is_err());
+    }
+
+    /// A folder of its own for a test, empty at the start and removed at
+    /// the end, even when the test fails.
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("hootkey-config-{}-{name}", std::process::id()));
+            // Left by a run with the same process ID that was stopped.
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn count(&self) -> usize {
+            fs::read_dir(&self.0).unwrap().count()
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn writing_gaze_replaces_the_file_whole() {
+        let dir = TestDir::new("write");
+        let path = dir.0.join("config.toml");
+        // Without a file, the default one, switched.
+        write_gaze(&path, true).unwrap();
+        assert_eq!(
+            toml::from_str::<File>(&fs::read_to_string(&path).unwrap())
+                .unwrap()
+                .gaze,
+            "on"
+        );
+        fs::write(&path, "# mine\nvision = \"off\"\n").unwrap();
+        write_gaze(&path, true).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "# mine\nvision = \"off\"\ngaze = \"on\"\n"
+        );
+        fs::write(&path, "hotkey = ").unwrap();
+        assert!(write_gaze(&path, true).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "hotkey = ");
+        // A file Hootkey can't load, as with a name it doesn't know: it
+        // would start with every default, so the switch wouldn't hold.
+        fs::write(&path, "visoin = \"off\"\n").unwrap();
+        let e = write_gaze(&path, true).unwrap_err();
+        assert!(e.starts_with("Hootkey can't load the file: "), "{e}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "visoin = \"off\"\n");
+        // Nothing staged is left behind.
+        assert_eq!(dir.count(), 1);
+    }
+
+    #[test]
+    fn a_file_changed_since_it_was_read_is_left_alone() {
+        let dir = TestDir::new("changed");
+        let path = dir.0.join("config.toml");
+        fs::write(&path, "vision = \"on\"\n").unwrap();
+        // Read before an editor saved it.
+        assert!(replace(&path, Some("vision = \"off\"\n"), "gaze = \"on\"\n").is_err());
+        // Created since it was found missing.
+        assert!(replace(&path, None, "gaze = \"on\"\n").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "vision = \"on\"\n");
+        assert_eq!(dir.count(), 1);
+        replace(&path, Some("vision = \"on\"\n"), "gaze = \"on\"\n").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "gaze = \"on\"\n");
+        // Removed since it was read.
+        fs::remove_file(&path).unwrap();
+        assert!(replace(&path, Some("gaze = \"on\"\n"), "gaze = \"off\"\n").is_err());
+        assert_eq!(dir.count(), 0);
+    }
+
+    #[test]
+    fn each_gaze_write_stages_in_a_file_of_its_own() {
+        let dir = TestDir::new("staging");
+        let path = dir.0.join("config.toml");
+        assert_ne!(staging(&path), staging(&path));
+        assert_eq!(staging(&path).parent(), Some(dir.0.as_path()));
+        // Another Hootkey's write, staged and not yet renamed, isn't
+        // touched by a write or by a refused one.
+        let theirs = dir.0.join("config.toml.4-0.part");
+        fs::write(&theirs, "theirs").unwrap();
+        // One left by a Hootkey stopped mid-write is removed; other files
+        // aren't, however old.
+        let old = |name: &str| {
+            let p = dir.0.join(name);
+            fs::write(&p, "old").unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(SystemTime::now() - ABANDONED - Duration::from_secs(1))
+                .unwrap();
+            p
+        };
+        let abandoned = old("config.toml.7-3.part");
+        let others = [old("config.toml.notes.part"), old("config.toml.7-.part")];
+        write_gaze(&path, true).unwrap();
+        fs::write(&path, "hotkey = ").unwrap();
+        assert!(write_gaze(&path, false).is_err());
+        assert_eq!(fs::read_to_string(&theirs).unwrap(), "theirs");
+        assert!(!abandoned.exists());
+        assert!(others.iter().all(|p| p.exists()));
+        assert_eq!(dir.count(), 4);
     }
 
     #[test]

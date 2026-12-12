@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::mpsc::Sender;
 
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -33,6 +33,8 @@ pub enum Command {
     TogglePause,
     /// The vision item was clicked; its check mark says which way.
     ToggleVision,
+    /// "Camera": gaze on or off, written to the config (M4's step 7).
+    ToggleCamera,
     /// "Calibrate camera" (M4).
     Calibrate,
     OpenConfig,
@@ -45,8 +47,14 @@ pub struct Tray {
     icon: TrayIcon,
     pause: CheckMenuItem,
     vision: CheckMenuItem,
+    camera: CheckMenuItem,
     calibrate: MenuItem,
     look: Cell<Look>,
+    /// What was last set, so that the one-second tick changes only what
+    /// changed.
+    tooltip: RefCell<String>,
+    camera_shown: RefCell<Option<(bool, String)>>,
+    calibrate_shown: Cell<Option<(bool, bool)>>,
 }
 
 /// The calibration item's words, and when asked to calibrate again.
@@ -66,6 +74,7 @@ impl Tray {
     ) -> Result<Self, String> {
         let pause = CheckMenuItem::new("Pause hints", true, false, None);
         let vision = CheckMenuItem::new("Pause vision", true, false, None);
+        let camera = CheckMenuItem::new(camera_text("off"), true, false, None);
         let calibrate = MenuItem::new(CALIBRATE, true, None);
         let open_config = MenuItem::new("Open config file", true, None);
         let reload = MenuItem::new("Reload config", true, None);
@@ -75,6 +84,7 @@ impl Tray {
         menu.append_items(&[
             &pause,
             &vision,
+            &camera,
             &calibrate,
             &PredefinedMenuItem::separator(),
             &open_config,
@@ -88,6 +98,7 @@ impl Tray {
         let ids = [
             (pause.id().clone(), Command::TogglePause),
             (vision.id().clone(), Command::ToggleVision),
+            (camera.id().clone(), Command::ToggleCamera),
             (calibrate.id().clone(), Command::Calibrate),
             (open_config.id().clone(), Command::OpenConfig),
             (reload.id().clone(), Command::ReloadConfig),
@@ -114,8 +125,12 @@ impl Tray {
             icon,
             pause,
             vision,
+            camera,
             calibrate,
             look: Cell::new(Look::On),
+            tooltip: RefCell::new("Hootkey".into()),
+            camera_shown: RefCell::new(None),
+            calibrate_shown: Cell::new(None),
         })
     }
 
@@ -137,14 +152,33 @@ impl Tray {
     /// paused or it is already running, and worded to ask when the camera
     /// or the monitors changed since the last calibration.
     pub fn show_calibrate(&self, enabled: bool, again: bool) {
+        if self.calibrate_shown.replace(Some((enabled, again))) == Some((enabled, again)) {
+            return;
+        }
         self.calibrate.set_enabled(enabled);
         self.calibrate
             .set_text(if again { CALIBRATE_AGAIN } else { CALIBRATE });
     }
 
+    /// The camera item: checked while gaze is on, and what gaze is doing
+    /// in its words.
+    pub fn show_camera(&self, on: bool, state: &str) {
+        let mut shown = self.camera_shown.borrow_mut();
+        if shown
+            .as_ref()
+            .is_some_and(|(o, s)| *o == on && s.as_str() == state)
+        {
+            return;
+        }
+        self.camera.set_checked(on);
+        self.camera.set_text(camera_text(state));
+        *shown = Some((on, state.to_owned()));
+    }
+
     /// Shows whether hints are paused, and why if something is wrong: a
-    /// problem puts a dot on the owl, and pausing closes its eyes.
-    pub fn show_state(&self, paused: bool, problem: Option<&str>) {
+    /// problem puts a dot on the owl, and pausing closes its eyes. With
+    /// gaze on, the tooltip says what it is doing (`camera`).
+    pub fn show_state(&self, paused: bool, problem: Option<&str>, camera: Option<&str>) {
         self.pause.set_checked(paused);
         let look = if problem.is_some() {
             Look::Attention
@@ -157,13 +191,12 @@ impl Tray {
             self.look.set(look);
             self.redraw();
         }
-        let tooltip = match (problem, paused) {
-            (Some(p), _) => format!("{PROBLEM_PREFIX}{p}"),
-            (None, true) => "Hootkey (paused)".to_string(),
-            (None, false) => "Hootkey".to_string(),
-        };
+        let tooltip = tooltip(paused, problem, camera);
         let tooltip = config::utf16_prefix(&tooltip, TOOLTIP_MAX);
-        let _ = self.icon.set_tooltip(Some(tooltip));
+        // Kept only once set, so a failed set is tried again next time.
+        if *self.tooltip.borrow() != tooltip && self.icon.set_tooltip(Some(&tooltip)).is_ok() {
+            *self.tooltip.borrow_mut() = tooltip;
+        }
     }
 
     /// Draws the icon again, for a taskbar whose scale or colours changed.
@@ -177,6 +210,21 @@ impl Tray {
     }
 }
 
+/// The camera item's words.
+fn camera_text(state: &str) -> String {
+    format!("Camera: {state}")
+}
+
+/// The tooltip: a problem first, then the pause, then the camera.
+fn tooltip(paused: bool, problem: Option<&str>, camera: Option<&str>) -> String {
+    match (problem, paused, camera) {
+        (Some(p), ..) => format!("{PROBLEM_PREFIX}{p}"),
+        (None, true, _) => "Hootkey (paused)".to_owned(),
+        (None, false, Some(c)) => format!("Hootkey. {}", camera_text(c)),
+        (None, false, None) => "Hootkey".to_owned(),
+    }
+}
+
 /// The owl at the taskbar's icon size: near-black on a light taskbar, white
 /// on a dark one.
 fn icon(look: Look) -> Result<Icon, String> {
@@ -187,4 +235,24 @@ fn icon(look: Look) -> Result<Icon, String> {
     };
     let (rgba, side) = icons::tray(look, sys::tray_icon_side(), ink)?;
     Icon::from_rgba(rgba, side, side).map_err(err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_tooltip_says_the_problem_then_the_pause_then_the_camera() {
+        let cam = Some("the left monitor");
+        assert_eq!(
+            tooltip(false, Some("vision: no GPU"), cam),
+            "Hootkey: vision: no GPU"
+        );
+        assert_eq!(tooltip(true, None, cam), "Hootkey (paused)");
+        assert_eq!(
+            tooltip(false, None, cam),
+            "Hootkey. Camera: the left monitor"
+        );
+        assert_eq!(tooltip(false, None, None), "Hootkey");
+    }
 }
