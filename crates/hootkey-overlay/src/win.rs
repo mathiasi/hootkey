@@ -194,6 +194,9 @@ struct OverlayThread {
     handle: JoinHandle<()>,
     device: Option<OverlayDevice>,
     drawn: Drawn,
+    /// The number of the last note sent to this monitor: only its draw
+    /// says it was drawn.
+    last_note: u64,
 }
 
 impl OverlayThread {
@@ -220,10 +223,8 @@ pub struct WinOverlay {
     marker: bool,
     readable: bool,
     threads: Vec<OverlayThread>,
-    /// The last [`Command::Target`]'s number.
+    /// The last [`Command::Target`]'s number, on any monitor.
     requests: u64,
-    /// The last note's number: only its draw says it was drawn.
-    last_note: u64,
 }
 
 impl std::fmt::Debug for WinOverlay {
@@ -250,7 +251,6 @@ impl WinOverlay {
             readable: false,
             threads: Vec::new(),
             requests: 0,
-            last_note: 0,
         }
     }
 
@@ -365,6 +365,7 @@ impl OverlayRenderer for WinOverlay {
                 handle,
                 device,
                 drawn,
+                last_note: 0,
             });
         }
         Ok(())
@@ -401,9 +402,14 @@ impl OverlayRenderer for WinOverlay {
 
     fn show_note(&mut self, monitor: MonitorId, text: &str) -> Result<(), OverlayError> {
         self.requests += 1;
-        self.last_note = self.requests;
-        self.thread(monitor)?
-            .try_send(Command::Target(None, text.to_owned(), self.requests))
+        let request = self.requests;
+        let t = self
+            .threads
+            .iter_mut()
+            .find(|t| t.monitor == monitor)
+            .ok_or(OverlayError::UnknownMonitor(monitor))?;
+        t.last_note = request;
+        t.try_send(Command::Target(None, text.to_owned(), request))
     }
 
     /// By the point alone: a new caption for the same dot keeps its time.
@@ -413,13 +419,14 @@ impl OverlayRenderer for WinOverlay {
         drawn.filter(|d| d.at == Some(at)).map(|d| d.when)
     }
 
-    /// The last note's draw only: an earlier note's, or one its render
-    /// thread finished after the last was sent, doesn't count.
+    /// The last note sent to that monitor, if drawn: an earlier note's
+    /// draw there, or one its render thread finished after the last was
+    /// sent, doesn't count. A note on another monitor changes nothing.
     fn note_drawn(&self, monitor: MonitorId) -> Option<Timestamp> {
         let t = self.thread(monitor).ok()?;
         let drawn = *t.drawn.lock().unwrap_or_else(PoisonError::into_inner);
         drawn
-            .filter(|d| d.at.is_none() && d.request == self.last_note)
+            .filter(|d| d.at.is_none() && d.request == t.last_note)
             .map(|d| d.when)
     }
 }
