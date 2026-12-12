@@ -282,11 +282,10 @@ impl App {
         for e in dots.events.try_iter() {
             dots.flow.event(e);
         }
-        // The keyboard goes until the report is up, which grabs it again:
-        // a save held up by a slow disk then holds no keys, and a lock
-        // meanwhile isn't kept waiting on the grab. Keys typed meanwhile go
-        // to the app in front, as after any calibration.
-        self.grab(false);
+        // The keyboard stays grabbed through the save and the report: let
+        // go between them, a key held across the save would reach the app
+        // in front, and the report's grab would then swallow its release,
+        // leaving it down there.
         let ids: Vec<u32> = dots.flow.monitors().iter().map(|m| m.id.0).collect();
         let finished = match dots.flow.finish(exits::unix_ms()) {
             Ok(f) => f,
@@ -330,8 +329,7 @@ impl App {
     }
 
     /// The dots' end: the camera goes, as do the dot and its timer. The
-    /// keyboard stays grabbed, for a note to follow; a finished
-    /// calibration lets it go while it saves.
+    /// keyboard stays grabbed, for a note to follow.
     fn stop_dots(&mut self) {
         self.window.kill_timer(TIMER_CALIBRATE);
         if let Some(g) = &self.gaze {
