@@ -7,8 +7,12 @@
 # Windows host, at the desk, with Hootkey running, a calibration that fits,
 # the camera switched off in the tray, and no other app using the camera:
 #
-#   .\scripts\gaze-toggle.ps1 [-Rounds 2] [-Camera C920] [-Probe <webcam.exe>]
+#   .\scripts\gaze-toggle.ps1 [-Rounds 2] [-Camera <name>] [-Probe <webcam.exe>]
 #       [-Out <file.txt>]
+#
+# -Camera is a part of the camera's name for the probe: by default the
+# config's `camera`, as gaze picks it, else "C920". The probe matches names
+# only, so a config that gives a device ID needs -Camera.
 #
 # It tells you what to click in the tray and watches hootkey.log for each
 # click's line, so every time is from the click:
@@ -36,7 +40,7 @@
 
 param(
     [int]$Rounds = 2,
-    [string]$Camera = 'C920',
+    [string]$Camera,
     [string]$Probe,
     [string]$Out
 )
@@ -65,6 +69,11 @@ if (Get-Process LogonUI -ErrorAction SilentlyContinue) { throw 'The machine is l
 if (-not (Test-Path $calibration)) { throw "No calibration ($calibration): calibrate from the tray first." }
 $gazeLine = Get-Content $config -ErrorAction SilentlyContinue | Where-Object { $_ -match '^\s*"?gaze"?\s*=' } | Select-Object -First 1
 if ($gazeLine -match '=\s*["'']on["'']') { throw 'The camera is on: switch it off from the tray ("Camera") first.' }
+if (-not $Camera) {
+    # The camera gaze reads, as the config names it.
+    $cameraLine = Get-Content $config -ErrorAction SilentlyContinue | Where-Object { $_ -match '^\s*"?camera"?\s*=' } | Select-Object -First 1
+    $Camera = if ($cameraLine -match '=\s*["'']([^"'']*)["'']' -and $Matches[1].Trim()) { $Matches[1].Trim() } else { 'C920' }
+}
 if (-not $Probe) {
     $Probe = Join-Path $repo 'spikes\webcam\target\release\webcam.exe'
     if (-not (Test-Path $Probe)) {
