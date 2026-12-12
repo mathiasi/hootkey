@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.0](https://github.com/mathiasi/hootkey/compare/v0.2.1...v0.3.0) (2026-12-12)
+
+
+### Features
+
+* Caps Lock is the Mac's hotkey too, remapped to F18 while Hootkey listens (Spike I run 8, D-072) ([#77](https://github.com/mathiasi/hootkey/issues/77)) ([7b8c9c9](https://github.com/mathiasi/hootkey/commit/7b8c9c963417d8254b3cd3ddd3c9485f633a820c))
+
+
+### Bug Fixes
+
+* **gaze:** end a camera read that never returns on an off, a pause or the stall (D-071) ([#75](https://github.com/mathiasi/hootkey/issues/75)) ([694bd80](https://github.com/mathiasi/hootkey/commit/694bd8006672ddc6fc4b321fd961f00aef353168))
+
 ## [0.2.1](https://github.com/mathiasi/hootkey/compare/v0.2.0...v0.2.1) (2026-12-11)
 
 
