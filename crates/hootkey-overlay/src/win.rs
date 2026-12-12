@@ -194,9 +194,10 @@ struct OverlayThread {
     handle: JoinHandle<()>,
     device: Option<OverlayDevice>,
     drawn: Drawn,
-    /// The number of the last note sent to this monitor: only its draw
-    /// says it was drawn.
-    last_note: u64,
+    /// Calibration's dot (at its point) or note (None) last sent to this
+    /// monitor, and its number: only a draw of that number says it was
+    /// drawn. A new caption for the same dot keeps the dot's number.
+    sent: Option<(Option<Point>, u64)>,
 }
 
 impl OverlayThread {
@@ -296,6 +297,13 @@ impl WinOverlay {
         }
     }
 
+    fn thread_mut(&mut self, monitor: MonitorId) -> Result<&mut OverlayThread, OverlayError> {
+        self.threads
+            .iter_mut()
+            .find(|t| t.monitor == monitor)
+            .ok_or(OverlayError::UnknownMonitor(monitor))
+    }
+
     fn thread(&self, monitor: MonitorId) -> Result<&OverlayThread, OverlayError> {
         self.threads
             .iter()
@@ -365,14 +373,16 @@ impl OverlayRenderer for WinOverlay {
                 handle,
                 device,
                 drawn,
-                last_note: 0,
+                sent: None,
             });
         }
         Ok(())
     }
 
     fn show(&mut self, monitor: MonitorId, hints: &[Hint]) -> Result<(), OverlayError> {
-        self.thread(monitor)?.send(Command::Show(hints.to_vec()));
+        let t = self.thread_mut(monitor)?;
+        t.sent = None;
+        t.send(Command::Show(hints.to_vec()));
         Ok(())
     }
 
@@ -384,7 +394,8 @@ impl OverlayRenderer for WinOverlay {
     }
 
     fn hide_all(&mut self) {
-        for t in &self.threads {
+        for t in &mut self.threads {
+            t.sent = None;
             t.send(Command::Hide);
         }
     }
@@ -395,28 +406,41 @@ impl OverlayRenderer for WinOverlay {
         at: Point,
         caption: &str,
     ) -> Result<(), OverlayError> {
-        self.requests += 1;
-        self.thread(monitor)?
-            .try_send(Command::Target(Some(at), caption.to_owned(), self.requests))
+        let next = self.requests + 1;
+        let t = self.thread_mut(monitor)?;
+        // The same dot, still up, keeps its number: only its caption is
+        // new. A dot sent after a hide, hints or a note is a new one, even
+        // at the same point, as a calibration started again is.
+        let request = match t.sent {
+            Some((Some(p), r)) if p == at => r,
+            _ => next,
+        };
+        t.sent = Some((Some(at), request));
+        let sent = t.try_send(Command::Target(Some(at), caption.to_owned(), request));
+        self.requests = self.requests.max(request);
+        sent
     }
 
     fn show_note(&mut self, monitor: MonitorId, text: &str) -> Result<(), OverlayError> {
         self.requests += 1;
         let request = self.requests;
-        let t = self
-            .threads
-            .iter_mut()
-            .find(|t| t.monitor == monitor)
-            .ok_or(OverlayError::UnknownMonitor(monitor))?;
-        t.last_note = request;
+        let t = self.thread_mut(monitor)?;
+        t.sent = Some((None, request));
         t.try_send(Command::Target(None, text.to_owned(), request))
     }
 
-    /// By the point alone: a new caption for the same dot keeps its time.
+    /// The dot last sent to that monitor, if it is at `at` and was drawn:
+    /// an earlier dot's draw, even at the same point and finished after
+    /// this one was sent, doesn't count. A new caption keeps its time.
     fn target_drawn(&self, monitor: MonitorId, at: Point) -> Option<Timestamp> {
         let t = self.thread(monitor).ok()?;
+        let (Some(p), request) = t.sent? else {
+            return None;
+        };
         let drawn = *t.drawn.lock().unwrap_or_else(PoisonError::into_inner);
-        drawn.filter(|d| d.at == Some(at)).map(|d| d.when)
+        drawn
+            .filter(|d| p == at && d.request == request)
+            .map(|d| d.when)
     }
 
     /// The last note sent to that monitor, if drawn: an earlier note's
@@ -424,9 +448,12 @@ impl OverlayRenderer for WinOverlay {
     /// sent, doesn't count. A note on another monitor changes nothing.
     fn note_drawn(&self, monitor: MonitorId) -> Option<Timestamp> {
         let t = self.thread(monitor).ok()?;
+        let (None, request) = t.sent? else {
+            return None;
+        };
         let drawn = *t.drawn.lock().unwrap_or_else(PoisonError::into_inner);
         drawn
-            .filter(|d| d.at.is_none() && d.request == t.last_note)
+            .filter(|d| d.at.is_none() && d.request == request)
             .map(|d| d.when)
     }
 }
@@ -582,16 +609,14 @@ impl Renderer {
         })
     }
 
-    /// The dot at `at` is on screen, or with None, no dot is. A dot that
-    /// was there already keeps its time: only its caption changed.
     /// Calibration's dot at `at`, or its note (None), was handed to the
-    /// compositor: the time is kept if it already was. Taken under the
-    /// lock, so a reader that looks after its own clock reading sees every
-    /// draw timed before it.
+    /// compositor: the time is kept if this request already was, as only
+    /// its caption changed. Taken under the lock, so a reader that looks
+    /// after its own clock reading sees every draw timed before it.
     fn drew(&self, at: Option<Point>) {
         let mut drawn = self.drawn.lock().unwrap_or_else(PoisonError::into_inner);
-        match drawn.as_mut() {
-            Some(d) if d.at == at => d.request = self.request,
+        match drawn.as_ref() {
+            Some(d) if d.request == self.request && d.at == at => {}
             _ => {
                 *drawn = Some(Drew {
                     at,
@@ -636,10 +661,11 @@ impl Renderer {
                 Command::Target(at, text, request) => {
                     self.hints.clear();
                     self.typed.clear();
-                    // A dot moved, or any note, is drawn afresh: until it
-                    // is, nothing says it was. A new caption for the same
-                    // dot keeps its time.
-                    if at.is_none() || self.target.as_ref().is_none_or(|(a, _)| *a != at) {
+                    // Another request, a new dot or any note, is drawn
+                    // afresh: until it is, nothing says it was. A new
+                    // caption for the same dot has its number, and keeps
+                    // its time.
+                    if self.target.is_none() || self.request != request {
                         self.clear_drawn();
                     }
                     self.target = Some((at, text));
