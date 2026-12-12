@@ -11,6 +11,7 @@
 //! ([`hootkey_engine::vision`]). With `--measure`, the capture threads also
 //! watch for the overlay's marker.
 
+mod calibrate;
 mod measure;
 mod sys;
 mod tray;
@@ -37,7 +38,7 @@ use hootkey_core::{GlobalPoint, Monitor, MonitorId, Source, Timestamp};
 use hootkey_engine::power::{self, PowerInputs, VisionMode};
 use hootkey_engine::vision::{Options as VisionOptions, Vision};
 use hootkey_engine::{Action, Engine, InvokeStats, Outcome, Parts};
-use hootkey_gaze::NoGaze;
+use hootkey_gaze::{Check, Gaze, NoGaze};
 use hootkey_input::win::{WinInjector, WinKeyboard, WinLayout};
 use hootkey_input::{HookEvent, KeyboardGrab, KeyboardLayout};
 use hootkey_overlay::win::{Style, WinOverlay, fullscreen_monitor, monitors};
@@ -52,6 +53,7 @@ use crate::config::{self, HintFont, HintStyle, Settings};
 use crate::exits::{self, ExitLine, RunFile, Stall, StallChange};
 use crate::invokes::{InvokeRecord, RefreshRecord, Target};
 use crate::paths::Paths;
+use calibrate::Calibrate;
 use measure::{MarkerSeen, marker_tap};
 pub use sys::attach_console;
 use sys::{AppWindow, Message};
@@ -68,6 +70,12 @@ const TIMER_DISPLAY: usize = 2;
 const TIMER_WALKS: usize = 3;
 /// Half a second after another app came to the front: raise the overlays.
 const TIMER_RAISE: usize = 4;
+/// While calibration's dots are up: the next frames and dot.
+const TIMER_CALIBRATE: usize = 5;
+/// Calibration's note or report goes after a while.
+const TIMER_NOTE: usize = 6;
+/// A while after calibration's note went up: was it drawn?
+const TIMER_NOTE_DRAWN: usize = 7;
 const LABEL_LEN_WARMED: usize = 3;
 /// Pixels are read on the overlay's device for each monitor (D-034, D-036),
 /// not on a device of their own.
@@ -79,6 +87,9 @@ static BATTERY_SAVER: AtomicBool = AtomicBool::new(false);
 /// Whether the session is locked, from [`Message::Locked`], for the same
 /// reason.
 static LOCKED: AtomicBool = AtomicBool::new(false);
+/// How many display changes Windows has sent ([`Message::Displays`]), for
+/// the same reason: calibration saves nothing if one came while it ran.
+static DISPLAY_MESSAGES: AtomicU64 = AtomicU64::new(0);
 
 /// Whether [`LOCKED`] is the session's state now: read once registered for
 /// its changes ([`App::watch_session`]), or a change reported since.
@@ -181,6 +192,19 @@ struct App {
     run_file: Option<RunFile>,
     /// Why the app is quitting, for the log and the run file.
     quit_why: &'static str,
+    /// The gaze thread, started for the first calibration and off unless
+    /// calibrating. M4's step 7 starts it for hints too, and hands the
+    /// engine its reads.
+    gaze: Option<Gaze>,
+    /// Calibrating the camera, or its note up.
+    calibrate: Option<Calibrate>,
+    /// Why the camera should be calibrated again, for the tray: the camera
+    /// or the monitors changed since `gaze.json` was made.
+    gaze_ask: Option<String>,
+    checks_tx: Sender<(u64, Check)>,
+    checks_rx: Receiver<(u64, Check)>,
+    /// Checks of `gaze.json` started, so only the newest one's answer counts.
+    checks: u64,
 }
 
 fn style(s: &HintStyle) -> Style {
@@ -301,14 +325,25 @@ impl App {
         for e in events {
             self.hook_event(e);
         }
+        let checks: Vec<(u64, Check)> = self.checks_rx.try_iter().collect();
+        for (n, check) in checks {
+            self.apply_check(n, check);
+        }
     }
 
     fn show_state(&self) {
-        let problem = self.problem.as_deref();
-        self.tray
-            .show_state(self.paused, problem.or(self.config_problem.as_deref()));
+        let problem = self
+            .problem
+            .as_deref()
+            .or(self.config_problem.as_deref())
+            .or(self.gaze_ask.as_deref());
+        self.tray.show_state(self.paused, problem);
         let off = self.settings.vision == VisionMode::Off;
         self.tray.show_vision(self.vision_paused, off);
+        let can_calibrate =
+            self.running.is_some() && !matches!(self.calibrate, Some(Calibrate::Dots(_)));
+        self.tray
+            .show_calibrate(can_calibrate, self.gaze_ask.is_some());
     }
 
     fn command(&mut self, c: Command) {
@@ -329,6 +364,7 @@ impl App {
                 self.apply_power(false);
                 self.show_state();
             }
+            Command::Calibrate => self.start_calibration(),
             Command::OpenConfig => sys::open(&self.paths.config, true),
             Command::ReloadConfig => {
                 let (settings, notes) = config::load(&self.paths.config);
@@ -367,6 +403,7 @@ impl App {
                 self.check_fullscreen();
                 self.apply_power(false);
                 tracing::info!("hints are ready");
+                self.check_calibration();
             }
             Err(e) => {
                 tracing::error!("couldn't start: {e}");
@@ -447,6 +484,8 @@ impl App {
     }
 
     fn stop(&mut self) {
+        // It draws on the overlays and grabs through the hook, which go now.
+        self.cancel_calibration("hints stopped");
         if let Some(mut r) = self.running.take() {
             let vision = r.vision.take();
             drop(r);
@@ -528,6 +567,9 @@ impl App {
     }
 
     fn hook_event(&mut self, e: HookEvent) {
+        if self.calibration_input(e) {
+            return;
+        }
         // Capture opens where it was closed or parked before the invoke, so
         // the image it brings back is there for the next one: the first
         // after a park comes 20–70 ms later, after this one's deadline. It
@@ -739,6 +781,12 @@ impl App {
             None => tracing::info!("no full-screen app in front any more"),
         }
         r.fullscreen = now.map(|m| (m, Timestamp::now()));
+        // Calibration's dot or report would stay over it, which D-011's
+        // pass for an invoke doesn't cover, and its samples would be for a
+        // dot the app may hide.
+        if now.is_some() && self.calibrate.is_some() {
+            self.cancel_calibration("a full-screen app came to the front");
+        }
     }
 
     /// Every second.
@@ -1009,6 +1057,16 @@ fn on_message(window: AppWindow, message: Message) {
             window.kill_timer(TIMER_RAISE);
             with_app(App::raise_overlays);
         }
+        Message::Timer(TIMER_CALIBRATE) => {
+            with_app(App::calibration_tick);
+        }
+        Message::Timer(TIMER_NOTE) => {
+            with_app(App::close_calibration_note);
+        }
+        Message::Timer(TIMER_NOTE_DRAWN) => {
+            window.kill_timer(TIMER_NOTE_DRAWN);
+            with_app(App::check_calibration_note);
+        }
         Message::Timer(TIMER_DISPLAY) => {
             window.kill_timer(TIMER_DISPLAY);
             if !with_app(App::display_changed) {
@@ -1017,7 +1075,11 @@ fn on_message(window: AppWindow, message: Message) {
         }
         Message::Timer(_) => {}
         // Docking sends several in a row: act once they stop.
-        Message::Displays | Message::Colours => window.set_timer(TIMER_DISPLAY, 500),
+        Message::Displays => {
+            DISPLAY_MESSAGES.fetch_add(1, Ordering::SeqCst);
+            window.set_timer(TIMER_DISPLAY, 500);
+        }
+        Message::Colours => window.set_timer(TIMER_DISPLAY, 500),
         // Signing out, shutting down or restarting: Windows may end the
         // process as soon as this returns.
         Message::EndSession(true) => {
@@ -1181,6 +1243,7 @@ pub fn run(measure: bool) -> ExitCode {
     let (presented_tx, presented_rx) = channel();
     let (walks_tx, walks_rx) = channel();
     let (seen_tx, seen_rx) = channel();
+    let (checks_tx, checks_rx) = channel();
     let mut app = App {
         window,
         paths,
@@ -1210,6 +1273,12 @@ pub fn run(measure: bool) -> ExitCode {
         walk_stats: WalkStats::default(),
         run_file,
         quit_why: "",
+        gaze: None,
+        calibrate: None,
+        gaze_ask: None,
+        checks_tx,
+        checks_rx,
+        checks: 0,
     };
     // Before the first start, so Hootkey never starts on a locked session.
     app.watch_session();

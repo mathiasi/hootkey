@@ -12,14 +12,20 @@
 //! suspended (really hidden), and a show then renders before showing the
 //! window.
 //!
+//! Calibration (M4) draws on the same windows: a dot with a caption under
+//! it, or a note at the middle of the monitor, in the labels' font and
+//! colours, made opaque, with their keyline if they have one: a style with
+//! faint labels can't hide the dot. Its text and brushes are made only
+//! when one is first shown.
+//!
 //! The process must be per-monitor DPI aware (v2) before [`monitors`] or
 //! [`WinOverlay::prepare`] runs, so all sizes are physical pixels.
 
 pub(crate) mod gpu;
 mod window;
 
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use hootkey_core::{GlobalPoint, Monitor, MonitorId, PhysicalKey, Point, Timestamp};
@@ -31,7 +37,7 @@ use crate::{
     Hint, OverlayError, OverlayRenderer, Presented, SHADOW_BLUR, SHADOW_OFFSET, label_origin,
 };
 pub use gpu::OverlayDevice;
-use gpu::{Brush, Canvas, Text, outputs};
+use gpu::{Brush, Canvas, Layout, Text, outputs};
 use window::Window;
 pub use window::set_dpi_aware;
 
@@ -159,10 +165,27 @@ pub fn fullscreen_monitor(monitors: &[Monitor]) -> Option<(MonitorId, String)> {
 enum Command {
     Show(Vec<Hint>),
     Filter(Vec<PhysicalKey>),
+    /// Calibration's dot, if at a point, and its caption; a note without.
+    /// Each has a number of its own, so a draw is known to be its.
+    Target(Option<Point>, String, u64),
     Hide,
     Suspend(bool),
     Raise,
 }
+
+/// Calibration's dot or note a render thread handed to the compositor,
+/// written by that thread.
+#[derive(Clone, Copy)]
+struct Drew {
+    /// The dot's point, or None for a note.
+    at: Option<Point>,
+    /// The number of the [`Command::Target`] drawn.
+    request: u64,
+    /// When it first was.
+    when: Timestamp,
+}
+
+type Drawn = Arc<Mutex<Option<Drew>>>;
 
 struct OverlayThread {
     monitor: MonitorId,
@@ -170,13 +193,25 @@ struct OverlayThread {
     commands: Sender<Command>,
     handle: JoinHandle<()>,
     device: Option<OverlayDevice>,
+    drawn: Drawn,
+    /// Calibration's dot (at its point) or note (None) last sent to this
+    /// monitor, and its number: only a draw of that number says it was
+    /// drawn. A new caption for the same dot keeps the dot's number.
+    sent: Option<(Option<Point>, u64)>,
 }
 
 impl OverlayThread {
     fn send(&self, c: Command) {
-        if self.commands.send(c).is_ok() {
-            window::wake(self.tid);
-        }
+        let _ = self.try_send(c);
+    }
+
+    /// Sends `c` and wakes the thread for it: an error if either fails, as
+    /// when the thread has gone. Sent isn't drawn: [`Drawn`] says that.
+    fn try_send(&self, c: Command) -> Result<(), OverlayError> {
+        self.commands
+            .send(c)
+            .map_err(|_| OverlayError::Os("the overlay's thread has gone".to_owned()))?;
+        window::wake(self.tid).map_err(OverlayError::Os)
     }
 }
 
@@ -189,6 +224,8 @@ pub struct WinOverlay {
     marker: bool,
     readable: bool,
     threads: Vec<OverlayThread>,
+    /// The last [`Command::Target`]'s number, on any monitor.
+    requests: u64,
 }
 
 impl std::fmt::Debug for WinOverlay {
@@ -214,6 +251,7 @@ impl WinOverlay {
             marker: false,
             readable: false,
             threads: Vec::new(),
+            requests: 0,
         }
     }
 
@@ -259,6 +297,13 @@ impl WinOverlay {
         }
     }
 
+    fn thread_mut(&mut self, monitor: MonitorId) -> Result<&mut OverlayThread, OverlayError> {
+        self.threads
+            .iter_mut()
+            .find(|t| t.monitor == monitor)
+            .ok_or(OverlayError::UnknownMonitor(monitor))
+    }
+
     fn thread(&self, monitor: MonitorId) -> Result<&OverlayThread, OverlayError> {
         self.threads
             .iter()
@@ -295,10 +340,12 @@ impl OverlayRenderer for WinOverlay {
             let (ready_tx, ready_rx) = channel();
             let (monitor, style, presented) = (m.clone(), self.style, self.presented.clone());
             let (warm_up, marker) = (self.warm_up.clone(), self.marker);
+            let drawn = Drawn::default();
             let options = Options {
                 style,
                 marker,
                 readable: self.readable,
+                drawn: Arc::clone(&drawn),
             };
             let handle = thread::Builder::new()
                 .name(format!("hootkey-overlay-{}", m.id.0))
@@ -325,13 +372,17 @@ impl OverlayRenderer for WinOverlay {
                 commands: tx,
                 handle,
                 device,
+                drawn,
+                sent: None,
             });
         }
         Ok(())
     }
 
     fn show(&mut self, monitor: MonitorId, hints: &[Hint]) -> Result<(), OverlayError> {
-        self.thread(monitor)?.send(Command::Show(hints.to_vec()));
+        let t = self.thread_mut(monitor)?;
+        t.sent = None;
+        t.send(Command::Show(hints.to_vec()));
         Ok(())
     }
 
@@ -343,18 +394,94 @@ impl OverlayRenderer for WinOverlay {
     }
 
     fn hide_all(&mut self) {
-        for t in &self.threads {
+        for t in &mut self.threads {
+            t.sent = None;
             t.send(Command::Hide);
         }
     }
+
+    fn show_target(
+        &mut self,
+        monitor: MonitorId,
+        at: Point,
+        caption: &str,
+    ) -> Result<(), OverlayError> {
+        let next = self.requests + 1;
+        let t = self.thread_mut(monitor)?;
+        // The same dot, still up, keeps its number: only its caption is
+        // new. A dot sent after a hide, hints or a note is a new one, even
+        // at the same point, as a calibration started again is.
+        let request = match t.sent {
+            Some((Some(p), r)) if p == at => r,
+            _ => next,
+        };
+        t.sent = Some((Some(at), request));
+        let sent = t.try_send(Command::Target(Some(at), caption.to_owned(), request));
+        self.requests = self.requests.max(request);
+        sent
+    }
+
+    fn show_note(&mut self, monitor: MonitorId, text: &str) -> Result<(), OverlayError> {
+        self.requests += 1;
+        let request = self.requests;
+        let t = self.thread_mut(monitor)?;
+        t.sent = Some((None, request));
+        t.try_send(Command::Target(None, text.to_owned(), request))
+    }
+
+    /// The dot last sent to that monitor, if it is at `at` and was drawn:
+    /// an earlier dot's draw, even at the same point and finished after
+    /// this one was sent, doesn't count. A new caption keeps its time.
+    fn target_drawn(&self, monitor: MonitorId, at: Point) -> Option<Timestamp> {
+        let t = self.thread(monitor).ok()?;
+        let (Some(p), request) = t.sent? else {
+            return None;
+        };
+        let drawn = *t.drawn.lock().unwrap_or_else(PoisonError::into_inner);
+        drawn
+            .filter(|d| p == at && d.request == request)
+            .map(|d| d.when)
+    }
+
+    /// The last note sent to that monitor, if drawn: an earlier note's
+    /// draw there, or one its render thread finished after the last was
+    /// sent, doesn't count. A note on another monitor changes nothing.
+    fn note_drawn(&self, monitor: MonitorId) -> Option<Timestamp> {
+        let t = self.thread(monitor).ok()?;
+        let (None, request) = t.sent? else {
+            return None;
+        };
+        let drawn = *t.drawn.lock().unwrap_or_else(PoisonError::into_inner);
+        drawn
+            .filter(|d| d.at.is_none() && d.request == request)
+            .map(|d| d.when)
+    }
 }
 
-/// How a render thread draws.
-#[derive(Clone, Copy)]
+/// Calibration's caption and note text, in logical pixels.
+const CAPTION_SIZE: f32 = 18.0;
+/// The space round a caption's text, in logical pixels.
+const CAPTION_PAD: f32 = 10.0;
+/// From the dot's edge to its caption, in logical pixels.
+const CAPTION_GAP: f32 = 16.0;
+/// The dot's radius, without its ring, in logical pixels.
+const DOT_RADIUS: f32 = 14.0;
+/// The dark middle of the dot, for the eye to rest on.
+const DOT_PUPIL: f32 = 3.0;
+
+/// Calibration's brushes: the labels' fill, border and ink, opaque.
+struct Solid {
+    fill: Brush,
+    border: Brush,
+    ink: Brush,
+}
+
+/// How a render thread draws, and where it says which dot it drew.
 struct Options {
     style: Style,
     marker: bool,
     readable: bool,
+    drawn: Drawn,
 }
 
 /// The thread's id, and its device if the overlay is readable.
@@ -403,8 +530,18 @@ struct Renderer {
     /// Rings of the shadow, the widest first.
     shadow: Option<[Brush; SHADOW_RINGS]>,
     text: Text,
+    /// Calibration's text and brushes, made when they are first needed.
+    captions: Option<Text>,
+    solid: Option<Solid>,
     hints: Vec<Hint>,
     typed: Vec<PhysicalKey>,
+    /// Calibration's dot, if any, and its caption, or a note.
+    target: Option<(Option<Point>, String)>,
+    /// The [`Command::Target`] that set `target`.
+    request: u64,
+    /// The dot on screen and when it first was, for
+    /// [`OverlayRenderer::target_drawn`].
+    drawn: Drawn,
     shown: bool,
     suspended: bool,
     /// The measuring marker's even and odd brushes, when it is on.
@@ -419,6 +556,7 @@ impl Renderer {
             style,
             marker,
             readable,
+            drawn,
         } = options;
         let (size, scale) = (m.size_px, m.scale);
         let window = Window::new(m)?;
@@ -457,13 +595,40 @@ impl Renderer {
             size,
             scale,
             style,
+            captions: None,
+            solid: None,
             hints: Vec::new(),
             typed: Vec::new(),
+            target: None,
+            request: 0,
+            drawn,
             shown: false,
             suspended: false,
             markers,
             shows: 0,
         })
+    }
+
+    /// Calibration's dot at `at`, or its note (None), was handed to the
+    /// compositor: the time is kept if this request already was, as only
+    /// its caption changed. Taken under the lock, so a reader that looks
+    /// after its own clock reading sees every draw timed before it.
+    fn drew(&self, at: Option<Point>) {
+        let mut drawn = self.drawn.lock().unwrap_or_else(PoisonError::into_inner);
+        match drawn.as_ref() {
+            Some(d) if d.request == self.request && d.at == at => {}
+            _ => {
+                *drawn = Some(Drew {
+                    at,
+                    request: self.request,
+                    when: Timestamp::now(),
+                });
+            }
+        }
+    }
+
+    fn clear_drawn(&self) {
+        *self.drawn.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     fn set_window_shown(&mut self, shown: bool) {
@@ -481,16 +646,37 @@ impl Renderer {
         presented: Option<&Sender<Presented>>,
     ) {
         let (mut dirty, mut showed, mut raise) = (false, false, false);
+        let mut targeted = false;
         for c in batch {
             match c {
                 Command::Show(hints) => {
                     self.hints = hints;
                     self.typed.clear();
+                    self.target = None;
+                    self.clear_drawn();
                     self.shows += 1;
                     showed = true;
                 }
                 Command::Filter(typed) => self.typed = typed,
-                Command::Hide => self.hints.clear(),
+                Command::Target(at, text, request) => {
+                    self.hints.clear();
+                    self.typed.clear();
+                    // Another request, a new dot or any note, is drawn
+                    // afresh: until it is, nothing says it was. A new
+                    // caption for the same dot has its number, and keeps
+                    // its time.
+                    if self.target.is_none() || self.request != request {
+                        self.clear_drawn();
+                    }
+                    self.target = Some((at, text));
+                    self.request = request;
+                    targeted = true;
+                }
+                Command::Hide => {
+                    self.hints.clear();
+                    self.target = None;
+                    self.clear_drawn();
+                }
                 Command::Suspend(s) => self.suspended = s,
                 Command::Raise => {
                     raise = true;
@@ -500,15 +686,25 @@ impl Renderer {
             dirty = true;
         }
         if dirty {
-            self.refresh(showed, monitor, presented);
+            self.refresh(showed || targeted, monitor, presented);
         }
         if raise && !self.suspended {
             self.window.raise_if_covered();
         }
     }
 
-    /// Puts the current hints, or none, on screen.
+    /// Puts the current hints, calibration's target, or nothing, on screen.
     fn refresh(&mut self, showed: bool, monitor: MonitorId, presented: Option<&Sender<Presented>>) {
+        if let Some((at, text)) = self.target.clone() {
+            if self.render_target(at, &text).is_ok() {
+                if showed {
+                    self.window.raise_if_covered();
+                }
+                self.set_window_shown(true);
+                self.drew(at);
+            }
+            return;
+        }
         if self.hints.is_empty() {
             let _ = self.present_empty();
             // Suspended windows are really hidden between invokes.
@@ -663,6 +859,118 @@ impl Renderer {
 
     fn present_empty(&mut self) -> Result<(), OverlayError> {
         self.canvas.frame(|_| {})
+    }
+
+    /// Calibration's dot at `at`, if any, with `text` in a panel under it,
+    /// or above it near the monitor's bottom; without a dot, the panel at
+    /// the monitor's middle. In the labels' colours, so it reads on light
+    /// and dark screens alike, made opaque, with the labels' keyline round
+    /// it if they have one.
+    fn render_target(&mut self, at: Option<Point>, text: &str) -> Result<(), OverlayError> {
+        let s = self.scale;
+        if self.captions.is_none() {
+            self.captions = Some(Text::new(CAPTION_SIZE * s, self.style.font)?);
+        }
+        if self.solid.is_none() {
+            let opaque = |[r, g, b, _]: [f32; 4]| [r, g, b, 1.0];
+            self.solid = Some(Solid {
+                fill: self.canvas.brush(opaque(self.style.fill))?,
+                border: self.canvas.brush(opaque(self.style.border))?,
+                ink: self.canvas.brush(opaque(self.style.ink))?,
+            });
+        }
+        let keyline_w = self.style.keyline_width() * s;
+        let (mw, mh) = (self.size.0 as f32, self.size.1 as f32);
+        let layout = self
+            .captions
+            .as_ref()
+            .and_then(|t| t.wrapped_layout(text, mw * 0.8));
+        // A caption that can't be laid out isn't drawn without its text: a
+        // dot would be taken as drawn without the words that go with it.
+        if !text.is_empty() && layout.as_ref().and_then(Layout::size).is_none() {
+            return Err(OverlayError::Os(
+                "the caption couldn't be laid out".to_owned(),
+            ));
+        }
+        let pad = CAPTION_PAD * s;
+        let radius = self.style.radius * s;
+        let border_w = (self.style.border_width * s).max(1.0);
+        let dot_r = DOT_RADIUS * s;
+        let gap = dot_r + border_w + CAPTION_GAP * s;
+        let panel = layout
+            .as_ref()
+            .and_then(Layout::size)
+            .map(|(w, h)| (w + 2.0 * pad, h + 2.0 * pad));
+        let origin = panel.map(|(w, h)| {
+            let (x, y) = match at {
+                Some(p) => {
+                    let below = p.y as f32 + gap;
+                    let y = if below + h <= mh {
+                        below
+                    } else {
+                        p.y as f32 - gap - h
+                    };
+                    (p.x as f32 - w / 2.0, y)
+                }
+                None => ((mw - w) / 2.0, (mh - h) / 2.0),
+            };
+            let size = (w.ceil() as u32, h.ceil() as u32);
+            label_origin(
+                Point::new(x as i32, y as i32),
+                size.0,
+                size.1,
+                self.size.0,
+                self.size.1,
+            )
+        });
+        self.canvas.frame(|frame| {
+            if let Some(p) = at {
+                let circle = |r: f32| D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: p.x as f32 - r,
+                        top: p.y as f32 - r,
+                        right: p.x as f32 + r,
+                        bottom: p.y as f32 + r,
+                    },
+                    radiusX: r,
+                    radiusY: r,
+                };
+                if let Some(keyline) = &self.keyline {
+                    frame.fill_rounded(&circle(dot_r + border_w + keyline_w), keyline);
+                }
+                if let Some(solid) = &self.solid {
+                    frame.fill_rounded(&circle(dot_r + border_w), &solid.border);
+                    frame.fill_rounded(&circle(dot_r), &solid.fill);
+                    frame.fill_rounded(&circle(DOT_PUPIL * s), &solid.ink);
+                }
+            }
+            if let (Some(layout), Some((w, h)), Some(o)) = (&layout, panel, origin) {
+                let rect = D2D_RECT_F {
+                    left: o.x as f32,
+                    top: o.y as f32,
+                    right: o.x as f32 + w,
+                    bottom: o.y as f32 + h,
+                };
+                let rounded = D2D1_ROUNDED_RECT {
+                    rect,
+                    radiusX: radius,
+                    radiusY: radius,
+                };
+                if let Some(keyline) = &self.keyline {
+                    let edge = border_w / 2.0 + keyline_w;
+                    frame.fill_rounded(&grown(&rounded, edge, 0.0), keyline);
+                }
+                let text_at = Vector2 {
+                    X: rect.left + pad,
+                    Y: rect.top + pad,
+                };
+                if let Some(solid) = &self.solid {
+                    frame.fill_rounded(&rounded, &solid.fill);
+                    frame.stroke_rounded(&rounded, &solid.border, border_w);
+                    frame.text(text_at, layout, &solid.ink);
+                }
+            }
+        })
     }
 }
 

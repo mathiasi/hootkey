@@ -519,11 +519,21 @@ impl Text {
 
     /// A layout of its own, which can be inked.
     pub fn own_layout(&self, text: &str) -> Option<Layout> {
+        self.layout_within(text, 1000.0, 200.0)
+    }
+
+    /// A layout of its own whose lines wrap at `width` pixels: for
+    /// calibration's captions and notes.
+    pub fn wrapped_layout(&self, text: &str, width: f32) -> Option<Layout> {
+        self.layout_within(text, width.max(1.0), 10_000.0)
+    }
+
+    fn layout_within(&self, text: &str, width: f32, height: f32) -> Option<Layout> {
         let wide: Vec<u16> = text.encode_utf16().collect();
         // SAFETY: a live factory and format; the text outlives the call.
         let layout = unsafe {
             self.factory
-                .CreateTextLayout(&wide, &self.format, 1000.0, 200.0)
+                .CreateTextLayout(&wide, &self.format, width, height)
         };
         layout.ok().map(|l| Layout(l, PhantomData))
     }

@@ -21,6 +21,7 @@ use windows::Win32::Security::{
 use windows::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
 };
+use windows::Win32::System::Diagnostics::Debug::Beep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{
     HPOWERNOTIFY, POWERBROADCAST_SETTING, RegisterPowerSettingNotification,
@@ -243,8 +244,17 @@ impl AppWindow {
     /// Sends [`Message::Timer`] every `ms` from now on, starting over if the
     /// timer already runs.
     pub fn set_timer(self, id: usize, ms: u32) {
+        let _ = self.try_set_timer(id, ms);
+    }
+
+    /// [`AppWindow::set_timer`], or why Windows refused it: for work that
+    /// only its timer moves on.
+    pub fn try_set_timer(self, id: usize, ms: u32) -> Result<(), String> {
         // SAFETY: a timer without a callback.
-        unsafe { SetTimer(self.hwnd(), id, ms, None) };
+        if unsafe { SetTimer(self.hwnd(), id, ms, None) } == 0 {
+            return Err(windows::core::Error::from_thread().to_string());
+        }
+        Ok(())
     }
 
     pub fn kill_timer(self, id: usize) {
@@ -442,6 +452,20 @@ pub fn tray_icon_side() -> u32 {
     // SAFETY: a plain query.
     let side = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) };
     u32::try_from(side).ok().filter(|&s| s > 0).unwrap_or(16)
+}
+
+/// A short tone, `hz` for `ms`, on a thread of its own: `Beep` waits for
+/// it to end. Calibration's sounds (M4).
+pub fn beep(hz: u32, ms: u32) {
+    let spawned = std::thread::Builder::new()
+        .name("hootkey-beep".into())
+        .spawn(move || {
+            // SAFETY: a plain call with two numbers; it blocks this thread.
+            let _ = unsafe { Beep(hz, ms) };
+        });
+    if let Err(e) = spawned {
+        tracing::debug!("no beep: {e}");
+    }
 }
 
 /// Whether the taskbar is light, from Windows' colour setting. Dark if the

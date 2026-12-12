@@ -11,9 +11,20 @@
 //! user calibrates again; it isn't converted (prior art, 6). A change to
 //! how poses are computed, such as the face shape or the camera's assumed
 //! field of view, is a new version.
+//!
+//! The file is written whole or not at all ([`Calibration::save`]), and
+//! checked against today's camera and monitors
+//! ([`Calibration::check_setup`]), so the app can ask for a new calibration
+//! when either changes.
 
 #![forbid(unsafe_code)]
 
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
+
+use hootkey_core::Monitor;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -59,6 +70,32 @@ pub struct CalibratedMonitor {
     pub y: i32,
     pub width: u32,
     pub height: u32,
+}
+
+/// A monitor as a calibration records it (D-067): its stable device ID and
+/// its rectangle in the desktop's pixels. Calibrating and checking a
+/// calibration both make them here, so they match.
+pub fn calibrated_monitor(device: String, m: &Monitor) -> CalibratedMonitor {
+    CalibratedMonitor {
+        device,
+        x: m.origin.x.round() as i32,
+        y: m.origin.y.round() as i32,
+        width: m.size_px.0,
+        height: m.size_px.1,
+    }
+}
+
+/// Every monitor as a calibration records it, with `device` giving each
+/// one's device ID; None if any has none, as a monitor without one could be
+/// one the calibration never saw (D-068).
+pub fn calibrated_monitors(
+    monitors: &[Monitor],
+    mut device: impl FnMut(&Monitor) -> Option<String>,
+) -> Option<Vec<CalibratedMonitor>> {
+    monitors
+        .iter()
+        .map(|m| Some(calibrated_monitor(device(m)?, m)))
+        .collect()
 }
 
 /// The head at one frame of the calibration.
@@ -136,6 +173,34 @@ pub enum FileError {
     Version { found: u32 },
     #[error("the calibration file is inconsistent: {0}")]
     Invalid(&'static str),
+    #[error("the calibration file can't be read or written: {0}")]
+    Io(#[from] io::Error),
+}
+
+/// What changed since a calibration was made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Change {
+    /// The camera gaze would read isn't the one it was made with.
+    Camera,
+    /// A monitor was added, taken away or moved, or is another one.
+    Monitors,
+}
+
+/// A calibration file against today's camera and monitors. The app tells
+/// a missing or unusable file apart from [`Calibration::load`]'s answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Check {
+    /// There is no file: nothing was calibrated, so there is nothing to
+    /// ask for again.
+    Missing,
+    Fits,
+    /// Made for another camera or other monitors: calibrate again.
+    Changed(Change),
+    /// The file can't be read or used, and why: calibrate again.
+    Unusable(String),
+    /// The monitors fit, but the cameras couldn't be listed, and why: the
+    /// camera wasn't checked, and nothing is asked.
+    Unchecked(String),
 }
 
 #[derive(Serialize)]
@@ -220,6 +285,56 @@ impl Calibration {
             v
         };
         self.camera == camera && sorted(&self.monitors) == sorted(monitors)
+    }
+
+    /// Whether this calibration is for this camera and these monitors, and
+    /// if not, what changed. With `camera` None, when the camera isn't
+    /// plugged in, only the monitors are compared. One that fits them but
+    /// can't fit a classifier, such as one without samples, is unusable:
+    /// the gaze thread would refuse it.
+    pub fn check_setup(&self, camera: Option<&str>, monitors: &[CalibratedMonitor]) -> Check {
+        if !self.same_setup(&self.camera, monitors) {
+            Check::Changed(Change::Monitors)
+        } else if camera.is_some_and(|c| c != self.camera) {
+            Check::Changed(Change::Camera)
+        } else if let Err(e) = self.fit() {
+            Check::Unusable(e.to_string())
+        } else {
+            Check::Fits
+        }
+    }
+
+    /// The file at `path`: None if there is none.
+    pub fn load(path: &Path) -> Result<Option<Self>, FileError> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Self::from_json(&text).map(Some),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Writes the file at `path`, and its folder if need be: to a file
+    /// beside it first, then renamed over it, so the gaze thread never
+    /// reads half a file. Each save has a file of its own to stage in, so
+    /// two Hootkeys sharing the folder, from two Windows sessions of one
+    /// user, each rename only the calibration they checked. The last
+    /// rename wins, and either is a whole calibration.
+    ///
+    /// The samples go nowhere else: a staging file whose write or rename
+    /// fails is removed at once, and one left by a Hootkey stopped between
+    /// the two is removed by the next save, once it is a minute old.
+    pub fn save(&self, path: &Path) -> Result<(), FileError> {
+        let text = self.to_json()?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        remove_abandoned(path);
+        let part = staging(path);
+        let saved = std::fs::write(&part, text).and_then(|()| std::fs::rename(&part, path));
+        if saved.is_err() {
+            let _ = std::fs::remove_file(&part);
+        }
+        Ok(saved?)
     }
 
     /// The file's text, pretty-printed JSON.
@@ -343,6 +458,57 @@ impl PointReport {
     pub fn weak(&self) -> bool {
         u64::from(self.found) * 10 < u64::from(self.frames) * 4 || self.frames == 0
     }
+}
+
+/// How old a staging file must be before a save takes it for one left by a
+/// Hootkey stopped mid-save. A save renames its file right after writing
+/// it, so another session's save under way is far younger.
+const ABANDONED: Duration = Duration::from_secs(60);
+
+/// Removes the staging files beside `path` that are [`ABANDONED`] old,
+/// as [`staging`] names them: no other file. Best effort.
+fn remove_abandoned(path: &Path) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let prefix = format!("{}.", name.to_string_lossy());
+    let is_ours = |file: &str| {
+        let Some(middle) = file
+            .strip_prefix(&prefix)
+            .and_then(|f| f.strip_suffix(".part"))
+        else {
+            return false;
+        };
+        middle.split_once('-').is_some_and(|(pid, n)| {
+            [pid, n]
+                .iter()
+                .all(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+        })
+    };
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|m| SystemTime::now().duration_since(m).ok())
+            .is_some_and(|age| age >= ABANDONED);
+        if old && is_ours(&entry.file_name().to_string_lossy()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// A staging file beside `path` for one save: this process's and this
+/// save's own, as two processes may share the folder.
+fn staging(path: &Path) -> PathBuf {
+    static SAVES: AtomicU64 = AtomicU64::new(0);
+    let n = SAVES.fetch_add(1, Ordering::Relaxed);
+    let mut part = path.as_os_str().to_owned();
+    part.push(format!(".{}-{n}.part", std::process::id()));
+    PathBuf::from(part)
 }
 
 #[cfg(test)]
@@ -606,6 +772,166 @@ mod tests {
             cal.monitors[1].clone(),
         ];
         assert!(!cal.same_setup("usb#vid_046d&pid_082d", &twice));
+    }
+
+    #[test]
+    fn a_check_says_what_changed() {
+        let cal = calibration();
+        let cam = Some("usb#vid_046d&pid_082d");
+        let mut now = cal.monitors.clone();
+        now.rotate_left(1);
+        assert_eq!(cal.check_setup(cam, &now), Check::Fits);
+        // The camera isn't plugged in: the monitors alone decide.
+        assert_eq!(cal.check_setup(None, &now), Check::Fits);
+        assert_eq!(
+            cal.check_setup(Some("another"), &now),
+            Check::Changed(Change::Camera)
+        );
+        now[0].y = 200;
+        assert_eq!(cal.check_setup(cam, &now), Check::Changed(Change::Monitors));
+        assert_eq!(
+            cal.check_setup(Some("another"), &now[..2]),
+            Check::Changed(Change::Monitors)
+        );
+        // It fits the setup, but nothing can be trained on it.
+        let mut empty = calibration();
+        empty.points.clear();
+        assert!(matches!(
+            empty.check_setup(cam, &empty.monitors),
+            Check::Unusable(_)
+        ));
+        assert_eq!(
+            empty.check_setup(Some("another"), &empty.monitors),
+            Check::Changed(Change::Camera),
+            "a changed setup comes first"
+        );
+    }
+
+    /// A folder of the test's own, removed when it ends.
+    struct Dir(std::path::PathBuf);
+
+    impl Dir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("hootkey-calibration-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            Self(dir)
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_saved_file_loads_and_replaces_the_old_one() {
+        let dir = Dir::new("save");
+        let path = dir.0.join("Hootkey").join("gaze.json");
+        assert!(matches!(Calibration::load(&path), Ok(None)));
+
+        let mut cal = calibration();
+        cal.save(&path).unwrap();
+        cal.made_unix_ms += 1;
+        cal.save(&path).unwrap();
+        let back = Calibration::load(&path).unwrap().unwrap();
+        assert_eq!(back.made_unix_ms, cal.made_unix_ms);
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            1,
+            "no part file left"
+        );
+
+        std::fs::write(&path, "{").unwrap();
+        assert!(matches!(Calibration::load(&path), Err(FileError::Json(_))));
+        // An inconsistent calibration isn't written.
+        cal.camera.clear();
+        assert!(matches!(cal.save(&path), Err(FileError::Invalid(_))));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{");
+    }
+
+    #[test]
+    fn each_save_stages_in_a_file_of_its_own() {
+        let dir = Dir::new("save-staging");
+        let path = dir.0.join("gaze.json");
+        assert_ne!(staging(&path), staging(&path));
+        // Another Hootkey's save, staged and not yet renamed, isn't touched.
+        let theirs = dir.0.join("gaze.json.4-0.part");
+        std::fs::create_dir_all(&dir.0).unwrap();
+        std::fs::write(&theirs, "theirs").unwrap();
+        // One left by a Hootkey stopped mid-save is removed; other files
+        // aren't, however old.
+        let old = |name: &str| {
+            let p = dir.0.join(name);
+            std::fs::write(&p, "old").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(SystemTime::now() - ABANDONED - Duration::from_secs(1))
+                .unwrap();
+            p
+        };
+        let abandoned = old("gaze.json.7-3.part");
+        let others = [old("gaze.json.notes.part"), old("gaze.json.7-.part")];
+        let cal = calibration();
+        cal.save(&path).unwrap();
+        let back = Calibration::load(&path).unwrap().unwrap();
+        assert_eq!(
+            (back.made_unix_ms, back.camera),
+            (cal.made_unix_ms, cal.camera)
+        );
+        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "theirs");
+        assert!(!abandoned.exists());
+        assert!(others.iter().all(|p| p.exists()));
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 4);
+    }
+
+    #[test]
+    fn a_calibrated_monitor_is_its_device_and_rectangle() {
+        let m = Monitor {
+            id: hootkey_core::MonitorId(5),
+            name: r"\\.\DISPLAY5".into(),
+            size_px: (2560, 1440),
+            scale: 1.0,
+            origin: hootkey_core::GlobalPoint::new(2560.4, -0.4),
+            px_per_global: 1.0,
+            primary: false,
+        };
+        assert_eq!(
+            calibrated_monitor("d".into(), &m),
+            CalibratedMonitor {
+                device: "d".into(),
+                x: 2560,
+                y: 0,
+                width: 2560,
+                height: 1440
+            }
+        );
+    }
+
+    #[test]
+    fn a_monitor_without_a_device_id_leaves_none() {
+        let m = |id: u32, x: f64| Monitor {
+            id: hootkey_core::MonitorId(id),
+            name: format!(r"\\.\DISPLAY{id}"),
+            size_px: (2560, 1440),
+            scale: 1.0,
+            origin: hootkey_core::GlobalPoint::new(x, 0.0),
+            px_per_global: 1.0,
+            primary: x == 0.0,
+        };
+        let ms = [m(6, 0.0), m(5, 2560.0), m(7, 5120.0)];
+        let all = calibrated_monitors(&ms, |m| Some(format!("dev-{}", m.id.0))).unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[1].device, "dev-5");
+        // The two it knows match a calibration of those two, but the third
+        // could be any monitor: no list at all.
+        assert_eq!(
+            calibrated_monitors(&ms, |m| (m.id.0 != 7).then(|| format!("dev-{}", m.id.0))),
+            None
+        );
     }
 
     #[test]

@@ -18,6 +18,10 @@
 //! - **Uncalibrated:** no `gaze.json` for this camera and these monitors.
 //!   The camera isn't opened, so its light stays off, until a calibration
 //!   is there ([`GazeControl::reload_calibration`]).
+//! - **Calibrating** (M4's step 6): the camera is read without a
+//!   calibration, whether gaze is on or not, and each frame's pose goes to
+//!   the calibration's channel ([`GazeControl::calibrate`]). No estimate is
+//!   published. The session's lock and sleep still pause it.
 //! - **Lost:** no camera matches, it can't be opened, another app is
 //!   reading it (D-063), a read fails, or the models don't load. Tried
 //!   again after [`Timing::retry_first`], doubling up to
@@ -35,15 +39,17 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use hootkey_core::{Monitor, MonitorId, Timestamp};
 
-use crate::calibration::{CalibratedMonitor, Calibration};
+use crate::calibration::{CalibratedMonitor, Calibration, calibrated_monitor};
 use crate::camera::{Camera, CameraError, CameraInfo, pick_camera};
 use crate::face::{FaceShape, HeadPose};
+use crate::flow::CalibrationEvent;
 use crate::follow::{FaceModels, Follower, ModelError};
 use crate::frame::Frame;
 use crate::pose;
@@ -198,6 +204,7 @@ struct Inputs {
     locked: bool,
     asleep: bool,
     idle: bool,
+    calibrating: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,9 +212,22 @@ enum Want {
     Off,
     Paused(Pause),
     Run,
+    Calibrate,
 }
 
 fn want(i: &Inputs) -> Want {
+    // The user asked to calibrate: the camera is read whether gaze is on
+    // or not, through the tray's pause and the idle one. Not while the
+    // session is locked or the computer sleeps.
+    if i.calibrating {
+        return if i.locked {
+            Want::Paused(Pause::Locked)
+        } else if i.asleep {
+            Want::Paused(Pause::Asleep)
+        } else {
+            Want::Calibrate
+        };
+    }
     let pause = [
         (i.paused, Pause::Tray),
         (i.locked, Pause::Locked),
@@ -226,12 +246,14 @@ fn want(i: &Inputs) -> Want {
 const WANT_OFF: u8 = 0;
 const WANT_PAUSED: u8 = 1;
 const WANT_RUN: u8 = 2;
+const WANT_CALIBRATE: u8 = 3;
 
 fn want_code(w: Want) -> u8 {
     match w {
         Want::Off => WANT_OFF,
         Want::Paused(_) => WANT_PAUSED,
         Want::Run => WANT_RUN,
+        Want::Calibrate => WANT_CALIBRATE,
     }
 }
 
@@ -269,19 +291,6 @@ pub fn status_name(s: GazeStatus) -> &'static str {
         GazeStatus::NoFace => "no face",
         GazeStatus::Tracking => "tracking",
         GazeStatus::Lost => "lost",
-    }
-}
-
-/// A monitor as a calibration records it (D-067): its stable device ID and
-/// its rectangle in the desktop's pixels. Calibrating (step 6) and checking
-/// a calibration both make them here, so they match.
-pub fn calibrated_monitor(device: String, m: &Monitor) -> CalibratedMonitor {
-    CalibratedMonitor {
-        device,
-        x: m.origin.x.round() as i32,
-        y: m.origin.y.round() as i32,
-        width: m.size_px.0,
-        height: m.size_px.1,
     }
 }
 
@@ -356,6 +365,14 @@ impl Backoff {
     }
 }
 
+/// A calibration's channel, numbered so the thread can tell a new one
+/// from the one it is sending to.
+#[derive(Clone, Debug)]
+struct Calibrating {
+    number: u64,
+    events: Sender<CalibrationEvent>,
+}
+
 #[derive(Debug, Default)]
 struct Control {
     /// The open camera's [`Wake`](crate::camera::Wake), while the thread
@@ -369,6 +386,9 @@ struct Control {
     between_reads: Option<Arc<dyn crate::camera::Wake>>,
     inputs: Inputs,
     monitors: Vec<Monitor>,
+    calibrating: Option<Calibrating>,
+    /// Calibrations started so far.
+    calibrations: u64,
     stop: bool,
 }
 
@@ -411,6 +431,8 @@ struct Snapshot {
     activation: u64,
     want: Want,
     monitors: Vec<Monitor>,
+    /// The running calibration's number.
+    calibrating: Option<u64>,
     stop: bool,
 }
 
@@ -444,12 +466,40 @@ impl Shared {
             activation: self.activation.load(Ordering::SeqCst),
             want: want(&c.inputs),
             monitors: c.monitors.clone(),
+            calibrating: c.calibrating.as_ref().map(|k| k.number),
             stop: c.stop,
         }
     }
 
     fn generation(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
+    }
+
+    /// Sends `e` to calibration `number` if it is still the one running.
+    /// Under the control's lock, so a calibration ended or replaced
+    /// meanwhile gets nothing more, not even a frame read before then.
+    fn tell(&self, number: u64, e: CalibrationEvent) {
+        self.tell_if(number, None, e);
+    }
+
+    /// As [`Shared::tell`], for a frame asked for in `generation`: none is
+    /// sent once the control has changed since, so a frame whose models
+    /// were still running when the lock or sleep paused the calibration
+    /// isn't sent after that returned. The next read's frame goes on, if
+    /// the same calibration does.
+    fn tell_frame(&self, number: u64, generation: u64, e: CalibrationEvent) {
+        self.tell_if(number, Some(generation), e);
+    }
+
+    fn tell_if(&self, number: u64, generation: Option<u64>, e: CalibrationEvent) {
+        let c = lock(&self.control);
+        // The generation moves on only under this lock.
+        if generation.is_some_and(|g| g != self.generation()) {
+            return;
+        }
+        if let Some(k) = c.calibrating.as_ref().filter(|k| k.number == number) {
+            let _ = k.events.send(e);
+        }
     }
 
     /// Waits until the generation moves on from `seen`, or `timeout`.
@@ -544,6 +594,31 @@ impl GazeControl {
     pub fn reload_calibration(&self) {
         self.0.update(|_| true);
     }
+
+    /// Reads the camera for a calibration, whether gaze is on or not, and
+    /// sends `events` the camera's ID when it opens, then each frame's pose,
+    /// or why the camera can't be read. No estimate is published meanwhile.
+    /// A calibration already running is ended: its channel gets no more.
+    pub fn calibrate(&self, events: Sender<CalibrationEvent>) {
+        self.0.update(|c| {
+            c.calibrations += 1;
+            c.calibrating = Some(Calibrating {
+                number: c.calibrations,
+                events,
+            });
+            c.inputs.calibrating = true;
+            true
+        });
+    }
+
+    /// Ends the calibration: the camera is closed unless gaze is on.
+    pub fn end_calibration(&self) {
+        self.0.update(|c| {
+            let was = c.calibrating.take().is_some();
+            c.inputs.calibrating = false;
+            was
+        });
+    }
 }
 
 /// The source: [`GazeSource`] for the engine, and [`GazeControl`] for the
@@ -601,6 +676,7 @@ impl Gaze {
 }
 
 impl GazeSource for Gaze {
+    /// None while calibrating, too.
     fn current(&self) -> Option<GazeEstimate> {
         if self.shared.wanted.load(Ordering::Acquire) != WANT_RUN {
             return None;
@@ -672,6 +748,15 @@ impl Drop for Gaze {
     }
 }
 
+/// What the frames are for.
+enum Sink {
+    /// The estimate, from a calibration that fits. Boxed: a tracker is
+    /// ten times a calibration's channel.
+    Track(Box<Tracker>),
+    /// A calibration's samples, for the calibration of this number.
+    Calibrate(u64),
+}
+
 enum Ended {
     /// The control changed: look again.
     Changed,
@@ -735,6 +820,9 @@ struct Worker<P: Platform> {
     every: Every,
     /// The last state logged, and why, so each is said once.
     said: Option<(GazeStatus, String)>,
+    /// The newest calibration seen: a new one tries the camera at once,
+    /// whatever the back-off.
+    calibration: u64,
     /// The activation of the control's state the thread read last.
     activation: u64,
     /// The activation the back-off's failures were in.
@@ -753,6 +841,7 @@ impl<P: Platform> Worker<P> {
             minute: Minute::default(),
             every: Every::new(timing.log_every, Instant::now()),
             said: None,
+            calibration: 0,
             activation: 0,
             retry_for: 0,
         }
@@ -777,13 +866,22 @@ impl<P: Platform> Worker<P> {
                     self.say(GazeStatus::Paused, why.words().into());
                     self.sleep(GazeStatus::Paused, snap.generation, None);
                 }
-                Want::Run => {
+                Want::Run | Want::Calibrate => {
                     self.retry_in_this_activation();
+                    let number = snap.calibrating.unwrap_or(0);
+                    if snap.want == Want::Calibrate && number != self.calibration {
+                        // A new calibration is a new run: it tries at once,
+                        // and logs its opening and any loss afresh.
+                        self.calibration = number;
+                        self.retry.reset();
+                        self.said = None;
+                    }
                     if let Some(wait) = self.retry.remaining(Instant::now()) {
                         self.sleep(GazeStatus::Lost, snap.generation, Some(wait));
                         continue;
                     }
-                    match self.attempt(snap.generation, &snap.monitors) {
+                    let calibrating = snap.calibrating.filter(|_| snap.want == Want::Calibrate);
+                    match self.attempt(snap.generation, &snap.monitors, calibrating) {
                         Ended::Changed => {}
                         Ended::Uncalibrated(generation) => {
                             self.sleep(GazeStatus::Uncalibrated, generation, None);
@@ -887,17 +985,16 @@ impl<P: Platform> Worker<P> {
     /// fits them.
     fn tracker(&mut self, camera: &CameraInfo, monitors: &[Monitor]) -> Result<Tracker, String> {
         let path = &self.config.calibration;
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        let calibration = match Calibration::load(path) {
+            Ok(Some(c)) => c,
+            Ok(None) => {
                 return Err(format!(
                     "no calibration yet ({} isn't there)",
                     path.display()
                 ));
             }
-            Err(e) => return Err(format!("can't read {}: {e}", path.display())),
+            Err(e) => return Err(e.to_string()),
         };
-        let calibration = Calibration::from_json(&text).map_err(|e| e.to_string())?;
         // Every monitor must be known: one left out could be one the
         // calibration never saw.
         let mut now: Vec<(MonitorId, CalibratedMonitor)> = Vec::with_capacity(monitors.len());
@@ -914,22 +1011,43 @@ impl<P: Platform> Worker<P> {
             .map_err(|why| format!("the calibration doesn't fit: {why}"))
     }
 
-    /// Finds the camera and a calibration for it, then reads it until the
-    /// control changes or the camera is lost.
-    fn attempt(&mut self, generation: u64, monitors: &[Monitor]) -> Ended {
+    /// The camera is lost before it was read: the calibration, if any, is
+    /// told why.
+    fn lost(&self, calibrating: Option<u64>, why: String) -> Ended {
+        if let Some(n) = calibrating {
+            self.shared.tell(n, CalibrationEvent::Lost(why.clone()));
+        }
+        Ended::Lost(why)
+    }
+
+    /// Finds the camera and, unless calibrating, a calibration for it,
+    /// then reads it until the control changes or the camera is lost.
+    fn attempt(
+        &mut self,
+        generation: u64,
+        monitors: &[Monitor],
+        calibrating: Option<u64>,
+    ) -> Ended {
         let cameras = match self.platform.cameras() {
             Ok(c) => c,
-            Err(e) => return Ended::Lost(format!("the cameras can't be listed: {e}")),
+            Err(e) => return self.lost(calibrating, format!("the cameras can't be listed: {e}")),
         };
         let Some(camera) = pick_camera(&cameras, &self.config.camera).cloned() else {
-            return Ended::Lost(CameraError::NotFound(self.config.camera.clone()).to_string());
+            let why = CameraError::NotFound(self.config.camera.clone()).to_string();
+            return self.lost(calibrating, why);
         };
-        let tracker = match self.tracker(&camera, monitors) {
-            Ok(t) => t,
-            Err(why) => {
-                self.say(GazeStatus::Uncalibrated, why);
-                return Ended::Uncalibrated(generation);
+        let sink = match calibrating {
+            Some(c) => {
+                self.shared.slot.clear();
+                Sink::Calibrate(c)
             }
+            None => match self.tracker(&camera, monitors) {
+                Ok(t) => Sink::Track(Box::new(t)),
+                Err(why) => {
+                    self.say(GazeStatus::Uncalibrated, why);
+                    return Ended::Uncalibrated(generation);
+                }
+            },
         };
         self.set_status(GazeStatus::Starting);
         self.shared.progress();
@@ -937,7 +1055,9 @@ impl<P: Platform> Worker<P> {
             Some(m) => m,
             None => match self.platform.load_models() {
                 Ok(m) => m,
-                Err(e) => return Ended::Lost(format!("the face models didn't load: {e}")),
+                Err(e) => {
+                    return self.lost(calibrating, format!("the face models didn't load: {e}"));
+                }
             },
         };
         // Off, a pause or new monitors while the models loaded: this try is
@@ -952,14 +1072,32 @@ impl<P: Platform> Worker<P> {
         let opened = Instant::now();
         let ended = match self.platform.open(&camera) {
             Ok(mut cam) => {
+                let purpose = match &sink {
+                    Sink::Track(_) => "",
+                    Sink::Calibrate(n) => {
+                        self.shared.tell(
+                            *n,
+                            CalibrationEvent::Opened {
+                                camera: camera.id.clone(),
+                                name: camera.name.clone(),
+                            },
+                        );
+                        " to calibrate"
+                    }
+                };
                 if !retrying {
-                    tracing::info!(state = "starting", "gaze: opening {}", camera.name);
+                    tracing::info!(state = "starting", "gaze: opening {}{purpose}", camera.name);
                 }
-                let ended = self.read(&mut cam, &mut models, &camera, generation, tracker, opened);
+                let ended = self.read(&mut cam, &mut models, &camera, generation, sink, opened);
                 // The state from now, not once the camera has closed.
                 match &ended {
-                    Ended::Lost(_) | Ended::ModelsFailed(_) => {
+                    Ended::Lost(why) | Ended::ModelsFailed(why) => {
                         self.set_status(GazeStatus::Lost);
+                        // The calibration hears of it now too, so it can't
+                        // end as done while the camera closes.
+                        if let Some(n) = calibrating {
+                            self.shared.tell(n, CalibrationEvent::Lost(why.clone()));
+                        }
                     }
                     Ended::Uncalibrated(g) if *g == self.shared.generation() => {
                         self.set_status(GazeStatus::Uncalibrated);
@@ -980,7 +1118,7 @@ impl<P: Platform> Worker<P> {
                 }
                 ended
             }
-            Err(e) => Ended::Lost(e.to_string()),
+            Err(e) => self.lost(calibrating, e.to_string()),
         };
         // Models that failed on every frame are loaded afresh next time.
         if !matches!(ended, Ended::ModelsFailed(_)) {
@@ -995,7 +1133,7 @@ impl<P: Platform> Worker<P> {
         models: &mut P::Models,
         info: &CameraInfo,
         mut generation: u64,
-        mut tracker: Tracker,
+        mut sink: Sink,
         opened: Instant,
     ) -> Ended {
         let mut follower = Follower::new();
@@ -1025,18 +1163,23 @@ impl<P: Platform> Worker<P> {
             self.shared.between_reads();
             if self.shared.generation() != generation {
                 let snap = self.shared.snapshot();
-                if snap.stop || snap.want != Want::Run {
+                if snap.stop {
                     return Ended::Changed;
                 }
                 // Off and on again within one read: the camera stays, and
                 // the next frame's state is for this activation.
                 self.activation = snap.activation;
-                match self.tracker(info, &snap.monitors) {
-                    Ok(t) => tracker = t,
-                    Err(why) => {
-                        self.say(GazeStatus::Uncalibrated, why);
-                        return Ended::Uncalibrated(snap.generation);
-                    }
+                match (&mut sink, snap.want) {
+                    (Sink::Track(tracker), Want::Run) => match self.tracker(info, &snap.monitors) {
+                        Ok(t) => **tracker = t,
+                        Err(why) => {
+                            self.say(GazeStatus::Uncalibrated, why);
+                            return Ended::Uncalibrated(snap.generation);
+                        }
+                    },
+                    // The same calibration goes on; a new one starts afresh.
+                    (Sink::Calibrate(n), Want::Calibrate) if snap.calibrating == Some(*n) => {}
+                    _ => return Ended::Changed,
                 }
                 generation = snap.generation;
                 took_change = true;
@@ -1044,7 +1187,8 @@ impl<P: Platform> Worker<P> {
                 // made: look before the next read.
                 continue;
             }
-            let slot = &self.shared.slot;
+            let shared = &self.shared;
+            let slot = &shared.slot;
             // The estimate is for the setup of this generation.
             let tag = generation;
             let mut delivered = false;
@@ -1062,8 +1206,9 @@ impl<P: Platform> Worker<P> {
             let read = camera.read(timeout, &mut |frame: &Frame<'_>| {
                 delivered = true;
                 if frame.check().is_err() {
-                    // Refused, before the schedule: no estimate from it, and
-                    // the next frame finds the face afresh.
+                    // Refused, before the schedule: no estimate from it, no
+                    // sample for a calibration, and the next frame finds the
+                    // face afresh.
                     refused = true;
                     // Unless it was asked for before the change: it sets
                     // nothing (D-071).
@@ -1112,7 +1257,18 @@ impl<P: Platform> Worker<P> {
                     h.reset();
                 }
                 o.face = pose.is_some();
-                slot.publish(pose.and_then(|p| tracker.update(at, p.angles())), tag);
+                match &mut sink {
+                    Sink::Track(tracker) => {
+                        slot.publish(pose.and_then(|p| tracker.update(at, p.angles())), tag);
+                    }
+                    Sink::Calibrate(n) => {
+                        shared.tell_frame(
+                            *n,
+                            asked_generation,
+                            CalibrationEvent::Frame { at, pose },
+                        );
+                    }
+                }
                 o.ms = start.elapsed().as_secs_f32() * 1000.0;
                 outcome = Some(o);
             });

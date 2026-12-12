@@ -138,7 +138,50 @@ pub trait OverlayRenderer {
     /// Keeps only the hints whose labels start with what has been typed, and
     /// marks the typed part.
     fn filter(&mut self, typed: &[PhysicalKey]) -> Result<(), OverlayError>;
+    /// Takes down hints, dots and notes on every monitor.
     fn hide_all(&mut self);
+
+    /// Calibration (M4): a dot to look at on `monitor`, at `at` in its
+    /// pixels, with `caption` under it, in place of whatever that overlay
+    /// showed. As with hints, no window is made and none takes focus.
+    /// Refused by a backend that can't draw one yet: the Mac's, until its
+    /// part of M4.
+    fn show_target(
+        &mut self,
+        monitor: MonitorId,
+        at: Point,
+        caption: &str,
+    ) -> Result<(), OverlayError> {
+        let _ = (at, caption);
+        Err(OverlayError::Unsupported(monitor))
+    }
+
+    /// Calibration's notes, such as its report: `text`, its lines as given,
+    /// in a panel at the middle of `monitor`, in place of whatever that
+    /// overlay showed. Refused where [`OverlayRenderer::show_target`] is.
+    fn show_note(&mut self, monitor: MonitorId, text: &str) -> Result<(), OverlayError> {
+        let _ = text;
+        Err(OverlayError::Unsupported(monitor))
+    }
+
+    /// When the dot [`OverlayRenderer::show_target`] put at `at` on
+    /// `monitor` was handed to the compositor: the first time it was, not
+    /// again for a new caption. None until then, once it has moved or been
+    /// taken down, and on a backend without dots. Calibration's samples
+    /// count from here.
+    fn target_drawn(&self, monitor: MonitorId, at: Point) -> Option<Timestamp> {
+        let _ = (monitor, at);
+        None
+    }
+
+    /// When the note [`OverlayRenderer::show_note`] last put on `monitor`
+    /// was handed to the compositor. None until then, if it couldn't be
+    /// drawn, once it has been replaced or taken down, and on a backend
+    /// without notes. A note the keyboard waits on is checked here.
+    fn note_drawn(&self, monitor: MonitorId) -> Option<Timestamp> {
+        let _ = monitor;
+        None
+    }
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -147,6 +190,9 @@ pub enum OverlayError {
     UnknownMonitor(MonitorId),
     #[error("overlay failed: {0}")]
     Os(String),
+    /// Calibration's dots and notes, on a backend without them.
+    #[error("this overlay can't draw calibration's dots on monitor {0:?} yet")]
+    Unsupported(MonitorId),
 }
 
 /// Where a `w` × `h` label anchored at `anchor` goes on a `monitor_w` ×
@@ -216,6 +262,37 @@ mod tests {
             label_origin(Point::new(5, 5), 900, 20, 800, 600),
             Point::new(0, 5)
         );
+    }
+
+    /// Hints only, as the Mac's overlay is until its part of M4.
+    struct HintsOnly;
+
+    impl OverlayRenderer for HintsOnly {
+        fn prepare(&mut self, _: &[Monitor]) -> Result<(), OverlayError> {
+            Ok(())
+        }
+        fn show(&mut self, _: MonitorId, _: &[Hint]) -> Result<(), OverlayError> {
+            Ok(())
+        }
+        fn filter(&mut self, _: &[PhysicalKey]) -> Result<(), OverlayError> {
+            Ok(())
+        }
+        fn hide_all(&mut self) {}
+    }
+
+    #[test]
+    fn a_backend_without_dots_refuses_them() {
+        let m = MonitorId(2);
+        assert_eq!(
+            HintsOnly.show_target(m, Point::new(1, 2), "Look at the dot"),
+            Err(OverlayError::Unsupported(m))
+        );
+        assert_eq!(
+            HintsOnly.show_note(m, "Saved"),
+            Err(OverlayError::Unsupported(m))
+        );
+        assert_eq!(HintsOnly.target_drawn(m, Point::new(1, 2)), None);
+        assert_eq!(HintsOnly.note_drawn(m), None);
     }
 
     #[test]
