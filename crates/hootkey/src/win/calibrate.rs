@@ -136,9 +136,19 @@ impl App {
             r.engine.cancel();
             self.finish_invoke("cancel", Timestamp::now(), Target::default());
         }
+        // Whether a full-screen app is in front now, not at the last
+        // second's check: only one coming to the front ends calibration, so
+        // one already there wouldn't. Its dots would cover that app, which
+        // D-011's pass for an invoke doesn't cover, so it doesn't start, and
+        // no note covers the app either.
+        self.check_fullscreen();
         let Some(r) = self.running.as_ref() else {
             return;
         };
+        if r.fullscreen.is_some() {
+            tracing::info!("gaze: not calibrating: a full-screen app is in front");
+            return;
+        }
         let monitors: Result<Vec<(Monitor, String)>, String> = r
             .engine
             .monitors()
