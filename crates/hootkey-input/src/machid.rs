@@ -582,10 +582,19 @@ impl CapsRemap {
     /// Maps Caps Lock to F18 again after [`CapsRemap::lift`], wherever it
     /// isn't, from each keyboard's mapping now. Where Caps Lock went
     /// meanwhile is the one to put back later: saved first if it changed. A
-    /// key that went to F18 meanwhile refuses it.
+    /// key that went to F18 meanwhile refuses it. One that fails or is
+    /// refused puts Caps Lock back wherever it is F18, as a failed
+    /// [`CapsRemap::apply`] does: the tap doesn't take F18 for Caps Lock
+    /// then, so a keyboard an earlier try left on F18 would send apps F18.
+    /// It's tried again at the next look.
     pub fn reapply(&mut self) -> Result<(), String> {
         self.lifted = false;
-        let done = self.redo_live();
+        let mut done = self.redo_live();
+        if let Err(e) = &done
+            && let Err(back) = rewrite(|live| undo(live, self.before))
+        {
+            done = Err(format!("{e}; putting Caps Lock back failed too: {back}"));
+        }
         self.unsure = done.is_err();
         self.mapped.store(done.is_ok(), Ordering::Release);
         done
