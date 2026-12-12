@@ -33,9 +33,10 @@
 
 use std::ffi::c_void;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::marker::PhantomData;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
@@ -401,7 +402,18 @@ pub fn restore_leftover(path: &Path) -> Result<Option<String>, String> {
         Leftover::Before(before) => (before, String::new()),
         Leftover::Unreadable(e) => (None, format!(", since the saved file can't be read ({e})")),
     };
-    let _remapper = take_remap_lock()?;
+    let remapper = take_remap_lock()?;
+    // Every run writes its name here before it installs F18, so a name
+    // other than this one's is a later run's, whose F18 any now is: this
+    // run's went before it, and putting this run's entry back would undo
+    // that run's remap.
+    let owner = remapper.owner()?;
+    if !owner.is_empty() && owner != remap_owner(Some(path)) {
+        remove(path)?;
+        return Ok(Some(format!(
+            "{owner} remapped Caps Lock since, so any F18 is that run's, and nothing was put back"
+        )));
+    }
     let what = match rewrite(|live| undo(live, before))? {
         None => "Caps Lock wasn't F18 any more, so nothing was put back".to_string(),
         Some(way) => format!(
@@ -464,10 +476,13 @@ impl CapsRemap {
             None => None,
         };
         let mut planned = None;
+        let owner = remap_owner(file.as_deref());
         let done = rewrite_checked(
             |keyboards| {
                 planned = Some(adopt(keyboards, file.as_deref(), &mut saved)?);
-                Ok(())
+                // Before F18 goes in: a leftover of an earlier run then
+                // knows that any F18 is this run's.
+                remapper.set_owner(&owner)
             },
             redo,
         );
@@ -587,7 +602,7 @@ pub fn guard_lock_path(file: &Path) -> PathBuf {
 /// A lock on `path`'s file, held for as long as the value lives.
 #[derive(Debug)]
 pub struct FileLock {
-    _file: fs::File,
+    file: fs::File,
 }
 
 impl FileLock {
@@ -601,19 +616,49 @@ impl FileLock {
         let file = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
+            .read(true)
             .write(true)
             .open(path)
             .map_err(at)?;
         // SAFETY: an open file's descriptor, locked for as long as `file`
         // lives; the lock goes with the process however it ends.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(Some(Self { _file: file }));
+            return Ok(Some(Self { file }));
         }
         match io::Error::last_os_error() {
             e if e.raw_os_error() == Some(libc::EWOULDBLOCK) => Ok(None),
             e => Err(at(e)),
         }
     }
+
+    /// What the lock's file holds: for the remap lock, the run that last
+    /// installed F18 ([`remap_owner`]), or nothing.
+    fn owner(&self) -> Result<String, String> {
+        let mut bytes = Vec::new();
+        (&self.file)
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| (&self.file).read_to_end(&mut bytes))
+            .map_err(|e| format!("the remap lock can't be read: {e}"))?;
+        Ok(String::from_utf8_lossy(&bytes).trim().to_string())
+    }
+
+    /// Writes `owner` as what the lock's file holds, synced.
+    fn set_owner(&self, owner: &str) -> Result<(), String> {
+        self.file
+            .set_len(0)
+            .and_then(|()| self.file.write_all_at(owner.as_bytes(), 0))
+            .and_then(|()| self.file.sync_data())
+            .map_err(|e| format!("the remap lock can't be written: {e}"))
+    }
+}
+
+/// How a run is named in the remap lock: by its saved file, which names one
+/// run, or by its process while it has none.
+fn remap_owner(file: Option<&Path>) -> String {
+    file.map_or_else(
+        || format!("process {}", std::process::id()),
+        |path| path.display().to_string(),
+    )
 }
 
 /// Takes the lock at `path`, waiting up to `wait` for it: `None` if it's

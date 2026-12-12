@@ -421,6 +421,10 @@ struct TapContext {
     /// its repeats and its release are swallowed with it, whatever the
     /// modifiers do meanwhile, rather than going to `grab.rs`.
     caps_switching: Cell<bool>,
+    /// A press of the remapped Caps Lock is down, whatever was done with
+    /// it: its release is Caps Lock to `grab.rs` too, even if the mapping
+    /// was lifted meanwhile, or `grab.rs` would keep Caps Lock held.
+    caps_held: Cell<bool>,
     caps_mapped: Arc<AtomicBool>,
     /// For the age of events.
     timebase: (u32, u32),
@@ -707,6 +711,7 @@ impl MacKeyboard {
                     port: OnceCell::new(),
                     caps_toggle,
                     caps_switching: Cell::new(false),
+                    caps_held: Cell::new(false),
                     caps_mapped,
                     timebase: timebase(),
                 };
@@ -976,7 +981,14 @@ impl TapContext {
         let remapped_caps = self.caps_toggle.is_some()
             && kind != CGEventType::FlagsChanged
             && code == macremap::KVK_F18
-            && (self.caps_mapped.load(Ordering::Acquire) || self.caps_switching.get());
+            && (self.caps_mapped.load(Ordering::Acquire) || self.caps_held.get());
+        if remapped_caps {
+            if kind == CGEventType::KeyDown {
+                self.caps_held.set(true);
+            } else if kind == CGEventType::KeyUp {
+                self.caps_held.set(false);
+            }
+        }
         let keyboard_type =
             CGEvent::integer_value_field(Some(e), CGEventField::KeyboardEventKeyboardType);
         self.status
