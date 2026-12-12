@@ -402,6 +402,13 @@ unsafe impl Send for RunLoopRef {}
 
 type Waker = Arc<dyn Fn() + Send + Sync>;
 
+/// What the tap needs of a remap of Caps Lock ([`MacKeyboard::remap_caps_lock`]).
+struct CapsLink {
+    toggle: Sender<u64>,
+    mapped: Arc<AtomicBool>,
+    lifts: Arc<AtomicU64>,
+}
+
 /// What the tap's callback works with. It lives on the tap's thread only.
 struct TapContext {
     grab: RefCell<GrabState>,
@@ -412,11 +419,9 @@ struct TapContext {
     /// The tap itself, to switch it on again from its callback.
     port: OnceCell<CFRetained<CFMachPort>>,
     /// While Caps Lock is F18: where a press of it that the hotkey doesn't
-    /// take asks for caps lock to be switched.
-    caps_toggle: Option<Sender<()>>,
-    /// Whether Caps Lock is F18 now ([`CapsRemap::mapped`]): not while
-    /// secure input has lifted it, or a reapply was refused, when an F18 is
-    /// some other key's.
+    /// take asks for caps lock to be switched, with the remap's lift count
+    /// ([`CapsRemap::asked_now`]).
+    caps_toggle: Option<Sender<u64>>,
     /// A press of the remapped Caps Lock that switched caps lock is down:
     /// its repeats and its release are swallowed with it, whatever the
     /// modifiers do meanwhile, rather than going to `grab.rs`.
@@ -425,7 +430,12 @@ struct TapContext {
     /// it: its release is Caps Lock to `grab.rs` too, even if the mapping
     /// was lifted meanwhile, or `grab.rs` would keep Caps Lock held.
     caps_held: Cell<bool>,
+    /// Whether Caps Lock is F18 now ([`CapsRemap::mapped`]): not while
+    /// secure input has lifted it, or a reapply was refused, when an F18 is
+    /// some other key's.
     caps_mapped: Arc<AtomicBool>,
+    /// How many times the remap was lifted ([`CapsRemap::lifts`]).
+    caps_lifts: Arc<AtomicU64>,
     /// For the age of events.
     timebase: (u32, u32),
 }
@@ -492,11 +502,10 @@ impl MacKeyboard {
     }
 
     /// Maps Caps Lock to F18, and starts the thread that switches caps lock
-    /// for the presses the hotkey doesn't take. Returns where the tap asks,
-    /// and whether Caps Lock is F18 now.
-    fn remap_caps_lock(&mut self) -> Result<(Sender<()>, Arc<AtomicBool>), InputError> {
+    /// for the presses the hotkey doesn't take. Returns what the tap needs.
+    fn remap_caps_lock(&mut self) -> Result<CapsLink, InputError> {
         let mut remap = CapsRemap::apply(self.restore_file.clone()).map_err(InputError::Remap)?;
-        let mapped = remap.mapped();
+        let (mapped, lifts) = (remap.mapped(), remap.lifts());
         // On the lock screen, say, rather than at the watch thread's first
         // look.
         follow_secure_input(&mut remap, &mut None);
@@ -509,7 +518,11 @@ impl MacKeyboard {
         match spawned {
             Ok(handle) => {
                 self.caps = Some(handle);
-                Ok((toggle, mapped))
+                Ok(CapsLink {
+                    toggle,
+                    mapped,
+                    lifts,
+                })
             }
             Err(e) => {
                 self.end_remap();
@@ -685,11 +698,11 @@ impl MacKeyboard {
         &mut self,
         hotkey: Hotkey,
         events: Sender<HookEvent>,
-        caps: Option<(Sender<()>, Arc<AtomicBool>)>,
+        caps: Option<CapsLink>,
     ) -> Result<(), InputError> {
-        let (caps_toggle, caps_mapped) = match caps {
-            Some((toggle, mapped)) => (Some(toggle), mapped),
-            None => (None, Arc::new(AtomicBool::new(false))),
+        let (caps_toggle, caps_mapped, caps_lifts) = match caps {
+            Some(link) => (Some(link.toggle), link.mapped, link.lifts),
+            None => (None, Arc::default(), Arc::default()),
         };
         self.status.stop.store(false, Ordering::Release);
         self.events = Some(events.clone());
@@ -714,6 +727,7 @@ impl MacKeyboard {
                     caps_switching: Cell::new(false),
                     caps_held: Cell::new(false),
                     caps_mapped,
+                    caps_lifts,
                     timebase: timebase(),
                 };
                 run_tap(&ctx, &ready_tx);
@@ -853,15 +867,17 @@ const CAPS_SETTLE: Duration = Duration::from_millis(300);
 
 /// The caps lock thread: one switch for each request from the tap, until
 /// the tap's sender goes. Each is done under `remap`'s lock, and only while
-/// the remap is there: once the Accessibility check has taken it to put
-/// back, which lets go of the remap lock, a request still queued is
-/// dropped, so caps lock isn't switched after another process may have
-/// Caps Lock.
-fn switch_caps_lock(requests: &Receiver<()>, remap: &Mutex<Option<CapsRemap>>) {
+/// the remap is there and hasn't been lifted since the press
+/// ([`CapsRemap::asked_now`]). So a request still queued when secure input
+/// lifts the mapping is dropped, even if it's mapped again by the time the
+/// request is read, and one queued when losing Accessibility takes the
+/// remap to put back, which lets go of the remap lock, is dropped too, so
+/// caps lock isn't switched after another process may have Caps Lock.
+fn switch_caps_lock(requests: &Receiver<u64>, remap: &Mutex<Option<CapsRemap>>) {
     let mut last: Option<(bool, Instant)> = None;
-    while requests.recv().is_ok() {
+    while let Ok(lifts) = requests.recv() {
         let held = lock(remap);
-        if held.is_none() {
+        if !held.as_ref().is_some_and(|r| r.asked_now(lifts)) {
             continue;
         }
         let was = match last {
@@ -987,6 +1003,8 @@ impl TapContext {
         let code = u16::try_from(code).unwrap_or(u16::MAX);
         // Caps Lock, while it's F18 (D-072), and the rest of a press that
         // began then.
+        // Before `caps_mapped`: a lift clears that, then counts.
+        let lifts = self.caps_lifts.load(Ordering::Acquire);
         let remapped_caps = self.caps_toggle.is_some()
             && kind != CGEventType::FlagsChanged
             && code == macremap::KVK_F18
@@ -1075,7 +1093,7 @@ impl TapContext {
             {
                 self.caps_switching.set(true);
                 // A closed channel means the keyboard is stopping.
-                let _ = toggle.send(());
+                let _ = toggle.send(lifts);
             }
             return true;
         }

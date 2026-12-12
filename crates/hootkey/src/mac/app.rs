@@ -19,7 +19,7 @@
 //! and wakes Chrome's trees. Pausing, losing Accessibility and quitting end
 //! it, on a thread of its own: it takes up to the messaging timeout.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::Path;
@@ -194,9 +194,6 @@ struct App {
     /// Puts Caps Lock back if Hootkey ends without doing so (D-072).
     /// Started with the first remap, and again if it ended.
     caps_guard: Option<Guard>,
-    /// A remap an earlier run left couldn't be put back: until it is, Caps
-    /// Lock isn't remapped, since saving where it goes now would save F18.
-    caps_unresolved: Cell<bool>,
     /// Whether this run holds the instance lock. Without it another Hootkey
     /// may be running, whose remap a leftover scan could take for an ended
     /// run's, so neither the scan nor a remap is done.
@@ -340,11 +337,11 @@ impl App {
         }
     }
 
-    /// Before a remap and its guard, when a remap left by an earlier run
-    /// couldn't be put back at the start: tries again, every file included,
-    /// and refuses the remap while any is left. Until this succeeds this run
-    /// has neither a file nor a guard, so one with its process ID is an
-    /// earlier run's. A hotkey without Caps Lock doesn't come here.
+    /// Before each remap and its guard: puts back what other runs left,
+    /// since the start's scan too, as an example may have left one since,
+    /// and refuses the remap while any is left. Until this run's first guard
+    /// starts, a file with its process ID is an earlier run's; after, it's
+    /// this run's, and skipped. A hotkey without Caps Lock doesn't come here.
     fn resolve_leftovers(&self) -> Result<(), String> {
         if !self.instance_held {
             return Err(
@@ -353,15 +350,13 @@ impl App {
                     .into(),
             );
         }
-        if !self.caps_unresolved.get() {
-            return Ok(());
-        }
-        let left = log_leftovers(guard::restore_leftovers(&self.paths));
-        self.caps_unresolved.set(left);
-        if left {
+        if log_leftovers(guard::restore_leftovers(
+            &self.paths,
+            self.caps_guard.is_some(),
+        )) {
             return Err(
-                "keyboard tap: a Caps Lock remap that an earlier run left couldn't be put back, \
-                 so Caps Lock isn't remapped again until it is (see above); \
+                "keyboard tap: another run's Caps Lock remap, left over or still going, couldn't \
+                 be put back, so Caps Lock isn't remapped until it is (see above); \
                  hotkey = \"Cmd+Shift+Space\" in the config needs no remap"
                     .into(),
             );
@@ -1155,7 +1150,9 @@ pub fn run(measure: bool) -> ExitCode {
     // Only with the instance lock: without it, a running Hootkey's remap
     // could be taken for one left over.
     let instance_held = _instance.is_some();
-    let caps_unresolved = instance_held && log_leftovers(guard::restore_leftovers(&paths));
+    if instance_held {
+        log_leftovers(guard::restore_leftovers(&paths, false));
+    }
     if measure && !measure::allowed() {
         // Lists Hootkey under Screen Recording, switched off.
         measure::ask();
@@ -1219,7 +1216,6 @@ pub fn run(measure: bool) -> ExitCode {
         watchdog,
         stopping: Vec::new(),
         caps_guard: None,
-        caps_unresolved: Cell::new(caps_unresolved),
         instance_held,
     };
     APP.with(|a| *a.borrow_mut() = Some(app));

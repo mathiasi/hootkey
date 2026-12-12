@@ -47,7 +47,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -482,6 +482,8 @@ pub struct CapsRemap {
     /// Whether Caps Lock is known to be F18 now: not lifted, and not after
     /// a failed reapply. The tap takes F18 for Caps Lock only then.
     mapped: Arc<AtomicBool>,
+    /// How many times the mapping was lifted ([`CapsRemap::asked_now`]).
+    lifts: Arc<AtomicU64>,
     /// Where `before` waits, for a guard to put back.
     file: Option<PathBuf>,
     /// Where Caps Lock went before the remap.
@@ -524,6 +526,7 @@ impl CapsRemap {
         let remap = Self {
             _remapper: remapper,
             mapped: Arc::new(AtomicBool::new(false)),
+            lifts: Arc::new(AtomicU64::new(0)),
             file,
             before,
             lifted: false,
@@ -543,6 +546,21 @@ impl CapsRemap {
         self.mapped.clone()
     }
 
+    /// How many times the mapping was lifted, for the tap to read before
+    /// [`CapsRemap::mapped`] when it asks for caps lock to be switched.
+    pub fn lifts(&self) -> Arc<AtomicU64> {
+        self.lifts.clone()
+    }
+
+    /// Whether a switch of caps lock asked for when [`CapsRemap::lifts`]
+    /// read `lifts` is still to be done: Caps Lock is F18, and hasn't been
+    /// lifted since. A lift counts after it clears `mapped`, so a press the
+    /// tap saw at the new count never took F18 for Caps Lock, and one asked
+    /// for before a lift is dropped, even after a reapply.
+    pub fn asked_now(&self, lifts: u64) -> bool {
+        self.mapped.load(Ordering::Acquire) && self.lifts.load(Ordering::Acquire) == lifts
+    }
+
     /// Whether the mapping is known to follow `secure`: put back while
     /// secure input is on, F18 while it's off.
     pub fn settled(&self, secure: bool) -> bool {
@@ -555,6 +573,7 @@ impl CapsRemap {
     pub fn lift(&mut self) -> Result<(), String> {
         self.lifted = true;
         self.mapped.store(false, Ordering::Release);
+        self.lifts.fetch_add(1, Ordering::AcqRel);
         let done = rewrite(|live| undo(live, self.before)).map(drop);
         self.unsure = done.is_err();
         done
@@ -799,14 +818,14 @@ pub fn leftover_files(dir: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 /// What runs that ended without putting Caps Lock back left in `dir`, and
-/// their guards did not: for a run to do before it maps Caps Lock or starts
-/// its guard, and to remap only if none is left. Every run's file is looked
-/// at, this process's ID included: until then this run has none, so one by
-/// that name is an earlier run's. Each run's guard is waited for
-/// ([`wait_for_guard`]), so that two processes never write the mapping at
-/// once. Says what was done with each; an error leaves that run's files for
-/// a later try.
-pub fn restore_leftovers(dir: &Path) -> Vec<Result<String, String>> {
+/// their guards did not: for a run to do before each remap, since another
+/// program may have left one since, and to remap only if none is left.
+/// Every run's file is looked at but `own`, this run's own once its guard
+/// holds it: before that, one by this process's ID is an earlier run's.
+/// Each run's guard is waited for ([`wait_for_guard`]), so that two
+/// processes never write the mapping at once. Says what was done with each;
+/// an error leaves that run's files for a later try.
+pub fn restore_leftovers(dir: &Path, own: Option<&Path>) -> Vec<Result<String, String>> {
     let files = match leftover_files(dir) {
         Ok(files) => files,
         // The remap's own file goes in the same folder, so applying it
@@ -815,6 +834,7 @@ pub fn restore_leftovers(dir: &Path) -> Vec<Result<String, String>> {
     };
     files
         .into_iter()
+        .filter(|file| Some(file.as_path()) != own)
         .filter_map(|file| restore_run(&file).transpose())
         .collect()
 }
@@ -836,7 +856,7 @@ fn restore_run(file: &Path) -> Result<Option<String>, String> {
 pub fn run_file_after_leftovers() -> Result<(PathBuf, Vec<String>), String> {
     let dir = remap_dir()?;
     let mut done = Vec::new();
-    for what in restore_leftovers(&dir) {
+    for what in restore_leftovers(&dir, None) {
         done.push(what.map_err(|e| format!("another run's remap of Caps Lock: {e}"))?);
     }
     Ok((run_file(&dir), done))
@@ -1062,6 +1082,30 @@ mod tests {
                 dir.join("caps-lock-remap-12.json"),
                 dir.join("caps-lock-remap-7.json")
             ]
+        );
+    }
+
+    #[test]
+    fn restore_leftovers_skips_this_runs_own_file_and_waits_on_another_runs_guard() {
+        let dir = std::env::temp_dir().join(format!("hootkey-own-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // A run whose guard still holds its lock, and saved nothing: this
+        // run's own once skipped, another's otherwise.
+        let file = dir.join("caps-lock-remap-41.json");
+        let _guard = FileLock::try_take(&guard_lock_path(&file))
+            .unwrap()
+            .unwrap();
+        let start = Instant::now();
+        let skipped = restore_leftovers(&dir, Some(&file));
+        let quick = start.elapsed();
+        let waited = restore_leftovers(&dir, None);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert!(quick < Duration::from_secs(1), "{quick:?}");
+        assert!(
+            matches!(waited.as_slice(), [Err(e)] if e.contains("still holds its lock")),
+            "{waited:?}"
         );
     }
 

@@ -28,11 +28,14 @@ use machid::GuardFailed;
 pub use machid::{GUARD_ARG as ARG, Guard};
 
 /// What runs that ended without putting Caps Lock back left, and their
-/// guards did not ([`machid::restore_leftovers`]): done before this run maps
-/// Caps Lock or starts its guard. Says what was done with each; an error
-/// leaves that run's files for a later try.
-pub fn restore_leftovers(paths: &Paths) -> Vec<Result<String, String>> {
-    machid::restore_leftovers(&paths.caps_lock_dir())
+/// guards did not ([`machid::restore_leftovers`]): done at the start, and
+/// again before each remap, since an example may have left one since. Once
+/// this run's guard is started, `guarded`, this run's own file is skipped:
+/// its guard holds its lock, and the remap reads it itself. Says what was
+/// done with each; an error leaves that run's files for a later try.
+pub fn restore_leftovers(paths: &Paths, guarded: bool) -> Vec<Result<String, String>> {
+    let own = guarded.then(|| paths.caps_lock_remap());
+    machid::restore_leftovers(&paths.caps_lock_dir(), own.as_deref())
 }
 
 /// `hootkey caps-lock-guard <file>`: waits for Hootkey to end, then puts
