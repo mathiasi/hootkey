@@ -18,7 +18,6 @@
 
 use std::path::Path;
 use std::process::ExitCode;
-use std::time::Duration;
 
 use hootkey_input::machid;
 
@@ -28,38 +27,12 @@ use crate::paths::Paths;
 use machid::GuardFailed;
 pub use machid::{GUARD_ARG as ARG, Guard};
 
-/// How long a new run waits for an earlier run's guard to finish putting
-/// that run's remap back. A guard is done in about a second at most: a
-/// read-back takes up to half a second for each of the two ways.
-const GUARD_WAIT: Duration = Duration::from_secs(3);
-
 /// What runs that ended without putting Caps Lock back left, and their
-/// guards did not: done before this run maps Caps Lock or starts its guard.
-/// Every run's file is looked at, this process's ID included: until then
-/// this run has none, so one by that name is an earlier run's. Each run's
-/// guard is waited for ([`machid::wait_for_guard`]), so that two processes
-/// never write the mapping at once. Says what was done with each; an error
+/// guards did not ([`machid::restore_leftovers`]): done before this run maps
+/// Caps Lock or starts its guard. Says what was done with each; an error
 /// leaves that run's files for a later try.
 pub fn restore_leftovers(paths: &Paths) -> Vec<Result<String, String>> {
-    let files = match paths.caps_lock_leftovers() {
-        Ok(files) => files,
-        // The remap's own file goes in the same folder, so applying it
-        // fails too, and says so.
-        Err(e) => return vec![Err(format!("couldn't look for them: {e}"))],
-    };
-    files
-        .into_iter()
-        .filter_map(|file| restore_one(&file).transpose())
-        .collect()
-}
-
-fn restore_one(file: &Path) -> Result<Option<String>, String> {
-    let at = |e: String| format!("{}: {e}", file.display());
-    let lock = machid::wait_for_guard(file, GUARD_WAIT).map_err(at)?;
-    let done = machid::restore_leftover(file).map_err(at)?;
-    let _ = std::fs::remove_file(machid::guard_lock_path(file));
-    drop(lock);
-    Ok(done)
+    machid::restore_leftovers(&paths.caps_lock_dir())
 }
 
 /// `hootkey caps-lock-guard <file>`: waits for Hootkey to end, then puts

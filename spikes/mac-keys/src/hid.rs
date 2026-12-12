@@ -19,6 +19,10 @@
 //!   keyboard, the file goes and nothing is applied.
 //! - **A file is written whole or not at all,** through a temporary file and
 //!   a rename, and [`Mapping::from_json`] refuses a truncated one.
+//! - **Hootkey's remap lock** (D-072, [`RemapLock`]): a run holds it while
+//!   it runs and names itself in its owner record before it installs F18,
+//!   and a run's file is put back only under it, while that record names
+//!   the run. So neither undoes the other's remap.
 
 use std::ffi::{c_char, c_void};
 use std::fs;
@@ -75,7 +79,14 @@ fn owned(r: Ref) -> Option<CFRetained<CFType>> {
     NonNull::new(r.cast_mut().cast::<CFType>()).map(|p| unsafe { CFRetained::from_raw(p) })
 }
 
+pub use hootkey_input::machid::RemapLock;
+
 const RESTORE_PREFIX: &str = "remap-restore-";
+
+/// How run `pid` is named in Hootkey's owner record: by its file.
+pub fn run_name(pid: u32) -> String {
+    restore_file(pid).display().to_string()
+}
 
 /// Where run `pid`'s original mapping waits to be put back. Outside the
 /// repository, so writing it never needs access to a removable volume, and
@@ -491,16 +502,24 @@ pub fn still_mapped() -> Result<bool, String> {
 }
 
 /// Puts back run `pid`'s saved original, if it has one and Caps Lock is
-/// still F18, and deletes its file once the keyboards read it back. Says
-/// what it did; `None` if that run saved nothing.
-pub fn restore_run(pid: u32) -> Result<Option<String>, String> {
+/// still F18, and deletes its file once the keyboards read it back. Done
+/// under `remapper`, Hootkey's remap lock: when its owner record names
+/// another run, Hootkey's or a later spike's, any F18 is that run's, and the
+/// file goes with nothing put back. Says what it did; `None` if that run
+/// saved nothing.
+pub fn restore_run(pid: u32, remapper: &RemapLock) -> Result<Option<String>, String> {
     let path = restore_file(pid);
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
-    let what = if still_mapped()? {
+    let owner = remapper.owner()?;
+    let what = if !owner.is_empty() && owner != run_name(pid) {
+        format!(
+            "{owner} remapped Caps Lock since, so any F18 is that run's, and nothing was put back"
+        )
+    } else if still_mapped()? {
         let original = Mapping::from_json(&text)?;
         format!("put the mapping back ({})", apply(&original)?)
     } else {
@@ -519,7 +538,10 @@ pub fn restore_run(pid: u32) -> Result<Option<String>, String> {
 /// file, and is returned. A gone run's watchdog gets a second to put its
 /// own back first. Fails, having put nothing back, when the restore files
 /// can't be listed.
-pub fn restore_abandoned(alive: impl Fn(u32) -> bool) -> Result<(Vec<String>, Vec<u32>), String> {
+pub fn restore_abandoned(
+    remapper: &RemapLock,
+    alive: impl Fn(u32) -> bool,
+) -> Result<(Vec<String>, Vec<u32>), String> {
     let mut done = Vec::new();
     let mut running = Vec::new();
     for (pid, path) in restore_files()? {
@@ -531,7 +553,7 @@ pub fn restore_abandoned(alive: impl Fn(u32) -> bool) -> Result<(Vec<String>, Ve
         while path.exists() && start.elapsed() < Duration::from_secs(1) {
             sleep(Duration::from_millis(50));
         }
-        match restore_run(pid) {
+        match restore_run(pid, remapper) {
             Ok(Some(what)) => done.push(format!("run {pid}: {what}")),
             Ok(None) => done.push(format!("run {pid}: its watchdog put it back")),
             Err(e) => done.push(format!("run {pid}: couldn't put it back: {e}")),
@@ -541,21 +563,26 @@ pub fn restore_abandoned(alive: impl Fn(u32) -> bool) -> Result<(Vec<String>, Ve
 }
 
 /// Puts this run's original back when dropped, if [`Remapped::restore`]
-/// didn't.
+/// didn't. Holds Hootkey's remap lock until then.
 pub struct Remapped {
+    remapper: RemapLock,
     done: bool,
 }
 
 impl Remapped {
-    /// After [`save`]: from here on, the original is put back however this
-    /// scope ends.
-    pub fn new() -> Self {
-        Self { done: false }
+    /// After [`save`], and after this run is named in `remapper`'s owner
+    /// record: from here on, the original is put back however this scope
+    /// ends.
+    pub fn new(remapper: RemapLock) -> Self {
+        Self {
+            remapper,
+            done: false,
+        }
     }
 
     pub fn restore(mut self) -> Result<Option<String>, String> {
         self.done = true;
-        restore_run(std::process::id())
+        restore_run(std::process::id(), &self.remapper)
     }
 }
 
@@ -564,7 +591,7 @@ impl Drop for Remapped {
         if self.done {
             return;
         }
-        let message = match restore_run(std::process::id()) {
+        let message = match restore_run(std::process::id(), &self.remapper) {
             Ok(Some(what)) => what,
             Ok(None) => "no mapping to put back".into(),
             Err(e) => format!("couldn't put the mapping back: {e}; run: mac-keys unmap"),

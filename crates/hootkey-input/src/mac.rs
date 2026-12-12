@@ -502,9 +502,10 @@ impl MacKeyboard {
         follow_secure_input(&mut remap, &mut None);
         *lock(&self.remap) = Some(remap);
         let (toggle, requests) = channel();
+        let held = self.remap.clone();
         let spawned = thread::Builder::new()
             .name("hootkey-caps".into())
-            .spawn(move || switch_caps_lock(&requests));
+            .spawn(move || switch_caps_lock(&requests, &held));
         match spawned {
             Ok(handle) => {
                 self.caps = Some(handle);
@@ -851,10 +852,18 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 const CAPS_SETTLE: Duration = Duration::from_millis(300);
 
 /// The caps lock thread: one switch for each request from the tap, until
-/// the tap's sender goes.
-fn switch_caps_lock(requests: &Receiver<()>) {
+/// the tap's sender goes. Each is done under `remap`'s lock, and only while
+/// the remap is there: once the Accessibility check has taken it to put
+/// back, which lets go of the remap lock, a request still queued is
+/// dropped, so caps lock isn't switched after another process may have
+/// Caps Lock.
+fn switch_caps_lock(requests: &Receiver<()>, remap: &Mutex<Option<CapsRemap>>) {
     let mut last: Option<(bool, Instant)> = None;
     while requests.recv().is_ok() {
+        let held = lock(remap);
+        if held.is_none() {
+            continue;
+        }
         let was = match last {
             Some((on, at)) if at.elapsed() < CAPS_SETTLE => on,
             _ => machid::caps_lock_on(),

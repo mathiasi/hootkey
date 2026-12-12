@@ -146,14 +146,23 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        let (done, running) =
-            match hid::restore_abandoned(|pid| i32::try_from(pid).is_ok_and(tap::is_spike)) {
-                Ok(found) => found,
-                Err(e) => {
-                    eprintln!("couldn't look for originals to put back: {e}");
-                    return ExitCode::FAILURE;
-                }
-            };
+        // Hootkey's: while it or an example has Caps Lock, this leaves it.
+        let remapper = match hid::RemapLock::take() {
+            Ok(lock) => lock,
+            Err(e) => {
+                eprintln!("{e}; its mapping is left to it");
+                return ExitCode::FAILURE;
+            }
+        };
+        let (done, running) = match hid::restore_abandoned(&remapper, |pid| {
+            i32::try_from(pid).is_ok_and(tap::is_spike)
+        }) {
+            Ok(found) => found,
+            Err(e) => {
+                eprintln!("couldn't look for originals to put back: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
         for what in &done {
             println!("{what}");
         }

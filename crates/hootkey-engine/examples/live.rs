@@ -875,9 +875,13 @@ mod live {
         watchdog(seconds)?;
         let mut keyboard = MacKeyboard::new().map_err(|e| format!("keyboard: {e}"))?;
         // Caps Lock is F18 while the tap runs: its guard puts it back if the
-        // watchdog kills this process.
-        let restore =
-            std::env::temp_dir().join(format!("hootkey-live-caps-{}.json", std::process::id()));
+        // watchdog kills this process. Its file goes in Hootkey's folder,
+        // where the next run of the app or an example puts back what a guard
+        // couldn't, and what earlier runs left is put back first.
+        let (restore, done) = machid::run_file_after_leftovers()?;
+        for what in done {
+            eprintln!("a remap of Caps Lock was left over: {what}");
+        }
         let guard =
             machid::Guard::spawn(&restore).map_err(|e| format!("the Caps Lock guard: {e}"))?;
         keyboard.set_restore_file(restore);

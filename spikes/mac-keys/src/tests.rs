@@ -455,8 +455,10 @@ fn remap(seconds: u64) -> Result<(), String> {
         return Err("caps lock is on; switch it off first".into());
     }
     let _only_run = hid::RunLock::take()?;
+    // Hootkey's, held for the whole run: neither remaps while the other has.
+    let remapper = hid::RemapLock::take()?;
     let (put_back, running) =
-        hid::restore_abandoned(|pid| i32::try_from(pid).is_ok_and(tap::is_spike))
+        hid::restore_abandoned(&remapper, |pid| i32::try_from(pid).is_ok_and(tap::is_spike))
             .map_err(|e| format!("couldn't look for originals to put back: {e}"))?;
     for what in put_back {
         eprintln!("an earlier run left a mapping behind; {what}");
@@ -490,7 +492,8 @@ fn remap(seconds: u64) -> Result<(), String> {
     );
     tap::spawn_restoring_watchdog(seconds)?;
     hid::save(&original)?;
-    let remapped = hid::Remapped::new();
+    remapper.set_owner(&hid::run_name(std::process::id()))?;
+    let remapped = hid::Remapped::new(remapper);
     let way = hid::apply(&original.merged())?;
     println!("Caps Lock remapped to F18 through {way}");
     let iso = iso();

@@ -89,9 +89,21 @@ fn main() {
         }
     };
     // Caps Lock is F18 while the tap runs: its guard puts it back if this
-    // process dies without doing so.
-    let restore =
-        std::env::temp_dir().join(format!("hootkey-hook-caps-{}.json", std::process::id()));
+    // process dies without doing so. Its file goes in Hootkey's folder,
+    // where the next run of the app or an example puts back what a guard
+    // couldn't, and what earlier runs left is put back first.
+    let restore = match machid::run_file_after_leftovers() {
+        Ok((restore, done)) => {
+            for what in done {
+                eprintln!("a remap of Caps Lock was left over: {what}");
+            }
+            restore
+        }
+        Err(e) => {
+            eprintln!("{e}; so Caps Lock isn't remapped");
+            return;
+        }
+    };
     let guard = match machid::Guard::spawn(&restore) {
         Ok(guard) => guard,
         Err(e) => {

@@ -48,50 +48,22 @@ impl Paths {
         self.config.with_file_name("hootkey.pid")
     }
 
-    /// Where this run's Caps Lock remap saves the original mapping, beside
-    /// the config file, until it's put back (D-072). A file for each run,
-    /// so that a run's guard only ever puts back its own.
+    /// The folder of the Caps Lock remap's files, the config's (D-072):
+    /// each run's saved file, the remap's lock and its owner record.
+    #[cfg(target_os = "macos")]
+    pub fn caps_lock_dir(&self) -> PathBuf {
+        self.config
+            .parent()
+            .map_or_else(PathBuf::new, std::path::Path::to_path_buf)
+    }
+
+    /// Where this run's Caps Lock remap saves the original mapping until
+    /// it's put back ([`hootkey_input::machid::run_file`]).
     #[cfg(target_os = "macos")]
     pub fn caps_lock_remap(&self) -> PathBuf {
-        self.config
-            .with_file_name(format!("{CAPS_LOCK_REMAP}{}.json", std::process::id()))
-    }
-
-    /// Every run's restore file that is there, or whose guard's lock is: the
-    /// file's path either way, one for each run. No folder means none; a
-    /// folder or an entry that can't be read is an error, since a file in it
-    /// may hold where Caps Lock went.
-    #[cfg(target_os = "macos")]
-    pub fn caps_lock_leftovers(&self) -> std::io::Result<Vec<PathBuf>> {
-        let Some(dir) = self.config.parent() else {
-            return Ok(Vec::new());
-        };
-        let entries = match std::fs::read_dir(dir) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e),
-        };
-        let mut files = Vec::new();
-        for entry in entries {
-            let path = entry?.path();
-            let run = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .and_then(|n| n.strip_prefix(CAPS_LOCK_REMAP))
-                .and_then(|n| n.strip_suffix(".json").or_else(|| n.strip_suffix(".lock")))
-                .filter(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()));
-            if let Some(pid) = run {
-                files.push(dir.join(format!("{CAPS_LOCK_REMAP}{pid}.json")));
-            }
-        }
-        files.sort();
-        files.dedup();
-        Ok(files)
+        hootkey_input::machid::run_file(&self.caps_lock_dir())
     }
 }
-
-#[cfg(target_os = "macos")]
-const CAPS_LOCK_REMAP: &str = "caps-lock-remap-";
 
 /// Hootkey's own folder for the config, and the log folder.
 #[cfg(windows)]

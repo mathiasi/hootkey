@@ -18,7 +18,13 @@
 //!   synced, before anything changes, and deletes it once the keyboards read
 //!   Caps Lock back. A run that ended without putting it back leaves the
 //!   file for [`restore_leftover`]. The app's guard process calls it when
-//!   Hootkey ends, and the app calls it when it starts.
+//!   Hootkey ends, and the app and the examples call it when they start
+//!   ([`restore_leftovers`]): every run's file goes in Hootkey's folder,
+//!   [`remap_dir`].
+//! - **One remapper at a time,** [`RemapLock`]: Hootkey, its examples and
+//!   Spike I's `mac-keys` hold it while Caps Lock is theirs, and write their
+//!   run's name in its owner record before they install F18, so that a
+//!   leftover never puts back over a later run's remap.
 //! - **The guard,** [`Guard`]: a process of its own that runs
 //!   [`restore_leftover`] when the program that started it ends, whichever
 //!   way. It holds a lock beside the file until it's done, so that a new run
@@ -33,10 +39,9 @@
 
 use std::ffi::c_void;
 use std::fs;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Write};
 use std::marker::PhantomData;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::FileExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
@@ -62,6 +67,14 @@ const CAPS_STATE: &str = "HIDCapsLockState";
 /// How long the remap lock is waited for: one who holds it may just be
 /// putting a remap back, which takes about a second at most.
 const REMAP_LOCK_WAIT: Duration = Duration::from_secs(3);
+
+/// How long a run waits for an earlier run's guard to finish putting that
+/// run's remap back. A guard is done in about a second at most: a read-back
+/// takes up to half a second for each of the two ways.
+const GUARD_WAIT: Duration = Duration::from_secs(3);
+
+/// How each run's saved file is named in [`remap_dir`], with its process ID.
+const RUN_FILE: &str = "caps-lock-remap-";
 
 /// How long a new guard may take to hold its lock and say so.
 const GUARD_READY: Duration = Duration::from_secs(3);
@@ -419,11 +432,12 @@ pub fn restore_leftover(path: &Path) -> Result<Option<String>, String> {
         Leftover::Before(before) => (before, String::new()),
         Leftover::Unreadable(e) => (None, format!(", since the saved file can't be read ({e})")),
     };
-    let remapper = take_remap_lock()?;
+    let remapper = RemapLock::take()?;
     // Every run writes its name here before it installs F18, so a name
     // other than this one's is a later run's, whose F18 any now is: this
     // run's went before it, and putting this run's entry back would undo
-    // that run's remap.
+    // that run's remap. A record that can't be read is an error, and the
+    // file stays.
     let owner = remapper.owner()?;
     if !owner.is_empty() && owner != remap_owner(Some(path)) {
         remove(path)?;
@@ -464,7 +478,7 @@ fn adopt(
 #[derive(Debug)]
 pub struct CapsRemap {
     /// Held for as long as Caps Lock is this process's to remap.
-    _remapper: FileLock,
+    _remapper: RemapLock,
     /// Whether Caps Lock is known to be F18 now: not lifted, and not after
     /// a failed reapply. The tap takes F18 for Caps Lock only then.
     mapped: Arc<AtomicBool>,
@@ -487,7 +501,7 @@ impl CapsRemap {
     /// where it went before ([`crate::macremap::plan`]). Planned and saved
     /// from the mappings the write is built from ([`adopt`]).
     pub fn apply(file: Option<PathBuf>) -> Result<Self, String> {
-        let remapper = take_remap_lock()?;
+        let remapper = RemapLock::take()?;
         let mut saved = match &file {
             Some(path) => read_saved(path)?.map(|bytes| read_form(&bytes)),
             None => None,
@@ -619,7 +633,7 @@ pub fn guard_lock_path(file: &Path) -> PathBuf {
 /// A lock on `path`'s file, held for as long as the value lives.
 #[derive(Debug)]
 pub struct FileLock {
-    file: fs::File,
+    _file: fs::File,
 }
 
 impl FileLock {
@@ -633,44 +647,23 @@ impl FileLock {
         let file = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
-            .read(true)
             .write(true)
             .open(path)
             .map_err(at)?;
         // SAFETY: an open file's descriptor, locked for as long as `file`
         // lives; the lock goes with the process however it ends.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(Some(Self { file }));
+            return Ok(Some(Self { _file: file }));
         }
         match io::Error::last_os_error() {
             e if e.raw_os_error() == Some(libc::EWOULDBLOCK) => Ok(None),
             e => Err(at(e)),
         }
     }
-
-    /// What the lock's file holds: for the remap lock, the run that last
-    /// installed F18 ([`remap_owner`]), or nothing.
-    fn owner(&self) -> Result<String, String> {
-        let mut bytes = Vec::new();
-        (&self.file)
-            .seek(SeekFrom::Start(0))
-            .and_then(|_| (&self.file).read_to_end(&mut bytes))
-            .map_err(|e| format!("the remap lock can't be read: {e}"))?;
-        Ok(String::from_utf8_lossy(&bytes).trim().to_string())
-    }
-
-    /// Writes `owner` as what the lock's file holds, synced.
-    fn set_owner(&self, owner: &str) -> Result<(), String> {
-        self.file
-            .set_len(0)
-            .and_then(|()| self.file.write_all_at(owner.as_bytes(), 0))
-            .and_then(|()| self.file.sync_data())
-            .map_err(|e| format!("the remap lock can't be written: {e}"))
-    }
 }
 
-/// How a run is named in the remap lock: by its saved file, which names one
-/// run, or by its process while it has none.
+/// How a run is named in the remap lock's owner record: by its saved file,
+/// which names one run, or by its process while it has none.
 fn remap_owner(file: Option<&Path>) -> String {
     file.map_or_else(
         || format!("process {}", std::process::id()),
@@ -699,32 +692,154 @@ fn wait_lock(path: &Path, wait: Duration) -> Result<Option<FileLock>, String> {
 pub fn wait_for_guard(file: &Path, wait: Duration) -> Result<FileLock, String> {
     wait_lock(&guard_lock_path(file), wait)?.ok_or_else(|| {
         format!(
-            "its guard is still putting Caps Lock back after {} s",
+            "its guard still holds its lock after {} s: that run still goes on, or its \
+             guard is still putting Caps Lock back",
             wait.as_secs()
         )
     })
 }
 
-/// The lock that whoever has Caps Lock remapped holds, Hootkey or one of
-/// its examples, in Hootkey's support folder: the mapping is the whole
-/// system's, so one process remaps it at a time, and a leftover is put back
-/// only while none does.
-fn remap_lock_path() -> Result<PathBuf, String> {
+/// Hootkey's support folder, where the remap's lock, its owner record and
+/// every run's saved file go, whichever program remaps: then one look finds
+/// what any run left ([`restore_leftovers`]).
+pub fn remap_dir() -> Result<PathBuf, String> {
     let home = std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
-        .ok_or("no home folder, so no lock for the remap")?;
-    Ok(PathBuf::from(home).join("Library/Application Support/Hootkey/caps-remap.lock"))
+        .ok_or("no home folder, so nowhere for the remap's files")?;
+    Ok(PathBuf::from(home).join("Library/Application Support/Hootkey"))
 }
 
-/// Takes the remap lock, waiting up to [`REMAP_LOCK_WAIT`].
-fn take_remap_lock() -> Result<FileLock, String> {
-    let path = remap_lock_path()?;
-    wait_lock(&path, REMAP_LOCK_WAIT)?.ok_or_else(|| {
-        format!(
-            "another process, Hootkey or one of its examples, has Caps Lock remapped ({} is held)",
-            path.display()
-        )
-    })
+/// The lock that whoever has Caps Lock remapped holds, Hootkey, one of its
+/// examples or Spike I's `mac-keys`, in [`remap_dir`]: the mapping is the
+/// whole system's, so one process remaps it at a time, and a leftover is put
+/// back only while none does. Beside it, the owner record names the run that
+/// last installed F18.
+#[derive(Debug)]
+pub struct RemapLock {
+    _lock: FileLock,
+    record: PathBuf,
+}
+
+impl RemapLock {
+    /// Takes it, waiting up to [`REMAP_LOCK_WAIT`]; an error if it's still
+    /// held then.
+    pub fn take() -> Result<Self, String> {
+        let dir = remap_dir()?;
+        let path = dir.join("caps-remap.lock");
+        let lock = wait_lock(&path, REMAP_LOCK_WAIT)?.ok_or_else(|| {
+            format!(
+                "another process, Hootkey, one of its examples or mac-keys, has Caps Lock \
+                 remapped ({} is held)",
+                path.display()
+            )
+        })?;
+        Ok(Self {
+            _lock: lock,
+            record: dir.join("caps-remap.owner"),
+        })
+    }
+
+    /// The run that last installed F18, by its name ([`remap_owner`]);
+    /// empty if none has said.
+    pub fn owner(&self) -> Result<String, String> {
+        match fs::read_to_string(&self.record) {
+            Ok(owner) => Ok(owner),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+            Err(e) => Err(format!("{}: {e}", self.record.display())),
+        }
+    }
+
+    /// Names `owner` as the run that installs F18 next. Written to a
+    /// temporary file and synced, then renamed over the record, so the
+    /// record is always a whole name, the old one or the new.
+    pub fn set_owner(&self, owner: &str) -> Result<(), String> {
+        let temp = self.record.with_extension("tmp");
+        let at = |p: &Path, e: io::Error| format!("{}: {e}", p.display());
+        let mut file = fs::File::create(&temp).map_err(|e| at(&temp, e))?;
+        file.write_all(owner.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|e| at(&temp, e))?;
+        fs::rename(&temp, &self.record).map_err(|e| at(&self.record, e))
+    }
+}
+
+/// Where this process's remap saves where Caps Lock went before, in `dir`,
+/// until it's put back: a file for each run, named by its process ID, so
+/// that a run's guard only ever puts back its own.
+pub fn run_file(dir: &Path) -> PathBuf {
+    dir.join(format!("{RUN_FILE}{}.json", std::process::id()))
+}
+
+/// Every run's saved file in `dir` that is there, or whose guard's lock is:
+/// the file's path either way, one for each run. No folder means none; a
+/// folder or an entry that can't be read is an error, since a file in it
+/// may hold where Caps Lock went.
+pub fn leftover_files(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        let run = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix(RUN_FILE))
+            .and_then(|n| n.strip_suffix(".json").or_else(|| n.strip_suffix(".lock")))
+            .filter(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()));
+        if let Some(pid) = run {
+            files.push(dir.join(format!("{RUN_FILE}{pid}.json")));
+        }
+    }
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+/// What runs that ended without putting Caps Lock back left in `dir`, and
+/// their guards did not: for a run to do before it maps Caps Lock or starts
+/// its guard, and to remap only if none is left. Every run's file is looked
+/// at, this process's ID included: until then this run has none, so one by
+/// that name is an earlier run's. Each run's guard is waited for
+/// ([`wait_for_guard`]), so that two processes never write the mapping at
+/// once. Says what was done with each; an error leaves that run's files for
+/// a later try.
+pub fn restore_leftovers(dir: &Path) -> Vec<Result<String, String>> {
+    let files = match leftover_files(dir) {
+        Ok(files) => files,
+        // The remap's own file goes in the same folder, so applying it
+        // fails too, and says so.
+        Err(e) => return vec![Err(format!("couldn't look for them: {e}"))],
+    };
+    files
+        .into_iter()
+        .filter_map(|file| restore_run(&file).transpose())
+        .collect()
+}
+
+fn restore_run(file: &Path) -> Result<Option<String>, String> {
+    let at = |e: String| format!("{}: {e}", file.display());
+    let lock = wait_for_guard(file, GUARD_WAIT).map_err(at)?;
+    let done = restore_leftover(file).map_err(at)?;
+    let _ = fs::remove_file(guard_lock_path(file));
+    drop(lock);
+    Ok(done)
+}
+
+/// For an example that remaps Caps Lock: puts back what earlier runs left
+/// ([`restore_leftovers`]), then gives where this run saves, in
+/// [`remap_dir`], where the next run of any of them looks. Says what was
+/// put back; an error while one is still left, as the app then refuses the
+/// remap too.
+pub fn run_file_after_leftovers() -> Result<(PathBuf, Vec<String>), String> {
+    let dir = remap_dir()?;
+    let mut done = Vec::new();
+    for what in restore_leftovers(&dir) {
+        done.push(what.map_err(|e| format!("another run's remap of Caps Lock: {e}"))?);
+    }
+    Ok((run_file(&dir), done))
 }
 
 /// The running guard. Its stdin is the pipe it watches; its stdout said it
@@ -916,6 +1031,38 @@ mod tests {
     fn array(mapping: &Mapping) -> Read {
         let value: &CFType = &mapping_to_cf(mapping);
         Some(value.retain())
+    }
+
+    #[test]
+    fn leftover_files_finds_each_run_once_by_its_file_or_its_guard_lock() {
+        let dir = std::env::temp_dir().join(format!("hootkey-leftovers-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            leftover_files(&dir).unwrap().is_empty(),
+            "no folder, no files"
+        );
+        fs::create_dir_all(&dir).unwrap();
+        for name in [
+            "caps-lock-remap-12.json",
+            "caps-lock-remap-12.lock",
+            "caps-lock-remap-7.lock",
+            "caps-lock-remap-.json",
+            "caps-lock-remap-x1.json",
+            "caps-lock-remap-3.json.tmp",
+            "caps-remap.lock",
+            "caps-remap.owner",
+        ] {
+            fs::write(dir.join(name), "").unwrap();
+        }
+        let found = leftover_files(&dir).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(
+            found,
+            [
+                dir.join("caps-lock-remap-12.json"),
+                dir.join("caps-lock-remap-7.json")
+            ]
+        );
     }
 
     #[test]

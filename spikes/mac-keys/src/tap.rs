@@ -227,7 +227,17 @@ fn restoring_watchdog(pid: i32, seconds: u64) {
         sleep(Duration::from_millis(100));
     }
     // Only this run's own file: another run's is that run's to put back.
-    match u32::try_from(pid).map(hid::restore_run) {
+    // Under Hootkey's remap lock, which the run held until it ended.
+    let remapper = match hid::RemapLock::take() {
+        Ok(lock) => lock,
+        Err(e) => {
+            log(format!(
+                "couldn't put the mapping back: {e}; run: mac-keys unmap"
+            ));
+            return;
+        }
+    };
+    match u32::try_from(pid).map(|pid| hid::restore_run(pid, &remapper)) {
         Ok(Ok(Some(what))) => log(what),
         Ok(Ok(None)) => log("nothing to put back".into()),
         Err(_) => log(format!("no run {pid}")),
