@@ -2,6 +2,27 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-074 · 2026-12-12 · In `config.toml`, a value of the wrong type or a name Hootkey doesn't know costs only that value, with the dot; only text that isn't TOML gives every default
+
+- **Context:** #81, from a code review of `main` at 0726eab. `File` and its two tables were read by serde with `deny_unknown_fields`, and `parse` took any error as text that isn't TOML. So a value of the wrong TOML type, such as `snapshot_budget_ms = 5.5` or `restore_cursor = "yes"`, or a name Hootkey doesn't know, such as `hotky`, reset every setting, the hotkey and the label keys included. The README promised that value's default alone, with the dot (D-065). A name Hootkey doesn't know also hits an older build run with a config a newer one wrote. D-070 recorded that an older Hootkey starts with every default when it meets `gaze` or `camera`, and made the tray's switch refuse to write a file that wouldn't load as Hootkey's config.
+- **Options:**
+  - **Reading:** drop `deny_unknown_fields` and keep the derive, which ignores an unknown name with no note and still drops the whole file on a wrong type; a deserializer of its own for each field, to pass a note out; or parse a `toml::Table` and take each known key out of it, as its field's type.
+  - **The tray's check on what it writes:** the file, read back, gives `gaze` as written, with no note about `gaze`; it gives no note at all, so one typo anywhere stops the switch; or no check beyond `set_top_level`'s.
+- **Decision:**
+  - **`config::read` parses a `toml::Table` and takes each key out of it** as its field's type. A missing key takes its default, as before. A value of the wrong type takes its default with a note, such as `snapshot_budget_ms: 5.5 is not a whole number, 0 or more; using the default`. `[actions]` and `[style]` work the same way, with dotted names. A table of the wrong type, such as `actions = 5`, gives each of its keys its default, with one note. Types convert as serde converted them, so an integer is still a number (`border_width = 1`), and a file that loaded before loads the same.
+  - **The keys left once every known one is taken are unknown:** a note each, such as `hotky: this Hootkey has no such setting, so it is ignored`, an unknown table once, and nothing else changes. Taking keys out as they are read keeps the list of names in one place. "Setting", not the issue's "unknown key", since in Hootkey's notes a key is a key on the keyboard, as in `hotkey: unknown key "F99"`.
+  - **Only text that isn't TOML gives every default,** with the note it had.
+  - **`parse` is `read`, then `resolve` as before,** read's notes first. They come in the order the fields are read, and each table's unknown names come after its known ones, by name, so the tooltip's first note is the same at each reload. `File` no longer derives `Deserialize`, so there is one way to read the file.
+  - **The tray's switch writes a file only if `read` gives `gaze` back as written, with no note about `gaze`.** A note about another value doesn't stop it, as that value alone takes its default, so a file with a typo elsewhere can be switched. `set_top_level` still checks that every other value is as it was.
+  - **D-070's lines on a name Hootkey doesn't know are superseded** from the release with this change. Releases before it still start with every default on `gaze` or `camera`.
+  - **D-065's rule covers both:** a value of the wrong type and a name Hootkey doesn't know put the dot on the owl, and never stop the app.
+
+  You chose a decision of its own, and the tray's check, on 2026-12-12. Accepted by the user on 2026-12-13.
+- **Measurements:** nothing timed: the file is read at the start and at a reload only.
+  - **Unit tests in `config.rs`,** on Windows. A full config with no value at its default: a test takes out each of its lines in turn and checks that the file reads differently. Then each of `snapshot_budget_ms = 5.5`, `vision_budget_ms = -1`, `camera = 920`, `restore_cursor = "yes"` under `[actions]`, `font_size = "big"` under `[style]` and `alphabet = ["KeyQ", 5]`: that value takes its default, every other is as written, and one note names it. `hotky`, `middle_click` under `[actions]`, `colour` under `[style]` and a table `[sound]`: nothing changes, and one note each. `actions = 5` and `style = "big"`, an integer where a number is read, text that isn't TOML, and the tray's check.
+  - **The same tests on the old reader:** the five on wrong types, unknown names, tables of the wrong type, the switch's file with `visoin` in it, and the tray's check failed, each because the whole file was refused.
+- **Not measured:** the app itself with such a file: that would change the config of the Hootkey running here.
+
 ## D-072 · 2026-12-11 · Caps Lock is the hotkey on every platform: on the Mac, Hootkey maps it to F18 in `UserKeyMapping` while its tap listens, and puts it back however it ends
 
 - **Context:** D-032 made ⌘⇧Space the Mac's hotkey, because an event tap can't stop Caps Lock switching caps lock. Spike I's run 8 ([I-keys.md](spikes/I-keys.md), "Caps Lock remapped") found that Caps Lock mapped to F18 in `UserKeyMapping` passes the rule's two counts: macOS applies the mapping before it delays Caps Lock and switches caps lock, and an ordinary signed app can set it. On 2026-12-11 you chose Caps Lock, remapped, as the Mac's default. Left open: who owns the mapping, which outlives the process; how it is put back when Hootkey dies; what Caps Lock does where Hootkey can't see keys; and what Shift + Caps Lock does.
@@ -93,6 +114,7 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
 
   Accepted by the user on 2026-12-11.
 - **Not measured:** anything live. The camera opening at Hootkey's start with gaze on, a hotkey whose labels gaze ordered, the tray's switch writing a real `config.toml`, its words changing as you turn your head, and sleep and resume with the camera. Whether this laptop sends `PBT_APMSUSPEND` when it goes into Modern Standby: the lock and the idle pause close the camera there too. The time the read takes at the hotkey: it is lock-free, and wasn't timed. Step 8 measures gaze's share of invokes and where actions went.
+- **Later:** D-074 (2026-12-12) supersedes the lines on a name Hootkey doesn't know. From the release with it, such a name is a note and is ignored, and the tray's switch checks that the file it writes gives `gaze` back as written, with no note about `gaze`, so a file with a typo elsewhere can be switched.
 
 ## D-069 · 2026-12-11 · Calibration draws its dots on the hint overlays, reads the camera on the gaze thread, saves only a calibration that fits, and asks again at each start of hints
 
@@ -256,6 +278,7 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
 - **Not measured:**
   - The Mac by hand: no keyboard here has F13 to F20. Its unit tests run on CI's macOS runner.
   - The app itself with `hotkey = "F24"`, and the owl's dot: that would change the config of the Hootkey running here.
+- **Later:** D-074 (2026-12-12) extends the rule to a value of the wrong type and a name Hootkey doesn't know. Before, either reset every value in the file.
 
 ## D-064 · 2026-12-11 · The mouse, or another app or Space in front, ends a hint session, and a label clicks only if its window is still under it
 
