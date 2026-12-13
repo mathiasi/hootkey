@@ -153,15 +153,7 @@ pub fn compose<K: Copy + Eq + Hash>(
     let mut out = Composition {
         monitors: monitors
             .iter()
-            .map(|m| {
-                let snapshot = A11ySnapshot {
-                    taken_at: now,
-                    generation,
-                    complete: true,
-                    ..A11ySnapshot::default()
-                };
-                (m.id, snapshot)
-            })
+            .map(|m| (m.id, A11ySnapshot::empty(now, generation)))
             .collect(),
         ..Composition::default()
     };
@@ -494,10 +486,10 @@ mod tests {
             (2, snap(windows[1].rect, vec![], 20)),
         ]);
         let c = compose_all(&windows, &snapshots, &[PANEL, LEFT]);
-        let panel = c.get(PANEL.id).cloned().unwrap_or_default();
+        let panel = c.get(PANEL.id).cloned().unwrap();
         assert_eq!(panel.taken_at, Timestamp(20_000_000));
         assert_eq!(panel.generation, 7);
-        let left = c.get(LEFT.id).cloned().unwrap_or_default();
+        let left = c.get(LEFT.id).cloned().unwrap();
         assert_eq!(left.taken_at, Timestamp(10_000_000_000), "nothing there");
     }
 
@@ -560,7 +552,7 @@ mod tests {
         assert_eq!(e.len(), 1);
         assert_eq!(e[0].bounds, Rect::new(400, 320, 200, 60));
         assert_eq!(e[0].click_point, Point::new(500, 350));
-        let s = c.get(built_in.id).cloned().unwrap_or_default();
+        let s = c.get(built_in.id).cloned().unwrap();
         assert_eq!(s.known, vec![Rect::new(400, 320, 200, 60)]);
         // The button touches 13 × 4 cells.
         assert_eq!(gap_area(&c, built_in.id), 1600 * 1200 - 208 * 64);
@@ -628,7 +620,7 @@ mod tests {
         failed.complete = false;
         let snapshots = HashMap::from([(2, Arc::new(failed))]);
         let c = compose_all(&windows, &snapshots, &[PANEL]);
-        let panel = c.get(PANEL.id).cloned().unwrap_or_default();
+        let panel = c.get(PANEL.id).cloned().unwrap();
         assert!(!panel.complete);
         assert_eq!(panel.known, vec![Rect::new(1200, 0, 1200, 1600)]);
         assert_eq!(gap_area(&c, PANEL.id), 1200 * 1600);

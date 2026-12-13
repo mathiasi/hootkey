@@ -256,24 +256,28 @@ mod live {
             for r in walks_rx.try_iter() {
                 record(&mut apps, &r);
             }
-            let c = a11y.compose_now();
-            let counts: Vec<String> = c
-                .monitors
-                .iter()
-                .map(|(id, s)| {
-                    let state = if s.complete { "" } else { ", incomplete" };
-                    format!("monitor {}: {}{state}", id.0, s.elements.len())
-                })
-                .collect();
-            println!(
-                "composed: {}; {} windows listed in {:.2} ms, composed in {:.2} ms, {} covered, {} not walked yet",
-                counts.join("; "),
-                c.windows,
-                ms(c.list_time),
-                ms(c.compose_time),
-                c.occluded,
-                c.unwalked
-            );
+            match a11y.compose_now() {
+                Ok(c) => {
+                    let counts: Vec<String> = c
+                        .monitors
+                        .iter()
+                        .map(|(id, s)| {
+                            let state = if s.complete { "" } else { ", incomplete" };
+                            format!("monitor {}: {}{state}", id.0, s.elements.len())
+                        })
+                        .collect();
+                    println!(
+                        "composed: {}; {} windows listed in {:.2} ms, composed in {:.2} ms, {} covered, {} not walked yet",
+                        counts.join("; "),
+                        c.windows,
+                        ms(c.list_time),
+                        ms(c.compose_time),
+                        c.occluded,
+                        c.unwalked
+                    );
+                }
+                Err(why) => println!("composed: nothing, {}", why.name()),
+            }
             if last_summary.elapsed() >= SUMMARY_EVERY {
                 summary(&apps);
                 apps.clear();
@@ -842,7 +846,13 @@ mod live {
     }
 
     fn composed_line(a11y: &MacA11y) {
-        let c = a11y.compose_now();
+        let c = match a11y.compose_now() {
+            Ok(c) => c,
+            Err(why) => {
+                println!("composed: nothing, {}", why.name());
+                return;
+            }
+        };
         let counts: Vec<String> = c
             .monitors
             .iter()
