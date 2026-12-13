@@ -20,12 +20,22 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - Every other app's bar gave the same hint at both depths, 1 each, on its item's frame.
   - **The walk costs 2–4 ms more at the median and 3–7 ms more at p95,** for 9 more elements read and 9 more children asked for, both of MenuBarAgent.
   - **The gap left on the active strip** is the bar's empty middle and the 4 pt above and below each of MenuBarAgent's items, inside its group. The groups now hold their items, so they're no longer leaves under D.
+  - **Hootkey's own walk summary** (`hootkey::mac::walks`), with your OK, 2026-12-13: main's `Hootkey.app` and this change's, each run alone for 2.5 minutes while `open -b` switched the front app between Finder and System Settings 30 times, 2 s apart. Your Hootkey was quit for the run and started again after. Each build walked the menu bar 47 times. Per minute, with each front app, as the lines give them:
+
+    | Build | Front app | Walks | Clickable | p50 per minute, ms | Max, ms |
+    | --- | --- | --- | --- | --- | --- |
+    | main | Finder | 24, 4 | 15 | 45, 111 | 158 |
+    | main | System Settings | 14, 3 | 13 | 62, 61 | 114 |
+    | this change | Finder | 22, 3 | 24 | 87, 45 | 144 |
+    | this change | System Settings | 18, 4 | 22 | 66, 31 | 128 |
+
+    The app gives 9 more clickable elements on the menu bar with either app in front, MenuBarAgent's 9 items. A walk right after an app switch waits on the app that just came forward, so its time spreads from 31 to 158 ms under both builds. That's far wider than the scan's 2–4 ms difference, which these lines can't show.
   - **Unit tests,** with no Mac calls: the depth of each kind of bar, and `on_strip` on three of MenuBarAgent's items with the frames above: no hint and no known area with the groups alone, one hint each, on the item's own frame, with the items inside their groups, and nothing on another display's strip.
 - **Decision:**
   - **Every status item bar is walked to `STATUS_DEPTH`, 3** (`walk::Bar::Status`), and the front app's menus to depth 1, as before (`walk::Bar::Menus`). No app is named: a SwiftUI menu bar extra of another app's would be reached the same way.
   - **Apple's status items get accessibility hints,** as menu items, on their own frames. Vision isn't needed for them, though rule D still leaves it the slivers above and below them.
   - The other display's menu bar still has no elements: macOS reports the items on the active display only (D-075). Vision will hint that one.
-- **Not measured:** Hootkey's own walk summary (`hootkey::mac::walks`) before and after, with the front app switched 30 times under each build: that run needs the Mac hands-off, and wasn't done. The scan reads the same bars at the same depths as the worker, but not on the worker's thread or after an app's switch; light mode; a bar with Now Playing, screen sharing or the microphone indicator showing, which may add items; a third-party SwiftUI menu bar extra with groups of its own; the time a hint takes to show after an item appears or moves.
+- **Not measured:** each walk's own time in the app, which logs one line a minute per app; light mode; a bar with Now Playing, screen sharing or the microphone indicator showing, which may add items; a third-party SwiftUI menu bar extra with groups of its own; the time a hint takes to show after an item appears or moves.
 
 ## D-072 · 2026-12-11 · Caps Lock is the hotkey on every platform: on the Mac, Hootkey maps it to F18 in `UserKeyMapping` while its tap listens, and puts it back however it ends
 
