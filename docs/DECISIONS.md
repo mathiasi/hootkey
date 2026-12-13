@@ -2,7 +2,7 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
-## D-074 · 2026-12-13 · Rule D stays on the Mac, Obsidian is woken by default, and Spotify is the Mac's app with a thin tree
+## D-075 · 2026-12-13 · Rule D stays on the Mac, Obsidian is woken by default, and Spotify is the Mac's app with a thin tree
 
 - **Context:** M3's step 10 asks whether rule D (D-047) holds for the Mac's roles, settles Obsidian's setting (open question 9: woken, in `Config::wake` by default, answered 2026-12-04 from Spike H's counts alone), and gives the Mac its first corpus. On the Mac, roles map to Hootkey's kinds by the role table (step 5): a group, a split group, a scroll area and the like have no kind, as a UIA pane has none, so D's "small leaf of no kind with no action" is the Mac's group with nothing inside and no action.
 - **Options:**
