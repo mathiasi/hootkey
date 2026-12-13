@@ -35,8 +35,10 @@
 //! asks for hints as the hotkey does. Then it walks each open menu afresh
 //! and compares, presses Esc, and at the end prints a table of what each
 //! press found. It moves the mouse: hands off while it runs. `scan` prints
-//! what the status items say about themselves (roles and lengths only) and
-//! which the drill would open.
+//! what the status items say about themselves (roles, frames and lengths
+//! only) and which the drill would open, then walks the menu bar 30 times
+//! with the status item bars to depth 1 and 30 to the worker's depth, in
+//! turn: the times, and the hints per app with status items (D-076).
 //!
 //! On the Mac it is built as an app with `scripts/mac-build.sh --bundle
 //! --example live -p hootkey-engine`, allowed under Accessibility, and
@@ -578,6 +580,7 @@ mod live {
                     );
                 }
             }
+            menu_bar_lines();
             return Ok(());
         }
         let drill_app = args.get(4).map_or("Google Chrome", String::as_str);
@@ -691,6 +694,43 @@ mod live {
         let cpu = cpu_seconds().zip(cpu_start).map(|(b, a)| b - a);
         end_summary(&totals, started.elapsed(), cpu);
         Ok(())
+    }
+
+    /// Rounds of the scan's menu bar walks at each depth.
+    const MENU_BAR_ROUNDS: usize = 30;
+
+    /// The scan's walks of the menu bar, with the status item bars to
+    /// depth 1, as before D-076, and as the worker walks them now, taking
+    /// turns: the time of each, and the hints per app with status items.
+    fn menu_bar_lines() {
+        let depths = [1, hootkey_a11y::mac::STATUS_DEPTH];
+        for w in hootkey_a11y::mac::menu_bar_walks(&depths, MENU_BAR_ROUNDS) {
+            let mut times: Vec<f64> = w.times.iter().map(|&t| ms(t)).collect();
+            times.sort_by(f64::total_cmp);
+            let gaps: Vec<String> = w
+                .gaps
+                .iter()
+                .map(|g| format!("{:.1}%", g * 100.0))
+                .collect();
+            println!(
+                "menu bar, status items to depth {}: {} walks, p50 {:.1} ms, p95 {:.1}, max {:.1}; \
+                 {} elements, {} hints; gap per strip under rule D {}",
+                w.depth,
+                times.len(),
+                pct(&times, 50.0),
+                pct(&times, 95.0),
+                times.last().copied().unwrap_or(0.0),
+                w.elements,
+                w.hints,
+                gaps.join(", ")
+            );
+            for o in &w.owners {
+                println!(
+                    "  {}: {} status items, {} hints, {} on an item's frame",
+                    o.exe, o.items, o.hints, o.on_items
+                );
+            }
+        }
     }
 
     /// The provider alone: no tap, no overlay. A composition with each

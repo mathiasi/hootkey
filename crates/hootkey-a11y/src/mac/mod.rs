@@ -10,8 +10,9 @@
 //! - A listener thread holds one `AXObserver` per app and tells the worker
 //!   which app sent what. A notification names an element, not its window,
 //!   so it schedules all of that app's visible windows.
-//! - Open menus, the menu bar (the front app's menus and the status items,
-//!   first level only) and the Dock are walked too.
+//! - Open menus, the menu bar (the front app's menu titles, and the status
+//!   items, inside the groups MenuBarAgent puts Apple's in) and the Dock
+//!   are walked too.
 //! - [`AccessibilityProvider::snapshot`] never walks: it composes the
 //!   newest per-window snapshots into per-monitor ones, in z-order. The
 //!   window order alone decides what covers what (D-030).
@@ -46,7 +47,7 @@ use crate::{A11yError, A11yEvent, A11ySnapshot, AccessibilityProvider, Under};
 use desk::{Listed, Listing, NORMAL_LAYER, OVERVIEW_LAYER};
 pub use desk::{What, process_cycles};
 use observe::{Listener, Notice};
-pub use walk::{Limits, Visit, Woke};
+pub use walk::{Bar, Limits, STATUS_DEPTH, Visit, Woke};
 
 /// Whether this process may use accessibility.
 pub fn is_trusted() -> bool {
@@ -223,6 +224,151 @@ pub fn status_shapes() -> Vec<(Arc<str>, Vec<String>)> {
             Some((desk::exe_of(pid), walk::status_shapes(&bar, &names)))
         })
         .collect()
+}
+
+/// One way of walking the menu bar, as the `live` example's scan compares
+/// them: the status item bars to `depth`, the front app's menus to their
+/// titles ([`walk::Bar`]).
+#[derive(Clone, Debug, Default)]
+pub struct MenuBarWalks {
+    pub depth: usize,
+    /// Each round's time: the bars asked for and walked, as the worker's
+    /// walk of the menu bar does.
+    pub times: Vec<Duration>,
+    /// From the last round: the elements read, and the hints on the menu
+    /// bar's strips, as the worker counts them.
+    pub elements: usize,
+    pub hints: usize,
+    /// Per strip of the menu bar, from the last round: the share of its
+    /// area that rule D leaves to vision, from 0 to 1.
+    pub gaps: Vec<f64>,
+    /// Per app with status items, from the last round.
+    pub owners: Vec<StatusOwner>,
+}
+
+/// The share of `area` that no rect of `known` covers, counted point by
+/// point.
+fn gap_share(area: ScreenRect, known: &[ScreenRect]) -> f64 {
+    let (w, h) = (area.width().max(0), area.height().max(0));
+    if w == 0 || h == 0 {
+        return 0.0;
+    }
+    let mut gap = 0i64;
+    for y in area.top..area.bottom {
+        for x in area.left..area.right {
+            if !known.iter().any(|k| k.contains(x, y)) {
+                gap += 1;
+            }
+        }
+    }
+    gap as f64 / (w * h) as f64
+}
+
+/// What one app's status item bar gave in a walk of the menu bar.
+#[derive(Clone, Debug)]
+pub struct StatusOwner {
+    pub exe: Arc<str>,
+    /// Its status items' own elements ([`walk::status_items`]).
+    pub items: usize,
+    /// The hints on the menu bar's strips from its bar.
+    pub hints: usize,
+    /// Those on a status item's own frame.
+    pub on_items: usize,
+}
+
+/// Walks the menu bar `rounds` times with the status item bars at each of
+/// `depths`, taking turns, on the calling thread. For the `live`
+/// example's scan; never on the hotkey path. Roles, frames and counts
+/// only: the items' text is read only to find them.
+pub fn menu_bar_walks(depths: &[usize], rounds: usize) -> Vec<MenuBarWalks> {
+    let names = walk::Names::default();
+    let me = i32::try_from(std::process::id()).ok();
+    let owners: Vec<i32> = desk::processes()
+        .into_iter()
+        .filter(|&pid| Some(pid) != me && desk::is_app(pid))
+        .filter(|&pid| matches!(walk::extras_menu_bar(pid, &names), Ok(Some(_))))
+        .collect();
+    let strips: Vec<ScreenRect> = desk::list()
+        .into_iter()
+        .filter(|l| l.what == What::MenuBar)
+        .map(|l| l.rect)
+        .collect();
+    let Some(clip) = strips.iter().copied().reduce(|a, b| {
+        ScreenRect::new(
+            a.left.min(b.left),
+            a.top.min(b.top),
+            a.right.max(b.right),
+            a.bottom.max(b.bottom),
+        )
+    }) else {
+        return Vec::new();
+    };
+    let limits = Config::default().limits;
+    let mut out: Vec<MenuBarWalks> = depths
+        .iter()
+        .map(|&depth| MenuBarWalks {
+            depth,
+            ..MenuBarWalks::default()
+        })
+        .collect();
+    for _ in 0..rounds {
+        for w in &mut out {
+            let t = Instant::now();
+            let mut bars = Vec::new();
+            let front = walk::focused_app(&names).filter(|&pid| Some(pid) != me);
+            if let Some(bar) = front.and_then(|pid| walk::menu_bar(pid, &names).ok()) {
+                bars.push((None, walk::Bar::Menus.depth(), bar));
+            }
+            for &pid in &owners {
+                if let Ok(Some(bar)) = walk::extras_menu_bar(pid, &names) {
+                    bars.push((Some(pid), w.depth, bar));
+                }
+            }
+            let walked: Vec<_> = bars
+                .into_iter()
+                .filter_map(|(pid, depth, bar)| {
+                    let found = walk::walk(&bar, clip, None, depth, limits, None, &names).ok()?;
+                    Some((pid, bar, found))
+                })
+                .collect();
+            w.times.push(t.elapsed());
+
+            let hints = |raw: &[crate::clickable::RawElement]| -> Vec<Item> {
+                strips
+                    .iter()
+                    .flat_map(|&strip| worker::on_strip(raw, strip).0)
+                    .collect()
+            };
+            let all: Vec<_> = walked.iter().flat_map(|(_, _, f)| f.raw.clone()).collect();
+            w.elements = walked.iter().map(|(_, _, f)| f.elements).sum();
+            w.hints = hints(&all).len();
+            w.gaps = strips
+                .iter()
+                .map(|&strip| gap_share(strip, &worker::on_strip(&all, strip).1))
+                .collect();
+            w.owners = walked
+                .iter()
+                .filter_map(|(pid, bar, found)| {
+                    let items: Vec<ScreenRect> = walk::status_items(bar, &names)
+                        .into_iter()
+                        .map(|(_, f)| f)
+                        .collect();
+                    let hinted = hints(&found.raw);
+                    let on_items = hinted
+                        .iter()
+                        .filter(|h| items.iter().any(|f| walk::same_rect(&h.bounds, f)))
+                        .count();
+                    Some(StatusOwner {
+                        exe: desk::exe_of((*pid)?),
+                        items: items.len(),
+                        hints: hinted.len(),
+                        on_items,
+                    })
+                })
+                .collect();
+        }
+    }
+    out
 }
 
 /// The open menus' windows now, by window number and frame. For the `live`

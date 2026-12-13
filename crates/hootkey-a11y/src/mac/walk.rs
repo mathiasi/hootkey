@@ -272,7 +272,8 @@ struct Extra<'a> {
 /// Walks what can be seen below `root`, inside `clip`. With `expect`, the
 /// root must have those bounds: a window's root that is somewhere else is
 /// another window of the app. `max_depth` 1 asks for the root's children
-/// only, as for the menu bar. The walk ends early once `stop` is set.
+/// only, as for the front app's menus ([`Bar::depth`]). The walk ends
+/// early once `stop` is set.
 pub fn walk(
     root: &Element,
     clip: ScreenRect,
@@ -771,12 +772,38 @@ const STATUS_TEXTS: [&str; 6] = [
     "AXRoleDescription",
 ];
 /// How deep a status item's own element may be in its bar: MenuBarAgent's
-/// are in SwiftUI groups.
-const STATUS_DEPTH: usize = 3;
+/// (Wi-Fi, battery, the clock, Control Center) are each in a SwiftUI group
+/// (`AXGroup`, subrole `AXHostingView`), at depth 2 on macOS 27.2 (D-076).
+pub const STATUS_DEPTH: usize = 3;
+
+/// One of the bars the menu bar's walk reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bar {
+    /// The front app's menus: their titles only, since below a title is a
+    /// menu that isn't open.
+    Menus,
+    /// An app's status items.
+    Status,
+}
+
+impl Bar {
+    /// How deep [`walk`] goes in it. A status item bar is walked down to
+    /// [`STATUS_DEPTH`], so that MenuBarAgent's items are reached inside
+    /// their groups. A status item is a leaf (`AXMenuBarItem`), so the walk
+    /// goes no further below one, and a bar whose items are its children,
+    /// as other apps' are, is walked as at depth 1 (D-076).
+    pub fn depth(self) -> usize {
+        match self {
+            Self::Menus => 1,
+            Self::Status => STATUS_DEPTH,
+        }
+    }
+}
 
 /// What a status item bar's elements say about themselves, without what
-/// they say: per element, indented by depth, its role, subrole and the
-/// length of each text attribute it has. For the `live` example's scan.
+/// they say: per element, indented by depth, its role, subrole, frame and
+/// the length of each text attribute it has. For the `live` example's
+/// scan.
 pub fn status_shapes(bar: &Element, names: &Names) -> Vec<String> {
     let mut out = Vec::new();
     shapes(bar, 0, names, &mut out);
@@ -800,8 +827,11 @@ fn shapes(e: &Element, depth: usize, names: &Names, out: &mut Vec<String>) {
                 Some(format!("{}:{n}", t.trim_start_matches("AX")))
             })
             .collect();
+        let frame = node.as_ref().and_then(|n| n.rect).map_or("-".into(), |r| {
+            format!("{},{} {}x{}", r.left, r.top, r.width(), r.height())
+        });
         out.push(format!(
-            "{}{}/{} {}",
+            "{}{}/{} {frame} {}",
             "  ".repeat(depth),
             node.as_ref().map_or("?", |n| n.role.as_str()),
             node.as_ref()
@@ -954,6 +984,22 @@ mod tests {
         assert_eq!(menu_area(window, Some(history)), history);
         assert_eq!(menu_area(window, None), window);
         assert_eq!(menu_area(window, Some(history.offset(0, -80))), window);
+    }
+
+    #[test]
+    fn status_item_bars_are_walked_to_where_menubaragents_items_are() {
+        // MenuBarAgent's items are each in a SwiftUI group, at depth 2.
+        assert!(Bar::Status.depth() >= 2);
+        assert_eq!(Bar::Status.depth(), STATUS_DEPTH);
+        // A status item is a leaf: the walk doesn't go into its menu, as
+        // FluidVoice's and Amphetamine's items have one below them.
+        assert!(roles::is_leaf("AXMenuBarItem"));
+        assert!(!roles::is_leaf("AXGroup"));
+    }
+
+    #[test]
+    fn the_front_apps_menus_are_walked_to_their_titles_only() {
+        assert_eq!(Bar::Menus.depth(), 1);
     }
 
     #[test]
