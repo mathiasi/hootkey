@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `hootkey-bench collect`, on Windows, only when the user runs it: saves
-//! each monitor as PNG, every element of every visible window as a COCO box
-//! with the rules that count it as known, and pictures of the gaps under
-//! each rule, into a new folder of the git-ignored `corpus/local/`
-//! (docs/PLAN.md, open question 3). Moved here from Spike F's tool.
+//! `hootkey-bench collect`, on Windows and the Mac, only when the user runs
+//! it: saves each monitor as PNG, every element of every visible window as
+//! a COCO box with the rules that count it as known, and pictures of the
+//! gaps under each rule, into a new folder of the git-ignored
+//! `corpus/local/` (docs/PLAN.md, open question 3; M3 plan, open question
+//! 12). Moved here from Spike F's tool.
 //!
-//! The walks use Hootkey's own query (`hootkey_a11y::win::inspect`). The
-//! annotations carry executable names, window classes, rectangles, control
-//! types and flags: never titles, element names or text.
+//! The walks use Hootkey's own (`hootkey_a11y::win::inspect`,
+//! `hootkey_a11y::mac::inspect`). The annotations carry executable names,
+//! window classes or subroles, rectangles, control types, the Mac's roles
+//! and flags: never titles, element names or text.
 //!
 //! This part is platform-free: building the annotations from a walk.
 
+#[cfg(target_os = "macos")]
+pub mod mac;
 #[cfg(windows)]
 pub mod win;
 
@@ -18,8 +22,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use hootkey_a11y::clickable::RawElement;
+use hootkey_a11y::clickable::{Kind, RawElement, control_type as ct};
 use hootkey_a11y::geom::ScreenRect;
+use hootkey_core::Role;
 
 use crate::coco::{self, Annotation, Dataset, Image, Info, Window};
 use crate::image::Bgra;
@@ -36,8 +41,38 @@ pub struct Walked {
     /// `ok`, `timeout`, `failed` or `hung`: the last walk's.
     pub outcome: String,
     pub elements: Vec<RawElement>,
-    /// Each element's UI Automation control type, in the same order.
+    /// Each element's UI Automation control type, in the same order. On
+    /// the Mac, its kind's ([`control_type_of`]).
     pub control_types: Vec<i32>,
+    /// On the Mac, each element's role, in the same order; empty on
+    /// Windows.
+    pub roles: Vec<String>,
+}
+
+/// The control type of `kind`, for a platform without UI Automation, so
+/// that the corpus's rules and categories, which read control types, see
+/// what Hootkey's provider saw: `control_type::kind` gives `kind` back.
+pub fn control_type_of(kind: Kind) -> i32 {
+    match kind {
+        Kind::Interactive(role) => match role {
+            Role::Button => ct::BUTTON,
+            Role::Link => ct::HYPERLINK,
+            Role::MenuItem => ct::MENU_ITEM,
+            Role::Tab => ct::TAB_ITEM,
+            Role::CheckBox => ct::CHECK_BOX,
+            Role::RadioButton => ct::RADIO_BUTTON,
+            Role::ComboBox => ct::COMBO_BOX,
+            Role::Edit => ct::EDIT,
+            Role::ListItem => ct::LIST_ITEM,
+            Role::TreeItem => ct::TREE_ITEM,
+            Role::Other => ct::HEADER_ITEM,
+        },
+        Kind::Text => ct::TEXT,
+        Kind::Edit => ct::EDIT,
+        Kind::Image => ct::IMAGE,
+        Kind::Document => ct::DOCUMENT,
+        Kind::Other => ct::PANE,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +142,7 @@ pub fn dataset(
                     iscrowd: 0,
                     window: wi,
                     control_type: windows[wi].control_types.get(e.index).copied().unwrap_or(0),
+                    role: windows[wi].roles.get(e.index).cloned().unwrap_or_default(),
                     clickable: e.clickable,
                     leaf: e.leaf,
                     known: RULES
@@ -217,8 +253,6 @@ pub fn clean(label: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use hootkey_a11y::clickable::control_type as ct;
-
     use super::*;
 
     fn el(control_type: i32, l: i32, t: i32, r: i32, b: i32) -> RawElement {
@@ -253,6 +287,7 @@ mod tests {
                 outcome: "ok".into(),
                 elements: vec![],
                 control_types: vec![],
+                roles: vec![],
             },
             Walked {
                 exe: "app.exe".into(),
@@ -267,6 +302,7 @@ mod tests {
                     el(ct::TEXT, -20, 50, 20, 60),
                 ],
                 control_types: vec![ct::BUTTON, ct::TEXT],
+                roles: vec!["AXButton".into(), "AXStaticText".into()],
             },
         ];
         let ds = dataset("t", 0, false, &monitors, &windows);
@@ -278,8 +314,42 @@ mod tests {
         assert_eq!(boxes, vec![(1, [80, 50, 20, 10]), (2, [0, 50, 20, 10])]);
         assert!(ds.annotations.iter().all(|a| a.is_known("c-text")));
         assert!(ds.annotations.iter().all(|a| a.control_type == ct::TEXT));
+        assert!(ds.annotations.iter().all(|a| a.role == "AXStaticText"));
         assert_eq!(ds.windows[1].visible_px, 50 * 100 + 100 * 100);
         assert_eq!(ds.windows[1].known_px["c-text"], 2 * 20 * 10);
+    }
+
+    #[test]
+    fn a_kinds_control_type_gives_the_kind_back() {
+        let kinds = [
+            Role::Button,
+            Role::Link,
+            Role::MenuItem,
+            Role::Tab,
+            Role::CheckBox,
+            Role::RadioButton,
+            Role::ComboBox,
+            Role::ListItem,
+            Role::TreeItem,
+            Role::Other,
+        ]
+        .map(Kind::Interactive)
+        .into_iter()
+        .chain([
+            Kind::Text,
+            Kind::Edit,
+            Kind::Image,
+            Kind::Document,
+            Kind::Other,
+        ]);
+        for k in kinds {
+            assert_eq!(ct::kind(control_type_of(k)), k, "{k:?}");
+        }
+        // Edit is a kind of its own, never an interactive role.
+        assert_eq!(
+            ct::kind(control_type_of(Kind::Interactive(Role::Edit))),
+            Kind::Edit
+        );
     }
 
     #[test]

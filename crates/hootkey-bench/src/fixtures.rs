@@ -122,6 +122,7 @@ pub fn dataset(raws: &[Raw]) -> Result<Dataset, String> {
                 iscrowd: 0,
                 window: i,
                 control_type: control_types[e.index],
+                role: String::new(),
                 clickable: e.clickable,
                 leaf: e.leaf,
                 known: RULES

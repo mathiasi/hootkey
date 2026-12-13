@@ -2,6 +2,48 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-074 · 2026-12-13 · Rule D stays on the Mac, Obsidian is woken by default, and Spotify is the Mac's app with a thin tree
+
+- **Context:** M3's step 10 asks whether rule D (D-047) holds for the Mac's roles, settles Obsidian's setting (open question 9: woken, in `Config::wake` by default, answered 2026-12-04 from Spike H's counts alone), and gives the Mac its first corpus. On the Mac, roles map to Hootkey's kinds by the role table (step 5): a group, a split group, a scroll area and the like have no kind, as a UIA pane has none, so D's "small leaf of no kind with no action" is the Mac's group with nothing inside and no action.
+- **Options:**
+  - Keep D; go back to C; or count only clickable elements as known, so vision looks everywhere else.
+  - Obsidian woken by default; or asleep, with vision hinting its window.
+- **Measurements:** `hootkey-bench collect` on the Mac, the night of 2026-12-12, MacBook Air M1, macOS 27.2.1, the Dell at 3008 × 1692 pt left of the built-in display at 1680 × 1050, both 2×, dark mode. Six runs, one app's main window over each display, placed by the driver's `place`; then `hootkey-bench run` with each rule, one to three rounds. Gap is a share of each window's visible area; hints are vision's in that window's gaps, classic detector, threshold 0.5.
+
+  | Window | Run | Visible | Elements | Clickable | Gap: A | B | C | D | Hints under D | On a control, by eye |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | Finder, in front | 1 | 1.53 MP | 517 | 293 | 8.0% | 1.3% | 8.0% | 9.1% | 0 | |
+  | Finder, behind | 1 | 1.08 MP | 286 | 160 | 42.9% | 34.2% | 42.9% | 44.4% | 0 | |
+  | Activity Monitor | 2 | 1.53 MP | 379 | 350 | 14.5% | 0.6% | 14.5% | 15.6% | 1 | 0 |
+  | System Settings | 3 | 0.70 MP | 152 | 111 | 36.4% | 32.7% | 36.4% | 38.4% | 0 | |
+  | Claude | 2 | 4.67 MP | 823 | 331 | 50.7% | 14.8% | 47.4% | 47.4% | 3 | 1 |
+  | Chrome, a Wikipedia article | 1c | 3.60 MP | 763 | 212 | 78.4% | 61.8% | 75.7% | 78.8% | 2 | 0 |
+  | Chrome, a plain-text page | 1 | 3.60 MP | 105 | 71 | 90.6% | 81.3% | 90.6% | 90.7% | 2 | 0 |
+  | Obsidian, woken | 3, 4 | 4.67 MP | 352 | 63 | 56.8% | 49.1% | 56.8% | 56.9% | 1 | 0 |
+  | Obsidian, asleep | 3a | 4.67 MP | 10 | 3 | 100% | 100% | 100% | 100% | 165 | 64 |
+  | Spotify | 4 | 1.53 MP | 14 | 3 | 99.9% | 99.9% | 99.9% | 99.9% | 173 | 83 |
+  | The Dock | all | 0.12 MP | 22–24 | 21–23 | 6.8% | 6.8% | 6.8% | 6.8% | 0 | |
+  | The menu bar, the active display's | all | 0.05–0.09 MP | 34–36 | 15–17 | 40–67% | 40–60% | 40–67% | 57–77% | 9–10 | all |
+  | The menu bar, the other display's | all | 0.05–0.09 MP | 0 | 0 | 100% | 100% | 100% | 100% | 23–26 | all |
+
+  - **Full trees leave white space.** Chrome's page elements are its text runs, links and buttons; rule D knows them, and its gap is the space between and around them. The plain-text page is one text element of about 520,000 characters on one line. Claude's, System Settings' and Finder's back window's gaps are margins and empty rows.
+  - **By eye, of the 7 hints in full trees,** 1 is on a control: Claude's Remote Control, in its sidebar. The others are on two toolbar separators, a window's edge, a scroll bar, Activity Monitor's CPU graph, and between Obsidian's tab close and new-tab buttons.
+  - **What D holds back:** with only clickable elements known (`--rule clickable`), vision adds 46 more hints in Finder, Activity Monitor, System Settings and Chrome. 34 are on text, titles and numbers, 12 on controls. 8 of those 12 are disabled back, forward and stop buttons; the others are Finder's share and tag buttons, a path bar item and a file's name, which the tree reports but not as clickable. Claude's window is all known under that rule, since a clickable group covers it.
+  - **Hints per rule, over the corpus,** clickable only / A / B / C / D: the menu bars 200 / 146 / 145 / 146 / 200, Chrome 28 / 11 / 5 / 10 / 10, Finder 20 / 0 / 0 / 0 / 0, Activity Monitor 12 / 1 / 0 / 1 / 1, Claude 0 / 5 / 1 / 3 / 3, System Settings 3 / 0 / 0 / 0 / 0; Obsidian and Spotify about the same under every rule. **The 54 menu bar hints D adds over C are Apple's status items:** MenuBarAgent's SwiftUI groups, which the menu bar's walk reaches at depth 1 only as small groups with no action. All 54 are on the items.
+  - **Obsidian asleep, by eye:** 64 hints on controls (its ribbon, its sidebar's buttons and 16 files, the tabs, the panels' buttons), 87 on its graph view's dots, 14 on headings and lines of the note. Woken, the sidebar's files are 14 clickable groups among 63, and the graph view is one known element, so vision leaves it alone.
+  - **Spotify, by eye:** 83 hints on controls (the playback bar, search, the filter chips, the library's rows, the cards' titles and links), 88 on spots inside album art and photos, which open their card when clicked but several times over, and 2 on lyrics.
+  - **The other display's menu bar** has no elements: macOS reports the menu bar's items on the active display only, while the other display shows a copy that opens the same menus. Vision's 23–26 hints there are all on its titles and status items.
+  - **Obsidian's tree woke without being switched on** three times: twice after the driver's `place` launched it, raising it and setting its frame during start-up, and once while you used the Mac. Launched with `open` and walked during start-up and after, it stayed asleep, 0 of 3, and Hootkey's own walks didn't wake it. Another accessibility client may: AltTab and FluidVoice run here. The asleep run kept is a fresh launch, checked asleep (10 elements).
+  - **The corpus:** 6 runs, 12 display images, 11,193 boxes (5,904 clickable: button 1,610, other 1,412, link 1,222, list item 545, edit 412, tree item 261, tab 215, menu item 98, combo box 84, radio button 31, check box 14), 61 MB, in the main checkout's `corpus/local/`. Each box keeps its role and subrole besides Spike F's fields. Vision finds 1,734 of the corpus's 2,248 targets at 0.5 (77%); links least, 27%. All of a display's tiles take 13.5–14.8 ms on one core on the Dell (112 tiles), 5.2–7.3 on the built-in display (40).
+- **Decision:**
+  - **Rule D stays Hootkey's rule on the Mac, unchanged.** In full trees vision adds next to nothing and D keeps it off text; its one change from C is what lets vision hint Apple's status items.
+  - **Obsidian is woken by default,** as open question 9 answered: woken, accessibility gives about as many hints on controls as vision would asleep, without vision's hints on the graph and the text. Step 12 adds it to `Config::wake`.
+  - **Spotify is the Mac's app with a thin tree for step 13,** as Bambu Studio is Windows' (D-027): its tree is nearly empty, waking doesn't help, and vision is all it has. Obsidian stays in step 13 for daily use.
+
+  Accepted by the user on 2026-12-13.
+- **Not decided here:** walking MenuBarAgent's bar deeper (`walk.rs` already knows its items are at depth 3), so that Apple's status items get accessibility hints and vision isn't needed there; and giving the other display's menu bar the active one's elements. Vision hints both today.
+- **Not measured:** light mode; other states of the apps, such as Finder's other views and menus open; Spotify's other pages; Chrome with a page that has a `<canvas>`; how many of vision's hints a person would use, beyond whether they land on a control; Obsidian with a vault larger than this one.
+
 ## D-072 · 2026-12-11 · Caps Lock is the hotkey on every platform: on the Mac, Hootkey maps it to F18 in `UserKeyMapping` while its tap listens, and puts it back however it ends
 
 - **Context:** D-032 made ⌘⇧Space the Mac's hotkey, because an event tap can't stop Caps Lock switching caps lock. Spike I's run 8 ([I-keys.md](spikes/I-keys.md), "Caps Lock remapped") found that Caps Lock mapped to F18 in `UserKeyMapping` passes the rule's two counts: macOS applies the mapping before it delays Caps Lock and switches caps lock, and an ordinary signed app can set it. On 2026-12-11 you chose Caps Lock, remapped, as the Mac's default. Left open: who owns the mapping, which outlives the process; how it is put back when Hootkey dies; what Caps Lock does where Hootkey can't see keys; and what Shift + Caps Lock does.

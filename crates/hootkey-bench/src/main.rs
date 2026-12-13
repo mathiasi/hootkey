@@ -17,7 +17,10 @@ const USAGE: &str = "usage:
       d-named, Hootkey's.
   hootkey-bench gate --base BIN [--head BIN] [--fixtures DIR] [--turns N] [--tolerance X]
   hootkey-bench collect [--label NAME] [--delay-s N] [--timeout-ms N] [--walks N] [--corpus DIR]
-      Windows only. Saves screenshots of every monitor into the git-ignored corpus.
+                        [--wake BUNDLE_ID]...
+      Windows and the Mac. Saves screenshots of every monitor into the git-ignored corpus.
+      On the Mac it runs as hootkey-bench.app, for Accessibility and Screen Recording, and
+      --wake switches on that app's tree as well as Hootkey's default apps' (D-030).
   hootkey-bench fixtures RAW_DIR OUT_DIR";
 
 fn main() -> ExitCode {
@@ -150,19 +153,25 @@ fn gate_cmd(mut args: Args) -> Result<ExitCode, String> {
     })
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn collect_cmd(_args: Args) -> Result<ExitCode, String> {
-    Err("collect needs Windows; run and gate work anywhere".into())
+    Err("collect needs Windows or the Mac; run and gate work anywhere".into())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn collect_cmd(mut args: Args) -> Result<ExitCode, String> {
-    use hootkey_bench::collect::{self, win};
+    use hootkey_bench::collect;
+    #[cfg(target_os = "macos")]
+    use hootkey_bench::collect::mac as platform;
+    #[cfg(windows)]
+    use hootkey_bench::collect::win as platform;
 
-    let mut opts = win::Options {
+    let mut opts = platform::Options {
         label: "run".into(),
         timeout_ms: 2000,
         walks: 2,
+        #[cfg(target_os = "macos")]
+        wake: hootkey_a11y::mac::inspect::wake_by_default(),
     };
     let mut corpus = PathBuf::from("corpus/local");
     let mut delay_s = 0u64;
@@ -173,6 +182,8 @@ fn collect_cmd(mut args: Args) -> Result<ExitCode, String> {
             "--walks" => opts.walks = num(&name, &v)?,
             "--delay-s" => delay_s = num(&name, &v)?,
             "--corpus" => corpus = PathBuf::from(v),
+            #[cfg(target_os = "macos")]
+            "--wake" => opts.wake.push(v),
             _ => return Err(format!("bad option {name}\n{USAGE}")),
         }
     }
@@ -180,12 +191,12 @@ fn collect_cmd(mut args: Args) -> Result<ExitCode, String> {
         eprintln!("starting in {delay_s} s");
         std::thread::sleep(std::time::Duration::from_secs(delay_s));
     }
-    let (ds, shots) = win::take(&opts)?;
+    let (ds, shots) = platform::take(&opts)?;
     collect::ensure_ignored(&corpus)?;
     let dir = corpus.join(format!("{}-{}", ds.info.unix_time, opts.label));
     collect::write(&dir, &ds, &shots)?;
     println!(
-        "| Window | Elements | Clickable | Visible | Gap under D |\n| --- | --- | --- | --- | --- |"
+        "| Window | Class | Outcome | Elements | Clickable | Visible | Gap under D |\n| --- | --- | --- | --- | --- | --- | --- |"
     );
     for (z, w) in ds.windows.iter().enumerate() {
         let (all, clickable) = ds
@@ -200,8 +211,10 @@ fn collect_cmd(mut args: Args) -> Result<ExitCode, String> {
             0.0
         };
         println!(
-            "| {} | {all} | {clickable} | {:.2} MP | {gap:.1}% |",
+            "| {} | {} | {} | {all} | {clickable} | {:.2} MP | {gap:.1}% |",
             w.exe,
+            w.class,
+            w.outcome,
             w.visible_px as f64 / 1e6
         );
     }
