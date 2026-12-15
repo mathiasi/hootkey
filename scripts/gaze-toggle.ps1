@@ -166,7 +166,8 @@ function Start-Probe {
     }
     $p
 }
-# Tells it to go, and gives its result, with the time it was told.
+# Tells it to go, and gives its result, with the time it was told. Callers
+# keep it in $ran, not $probe: PowerShell ignores case, and $Probe is the path.
 function Run-Probe($p) {
     $told = [DateTimeOffset]::UtcNow
     $p.StandardInput.WriteLine('go')
@@ -231,14 +232,14 @@ function Release([string]$label, [string]$what, [string]$pattern) {
     $p = Start-Probe
     try {
         $click = Expect-Click $what $pattern
-        $probe = Run-Probe $p
+        $ran = Run-Probe $p
     } finally { if (-not $p.HasExited) { try { $p.Kill() } catch { } } }
     $closed = Wait-Line 'gaze closed the camera' 10000
     Note "$label, click to the camera closed" (Ms $click $closed) 1000 $(if ($closed) { 'close_ms {0}' -f (Field $closed 'close_ms') })
-    $r = $probe.Result
+    $r = $ran.Result
     if ($r -and $r.ok) {
         # The probe's own clock (QPC microseconds) from its "go".
-        $toGo = ($probe.Told - $click.Time).TotalMilliseconds
+        $toGo = ($ran.Told - $click.Time).TotalMilliseconds
         $attempt = [math]::Round($toGo + ($r.attempt_us - $r.go_us) / 1000)
         $frame = [math]::Round($toGo + ($r.first_frame_us - $r.go_us) / 1000)
         Note "$label, click to the probe's open that read a frame" $attempt $null ('{0} tries; its first frame at {1} ms' -f $r.attempts, $frame)
@@ -258,11 +259,11 @@ function Release([string]$label, [string]$what, [string]$pattern) {
 
 Write-Host "With the camera off, a probe opens $Camera and reads a frame..."
 $p = Start-Probe
-try { $probe = Run-Probe $p } finally { if (-not $p.HasExited) { try { $p.Kill() } catch { } } }
+try { $ran = Run-Probe $p } finally { if (-not $p.HasExited) { try { $p.Kill() } catch { } } }
 $results.Add([pscustomobject]@{
         What = 'Camera off: another app reads a frame while Hootkey runs'; Ms = $null; Bar = $null
-        Ok = [bool]($probe.Result -and $probe.Result.ok)
-        Extra = if ($probe.Result) { 'tries {0}' -f $probe.Result.attempts } else { 'no result' }
+        Ok = [bool]($ran.Result -and $ran.Result.ok)
+        Extra = if ($ran.Result) { 'tries {0}' -f $ran.Result.attempts } else { 'no result' }
     })
 Write-Host ('  {0}: {1}' -f $results[-1].What, $(if ($results[-1].Ok) { 'yes' } else { 'NO' }))
 

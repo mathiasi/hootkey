@@ -147,9 +147,10 @@ if (-not $Practice) {
 
 # --- The windows -----------------------------------------------------------
 
-$DIM = [System.Drawing.Color]::FromArgb(58, 58, 58)
+# Not $LIT: PowerShell ignores case, and $lit is the lit button.
+$DIM_BACK = [System.Drawing.Color]::FromArgb(58, 58, 58)
 $DIM_TEXT = [System.Drawing.Color]::FromArgb(130, 130, 130)
-$LIT = [System.Drawing.Color]::FromArgb(255, 196, 0)
+$LIT_BACK = [System.Drawing.Color]::FromArgb(255, 196, 0)
 $script:caption = ''
 $script:stop = $false
 $clicks = [System.Collections.Generic.Queue[object]]::new()
@@ -159,7 +160,7 @@ $fonts = @{}
 # Lit or dim, with the cursor over it or not: the parked cursor mustn't
 # make a dim button look lit.
 function Paint-Button($b, [bool]$lit) {
-    $back = if ($lit) { $LIT } else { $DIM }
+    $back = if ($lit) { $LIT_BACK } else { $DIM_BACK }
     $b.BackColor = $back
     $b.FlatAppearance.MouseOverBackColor = $back
     $b.FlatAppearance.MouseDownBackColor = $back
