@@ -739,6 +739,8 @@ impl App {
             unwalked: c.map(|c| c.unwalked),
             vision_hints: vision_on.then_some(s.vision_hints),
             vision_boxes: vision_on.then_some(s.vision_boxes),
+            vision_dropped: vision_on.then_some(s.vision_dropped),
+            vision_dropped_hints: vision_on.then_some(s.vision_dropped_hints),
             refresh,
             source: p.source.map(|x| {
                 match x {
@@ -759,6 +761,7 @@ impl App {
             monitor = record.monitor,
             by = s.choice.by.name(),
             vision_hints = record.vision_hints,
+            vision_dropped_hints = record.vision_dropped_hints,
             t1_ms = record.t1_ms.map(|t| format!("{t:.1}")),
             t2_ms = record.t2_ms.map(|t| format!("{t:.1}")),
             outcome,

@@ -737,6 +737,8 @@ impl App {
             unwalked: c.map(|c| c.unwalked),
             vision_hints: None,
             vision_boxes: None,
+            vision_dropped: None,
+            vision_dropped_hints: None,
             refresh: RefreshRecord::default(),
             source: p.source.map(|x| {
                 match x {
