@@ -247,6 +247,12 @@ pub struct InvokeStats {
     pub vision_hints: usize,
     /// Vision's boxes before the merge, over every monitor.
     pub vision_boxes: usize,
+    /// Boxes vision left out, over every monitor: in tiles that changed
+    /// since they were read, and found in a window no longer on top there
+    /// (D-079).
+    pub vision_dropped: usize,
+    /// Of `vision_dropped`, those the merge would have made hints.
+    pub vision_dropped_hints: usize,
     /// What vision's refresh of the target did, if it had one.
     pub refresh: Option<Refresh>,
     /// The monitor with the shortest labels, `choice`'s first.
@@ -522,7 +528,12 @@ where
         let composed = Timestamp::now();
 
         // The refreshed monitor's waits for its deadline; the rest don't.
-        let seen: Vec<_> = order.iter().map(|&id| self.vision.snapshot(id)).collect();
+        // Each leaves out what it found in windows that aren't there now.
+        let seen: Vec<_> = order
+            .iter()
+            .zip(&snapshots)
+            .map(|(&id, s)| self.vision.snapshot(id, s.windows.as_deref()))
+            .collect();
         let vision = Timestamp::now();
         let refresh = order
             .iter()
@@ -605,6 +616,12 @@ where
             .and_then(|points| self.parts.a11y.under(&points))
             .filter(|u| u.len() == elements.len());
         let marked = Timestamp::now();
+        let vision_dropped = seen.iter().map(|v| v.dropped.len()).sum();
+        let vision_dropped_hints = snapshots
+            .iter()
+            .zip(&seen)
+            .map(|(s, v)| keep_vision(&v.dropped, &s.gaps[..], &s.known, &self.config.merge).len())
+            .sum();
         self.state = State::Showing {
             labels,
             elements,
@@ -623,6 +640,8 @@ where
             hints,
             vision_hints,
             vision_boxes,
+            vision_dropped,
+            vision_dropped_hints,
             refresh,
             target,
             choice,

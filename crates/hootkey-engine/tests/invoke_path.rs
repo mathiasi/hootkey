@@ -12,7 +12,7 @@ use hootkey_a11y::mock::MockA11y;
 use hootkey_core::merge::VisionBox;
 use hootkey_core::{
     Element, GlobalPoint, Modifiers, Monitor, MonitorId, PhysicalKey, Point, Rect, Role, Source,
-    Timestamp,
+    StackedWindow, Timestamp, WindowStack,
 };
 use hootkey_engine::{Action, Actions, ChosenBy, Config, Engine, Outcome, Parts};
 use hootkey_gaze::mock::MockGaze;
@@ -769,6 +769,9 @@ fn vision_hears_when_hints_go_up_and_come_down() {
 #[derive(Default)]
 struct Seen {
     boxes: Vec<(MonitorId, VisionBox)>,
+    dropped: Vec<(MonitorId, VisionBox)>,
+    /// The windows each snapshot was asked with.
+    now: std::sync::Mutex<Vec<(MonitorId, Option<WindowStack>)>>,
     asked: std::sync::Mutex<Vec<(MonitorId, Option<Point>, Duration)>>,
 }
 
@@ -787,15 +790,16 @@ impl hootkey_vision::VisionProvider for Seen {
         self.asked.lock().unwrap().push((monitor, cursor, budget));
     }
 
-    fn snapshot(&self, monitor: MonitorId) -> VisionSnapshot {
+    fn snapshot(&self, monitor: MonitorId, now: Option<&WindowStack>) -> VisionSnapshot {
+        self.now.lock().unwrap().push((monitor, now.cloned()));
         let asked = self.asked.lock().unwrap().iter().any(|a| a.0 == monitor);
+        let on_it = |boxes: &[(MonitorId, VisionBox)]| {
+            let on_it = boxes.iter().filter(|(m, _)| *m == monitor);
+            on_it.map(|&(_, b)| b).collect()
+        };
         VisionSnapshot {
-            boxes: self
-                .boxes
-                .iter()
-                .filter(|(m, _)| *m == monitor)
-                .map(|&(_, b)| b)
-                .collect(),
+            boxes: on_it(&self.boxes),
+            dropped: on_it(&self.dropped),
             refresh: asked.then_some(Refresh {
                 wanted: 3,
                 ..Refresh::default()
@@ -878,6 +882,46 @@ fn vision_boxes_in_gaps_become_hints_and_say_so_when_clicked() {
             source: Source::Vision,
         })
     );
+}
+
+#[test]
+fn vision_hears_which_windows_are_there_now_and_what_it_dropped_is_counted() {
+    let mut rig = rig(3, 0, None);
+    let app = WindowStack::new(vec![StackedWindow {
+        id: 7,
+        frame: Rect::new(0, 0, 2560, 1440),
+    }]);
+    let a11y = &rig.engine.parts().a11y;
+    a11y.set_known(PRIMARY, Vec::new(), vec![Rect::new(0, 300, 2560, 1000)]);
+    a11y.set_windows(PRIMARY, app.clone());
+    let seen = std::sync::Arc::new(Seen {
+        boxes: vec![(PRIMARY, vb(100, 400, 60, 20, 0.8))],
+        dropped: vec![
+            (PRIMARY, vb(300, 400, 60, 20, 0.8)),
+            (PRIMARY, vb(500, 400, 60, 20, 0.8)),
+            // Not in a gap, and not sure enough: no hints anyway.
+            (PRIMARY, vb(700, 100, 60, 20, 0.9)),
+            (PRIMARY, vb(900, 400, 60, 20, 0.3)),
+        ],
+        ..Seen::default()
+    });
+    rig.engine.set_vision(seen.clone());
+
+    assert_eq!(
+        rig.hotkey(),
+        Some(Outcome::Shown {
+            hints: 4,
+            target: PRIMARY
+        })
+    );
+    // LEFT's provider can't tell.
+    assert_eq!(
+        *seen.now.lock().unwrap(),
+        [(PRIMARY, Some(app)), (LEFT, None)]
+    );
+    let stats = rig.engine.last_invoke().unwrap();
+    assert_eq!((stats.vision_hints, stats.vision_boxes), (1, 1));
+    assert_eq!((stats.vision_dropped, stats.vision_dropped_hints), (4, 2));
 }
 
 #[test]
