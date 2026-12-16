@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -15,7 +16,7 @@ use crate::config;
 use crate::icons::{self, Look};
 
 /// The message Explorer sends tray-icon's window for clicks on the icon:
-/// `WM_USER_TRAYICON` in tray-icon 0.26's Windows code, which doesn't
+/// `WM_USER_TRAYICON` in tray-icon 0.28's Windows code, which doesn't
 /// export it. Check it again when tray-icon is upgraded.
 const TRAY_CALLBACK: u32 = 6002;
 
@@ -105,12 +106,12 @@ impl Tray {
             (open_logs.id().clone(), Command::OpenLogs),
             (quit.id().clone(), Command::Quit),
         ];
-        MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
+        MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
             if let Some((_, c)) = ids.iter().find(|(id, _)| *id == e.id) {
                 let _ = commands.send(*c);
                 wake();
             }
-        }));
+        })));
 
         // Clicks and mouse moves over the icon would queue up unread.
         TrayIconEvent::set_event_handler(Some(|_: TrayIconEvent| {}));
