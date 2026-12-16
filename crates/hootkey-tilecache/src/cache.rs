@@ -31,6 +31,10 @@
 //! While capture is closed, changes go unseen: [`TileCache::lost`] makes
 //! every tile dirty, and **blind** until a read of an image from after it,
 //! so a result from before is never taken for what is on screen.
+//!
+//! A dirty tile's result may be of something no longer there too. The cache
+//! can't tell, but its owner may: [`TileCache::joined_without`] leaves out
+//! what it says is gone, such as what was in another window (D-079).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -725,6 +729,74 @@ impl TileCache {
             self.rejoin = false;
         }
         Arc::clone(&self.joined)
+    }
+
+    /// [`TileCache::joined`] without what is `gone`, and what was, joined
+    /// the same way. `gone` is asked of each detection of each tile that
+    /// isn't clean, with the detection in the monitor's logical pixels. A
+    /// clean tile's are of what is on screen, so they always stay.
+    pub fn joined_without(
+        &mut self,
+        mut gone: impl FnMut(TileId, &Detection) -> bool,
+    ) -> (Arc<[Detection]>, Vec<Detection>) {
+        // Of each tile with any gone: its place, what stays, and what goes.
+        let mut split: Vec<(usize, Vec<Detection>, Vec<Detection>)> = Vec::new();
+        for (i, t) in self.tiles.iter().enumerate() {
+            if t.blind || t.since.is_none() {
+                continue;
+            }
+            let Some(e) = t.results.first() else {
+                continue;
+            };
+            let (goes, stays): (Vec<Detection>, Vec<Detection>) = e
+                .detections
+                .iter()
+                .partition(|d| gone(TileId(i), &on_monitor(d, &t.bounds)));
+            if !goes.is_empty() {
+                split.push((i, stays, goes));
+            }
+        }
+        if split.is_empty() {
+            return (self.joined(), Vec::new());
+        }
+        let mut next = split.iter().peekable();
+        let stay: Vec<TileDetections<'_>> = self
+            .tiles
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| !t.blind)
+            .filter_map(|(i, t)| {
+                let detections = match next.next_if(|s| s.0 == i) {
+                    Some((_, stays, _)) => stays,
+                    None => &t.results.first()?.detections,
+                };
+                Some(TileDetections {
+                    tile: t.bounds,
+                    detections,
+                })
+            })
+            .collect();
+        let went: Vec<TileDetections<'_>> = split
+            .iter()
+            .map(|(i, _, goes)| TileDetections {
+                tile: self.tiles[*i].bounds,
+                detections: goes,
+            })
+            .collect();
+        (
+            seams::join(self.logical, &stay).into(),
+            seams::join(self.logical, &went),
+        )
+    }
+}
+
+/// A detection in `tile`'s own pixels, in the monitor's logical ones.
+fn on_monitor(d: &Detection, tile: &Rect) -> Detection {
+    let (b, c) = (d.bounds, d.click_point);
+    Detection {
+        bounds: Rect::new(tile.x + b.x, tile.y + b.y, b.w, b.h),
+        click_point: Point::new(tile.x + c.x, tile.y + c.y),
+        ..*d
     }
 }
 
