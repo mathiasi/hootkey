@@ -4,7 +4,7 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
 
 ## D-079 · 2026-12-16 · Vision's older results are kept with the windows they were read from, and at the hotkey a box is left out when another window is on top there now
 
-- **Context:** on 2026-12-16 you pressed the hotkey in Task View and got 226–241 hints, 171–186 of them from vision, on things that don't click. A fresh read of Task View gives 1 vision hint a monitor, so they weren't from its own picture. At the hotkey vision reads the cursor's monitor until 10 ms (D-042, D-046), and tiles not done by then give their last result, as every tile of the other monitors does. An opening animation makes tiles hot, and hot tiles aren't read in the background until a second after they stop changing. Nothing recorded which window a result came from, so the old window's boxes met the new window's gaps.
+- **Context:** on 2026-12-16 you pressed the hotkey in Task View, with the `uiAccess` build, and got 226–241 hints, 171–186 of them from vision, on things that don't click. A fresh read of Task View gives 1 vision hint a monitor, so they weren't from its own picture. At the hotkey vision reads the cursor's monitor until 10 ms (D-042, D-046), and tiles not done by then give their last result, as every tile of the other monitors does. An opening animation makes tiles hot, and hot tiles aren't read in the background until a second after they stop changing. Nothing recorded which window a result came from, so the old window's boxes met the new window's gaps.
 - **Options:**
   - **(a) By window:** leave out an older result where another window is on top now. Per tile, or per box, since a tile can span several windows.
   - **(b) By change:** leave out the result of every tile that changed, other than by our own hints, and wasn't read again.
@@ -35,8 +35,13 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **The log:** `vision_dropped`, the boxes left out, and `vision_dropped_hints`, those that would have been hints, in `invokes.jsonl`. `hootkey report` shows both, and in how many invokes hints were left out.
 - **What is lost:**
   - **Right after a switch, the new window has vision's hints only in tiles that have been read since,** at the hotkey nearest the cursor first. A canvas app just brought to the front can have few until the background has read it.
-  - **Correct boxes under the taskbar's preview,** in tiles that changed and weren't read again: the preview's clear window is on top of them.
+  - **With the `uiAccess` build, correct boxes under the taskbar's preview,** in tiles that changed and weren't read again: the preview's clear window is on top of them.
 - **What stays wrong:**
+  - **Task View in the default build.** Without `uiAccess`, `EnumWindows` leaves its window out, so `desk::list` gives only the windows underneath. They count as still on top, and the old boxes stay. The taskbar's previews are left out the same way.
+    - **The default build:** on 2026-12-16, `desk::list` run without `uiAccess`, with Task View in front, gave 4 windows, none of them Task View's. A listing later that day, without Task View, left out 68 of 439 top-level windows: every one in bands 3 to 15 and 17. The previews are in band 7.
+    - **The `uiAccess` build** (D-048) lists them all (9 of 9 hotkeys in K-uiaccess.md, section 3), so there the rule should cover Task View. At your presses none of the hints underneath were logged as covered by another window, which fits Task View having been listed.
+    - **An ordinary window switch** is covered in both builds.
+    - `FindWindowEx` finds these windows without `uiAccess`. Listing them that way would change accessibility's hints too, so it is a decision of its own.
   - **A change inside one window,** such as another browser tab, still leaves the old boxes in late tiles. So does Task View's own animation, if a tile was read during it.
   - **A window that is listed but not painted yet:** a tile read in that moment keeps the old window's boxes as the new one's, until it is read again.
 - **The Mac:** nothing changes. It has no vision yet, and its provider doesn't give its windows, so nothing would be judged.
