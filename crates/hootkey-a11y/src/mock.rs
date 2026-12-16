@@ -93,6 +93,12 @@ impl MockA11y {
         lock(&self.windows).insert(monitor, windows);
     }
 
+    /// From now, [`AccessibilityProvider::windows`] lists none, as when the
+    /// system gives no list. Snapshots keep theirs.
+    pub fn list_no_windows(&self) {
+        lock(&self.windows).clear();
+    }
+
     /// How often [`AccessibilityProvider::windows`] was called.
     pub fn window_asks(&self) -> usize {
         self.window_asks.load(Ordering::Relaxed)

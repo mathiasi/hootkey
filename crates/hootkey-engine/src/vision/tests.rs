@@ -1058,6 +1058,24 @@ fn what_the_hotkey_just_read_is_kept_though_the_tile_changed_again() {
 }
 
 #[test]
+fn what_was_just_read_isnt_judged_by_the_windows_before_it() {
+    let (mut rig, mut frames) = read_from_window_1(&[1]);
+    let a11y = rig.a11y.clone();
+    a11y.set_windows(MonitorId(1), stack(&[window(2, SCREEN), window(1, SCREEN)]));
+    // No list after the hotkey's read: what it read from isn't known. The
+    // same goes for a tile that changes again before the list is there.
+    a11y.list_no_windows();
+    rig.change(1, SCREEN, 90);
+    rig.frames(&mut frames, 2);
+    assert_eq!(rig.hotkey().refresh.unwrap().searched, 24);
+    rig.change(1, SCREEN, 91);
+    rig.frames(&mut frames, 3);
+    let got = rig.hotkey_until(Timestamp::now());
+    assert_eq!(got.refresh.unwrap().late, 24);
+    assert_eq!((got.boxes.len(), got.dropped.len()), (24, 0));
+}
+
+#[test]
 fn the_windows_are_listed_once_a_pass_that_reads_and_after_the_hotkeys_read() {
     let a11y = MockA11y::new();
     let mut rig = Rig::new(&[1, 2], true, a11y);
