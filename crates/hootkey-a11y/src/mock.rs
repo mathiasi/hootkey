@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use hootkey_core::{Element, GlobalPoint, MonitorId, Rect, Timestamp};
+use hootkey_core::{Element, GlobalPoint, MonitorId, Rect, Timestamp, WindowStack};
 
 use crate::{A11yEvent, A11ySnapshot, AccessibilityProvider, Under};
 
@@ -18,6 +18,8 @@ pub struct MockA11y {
     gaps: Mutex<HashMap<MonitorId, Arc<[Rect]>>>,
     gap_asks: AtomicUsize,
     under: Mutex<Option<Under>>,
+    windows: Mutex<HashMap<MonitorId, Arc<WindowStack>>>,
+    window_asks: AtomicUsize,
 }
 
 // A panicking test thread must not hide the mock's state from other asserts.
@@ -81,6 +83,20 @@ impl MockA11y {
     pub fn set_under(&self, under: Option<Under>) {
         *lock(&self.under) = under;
     }
+
+    /// The windows on `monitor` from now, in its snapshots and in what
+    /// [`AccessibilityProvider::windows`] lists. Without any set, the
+    /// provider can't tell.
+    pub fn set_windows(&self, monitor: MonitorId, windows: WindowStack) {
+        let windows = Arc::new(windows);
+        self.update(monitor, |s| s.windows = Some(windows.clone()));
+        lock(&self.windows).insert(monitor, windows);
+    }
+
+    /// How often [`AccessibilityProvider::windows`] was called.
+    pub fn window_asks(&self) -> usize {
+        self.window_asks.load(Ordering::Relaxed)
+    }
 }
 
 impl AccessibilityProvider for MockA11y {
@@ -113,6 +129,12 @@ impl AccessibilityProvider for MockA11y {
 
     fn under(&self, points: &[GlobalPoint]) -> Option<Vec<Under>> {
         lock(&self.under).map(|u| vec![u; points.len()])
+    }
+
+    fn windows(&self) -> Vec<(MonitorId, Arc<WindowStack>)> {
+        self.window_asks.fetch_add(1, Ordering::Relaxed);
+        let windows = lock(&self.windows);
+        windows.iter().map(|(&id, w)| (id, w.clone())).collect()
     }
 }
 

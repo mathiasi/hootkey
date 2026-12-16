@@ -27,7 +27,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use hootkey_core::{GlobalPoint, Monitor, MonitorId, Rect, Timestamp};
+use hootkey_core::{GlobalPoint, Monitor, MonitorId, Rect, Timestamp, WindowStack};
 
 use crate::compose::{Composition, MonitorArea, WindowNow, WindowSnapshot, compose};
 use crate::schedule::{Policy, Reason};
@@ -171,6 +171,12 @@ impl State {
     fn gaps_key(&self) -> (u64, u64) {
         (self.changes, self.layout)
     }
+}
+
+/// Those of `windows`, as [`desk::list`] gave them, on `m`. `None` without
+/// any: the desktop is always listed, so there was no list.
+fn stack(windows: &[WindowNow<Key>], m: &MonitorArea) -> Option<Arc<WindowStack>> {
+    (!windows.is_empty()).then(|| Arc::new(m.stack(windows.iter().map(|w| (w.key as i64, w.rect)))))
 }
 
 /// The newest background composition, for [`AccessibilityProvider::gaps`].
@@ -351,9 +357,14 @@ impl WinA11y {
             |k, x, y| desk::root_at(x, y) == k,
         );
         Composed {
+            // One snapshot per monitor, in the monitors' order.
             monitors: per_monitor
                 .into_iter()
-                .map(|(id, s)| (id, Arc::new(s)))
+                .zip(&monitors)
+                .map(|((id, mut s), m)| {
+                    s.windows = stack(&windows, m);
+                    (id, Arc::new(s))
+                })
                 .collect(),
             windows: windows.len(),
             unwalked,
@@ -441,6 +452,15 @@ impl AccessibilityProvider for WinA11y {
             })
         };
         points.iter().map(under).collect()
+    }
+
+    fn windows(&self) -> Vec<(MonitorId, Arc<WindowStack>)> {
+        let monitors = lock(&self.shared.state).monitors.clone();
+        let windows = desk::list();
+        monitors
+            .iter()
+            .filter_map(|m| Some((m.id, stack(&windows, m)?)))
+            .collect()
     }
 
     fn gaps(&self, monitor: MonitorId) -> Option<Arc<[Rect]>> {

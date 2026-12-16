@@ -7,7 +7,9 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::Arc;
 
-use hootkey_core::{Element, Monitor, MonitorId, Point, Rect, Source, Timestamp};
+use hootkey_core::{
+    Element, Monitor, MonitorId, Point, Rect, Source, StackedWindow, Timestamp, WindowStack,
+};
 
 use crate::A11ySnapshot;
 use crate::clickable::Item;
@@ -98,6 +100,21 @@ impl MonitorArea {
         let k = i32::try_from(self.px_per_unit.max(1)).unwrap_or(1);
         let p = to_local_point(x, y, (self.rect.left, self.rect.top));
         Point::new(p.x.saturating_mul(k), p.y.saturating_mul(k))
+    }
+
+    /// Those of `windows`, topmost first, that are on this monitor: each by
+    /// the system's number for it, with its frame in global units.
+    pub fn stack(&self, windows: impl IntoIterator<Item = (i64, ScreenRect)>) -> WindowStack {
+        WindowStack::new(
+            windows
+                .into_iter()
+                .filter(|(_, frame)| frame.overlaps(&self.rect))
+                .map(|(id, frame)| StackedWindow {
+                    id,
+                    frame: self.local(&frame),
+                })
+                .collect(),
+        )
     }
 }
 
@@ -513,6 +530,24 @@ mod tests {
             primary: false,
         };
         assert_eq!(MonitorArea::from_monitor(&m), LEFT);
+    }
+
+    #[test]
+    fn a_monitors_stack_has_the_windows_on_it_in_its_own_pixels() {
+        let across = r(-1000, 100, 1000, 900);
+        let windows = [(7, r(10, 10, 60, 40)), (8, across), (9, PANEL.rect)];
+        let left = LEFT.stack(windows);
+        assert_eq!(
+            left,
+            WindowStack::new(vec![StackedWindow {
+                id: 8,
+                frame: Rect::new(1560, 100, 2000, 800),
+            }])
+        );
+        let top = |x, y| PANEL.stack(windows).top(Point::new(x, y)).map(|w| w.id);
+        assert_eq!(top(20, 20), Some(7));
+        assert_eq!(top(500, 500), Some(8));
+        assert_eq!(top(2000, 500), Some(9));
     }
 
     /// The Dell beside this Mac's built-in display: global space is points,
