@@ -2,6 +2,46 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-079 · 2026-12-16 · Vision's older results are kept with the windows they were read from, and at the hotkey a box is left out when another window is on top there now
+
+- **Context:** on 2026-12-16 you pressed the hotkey in Task View and got 226–241 hints, 171–186 of them from vision, on things that don't click. A fresh read of Task View gives 1 vision hint a monitor, so they weren't from its own picture. At the hotkey vision reads the cursor's monitor until 10 ms (D-042, D-046), and tiles not done by then give their last result, as every tile of the other monitors does. An opening animation makes tiles hot, and hot tiles aren't read in the background until a second after they stop changing. Nothing recorded which window a result came from, so the old window's boxes met the new window's gaps.
+- **Options:**
+  - **(a) By window:** leave out an older result where another window is on top now. Per tile, or per box, since a tile can span several windows.
+  - **(b) By change:** leave out the result of every tile that changed, other than by our own hints, and wasn't read again.
+  - **(c) Read sooner** in the background after a window change. It shortens the time, but a hotkey within it still gets the old boxes.
+  - A rule for Task View's window class was ruled out: the taskbar's previews have the same class, and only vision can find what is in them ([K-uiaccess.md](spikes/K-uiaccess.md), section 2).
+- **Measurements:**
+  - **The cause, in tests:** with a fake capture, a window switch and every tile late, all 24 of the old window's boxes were given, on the refreshed monitor and on the other one. With the rule, none are. No run has shown it for a real Task View.
+  - **What (b) would cost,** from your invoke log of 2026-12-16 (n = 333 hotkeys where vision refreshed and hints were shown): at least 150 (45%) had 20 or more late tiles that had changed by something other than our hints, and at least 231 had one. Each would lose those tiles' hints, in the same window too. 6 of the 10 actions on vision hints that day were in such hotkeys; whether on a hint from a late tile isn't logged.
+  - **The rule's time at the hotkey,** i7-12700H, release build: 84 tiles at 150% with 855 boxes and 40 windows, 1,000 rounds. Joining the tiles' results again is what a hotkey already does after any result changed:
+
+    | | p50 | p95 |
+    | --- | --- | --- |
+    | Joining again, as before | 0.31 ms | 0.41 ms |
+    | The rule, no window gone | 0.08 ms | 0.09 ms |
+    | The rule, every box left out; includes joining again | 0.38 ms | 0.48 ms |
+    | Counting the hints left out, after the show | 0.88 ms | 1.04 ms |
+
+  - **Listing the windows,** on the worker: 0.27 ms at p50, 0.87 at p95 and 2.3 at most (200 calls, 13 windows). That is once per background pass that reads, so at most 4 times a second and never on a still screen.
+  - **Tests:** 19 new ones. With the windows noted but the rule left out, 6 of the engine's fail, and those for what must stay pass. Six mutations of the rule each fail at least one test.
+- **Decision:** (a), per box.
+  - **Each tile's result is kept with the windows that were listed when it was read,** with their frames. Ids and frames only, in memory: no titles, and nothing of it is logged.
+  - **At the hotkey, a box is left out when its tile changed since it was read, and the window on top at its click point now is another one, or the same one with another frame.** "Now" is the list the accessibility snapshot was composed from, so the hotkey lists nothing more. A window that moved or was resized counts as gone, since its boxes are in the wrong place.
+  - **A clean tile is never judged:** its result is what is on screen. So the taskbar's preview, whose window covers the whole monitor but is clear around the preview, takes no hints from tiles that didn't change.
+  - **On every monitor,** refreshed or not.
+  - **Boxes are left out before neighbouring tiles are joined,** so a box that a clean tile saw too stays.
+  - **Windows not known, no judging:** a result whose windows couldn't be listed keeps its boxes, and so does a hotkey with no list. The worker lists before a background pass's first read. At the hotkey it lists only after the engine has its results.
+  - **The same window keeps its older results,** so a caret, a video or a second hotkey in a row loses nothing.
+  - **The log:** `vision_dropped`, the boxes left out, and `vision_dropped_hints`, those that would have been hints, in `invokes.jsonl`. `hootkey report` shows both, and in how many invokes hints were left out.
+- **What is lost:**
+  - **Right after a switch, the new window has vision's hints only in tiles that have been read since,** at the hotkey nearest the cursor first. A canvas app just brought to the front can have few until the background has read it.
+  - **Correct boxes under the taskbar's preview,** in tiles that changed and weren't read again: the preview's clear window is on top of them.
+- **What stays wrong:**
+  - **A change inside one window,** such as another browser tab, still leaves the old boxes in late tiles. So does Task View's own animation, if a tile was read during it.
+  - **A window that is listed but not painted yet:** a tile read in that moment keeps the old window's boxes as the new one's, until it is read again.
+- **The Mac:** nothing changes. It has no vision yet, and its provider doesn't give its windows, so nothing would be judged.
+- **Not measured:** a hotkey press in a real Task View or after a real window switch; the canvas check and the measure run with this change; daily use, which the new counts are for. `hootkey-bench` searches fresh images only, so it can't show this change.
+
 ## D-072 · 2026-12-11 · Caps Lock is the hotkey on every platform: on the Mac, Hootkey maps it to F18 in `UserKeyMapping` while its tap listens, and puts it back however it ends
 
 - **Context:** D-032 made ⌘⇧Space the Mac's hotkey, because an event tap can't stop Caps Lock switching caps lock. Spike I's run 8 ([I-keys.md](spikes/I-keys.md), "Caps Lock remapped") found that Caps Lock mapped to F18 in `UserKeyMapping` passes the rule's two counts: macOS applies the mapping before it delays Caps Lock and switches caps lock, and an ordinary signed app can set it. On 2026-12-11 you chose Caps Lock, remapped, as the Mac's default. Left open: who owns the mapping, which outlives the process; how it is put back when Hootkey dies; what Caps Lock does where Hootkey can't see keys; and what Shift + Caps Lock does.

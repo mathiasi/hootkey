@@ -130,8 +130,8 @@ M1's full-screen rule counts Alt-Tab as a full-screen app. With this it would al
 | Merge and labels | 1 ms | the brief |
 
 - **What to read** comes from the gaps of the last background composition, so the worker can start at the hotkey instead of after the compose.
-- **Nearest the cursor first.** When the deadline comes, tiles that aren't done use their last result. The log says how many.
-- **Only the cursor's monitor is refreshed.** The others use the cache.
+- **Nearest the cursor first.** When the deadline comes, tiles that aren't done use their last result, without the boxes found in a window that isn't on top there any more (D-079). The log says how many.
+- **Only the cursor's monitor is refreshed.** The others use the cache, by the same rule.
 - **Hints never change after they are shown.** The brief lets other monitors finish a moment later, but a label that moves while you type it is worse than one that's missing.
 
 ### Merge
@@ -145,7 +145,7 @@ In `hootkey-core`, with unit tests.
 
 ### Log and report
 
-`invokes.jsonl` gets, per invoke: vision hints shown, tiles read, hashed, searched and late, the time of each, why the tiles wanted weren't clean (D-049), and, for an action, whether its element came from accessibility or vision. `hootkey report` adds them, and the share of actions on vision hints per app. Still no titles, text or pixels.
+`invokes.jsonl` gets, per invoke: vision hints shown, tiles read, hashed, searched and late, the time of each, why the tiles wanted weren't clean (D-049), the boxes left out because their window was gone (D-079), and, for an action, whether its element came from accessibility or vision. `hootkey report` adds them, and the share of actions on vision hints per app. Still no titles, text or pixels.
 
 ## Bench and fixtures
 
