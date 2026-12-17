@@ -13,7 +13,9 @@
 //! worker reads the first of them, the target, while accessibility is
 //! composed. Its boxes are taken at `vision_budget` from the hotkey, merged
 //! with accessibility's elements per monitor ([`hootkey_core::merge`]), and
-//! ranked with them. Hints never change once shown.
+//! ranked with them. Hints never change once shown. On a monitor
+//! accessibility has nothing for ([`Unavailable`]), all of it is a gap, so
+//! vision's boxes are kept anywhere on it (D-077).
 //!
 //! The screen can change under them, though (D-064). The user's mouse ends
 //! the hints ([`HookEvent::Mouse`]). When they show, the engine notes what
@@ -29,18 +31,19 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
+pub use hootkey_a11y::Unavailable;
 use hootkey_a11y::{AccessibilityProvider, Under};
 use hootkey_core::labels::{self, LabelError, Narrowed};
 use hootkey_core::merge::{MergeRules, keep_vision};
 use hootkey_core::{
     DEFAULT_ALPHABET, Element, GlobalPoint, Label, Modifiers, Monitor, MonitorId, PhysicalKey,
-    Point, Role, Source, Timestamp, rank,
+    Point, Rect, Role, Source, Timestamp, rank,
 };
 use hootkey_gaze::{GazeRead, GazeSource, MonitorOrder, NoEstimate};
 use hootkey_input::{
     HookEvent, InputError, InputInjector, KeyboardGrab, KeyboardLayout, MouseButton,
 };
-use hootkey_overlay::{Hint, OverlayError, OverlayRenderer};
+use hootkey_overlay::{Hint, OverlayError, OverlayRenderer, Presented};
 use hootkey_vision::{NoVision, Refresh, VisionProvider};
 
 #[derive(Clone, Debug)]
@@ -224,6 +227,29 @@ pub fn choose(monitors: &[Monitor], gaze: GazeRead, cursor: Option<GlobalPoint>)
     })
 }
 
+/// The monitors accessibility had nothing for at an invoke, and why, in
+/// the invoke's order (D-077). Up to [`MonitorOrder::MAX`], as the choice
+/// keeps; Copy, unlike a `Vec`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UnavailableMonitors([Option<(MonitorId, Unavailable)>; MonitorOrder::MAX]);
+
+impl UnavailableMonitors {
+    /// Adds `monitor`, unless all the places are taken.
+    pub fn push(&mut self, monitor: MonitorId, why: Unavailable) {
+        if let Some(slot) = self.0.iter_mut().find(|s| s.is_none()) {
+            *slot = Some((monitor, why));
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (MonitorId, Unavailable)> + '_ {
+        self.0.iter().flatten().copied()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0[0].is_none()
+    }
+}
+
 /// When each step of the newest invoke finished, for the latency log.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct InvokeStats {
@@ -253,10 +279,34 @@ pub struct InvokeStats {
     pub target: MonitorId,
     /// How the monitors were ordered for labels, and why.
     pub choice: Choice,
-    /// Every monitor's snapshot was complete.
-    pub complete: bool,
+    /// No snapshot accessibility composed hit its time limit.
+    pub composed_complete: bool,
+    /// The monitors accessibility had nothing for, and why. Vision alone
+    /// gave hints there, from all of each.
+    pub unavailable: UnavailableMonitors,
     /// The oldest `taken_at` among the snapshots read.
     pub oldest_snapshot: Timestamp,
+}
+
+impl InvokeStats {
+    /// Accessibility had every monitor, each snapshot complete.
+    pub fn complete(&self) -> bool {
+        self.composed_complete && self.unavailable.is_empty()
+    }
+
+    /// The first frame with this invoke's hints on the target monitor, of
+    /// those the overlay `presented`. `None` when it had nothing to hint: it
+    /// drew nothing, so a frame after it is an older invoke's, drawn late.
+    pub fn first_frame(&self, presented: &[Presented]) -> Option<Presented> {
+        if self.hints == 0 {
+            return None;
+        }
+        presented
+            .iter()
+            .filter(|p| p.monitor == self.target && p.at >= self.labelled)
+            .min_by_key(|p| p.at)
+            .copied()
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -504,19 +554,19 @@ where
 
         let mut found = Vec::new();
         let mut snapshots = Vec::with_capacity(order.len());
-        let mut complete = true;
+        let mut composed_complete = true;
+        let mut unavailable = UnavailableMonitors::default();
         let mut oldest_snapshot = started;
         for &id in &order {
             let snapshot = self.parts.a11y.snapshot(id, deadline);
-            complete &= snapshot.complete;
-            oldest_snapshot = oldest_snapshot.min(snapshot.taken_at);
-            found.extend(
-                snapshot
-                    .elements
-                    .iter()
-                    .filter(|e| e.monitor == id)
-                    .copied(),
-            );
+            match &snapshot {
+                Ok(s) => {
+                    composed_complete &= s.complete;
+                    oldest_snapshot = oldest_snapshot.min(s.taken_at);
+                    found.extend(s.elements.iter().filter(|e| e.monitor == id).copied());
+                }
+                Err(why) => unavailable.push(id, *why),
+            }
             snapshots.push(snapshot);
         }
         let composed = Timestamp::now();
@@ -530,12 +580,11 @@ where
             .find_map(|(&id, v)| (id == target).then_some(v.refresh).flatten());
         let vision_boxes = seen.iter().map(|v| v.boxes.len()).sum();
         for ((&id, snapshot), v) in order.iter().zip(&snapshots).zip(&seen) {
-            let kept = keep_vision(
-                &v.boxes,
-                &snapshot.gaps[..],
-                &snapshot.known,
-                &self.config.merge,
-            );
+            let kept = match snapshot {
+                Ok(s) => keep_vision(&v.boxes, &s.gaps[..], &s.known, &self.config.merge),
+                // Blind on all of it, as on a window never walked (D-077).
+                Err(_) => keep_vision(&v.boxes, &[self.whole(id)?][..], &[], &self.config.merge),
+            };
             found.extend(kept.into_iter().map(|i| {
                 let b = v.boxes[i];
                 Element {
@@ -548,7 +597,29 @@ where
                 }
             }));
         }
+        // Labelling, the show and the marks come after: until they run,
+        // each took no time and gave no hints.
+        let mut stats = InvokeStats {
+            at,
+            started,
+            snapshots: composed,
+            vision,
+            labelled: vision,
+            shown: vision,
+            marked: vision,
+            hints: 0,
+            vision_hints: 0,
+            vision_boxes,
+            refresh,
+            target,
+            choice,
+            composed_complete,
+            unavailable,
+            oldest_snapshot,
+        };
         if found.is_empty() {
+            // Logged too, so a press that showed nothing says why (D-077).
+            self.last_invoke = Some(stats);
             self.finish();
             return Ok(Outcome::NothingToHint);
         }
@@ -612,23 +683,12 @@ where
             under,
             printed,
         };
-        self.last_invoke = Some(InvokeStats {
-            at,
-            started,
-            snapshots: composed,
-            vision,
-            labelled,
-            shown,
-            marked,
-            hints,
-            vision_hints,
-            vision_boxes,
-            refresh,
-            target,
-            choice,
-            complete,
-            oldest_snapshot,
-        });
+        stats.labelled = labelled;
+        stats.shown = shown;
+        stats.marked = marked;
+        stats.hints = hints;
+        stats.vision_hints = vision_hints;
+        self.last_invoke = Some(stats);
         let elapsed_us = u64::try_from(shown.duration_since(at).as_micros()).unwrap_or(u64::MAX);
         tracing::debug!(
             hints,
@@ -701,6 +761,15 @@ where
     }
 
     /// Where a click on `e` goes, in global coordinates.
+    /// All of `monitor`, in its own physical pixels (D-001).
+    fn whole(&self, monitor: MonitorId) -> Result<Rect, EngineError> {
+        self.monitors
+            .iter()
+            .find(|m| m.id == monitor)
+            .map(|m| Rect::new(0, 0, m.size_px.0, m.size_px.1))
+            .ok_or(EngineError::UnknownMonitor(monitor))
+    }
+
     fn click_at(&self, e: &Element) -> Result<GlobalPoint, EngineError> {
         self.monitors
             .iter()
@@ -824,6 +893,18 @@ mod tests {
         x: 3000.0,
         y: 100.0,
     });
+
+    #[test]
+    fn unavailable_monitors_keep_their_order_and_the_first_eight() {
+        let mut u = UnavailableMonitors::default();
+        assert!(u.is_empty());
+        for id in 1..=9 {
+            u.push(MonitorId(id), Unavailable::NoWindowList);
+        }
+        assert!(!u.is_empty());
+        let kept: Vec<u32> = u.iter().map(|(id, _)| id.0).collect();
+        assert_eq!(kept, [1, 2, 3, 4, 5, 6, 7, 8]);
+    }
 
     #[test]
     fn a_sure_gaze_orders_every_monitor() {

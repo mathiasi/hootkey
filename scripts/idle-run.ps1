@@ -3,7 +3,7 @@
 # PowerShell on the Windows host:
 #
 #   .\scripts\idle-run.ps1 [-Minutes 10] [-Name hootkey] [-Out result.txt]
-#       [-SliceSeconds 60]
+#       [-SliceSeconds 60] [-FrameServer]
 #
 # It only reads: it starts nothing, stops nothing and sends no input. While
 # it runs it asks Windows not to sleep or turn the screen off, and changes no
@@ -16,8 +16,16 @@
 # used: Windows counts it in ticks of 15.6 ms, and reads 0 for threads that
 # wake often and briefly (docs/PLAN.md). Wakeups are context switches, from
 # Windows' performance counters, which take a while to read.
+#
+# The camera's cost (M4's step 8) is a run with the camera on while you work
+# as usual: the whole run's line is the number, not the still slices'.
+# -FrameServer adds Windows' camera service beside it, from its process's
+# cycle counter in the system's process list, as Spike M read it
+# (spikes/webcam/src/cycles.rs): its svchost can't be opened without
+# elevation. And with -Name hootkey, gaze's lines in hootkey.log over the
+# run are added up: frames read, faces found, and the ms per frame.
 param([double]$Minutes = 10, [string]$Name = 'hootkey', [int]$SettleSeconds = 20, [string]$Out,
-    [int]$SliceSeconds = 60)
+    [int]$SliceSeconds = 60, [switch]$FrameServer)
 $ErrorActionPreference = 'Stop'
 
 Add-Type -Namespace HootkeyIdle -Name Native -MemberDefinition @'
@@ -31,7 +39,46 @@ Add-Type -Namespace HootkeyIdle -Name Native -MemberDefinition @'
 [DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint flags);
 [DllImport("user32.dll")] public static extern bool GetLastInputInfo(ref LASTINPUTINFO i);
 [StructLayout(LayoutKind.Sequential)] public struct LASTINPUTINFO { public uint Size; public uint Tick; }
+[DllImport("ntdll.dll")] static extern int NtQuerySystemInformation(int cls, IntPtr buf, int len, out int ret);
+
+// A process's cycle counter and creation time, from the system's process
+// list (SystemProcessInformation), which any user may read. The offsets are
+// x64's: CycleTime at 24, CreateTime at 32, the PID at 80.
+public static bool ProcessCycles(long pid, out ulong cycles, out long created) {
+    cycles = 0; created = 0;
+    int len = 1 << 20;
+    while (true) {
+        IntPtr buf = Marshal.AllocHGlobal(len);
+        try {
+            int ret;
+            int st = NtQuerySystemInformation(5, buf, len, out ret);
+            if (st == unchecked((int)0xC0000004)) { len = Math.Max(ret, len * 2) + 65536; continue; }
+            if (st < 0) return false;
+            int off = 0;
+            while (true) {
+                IntPtr e = IntPtr.Add(buf, off);
+                if (Marshal.ReadInt64(e, 80) == pid) {
+                    cycles = (ulong)Marshal.ReadInt64(e, 24);
+                    created = Marshal.ReadInt64(e, 32);
+                    return true;
+                }
+                int next = Marshal.ReadInt32(e, 0);
+                if (next == 0) return false;
+                off += next;
+            }
+        } finally { Marshal.FreeHGlobal(buf); }
+    }
+}
 '@
+
+# FrameServer's PID and cycles now, or $null while it isn't running.
+function FrameServer-Now {
+    $id = (Get-CimInstance Win32_Service -Filter "Name='FrameServer'").ProcessId
+    if (-not $id) { return $null }
+    $c = [uint64]0; $t = [int64]0
+    if (-not [HootkeyIdle.Native]::ProcessCycles($id, [ref]$c, [ref]$t)) { return $null }
+    [pscustomobject]@{ Pid = $id; Cycles = $c; Created = $t }
+}
 
 function LastInput {
     $i = New-Object HootkeyIdle.Native+LASTINPUTINFO
@@ -99,6 +146,8 @@ foreach ($id in $threads.Keys) {
     [void][HootkeyIdle.Native]::QueryThreadCycleTime($threads[$id].H, [ref]$c)
     $c1[$id] = $c
 }
+$fs1 = if ($FrameServer) { FrameServer-Now } else { $null }
+$runStart = [DateTimeOffset]::UtcNow
 $clock = [Diagnostics.Stopwatch]::StartNew()
 $from = [pscustomobject]@{ T = 0.0; C = $c1; Input = LastInput }
 $slices = [System.Collections.Generic.List[object]]::new()
@@ -127,6 +176,8 @@ for ($i = 1; $i -le $n; $i++) {
 }
 $p.Refresh()
 $seconds = $clock.Elapsed.TotalSeconds
+$fs2 = if ($FrameServer) { FrameServer-Now } else { $null }
+$runEnd = [DateTimeOffset]::UtcNow
 $c2 = $from.C
 $s2 = Switches
 [void][HootkeyIdle.Native]::SetThreadExecutionState(2147483648) # as before
@@ -150,6 +201,27 @@ $still = @($slices | Where-Object { -not $_.Input -and -not $_.Locked })
 $stillSeconds = ($still | ForEach-Object { $_.End - $_.Start } | Measure-Object -Sum).Sum
 $stillCycles = ($still | Measure-Object Cycles -Sum).Sum
 
+# Gaze's lines in hootkey.log over the run (M4), each a minute's frames.
+$gaze = @()
+if ($Name -eq 'hootkey') {
+    $logs = Join-Path $env:LOCALAPPDATA 'Hootkey\logs'
+    $gaze = @(Get-ChildItem $logs -Filter 'hootkey.*.log' -ErrorAction SilentlyContinue | Sort-Object Name |
+            Select-Object -Last 2 | ForEach-Object {
+                # Through a handle: Hootkey keeps today's open.
+                $f = [IO.File]::Open($_.FullName, 'Open', 'Read', 'ReadWrite')
+                try { [IO.StreamReader]::new($f).ReadToEnd() -split "`n" } finally { $f.Dispose() }
+            } | Where-Object { $_ -match 'gaze in the last minute' } | ForEach-Object {
+                if ($_ -match '^(\S+)\s' -and ($t = [DateTimeOffset]::Parse($Matches[1])) -gt $runStart -and $t -le $runEnd.AddSeconds(5)) {
+                    $o = [ordered]@{ Time = $t }
+                    foreach ($k in 'read', 'frames', 'faces', 'ms_p50', 'ms_p95') {
+                        $o[$k] = if ($_ -match "\b$k=([\d.]+)") { [double]$Matches[1] } else { 0 }
+                    }
+                    $o.State = if ($_ -match 'state="([^"]*)"') { $Matches[1] } else { '?' }
+                    [pscustomobject]$o
+                }
+            })
+}
+
 $result = @(
     '{0:yyyy-MM-dd HH:mm}: {1} (pid {2}), {3}' -f (Get-Date), $Name, $p.Id, $p.Path
     '{0:N1} s: {1:N3}% of a core ({2:N1} million cycles, at {3:N2} GHz); {4:N0} MB working set; {5} threads, {6} of them started during the run' -f
@@ -166,6 +238,22 @@ $result = @(
         '{0:N3}{1}' -f (100 * $_.Cycles / $hz / ($_.End - $_.Start)),
             $(if ($_.Locked) { ' (locked)' } elseif ($_.Input) { ' (input)' } else { '' })
     }) -join ', ')
+    if ($FrameServer) {
+        if ($fs1 -and $fs2 -and $fs1.Pid -eq $fs2.Pid -and $fs1.Created -eq $fs2.Created) {
+            'FrameServer, Windows'' camera service (pid {0}), beside it: {1:N3}% of a core' -f
+                $fs1.Pid, (100 * ($fs2.Cycles - $fs1.Cycles) / $hz / $seconds)
+        } elseif (-not $fs1 -and -not $fs2) {
+            'FrameServer, Windows'' camera service: not running at the start or the end, so no app had a camera open then'
+        } else { 'FrameServer, Windows'' camera service: started, stopped or restarted during the run, so no share' }
+    }
+    if ($gaze) {
+        $frames = ($gaze | Measure-Object frames -Sum).Sum
+        'Gaze in {0} of its minute lines: {1} frames read, {2} run through the models, {3} with a face ({4}); ms per frame p50 {5} to {6}, p95 up to {7}; states: {8}' -f
+            $gaze.Count, ($gaze | Measure-Object read -Sum).Sum, $frames, ($gaze | Measure-Object faces -Sum).Sum,
+            $(if ($frames) { '{0:N1}%' -f (100 * ($gaze | Measure-Object faces -Sum).Sum / $frames) } else { '-' }),
+            ($gaze | Measure-Object ms_p50 -Minimum).Minimum, ($gaze | Measure-Object ms_p50 -Maximum).Maximum,
+            ($gaze | Measure-Object ms_p95 -Maximum).Maximum, (($gaze | Group-Object State | ForEach-Object { '{0} x{1}' -f $_.Name, $_.Count }) -join ', ')
+    }
     ''
     ($rows | Where-Object { $_.WakesPerSec -gt 0.2 -or $_.Cycles -gt $total * 0.01 } | Sort-Object Cycles -Descending |
         Select-Object Thread, Name, Module, WakesPerSec, PercentOfCore | Format-Table -AutoSize | Out-String -Width 160).Trim()

@@ -27,6 +27,9 @@ use crate::geom::ScreenRect;
 const SAME_EDGE: i32 = 2;
 /// Deeper elements are left out, and the walk marked as cut short.
 const MAX_DEPTH: usize = 200;
+/// Sheets on sheets are looked for this deep: a save dialog's "Replace?" is
+/// the second.
+const MAX_SHEETS: usize = 4;
 /// How far up from the element at a menu's centre its menu may be.
 const MAX_MENU_CLIMB: usize = 8;
 /// Menu windows are bigger than their menus by a margin, 75 points in
@@ -440,7 +443,11 @@ fn walk_with(
 }
 
 /// The window of `pid` with bounds `rect` that is the `nth` (from 0) of
-/// its windows with those bounds: process, bounds and order (D-030).
+/// its windows with those bounds: process, bounds and order (D-030). Where
+/// none of its `AXWindows` is, the window may be a sheet, such as Photos'
+/// export dialog, or a popover: a window of its own to the window server,
+/// but to accessibility only a child of the window it is on, or of the
+/// element it points at.
 pub fn find_window(
     pid: i32,
     rect: ScreenRect,
@@ -450,6 +457,7 @@ pub fn find_window(
     let app = ax::application(pid);
     let windows = ax::attribute(&app, &names.windows)?;
     let mut like = 0;
+    let mut under = Vec::new();
     for w in ax::as_elements(&windows) {
         match frame(&w, names) {
             Ok(Some(r)) if same_rect(&r, &rect) => {
@@ -457,12 +465,99 @@ pub fn find_window(
                     return Ok(w);
                 }
                 like += 1;
+                under.push(w);
             }
+            // A sheet is over the window it is on.
+            Ok(Some(r)) if r.overlaps(&rect) => under.push(w),
             Err(AXError::CannotComplete) => return Err(WalkError::Timeout),
             _ => {}
         }
     }
-    Err(WalkError::Gone)
+    let mut skip = nth - like;
+    for w in &under {
+        let found = nth_sheet(w, &rect, &mut skip, MAX_SHEETS, &|e| sheets(e, names))?;
+        if let Some(sheet) = found {
+            return Ok(sheet);
+        }
+    }
+    popover_at(&app, &rect, names)?.ok_or(WalkError::Gone)
+}
+
+/// The popover with bounds `rect`. The element it points at can be anywhere
+/// in its window's tree, so it is found from inside: from the element at its
+/// centre, up.
+fn popover_at(
+    app: &Element,
+    rect: &ScreenRect,
+    names: &Names,
+) -> Result<Option<Element>, WalkError> {
+    let (x, y) = rect.center();
+    let mut at = ax::at_position(app, x as f32, y as f32);
+    for _ in 0..MAX_DEPTH {
+        let e = match at {
+            Ok(e) => e,
+            Err(AXError::CannotComplete) => return Err(WalkError::Timeout),
+            Err(_) => return Ok(None),
+        };
+        let node = match read(&e, names) {
+            Ok(node) => node,
+            Err(AXError::CannotComplete) => return Err(WalkError::Timeout),
+            Err(_) => return Ok(None),
+        };
+        match node.role.as_str() {
+            "AXPopover" if node.rect.is_some_and(|r| same_rect(&r, rect)) => return Ok(Some(e)),
+            "AXWindow" => return Ok(None),
+            _ => {}
+        }
+        at = ax::attribute(&e, &names.parent)
+            .and_then(|v| ax::as_element(v).ok_or(AXError::NoValue));
+    }
+    Ok(None)
+}
+
+/// The sheets on a window or on another sheet, with their frames.
+fn sheets(e: &Element, names: &Names) -> Result<Vec<(Element, Option<ScreenRect>)>, WalkError> {
+    let children = match ax::attribute(e, &names.children) {
+        Ok(v) => ax::as_elements(&v),
+        Err(AXError::CannotComplete) => return Err(WalkError::Timeout),
+        Err(_) => return Ok(Vec::new()),
+    };
+    let mut out = Vec::new();
+    for c in children {
+        match read(&c, names) {
+            Ok(node) if node.role == "AXSheet" => out.push((c, node.rect)),
+            Err(AXError::CannotComplete) => return Err(WalkError::Timeout),
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// The sheet with bounds `rect` on `parent`, or on one of its sheets, after
+/// `skip` others with those bounds, counted down here. A sheet's own sheets
+/// come before it, as they do on screen.
+fn nth_sheet<E>(
+    parent: &E,
+    rect: &ScreenRect,
+    skip: &mut usize,
+    depth: usize,
+    sheets: &impl Fn(&E) -> Result<Vec<(E, Option<ScreenRect>)>, WalkError>,
+) -> Result<Option<E>, WalkError> {
+    if depth == 0 {
+        return Ok(None);
+    }
+    for (sheet, frame) in sheets(parent)? {
+        if let Some(found) = nth_sheet(&sheet, rect, skip, depth - 1, sheets)? {
+            return Ok(Some(found));
+        }
+        if frame.is_some_and(|f| same_rect(&f, rect)) {
+            if *skip == 0 {
+                return Ok(Some(sheet));
+            }
+            *skip -= 1;
+        }
+    }
+    Ok(None)
 }
 
 /// The window less a margin on every side, if anything is left.
@@ -899,6 +994,55 @@ pub fn wake(pid: i32, names: &Names) -> Woke {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sheets by number, each on the window or sheet given with it.
+    fn find(
+        sheets: &[(u32, u32, ScreenRect)],
+        rect: ScreenRect,
+        skip: usize,
+    ) -> (Option<u32>, usize) {
+        let mut skip = skip;
+        let on = |parent: &u32| {
+            let on_it = sheets.iter().filter(|(_, on, _)| on == parent);
+            Ok(on_it.map(|&(id, _, frame)| (id, Some(frame))).collect())
+        };
+        let found = nth_sheet(&0, &rect, &mut skip, MAX_SHEETS, &on);
+        (found.unwrap_or_default(), skip)
+    }
+
+    /// Photos' export dialog on 2026-12-15, with a sheet of its own.
+    #[test]
+    fn a_sheet_is_found_by_its_bounds_on_its_window_or_on_another_sheet() {
+        let export = ScreenRect::new(3574, 916, 4123, 1360);
+        let replace = ScreenRect::new(3720, 1000, 3980, 1140);
+        let sheets = [(1, 0, export), (2, 1, replace)];
+        assert_eq!(find(&sheets, export, 0).0, Some(1));
+        assert_eq!(find(&sheets, replace, 0).0, Some(2));
+        // The window server and accessibility round differently.
+        assert_eq!(find(&sheets, export.offset(1, -2), 0).0, Some(1));
+        // Still sliding in: not there yet.
+        assert_eq!(find(&sheets, export.offset(0, -30), 0).0, None);
+        assert_eq!(find(&[], export, 0).0, None);
+    }
+
+    #[test]
+    fn sheets_with_the_same_bounds_go_front_to_back() {
+        let rect = ScreenRect::new(100, 100, 500, 400);
+        // Two on the window, the first with one as large on it.
+        let sheets = [(1, 0, rect), (2, 1, rect), (3, 0, rect)];
+        let nth = |n| find(&sheets, rect, n);
+        assert_eq!(nth(0).0, Some(2), "a sheet's own sheet is in front of it");
+        assert_eq!(nth(1).0, Some(1));
+        assert_eq!(nth(2).0, Some(3));
+        // Past the last: the rest is left for the next window's sheets.
+        assert_eq!(nth(4), (None, 1));
+    }
+
+    #[test]
+    fn sheets_on_themselves_end() {
+        let rect = ScreenRect::new(100, 100, 500, 400);
+        assert_eq!(find(&[(0, 0, rect)], rect.offset(50, 0), 0).0, None);
+    }
 
     #[test]
     fn menus_match_windows_by_overlap_below_the_margin() {

@@ -2,6 +2,90 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-078 · 2026-12-16 · The Windows desktop is never a gap, so vision puts no hints on the wallpaper
+
+- **Context:** you pressed the hotkey on the desktop on 2026-12-16 and got hints that matched no file or folder. The log had 366 hints over two monitors: 79 from accessibility (37 in the desktop, 42 in the taskbars) and 287 from vision. The desktop is a window like any other to `compose`, so all the wallpaper between the icons was a gap (D-041), and vision takes a photo's shapes for labels and icons. With that many hints, 296 of the 366 labels had three letters; 79 hints need no more than two.
+- **Options:**
+  - Raise vision's threshold. Over four photos, 439 of the wrong hints came from the icon rule, at a confidence of 0.60–0.70, so this would end that rule in every app.
+  - Teach the detector what a photo is. Keeping hints out of shaded 3D areas was much the same, and was measured not to work (PLAN.md, M2 step 3).
+  - Count the desktop's rectangle as known when it is walked. A desktop never walked would still be a gap.
+  - Never count the desktop as a gap, told by its window class when the windows are listed.
+- **Measurements:**
+  - **`hootkey-bench run`** on four Windows Spotlight photos, each as a `Progman` window without icons, at 150%: `main` at 8e3cbcf, then this change. The window is our light canvas fixture, 1920 × 1200, which accessibility knows nothing of. Hints, summed over the four photos:
+
+    | | 3840 × 2160, before / after | 2560 × 1600, before / after |
+    | --- | --- | --- |
+    | Bare wallpaper | 795 / 0 | 677 / 0 |
+    | Under a window: on the wallpaper | 397 / 0 | 309 / 0 |
+    | Under a window: in the window | 403 / 478 | 460 / 478 |
+
+    The wallpaper also took places from the window above it: a monitor gets at most 200 vision hints, and on one photo the window had 73 of its 120.
+  - **The hotkey path:** listing the windows now reads each listed window's class. One read took 0.6 µs at p50 and 0.8 at most at p99 (three runs of 200,000, release build, i7-12700H), so 40 windows would take about 0.02 ms.
+  - **Unit tests:** 4 new ones, on all three OSes. The desktop gives no gap walked, never walked or after a failed walk, and keeps its icons' elements; windows above it, walked or not, keep their gaps; the classes; and the bench's masks. With the rule taken out, the first two fail.
+- **Decision:** the desktop is never a gap.
+  - **What the desktop is:** a top-level window of class `Progman`, or `WorkerW`, which some Windows versions move the icons to. `desk::list` sets `WindowNow::desktop` from the class, so it holds whether or not the desktop has been walked.
+  - **`compose` treats its visible area as if no window showed there.** Its elements, its known areas and `complete` are as before, so the icons keep their hints.
+  - **The background loop follows:** `gaps()` composes from the same list, so vision no longer reads tiles that show only the desktop.
+  - **The bench has the same rule,** so its counts match what Hootkey shows.
+
+  Accepted by the user on 2026-12-16.
+- **What is lost:**
+  - Controls drawn on the desktop that accessibility doesn't report, as some wallpaper apps might have, get no hints.
+  - A window's edge over the desktop can be up to one cell (8 logical px) short as a gap, as next to something known (D-041). A target of 16 × 16 logical px or more still has its middle in a gap.
+- **The Mac:** nothing changes. It has no vision yet, and its window list leaves Finder's desktop out, so that is no gap already. If Finder's desktop is listed one day, for its icons' hints, it needs `desktop: true`.
+- **Not measured:** a hotkey press on the real desktop with this change, and a Windows version that shows the icons in a `WorkerW`.
+
+## D-077 · 2026-12-13 · A provider that has nothing for a monitor says so, and the engine counts all of that monitor as a gap, so vision's hints still show there
+
+- **Context:** #82, from the code review of `main` at 0726eab on 2026-12-12. When accessibility had nothing for a monitor, its provider returned a snapshot that read as complete with no gaps. Vision's merge keeps a box only in a gap, so vision's hints on that monitor went too, and nothing said why. It came in three ways:
+  - **A monitor the composition doesn't have:** Windows, the Mac and the mock each built `A11ySnapshot { complete: true, ..default }`. No way to reach it is known today: the provider and the engine are built from the same monitors, and `compose` gives each monitor one snapshot.
+  - **The Mac's failed window listing:** `listing()` was `try_listing().unwrap_or_default()`, an empty desktop.
+  - **Windows' failed window listing:** `all_windows` dropped `EnumWindows`' error, so a failed enumeration was an empty or short list.
+
+  A press with nothing to hint wrote no line to `invokes.jsonl`, so where vision found nothing either, no line said why.
+- **Options:**
+  - **(a)** A state on the snapshot in place of `complete`, as `Composed { complete } | Unavailable(why)`. The unavailable state would still carry elements, known areas and gaps.
+  - **(b)** `snapshot()` returns a snapshot or why it has none, and the snapshot stays as it is: as a `Result`, or as a named enum of the same shape.
+  - **(c)** A field `unavailable: Option<why>` beside `complete`, so "unavailable, complete, with elements" could be built.
+  - The reason: a closed enum, or text.
+  - A monitor the mock was never given: composed and empty, as before; or unavailable, as the real providers say.
+  - A press with nothing to hint: a line in `invokes.jsonl`; or a warning in the app log only.
+- **Measurements:**
+  - **Unit tests:** 10 new ones run on all three OSes, one replacing an old one, and 3 changed. The engine with the mock: an unavailable monitor keeps vision's boxes anywhere on it, under the usual confidence rule, while a monitor accessibility has keeps them only in its gaps, and the invoke says which monitor and why (1); a press with nothing to hint keeps its stats, with the monitors in the invoke's order (1), and takes no older invoke's late frame for its own (1); the list of unavailable monitors keeps its order and its first 8 (1). The mock: a monitor never given is `UnknownMonitor`, one given nothing is composed and complete, and one set unavailable stays so until it is given elements again (3). The invoke log: the new field round-trips and is left out without it, the engine's list becomes display numbers and names, and the report counts presses with nothing and where accessibility was unavailable (3). **A mutation check:** with the whole-monitor gap taken out, with `complete()` ignoring the unavailable monitors, with a press with nothing to hint keeping no stats, or with no unavailable monitor recorded, one or two of the engine's tests fail each time.
+  - **Times, `measure-run.ps1 -PerCase 30`,** 2026-12-13, in two hands-off runs you approved, back to back: a release build of `main` at 0726eab, then one of this change. One monitor was connected (display 1, 2560 × 1600), so each run had 90 invokes, 30 a window, all with hints and none incomplete, with 295 and 297 hints at p50. Gaze was off.
+
+    | | `main`, p50 / p95 / max | This change, p50 / p95 / max |
+    | --- | --- | --- |
+    | Snapshots | 1.5 / 4.3 / 16.6 ms | 1.6 / 3.0 / 4.2 ms |
+    | Listing windows | 0.5 / 1.0 / 2.6 ms | 0.6 / 0.9 / 1.2 ms |
+    | Composing | 0.9 / 2.0 / 4.2 ms | 1.0 / 2.3 / 3.2 ms |
+    | Merge and labels | 0.2 / 0.3 / 2.6 ms | 0.2 / 0.3 / 0.4 ms |
+    | Hotkey to compositor (t1) | 5.0 / 11.7 / 19.0 ms | 5.3 / 12.5 / 15.1 ms |
+    | Hotkey to screen (t2) | 12.7 / 23.8 / 39.2 ms | 14.3 / 27.8 / 33.1 ms |
+
+    The steps this change touches, the snapshots and the merge, moved within noise. t2 is 1.6 ms slower at p50 and 4.0 at p95, all of it after t1: from the compositor to the screen took over 14 ms in 20 of this change's invokes, 11 of them in a row in Explorer's case, against 5 of `main`'s. After a show the app does the same work in the same order as before, so this is likely the screen's doing, not the change's, but one run each doesn't prove it.
+- **Decision:** (b), as a `Result`.
+  - **`AccessibilityProvider::snapshot` returns `Result<Arc<A11ySnapshot>, Unavailable>`.** Nothing is ever unavailable because of `compose`. It is unavailable only when a provider has no composition at all, or one without the monitor. So `A11ySnapshot` and `Composition` stay as they are, and `complete` still means only "the refresh hit its time limit". `Result` is the language's own type for a value or why not.
+  - **`Unavailable` is closed:** `NoWindowList` (the system gave no list, so nothing was composed) and `UnknownMonitor`. The invoke log names them `no_window_list` and `unknown_monitor`.
+  - **`A11ySnapshot` has no `Default`.** An empty snapshot says the monitor has nothing on it, the answer a failed provider gave. With a `Default`, `unwrap_or_default()` on the `Result` would bring the bug back, as it brought it on the Mac. `A11ySnapshot::empty(taken_at, generation)` builds a composed, complete one with nothing on it.
+  - **No list isn't no windows,** on both platforms, as `under` already had it on the Mac (D-064):
+    - **The Mac:** `desk::listing()` is gone. The hotkey's composition and `compose_now` use `try_listing()`. `list()`, for the rest, still reads a missing list as empty.
+    - **Windows:** `desk::try_list()` returns `EnumWindows`' error. Our callback never stops the enumeration, so an error is the enumeration's own, and the windows listed before it are thrown away: a short list would read as fewer gaps. `compose_now` returns it as `NoWindowList`, and logs a warning that names the error. The worker's relist and `inspect` still read it as an empty list.
+    - **Vision's background loop is unchanged.** When the worker's listing fails, `gaps()` keeps the last gaps it composed, and the loop goes on reading those. It reads all of a monitor only when there are none yet. So on a press with no window list, vision is up to date only in the last gaps. Elsewhere on the monitor it has only what it read there before, if anything, and that can be out of date.
+    - **The wallpaper** is never a gap (D-078), but only the window list tells where it is. Without one, a box vision has there is kept.
+    - Each provider keeps one answer per press, a composition or a failed listing, so all the monitors of one press are answered from one listing, as before.
+  - **The engine counts all of an unavailable monitor as a gap,** in its own physical pixels (D-001), with nothing known. Vision's boxes are kept anywhere on it under the usual rules, as on a window never walked (D-047). That monitor's elements went with its snapshot.
+  - **`InvokeStats` stays `Copy`:** `composed_complete` (no composed snapshot hit its time limit), and `unavailable`, up to 8 monitors with why, in the invoke's order, as many as the choice keeps (`MonitorOrder::MAX`). `complete()` is worked out from both, so they can't disagree.
+  - **The mock answers a monitor it was never given with `UnknownMonitor`,** as the real providers do, and `set_unavailable` sets either reason. No test relied on the old default: the rig gives both its monitors.
+  - **The invoke log** (`invokes.jsonl`):
+    - **`a11y_unavailable`:** the monitors by display number, and why, as `[{"display":2,"why":"no_window_list"}]`. It is left out when accessibility had every monitor, and older lines read as none.
+    - **`complete`** is false too when a monitor was unavailable.
+    - **A press with nothing to hint writes a line,** with outcome `nothing` and 0 hints. Its step times run up to vision; labels, the show and the marks didn't run, so they are 0 ms. It drew nothing, so it has no t1 or t2: a frame that comes after it is an older invoke's, drawn late (`InvokeStats::first_frame`). `hootkey report` counts only lines with hints for its times, so those don't move.
+    - **`hootkey report`** says how many presses had nothing to hint, and in how many invokes accessibility was unavailable, on how many monitors, by reason.
+
+  Accepted by the user on 2026-12-13.
+- **Not measured:** a failed `CGWindowListCopyWindowInfo` or `EnumWindows`. Neither can be caused by hand, and nothing stands in for either in a test, so the providers' changes were checked by lint and review only, and the engine's with the mock. No real trigger of `UnknownMonitor` is known, so #82's manual check, an invoke right after plugging in a monitor, wasn't made. The Mac's hotkey path wasn't timed: its change is `listing()` to `try_listing()`, the same call with its result checked.
+
 ## D-075 · 2026-12-13 · Rule D stays on the Mac, Obsidian is woken by default, and Spotify is the Mac's app with a thin tree
 
 - **Context:** M3's step 10 asks whether rule D (D-047) holds for the Mac's roles, settles Obsidian's setting (open question 9: woken, in `Config::wake` by default, answered 2026-12-04 from Spike H's counts alone), and gives the Mac its first corpus. On the Mac, roles map to Hootkey's kinds by the role table (step 5): a group, a split group, a scroll area and the like have no kind, as a UIA pane has none, so D's "small leaf of no kind with no action" is the Mac's group with nothing inside and no action.
@@ -43,6 +127,31 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   Accepted by the user on 2026-12-13.
 - **Not decided here:** walking MenuBarAgent's bar deeper (`walk.rs` already knows its items are at depth 3), so that Apple's status items get accessibility hints and vision isn't needed there; and giving the other display's menu bar the active one's elements. Vision hints both today.
 - **Not measured:** light mode; other states of the apps, such as Finder's other views and menus open; Spotify's other pages; Chrome with a page that has a `<canvas>`; how many of vision's hints a person would use, beyond whether they land on a control; Obsidian with a vault larger than this one.
+
+## D-073 · 2026-12-12 · On Windows, the watchdog gives back a grab the main thread stops answering in, and hides the hints with it, from its own thread; nothing ends the process
+
+- **Context:** D-033 gave the Mac a watchdog and left Windows "until M2 ends". Windows' keyboard hook has a thread of its own too, and grabs at the hotkey before the main thread has done anything, so a hung main thread swallowed every key until the process ended. `exits.rs`'s stall watch only logged `stuck` and `unstuck`, after 15 s. Issue #80, from the code review of `main` at 0726eab.
+- **Options:**
+  - With hints up: end the process, as the Mac does, through `TerminateProcess`; or hide them from the watchdog's thread. Windows allows that, as each monitor's overlay has a render thread of its own that takes its commands through a channel.
+  - When to hide them: after 12 checks (3 s), where the Mac ends; or with the release, after 4 (1 s). Once the grab is released, keys go to the app under the hints, so the labels can't be used.
+  - The main thread's answer: the one-second timer that raised the beat; or a message posted for each question. Windows makes `WM_TIMER` only when the queue is empty, so at 250 ms the timer would miss checks during an ordinary grab, and the watchdog would release it.
+- **Measurements:**
+  - **The hang check,** 2026-12-12, a release build with `--features stall` and the user's config, with the user's OK. A script injected Caps Lock, and asked Windows every 50 ms whether an injected left Shift went down: a key the hook swallows never does. One run of each case.
+    - Hints up, then `hootkey stall`: Shift got through 1,246 ms after `hootkey stall` was started, counting that process's own start. `exits.jsonl` had `stuck`, then `released` 265 ms later ("the keyboard and the hints, after 4 checks without an answer"), then `unstuck` ("after 7 checks") 20.0 s after that. A screenshot after Shift got through, with the main thread still held, showed no hints. Once the main thread answered, the invoke ended with the outcome `released`.
+    - `hootkey stall`, then the hotkey 1 s later: Shift was swallowed at first and got through 1,091 ms after the hotkey. `released` said "the keyboard", and `unstuck` came 20.0 s later. The hints the held-up hotkey put up once the main thread answered were cancelled with the outcome `released`.
+    - Caps Lock's state was the same after both.
+  - **Unit tests,** run on Windows, and linted for Linux and the Mac. The watchdog's tests run with both ways of taking hints down: a main thread that answers is left alone. With `Hints::Hide`, a hung one with the keyboard grabbed and hints up is logged `stuck` after 3 checks and released, keyboard and hints, after 4; it is never ended, and once the main thread answers, `unstuck` is logged. Hints up without a grab are released alone after 4. With `Hints::End`, the Mac's results are as before. `GrabRelease` ends a `WinKeyboard`'s grab, and the overlay's `Hider` says when hints, a dot or a note are up, and sends each render thread a hide.
+- **Decision:**
+  - **The grab goes as on the Mac (D-033):** after 4 checks at 250 ms without an answer (1 s), the watchdog releases it, and again at each check if the hotkey grabs again during the stall. The hook's waker wakes the watchdog when a grab starts. Idle, a stall is only logged, after 3 checks at 5 s.
+  - **Hints, calibration's dot and its note are hidden in the same check,** from the watchdog's thread: the overlay's `Hider` sends a hide straight to each monitor's render thread. Nothing ends the process, so a Hootkey whose main thread comes back goes on. The line in `exits.jsonl` is `released`, which says what went: the keyboard, the keyboard and the hints, or the hints. Windows writes no `ended`. Hiding, and hiding with the release, chosen by the user on 2026-12-12.
+  - **The platform-free watchdog takes the platform's way with hints:** `Hints::End` for the Mac, `Hints::Hide` for Windows. `Watched::end` became `take_down`, which ends the process on the Mac and hides the hints on Windows.
+  - **The main thread answers a posted `WM_APP` message** in the window procedure, so it answers in a nested loop such as the tray menu too. The timer no longer raises the beat.
+  - **Once the main thread answers again,** at the end of its next pump, after the key presses waiting: unless the hotkey has grabbed again since, a calibration ends, and hints up are cancelled with the invoke outcome `released`. That includes hints a hotkey pressed during the stall put up without a grab.
+  - **`exits::Stall` is gone:** the watchdog does its work on both platforms.
+  - **`hootkey stall`, with the `stall` feature,** asks the running Hootkey to hold its main thread for 20 s, as SIGUSR1 does on the Mac. It is never in a build for use.
+
+  Accepted by the user on 2026-12-12.
+- **Not measured:** a real hang, rather than a main thread held in a sleep; whether 1 s feels right on Windows; how long the hints a held-up hotkey puts up stay before they go. A main thread that never comes back leaves a Hootkey whose tray doesn't answer, and whose hotkey swallows keys until the next check, at most 250 ms; `stuck` in `exits.jsonl` says so.
 
 ## D-072 · 2026-12-11 · Caps Lock is the hotkey on every platform: on the Mac, Hootkey maps it to F18 in `UserKeyMapping` while its tap listens, and puts it back however it ends
 
@@ -1566,7 +1675,7 @@ Chosen by the user on 2026-12-02, and the rule's numbers accepted the same day.
 - **Options:** release the grab only while hints are up; release it whenever it's grabbed; end the process in either case.
 - **Measurements:** none of a real hang, and the times are still a first guess. The watchdog's tests, 2026-11-27, on Linux and the Mac: a main thread that answers is left alone; a hung one with the keyboard grabbed and hints up is logged `stuck` after 3 checks, released after 4 and ended after 12; a grab that starts while the watchdog sleeps its idle pace wakes it.
 - **Decision:** after 4 checks at 250 ms without an answer (1 s), the grab is released whenever it's held, and again at each check if the hotkey grabs again during the hang. After 12 (3 s) with hints up, the process ends through `_exit`: a normal exit runs cleanup that might wait on the hung main thread, and an abort may bring up macOS's crash dialog. Idle, a stall is only logged, after 3 checks at 5 s, as on Windows. Checks are counted, not timed, so standby doesn't look like a hang. The tap's waker wakes the watchdog when a grab starts. Chosen by the user on 2026-11-27.
-- **Not measured:** a real hang; whether 1 s and 3 s feel right in use. Windows has the same risk, since its hook has a thread of its own too; left until M2 ends.
+- **Not measured:** a real hang; whether 1 s and 3 s feel right in use. Windows has the same risk, since its hook has a thread of its own too; left until M2 ends. (D-073 gave Windows the watchdog, which hides the hints rather than ending the process.)
 
 ## D-032 · 2026-11-26 · On macOS, keys come from an event tap; the hotkey is ⌘⇧Space
 
