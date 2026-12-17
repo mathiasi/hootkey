@@ -5,15 +5,21 @@
 //! own ([`CaptureThread`]). A frame says only what changed. Pixels are read
 //! apart from it, on another thread, through a [`PixelReader`]: the stream
 //! keeps a copy of the screen that a reader can read while the capture
-//! thread waits for the next frame (D-034).
+//! thread waits for the next frame (D-034), or holds the system's newest
+//! image (D-050).
 //!
-//! Backends: DXGI Desktop Duplication on Windows ([`win`], D-010, D-034).
-//! The Mac's and Linux's come in M3 and M6; until then they have the mock.
+//! Backends: DXGI Desktop Duplication on Windows (`win`, D-010, D-034), and
+//! ScreenCaptureKit on the Mac (`mac`, D-050). Linux's comes in M6; until
+//! then it has the mock.
 
 use std::time::Duration;
 
 use hootkey_core::{Monitor, MonitorId, Rect, Timestamp};
 
+#[cfg(any(test, target_os = "macos"))]
+mod held;
+#[cfg(target_os = "macos")]
+pub mod mac;
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
 mod pixels;
@@ -55,9 +61,9 @@ pub trait MonitorStream: Send {
 }
 
 pub trait PixelReader: Send {
-    /// Copies `areas` of the newest image into `out`, in one GPU read, and
-    /// returns when that image was put on screen. Areas are clipped to the
-    /// monitor, and those outside it are left out of `out`.
+    /// Copies `areas` of the newest image into `out`, all from that image,
+    /// and returns when it was put on screen. Areas are clipped to the
+    /// image, and those outside it are left out of `out`.
     fn read(&mut self, areas: &[Rect], out: &mut PixelBuffer) -> Result<Timestamp, CaptureError>;
 }
 
@@ -67,6 +73,8 @@ pub struct Frame<'a> {
     pub monitor: MonitorId,
     /// When this image was put on screen.
     pub presented_at: Timestamp,
+    /// The image's size. Dirty rects and reads are in its pixels, which are
+    /// the monitor's own on Windows and its points on the Mac.
     pub size_px: (u32, u32),
     /// What changed since the last frame, move rects at both ends included.
     /// The whole screen for the first image after capture opens.

@@ -49,6 +49,47 @@ pub fn whole_image_pays(areas: &[Rect], size: (u32, u32)) -> bool {
     screen > 0 && wanted as f64 >= screen as f64 * WHOLE_IMAGE_SHARE
 }
 
+/// A dirty rect the system gave in fractions of a pixel, as the whole pixels
+/// it touches and `by` more on each side, clipped to the image. At points,
+/// macOS's dirty rects miss a pixel at their edges, where the window
+/// server's scaling spreads a change into the next point (D-050).
+pub fn grown((x, y, w, h): (f64, f64, f64, f64), by: u32, size: (u32, u32)) -> Option<Rect> {
+    // Also false for a NaN, which has no pixels.
+    if !(w > 0.0 && h > 0.0) {
+        return None;
+    }
+    let by = f64::from(by);
+    // `as` saturates, so a rect far outside clips like any other.
+    let (left, top) = ((x.floor() - by) as i32, (y.floor() - by) as i32);
+    let (right, bottom) = (((x + w).ceil() + by) as i32, ((y + h).ceil() + by) as i32);
+    let all = Rect::new(left, top, right.abs_diff(left), bottom.abs_diff(top));
+    clip(&all, size)
+}
+
+/// The box around `areas`, or `None` if there are none.
+pub fn around(areas: &[Rect]) -> Option<Rect> {
+    let mut areas = areas.iter().filter(|a| a.w > 0 && a.h > 0);
+    let first = areas.next()?;
+    let edges = |r: &Rect| {
+        (
+            r.x,
+            r.y,
+            r.x.saturating_add_unsigned(r.w),
+            r.y.saturating_add_unsigned(r.h),
+        )
+    };
+    let (left, top, right, bottom) = areas.fold(edges(first), |a, r| {
+        let b = edges(r);
+        (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))
+    });
+    Some(Rect::new(
+        left,
+        top,
+        right.abs_diff(left),
+        bottom.abs_diff(top),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,5 +167,43 @@ mod tests {
             Some(Rect::new(0, 8, 6, 10))
         );
         assert_eq!(clip(&Rect::new(100, 0, 10, 10), (100, 100)), None);
+    }
+
+    #[test]
+    fn a_dirty_rect_grows_to_whole_pixels_and_a_pixel_more() {
+        assert_eq!(
+            grown((10.0, 20.0, 30.0, 40.0), 1, SCREEN),
+            Some(Rect::new(9, 19, 32, 42))
+        );
+        assert_eq!(
+            grown((10.4, 20.6, 1.0, 1.0), 1, SCREEN),
+            Some(Rect::new(9, 19, 4, 4))
+        );
+    }
+
+    #[test]
+    fn a_grown_rect_stays_on_the_screen() {
+        assert_eq!(
+            grown((0.0, 0.0, 2560.0, 1440.0), 1, SCREEN),
+            Some(Rect::new(0, 0, 2560, 1440))
+        );
+        assert_eq!(grown((3000.0, 0.0, 10.0, 10.0), 1, SCREEN), None);
+    }
+
+    #[test]
+    fn an_empty_or_broken_rect_grows_to_nothing() {
+        assert_eq!(grown((5.0, 5.0, 0.0, 10.0), 1, SCREEN), None);
+        assert_eq!(grown((5.0, 5.0, f64::NAN, 10.0), 1, SCREEN), None);
+    }
+
+    #[test]
+    fn the_box_around_areas_holds_them_all() {
+        let areas = [
+            Rect::new(224, 0, 256, 256),
+            Rect::new(0, 224, 256, 256),
+            Rect::new(900, 900, 0, 5),
+        ];
+        assert_eq!(around(&areas), Some(Rect::new(0, 0, 480, 480)));
+        assert_eq!(around(&[]), None);
     }
 }
