@@ -36,7 +36,9 @@
 //! Capture itself is switched by the power policy ([`crate::power`]):
 //! [`Vision::apply`] sets each monitor's [`Switch`]. While a monitor's
 //! capture is closed or parked, its tiles are blind: they give nothing at
-//! the hotkey until a read sees the screen again.
+//! the hotkey until a read sees the screen again. So are they once its
+//! stream ended by itself, which the switch tells ([`Switch::take_lost`]):
+//! nothing is read in the background until its next frame.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -304,6 +306,9 @@ struct MonitorState {
     read_from: Vec<Option<Arc<WindowStack>>>,
     press: Press,
     hold: Hold,
+    /// The stream ended by itself, with its switch open, and no frame has
+    /// come since: there is no image to read.
+    ended: bool,
 }
 
 /// The newest hotkey that a monitor was refreshed at.
@@ -349,7 +354,22 @@ struct Watched {
     /// in.
     image: (u32, u32),
     switch: Switch,
+    /// Locked with [`Watched::state`].
     state: Mutex<MonitorState>,
+}
+
+impl Watched {
+    /// Its state, which knows by then if its stream ended by itself. That is
+    /// taken with the state locked, so that whoever takes it has it in there
+    /// before the next stream's first frame.
+    fn state(&self) -> MutexGuard<'_, MonitorState> {
+        let mut s = lock(&self.state);
+        if let Some(at) = self.switch.take_lost() {
+            s.cache.lost(at);
+            s.ended = true;
+        }
+        s
+    }
 }
 
 /// When the worker wakes. A sink or a call may only make it sooner.
@@ -432,7 +452,7 @@ impl Shared {
             return;
         };
         let due = {
-            let mut s = lock(&w.state);
+            let mut s = w.state();
             // Our hints may be in it: from the show until a frame put on
             // screen `hide_margin` after the hide, which frees the monitor.
             let ours = match s.hold {
@@ -448,6 +468,7 @@ impl Shared {
                 s.cache.frame(frame.presented_at, frame.dirty);
                 s.hold = Hold::Free;
             }
+            s.ended = false;
             match s.hold {
                 Hold::Free => s.cache.next_due(),
                 _ => None,
@@ -463,13 +484,13 @@ impl Shared {
 
     fn hints_shown(&self) {
         for w in &self.monitors {
-            lock(&w.state).hold = Hold::Shown;
+            w.state().hold = Hold::Shown;
         }
     }
 
     fn hints_hidden(&self, at: Timestamp) {
         for w in &self.monitors {
-            let mut s = lock(&w.state);
+            let mut s = w.state();
             if s.hold == Hold::Shown {
                 s.hold = Hold::Hidden { at };
             }
@@ -501,7 +522,7 @@ impl Shared {
         // Here rather than on the worker, which may be busy: so that what it
         // meant to read is known even if it never gets to it.
         let (ids, why) = {
-            let mut s = lock(&w.state);
+            let mut s = w.state();
             let ids = s.cache.on_demand(cursor);
             let why = s.cache.why(&ids, at);
             s.press = Press::default();
@@ -581,7 +602,7 @@ impl Shared {
         };
         let refresh = self.wait_for(i);
         let (stay, gone, s) = {
-            let mut state = lock(&self.monitors[i].state);
+            let mut state = self.monitors[i].state();
             let state = &mut *state;
             let s = f64::from(state.cache.scale());
             if refresh.is_some()
@@ -718,6 +739,7 @@ impl Vision {
                     press: Press::default(),
                     cache,
                     hold: Hold::Free,
+                    ended: false,
                 }),
             });
             let tap = tap(stream.as_ref());
@@ -811,7 +833,7 @@ impl Vision {
         self.shared
             .monitors
             .iter()
-            .map(|w| lock(&w.state).cache.repeating())
+            .map(|w| w.state().cache.repeating())
             .sum()
     }
 
@@ -826,7 +848,7 @@ impl Vision {
                 let was_open = w.switch.is_open();
                 w.switch.set(*capture);
                 if was_open && !w.switch.is_open() {
-                    lock(&w.state).cache.lost(Timestamp::now());
+                    w.state().cache.lost(Timestamp::now());
                 }
             }
         }
@@ -1026,9 +1048,9 @@ impl Worker {
             // `hints_hidden` wakes the worker.
             return Err(None);
         }
-        // Closed or parked: the first image after it opens comes as a frame,
-        // all dirty, and wakes the worker.
-        if !w.switch.is_open() {
+        // Closed, parked or ended: the first image after it opens comes as a
+        // frame, all dirty, and wakes the worker.
+        if !w.switch.is_open() || s.ended {
             return Err(None);
         }
         if let Some(until) = self.failed_until[i]
@@ -1047,7 +1069,7 @@ impl Worker {
         next: &mut Option<Timestamp>,
     ) -> Option<(Vec<TileId>, Vec<Rect>)> {
         let w = &self.shared.monitors[i];
-        let mut s = lock(&w.state);
+        let mut s = w.state();
         if let Err(later) = self.readable(i, &mut s, now) {
             *next = earliest(*next, later);
             return None;
@@ -1062,8 +1084,8 @@ impl Worker {
 
     fn next_due(&self, i: usize) -> Option<Timestamp> {
         let w = &self.shared.monitors[i];
-        let s = lock(&w.state);
-        if s.hold != Hold::Free || !w.switch.is_open() {
+        let s = w.state();
+        if s.hold != Hold::Free || !w.switch.is_open() || s.ended {
             return None;
         }
         let due = s.cache.next_due()?;
@@ -1102,7 +1124,7 @@ impl Worker {
                 continue;
             }
             let areas: &[Rect] = gaps.as_deref().unwrap_or(std::slice::from_ref(&w.screen));
-            lock(&w.state).cache.watch(areas);
+            w.state().cache.watch(areas);
             self.gaps[i] = gaps;
         }
     }
@@ -1167,7 +1189,7 @@ impl Worker {
         let src = self.buf.iter().find(|p| p.area == *area)?;
         let start = Instant::now();
         let (bounds, scale) = {
-            let s = lock(&w.state);
+            let s = w.state();
             (s.cache.bounds(id), s.cache.capture_scale())
         };
         let image = TileImage {
@@ -1180,7 +1202,7 @@ impl Worker {
         pixels::downscale_from(&image, origin, scale, bounds, &mut self.px);
         let hash = pixels::hash(&self.px);
         let cached = {
-            let mut s = lock(&w.state);
+            let mut s = w.state();
             let cached = s.cache.lookup(id, read, hash) == Lookup::Cached;
             if cached {
                 s.read_from(id, read, from);
@@ -1211,7 +1233,7 @@ impl Worker {
         }
         let found = std::mem::take(&mut self.found);
         {
-            let mut s = lock(&w.state);
+            let mut s = w.state();
             s.cache.store(id, read, hash, found);
             s.read_from(id, read, from);
         }
@@ -1273,7 +1295,7 @@ impl Worker {
         let now = Timestamp::now();
         let started = now.duration_since(ask.at);
         let (areas, hold, lost) = {
-            let s = lock(&self.shared.monitors[i].state);
+            let s = self.shared.monitors[i].state();
             let areas: Vec<Rect> = ids.iter().map(|&id| s.cache.area_px(id)).collect();
             (areas, s.hold, s.cache.lost_at())
         };

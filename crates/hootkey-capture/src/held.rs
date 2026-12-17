@@ -19,7 +19,8 @@
 //! - **A stream that ends by itself,** or never sends an image, is let go,
 //!   and a new one is made as [`Retry`] says. One the user refuses, with the
 //!   system's permission or its own way to stop it, stays off until the
-//!   switch next opens.
+//!   switch next opens. Either way the switch is told
+//!   ([`Switch::report_lost`]), as it still says open.
 
 #![forbid(unsafe_code)]
 
@@ -332,6 +333,8 @@ pub(crate) struct HeldStream<S: Source> {
     run: Run,
     /// Whether the stream ended by itself, for the log line when it's back.
     lost: bool,
+    /// When the last image was put on screen.
+    shown_at: Timestamp,
     first_image: Duration,
     dirty: Vec<Rect>,
 }
@@ -348,6 +351,7 @@ impl<S: Source> HeldStream<S> {
             stage: Stage::Off(None),
             run: Run::default(),
             lost: false,
+            shown_at: Timestamp::default(),
             first_image: FIRST_IMAGE,
             dirty: Vec::new(),
         }
@@ -364,6 +368,15 @@ impl<S: Source> HeldStream<S> {
         self.lost = false;
     }
 
+    /// Nothing is there to read, and nothing more comes, though the switch
+    /// is open.
+    fn lose(&self) {
+        self.inbox.close();
+        // The last image may be dated a few ms ahead, when it was still to
+        // be put on screen. It's from before the end all the same.
+        self.switch.report_lost(Timestamp::now().max(self.shown_at));
+    }
+
     fn start(&mut self, retry: Retry) {
         self.run = Run(self.run.0 + 1);
         self.inbox.open(self.run);
@@ -373,7 +386,7 @@ impl<S: Source> HeldStream<S> {
                 since: Instant::now(),
             },
             Err(end) => {
-                self.inbox.close();
+                self.lose();
                 self.not_opened(retry, end)
             }
         };
@@ -405,7 +418,7 @@ impl<S: Source> HeldStream<S> {
 
     /// The stream stopped by itself, or never sent an image.
     fn ended(&mut self, end: End) {
-        self.inbox.close();
+        self.lose();
         self.source.forget();
         self.stage = match (end, self.stage) {
             (end, Stage::Opening { retry, .. }) => self.not_opened(retry, end),
@@ -492,6 +505,7 @@ impl<S: Source> MonitorStream for HeldStream<S> {
                 News::Frame(shown, change) => {
                     self.opened();
                     let (size, at) = (shown.image.size(), shown.at);
+                    self.shown_at = at;
                     // Waits until it is drawn. If it can't be locked, the
                     // reader says so.
                     shown.image.rows(&mut |_| {});
@@ -887,6 +901,66 @@ mod tests {
         s.stream.first_image = Duration::ZERO;
         assert_eq!(s.next(NOW), None);
         assert_eq!(s.source.calls(), vec![Call::Start(1), Call::Forget]);
+        assert!(s.stream.switch().take_lost().is_some());
+    }
+
+    const ENDS: [fn(String) -> End; 2] = [End::Refused, End::Failed];
+
+    #[test]
+    fn a_stream_that_ends_by_itself_tells_its_switch() {
+        for end in ENDS {
+            let mut s = Setup::running();
+            let switch = s.stream.switch();
+            assert_eq!(switch.take_lost(), None);
+            let before = Timestamp::now();
+            s.inbox.end(s.stream.run, end("gone".into()));
+            assert_eq!(s.next(NOW), None);
+            let lost = switch.take_lost().unwrap();
+            assert!((before..=Timestamp::now()).contains(&lost));
+            // Once, however long it stays off.
+            assert_eq!(s.next(Duration::from_millis(50)), None);
+            assert_eq!(switch.take_lost(), None);
+            assert!(switch.is_open());
+        }
+    }
+
+    #[test]
+    fn an_end_is_never_before_the_last_image() {
+        for end in ENDS {
+            let mut s = Setup::running();
+            // The Mac says when a frame will be on screen, so its time may
+            // still be to come.
+            let shown = Timestamp::now().saturating_add(Duration::from_secs(60));
+            s.send(0, shown.0, None);
+            assert!(s.next(SOON).is_some());
+            s.inbox.end(s.stream.run, end("gone".into()));
+            assert_eq!(s.next(NOW), None);
+            assert_eq!(s.stream.switch().take_lost(), Some(shown));
+        }
+    }
+
+    #[test]
+    fn a_stream_that_cannot_start_tells_its_switch() {
+        for end in ENDS {
+            let mut s = Setup::new();
+            s.source.fail([end("no".into())]);
+            assert_eq!(s.next(NOW), None);
+            assert!(s.stream.switch().take_lost().is_some());
+        }
+    }
+
+    #[test]
+    fn closing_a_stream_is_no_news() {
+        let mut s = Setup::running();
+        for closed in [Capture::Closed, Capture::Parked] {
+            s.stream.switch().set(closed);
+            assert_eq!(s.next(NOW), None);
+            s.stream.switch().set_open(true);
+            assert_eq!(s.next(NOW), None);
+            s.send(0, 9, None);
+            assert!(s.next(SOON).is_some());
+        }
+        assert_eq!(s.stream.switch().take_lost(), None);
     }
 
     #[test]

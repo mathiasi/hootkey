@@ -70,10 +70,16 @@ struct Reads {
     per_area: Arc<Mutex<Duration>>,
 }
 
-/// One frame: what changed, and the screen after it if it changed.
-struct Feed {
-    dirty: Vec<Rect>,
-    image: Option<Vec<u8>>,
+/// What a stream does next.
+enum Feed {
+    /// What changed, and the screen after it if it changed.
+    Frame {
+        dirty: Vec<Rect>,
+        image: Option<Vec<u8>>,
+    },
+    /// It ends by itself, as the Mac's may (`HeldStream`): its image goes,
+    /// it tells its switch, and it waits on.
+    End,
 }
 
 type Image = Arc<Mutex<Option<(Vec<u8>, Timestamp)>>>;
@@ -131,10 +137,15 @@ impl MonitorStream for FakeStream {
             return Ok(None);
         };
         let at = Timestamp::now();
-        if let Some(image) = feed.image {
+        let Feed::Frame { dirty, image } = feed else {
+            *lock(&self.image) = None;
+            self.switch.report_lost(at);
+            return Ok(None);
+        };
+        if let Some(image) = image {
             *lock(&self.image) = Some((image, at));
         }
-        self.dirty = feed.dirty;
+        self.dirty = dirty;
         Ok(Some(Frame {
             monitor: self.monitor,
             presented_at: at,
@@ -305,11 +316,16 @@ impl Rig {
     fn first_image(&self, id: u32) {
         let id = MonitorId(id);
         self.feeds[&id]
-            .send(Feed {
+            .send(Feed::Frame {
                 dirty: vec![Rect::new(0, 0, W, H)],
                 image: Some(self.screens[&id].clone()),
             })
             .unwrap();
+    }
+
+    /// Monitor `id`'s stream ends by itself, with its switch open.
+    fn end(&self, id: u32) {
+        self.feeds[&MonitorId(id)].send(Feed::End).unwrap();
     }
 
     /// Paints `r` in a new grey, and sends the frame.
@@ -323,7 +339,7 @@ impl Rig {
             }
         }
         self.feeds[&id]
-            .send(Feed {
+            .send(Feed::Frame {
                 dirty: vec![r],
                 image: Some(screen.clone()),
             })
@@ -351,9 +367,7 @@ impl Rig {
     fn on_demand(&self, id: u32) -> Vec<TileId> {
         let shared = &self.vision.shared;
         let i = shared.index(MonitorId(id)).unwrap();
-        lock(&shared.monitors[i].state)
-            .cache
-            .on_demand(Point::new(0, 0))
+        shared.monitors[i].state().cache.on_demand(Point::new(0, 0))
     }
 
     /// The hotkey on monitor 1, with the cursor at the top left, and as
@@ -576,7 +590,7 @@ fn a_failed_read_is_tried_again_later() {
     let rig = Rig::new(&[1], true, MockA11y::new());
     // A frame without an image: the read finds none.
     rig.feeds[&MonitorId(1)]
-        .send(Feed {
+        .send(Feed::Frame {
             dirty: vec![Rect::new(0, 0, W, H)],
             image: None,
         })
@@ -717,6 +731,62 @@ fn after_capture_closed_its_tiles_give_nothing_until_read_again() {
     rig.first_image(1);
     assert!(until(|| snapshot().boxes.len() == 24));
     assert_eq!(rig.searches(), 24);
+}
+
+#[test]
+fn after_a_stream_ended_by_itself_its_tiles_give_nothing_until_read_again() {
+    let rig = Rig::new(&[1], true, MockA11y::new());
+    rig.first_image(1);
+    assert!(until(|| rig.searches() == 24));
+    let snapshot = || rig.vision.handle().snapshot(MonitorId(1), None);
+    assert_eq!(snapshot().boxes.len(), 24);
+
+    rig.end(1);
+    assert!(until(|| snapshot().boxes.is_empty()));
+    assert_eq!(rig.vision.capture(), [(MonitorId(1), Capture::Open)]);
+    // The hotkey gets its answer, with nothing in it.
+    let got = rig.hotkey();
+    let r = got.refresh.unwrap();
+    assert_eq!((r.wanted, r.why.blind), (24, 24), "{r:?}");
+    assert_eq!((r.read, r.late), (0, 24), "{r:?}");
+    assert!(got.boxes.is_empty());
+
+    // Its next stream's first image finds the same pixels: no search.
+    rig.first_image(1);
+    assert!(until(|| snapshot().boxes.len() == 24));
+    assert_eq!(rig.searches(), 24);
+}
+
+#[test]
+fn a_monitor_whose_stream_ended_is_left_alone_until_its_next_image() {
+    let mut rig = Rig::new(&[1, 2], true, MockA11y::new());
+    rig.first_image(1);
+    rig.first_image(2);
+    assert!(until(|| rig.searches() == 48));
+    calm();
+    // As when the user stops it from the menu bar: it stays off.
+    rig.end(1);
+    assert!(until(|| {
+        let got = rig.vision.handle().snapshot(MonitorId(1), None);
+        got.boxes.is_empty()
+    }));
+    let _ = rig.vision.take_stats();
+
+    // The other monitor is still read, and the pass that does it doesn't
+    // keep trying this one.
+    rig.change(2, CARET, 0);
+    assert!(until(|| rig.searches() == 49));
+    calm();
+    let s = rig.vision.take_stats();
+    assert_eq!((s.reads, s.read_errors), (1, 0), "{s:?}");
+    calm();
+    assert_eq!(rig.vision.take_stats().wakes, 0);
+
+    rig.first_image(1);
+    assert!(until(|| {
+        let got = rig.vision.handle().snapshot(MonitorId(1), None);
+        got.boxes.len() == 24
+    }));
 }
 
 #[test]
@@ -1194,6 +1264,7 @@ fn a_tile_the_hotkey_read_too_late_is_of_its_windows_too() {
         read_from: vec![None; cache.len()],
         press: Press::default(),
         hold: Hold::Free,
+        ended: false,
         cache,
     };
     let ids: Vec<TileId> = s.cache.ids().collect();
