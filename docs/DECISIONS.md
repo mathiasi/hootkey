@@ -13,8 +13,19 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - A rule for Task View's class was ruled out, as in D-079.
 - **Measurements:**
   - **The cause, live:** on 2026-12-17, Task View opened twice, with a second copy of the accessibility provider reading both monitors about 5 times a second. In the first opening it had two of the main monitor's five thumbnails missing and two more at sizes they only had on the way, and it stayed so for the 6 s Task View was open. 134–141 of vision's boxes there counted as in a gap, 127 of 134 inside the two missing thumbnails. In the second opening all five were right, and 1–4 boxes did.
+  - **Before and after, live:** the same day, 12 openings in a run you approved, 6 with the old walks and 6 with the new, in the order old, new, new, old. Each opening was judged by a walk asked for 2 s after it, of the 11 thumbnails on both monitors:
+
+    | | Old | New |
+    | --- | --- | --- |
+    | Walks of each window without an event | 1 | 3 |
+    | Thumbnails wrong at 0.3 s, of 11 | 10 in all 6 openings | 10 in all 6 |
+    | at 0.6 s | 10 in all 6 | 0 in 5, 4 in 1 |
+    | at 0.9, 1.2, 1.6 and 2 s | 10 in all 6 | 0 in all 6 |
+
+    The second walk, about half a second after the first, always found the final places, and the third found the same. A walk took 8–44 ms, but for one of 523 ms.
+  - **Hootkey with the fix,** in the same 12 openings, one press 1.2 s after each: 0 or 1 vision hint each time, against 47–179 on 2026-12-16. The hints were ready (t1) in 9.6 ms at p50 and 11.4 at most.
   - **What (c) would cost,** from your logs of 2026-12-03 to 12-17 (6,934 minutes): 16.3 walks a minute today, and 60,355 of 115,300 found a change. So up to 8.7 more a minute, 53%, about 1 s a minute at each app's median time.
-  - **What (a) costs:** at most 3 more walks for each window seen for the first time, and usually 1. Chromium's windows already had 1. How many new windows there are isn't logged.
+  - **What (a) costs:** at most 3 more walks for each window seen for the first time: 1 if it stands still, and 2 for Task View. Chromium's windows already had 1. How many new windows there are isn't logged.
   - **Tests:** 5 new ones for the scheduler. With a fixed number of repeats, 4 of them fail.
 - **Decision:** (a), with at most 3 more walks, for every window on Windows.
   - **The first walk always gets a second,** since there is none before it to compare with. That covers the skeleton that Chromium and Electron return first, so they need no rule of their own any more.
@@ -25,7 +36,7 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **A window that was already open and animates without an event at the end,** such as a panel that slides out, or one that is shown again, such as Start. That is (c), and no such case has been measured.
   - **Task View in the default build,** as in D-079: its window isn't listed there, so it isn't walked at all.
 - **The Mac:** nothing changes. Its provider asks for no repeats.
-- **Not measured:** Task View with the fix; daily use.
+- **Not measured:** daily use; other apps that animate as they open.
 
 ## D-079 · 2026-12-16 · Vision's older results are kept with the windows they were read from, and at the hotkey a box is left out when another window is on top there now
 
@@ -37,7 +48,7 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - A rule for Task View's window class was ruled out: the taskbar's previews have the same class, and only vision can find what is in them ([K-uiaccess.md](spikes/K-uiaccess.md), section 2).
 - **Measurements:**
   - **The cause, in tests:** with a fake capture, a window switch and every tile late, all 24 of the old window's boxes were given, on the refreshed monitor and on the other one. With the rule, none are.
-  - **In a real Task View,** on 2026-12-17, with the rule, opened twice with three presses each: 29–192 hints were left out at each press, 113 and 192 of them at the first press of each opening, 0.7 and 0.2 s after Task View came up. Vision showed 0, 3, 3, 15, 1 and 1. The run before it, on 2026-12-16, still had up to 179, which led to D-080.
+  - **In a real Task View,** on 2026-12-17, with the rule, opened twice with three presses each: 29–192 hints were left out at each press, 113 and 192 of them at the first press of each opening, 0.7 and 0.2 s after Task View came up. Vision showed 0, 3, 3, 15, 1 and 1. On 2026-12-16 the same build still had up to 179, which led to D-080. With both, at 12 presses 1.2 s after Task View opened, 58–130 hints were left out and 0 or 1 shown.
   - **What (b) would cost,** from your invoke log of 2026-12-16 (n = 333 hotkeys where vision refreshed and hints were shown): at least 150 (45%) had 20 or more late tiles that had changed by something other than our hints, and at least 231 had one. Each would lose those tiles' hints, in the same window too. 6 of the 10 actions on vision hints that day were in such hotkeys; whether on a hint from a late tile isn't logged.
   - **The rule's time at the hotkey,** i7-12700H, release build: 84 tiles at 150% with 855 boxes and 40 windows, 1,000 rounds. Joining the tiles' results again is what a hotkey already does after any result changed:
 
