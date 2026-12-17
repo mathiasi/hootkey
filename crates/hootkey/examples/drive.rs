@@ -7,6 +7,7 @@
 //!   drive tree APP [DEPTH]      roles and frames in APP's windows, no text
 //!   drive run [options]         the run (see `run`'s options below)
 //!   drive ends [--out FILE]     what ends a hint session (D-064)
+//!   drive place APP DISPLAY     APP's main window filling DISPLAY, in front
 //!
 //! A process started from a shell gets the shell's app's permissions, and
 //! Claude Code's has no Accessibility, so this is built as an app of its
@@ -63,7 +64,7 @@ mod mac {
     };
     use serde_json::{Value, json};
 
-    const USAGE: &str = "usage: drive check | tree APP [DEPTH] | run [--minutes M] [--apps finder,chrome,claude] [--displays 2,1] [--latency N] [--pages DIR] [--reporter FILE] [--out FILE] | ends [--out FILE]";
+    const USAGE: &str = "usage: drive check | tree APP [DEPTH] | run [--minutes M] [--apps finder,chrome,claude] [--displays 2,1] [--latency N] [--pages DIR] [--reporter FILE] [--out FILE] | ends [--out FILE] | place BUNDLE_ID DISPLAY";
 
     pub fn main() -> ExitCode {
         let args: Vec<String> = std::env::args().skip(1).collect();
@@ -72,6 +73,7 @@ mod mac {
             Some("tree") => tree(&args[1..]),
             Some("run") => run(&args[1..]),
             Some("ends") => ends(&args[1..]),
+            Some("place") => place_app(&args[1..]),
             _ => Err(USAGE.to_string()),
         };
         // Whatever happened, no modifier stays down.
@@ -1238,6 +1240,81 @@ mod mac {
             let _ = wait_for(ms(1500), || (!menu_open(pid)).then_some(()));
         }
         seen
+    }
+
+    // --- place ---------------------------------------------------------------
+
+    /// What a placed window leaves free of its display: the menu bar's
+    /// strip at the top, and the Dock's at the bottom.
+    const MENU_BAR_STRIP: f64 = 38.0;
+    const DOCK_STRIP: f64 = 100.0;
+
+    /// `place BUNDLE_ID DISPLAY`, for arranging `hootkey-bench collect`'s
+    /// runs (M3 step 10): opens the app if it isn't running, then puts its
+    /// main window, or its largest, over display DISPLAY (from 1, left to
+    /// right) less the menu bar's and the Dock's strips, and brings it to
+    /// the front. Prints the executable name and the frame.
+    fn place_app(args: &[String]) -> Result<(), String> {
+        let [app, display] = args else {
+            return Err(USAGE.to_string());
+        };
+        let n: usize = display
+            .parse()
+            .ok()
+            .filter(|&n| n >= 1)
+            .ok_or("DISPLAY: 1 for the leftmost, 2 for the next")?;
+        let mut all = displays()?;
+        all.sort_by(|a, b| a.frame.x.total_cmp(&b.frame.x));
+        let d = all
+            .get(n - 1)
+            .ok_or_else(|| format!("there are {} displays", all.len()))?;
+        let opened = Command::new("/usr/bin/open")
+            .args(["-b", app])
+            .status()
+            .map_err(|e| format!("open: {e}"))?;
+        if !opened.success() {
+            return Err(format!("open -b {app} failed"));
+        }
+        let pid = wait_for(Duration::from_secs(15), || {
+            windows()
+                .iter()
+                .find(|w| {
+                    w.layer == 0
+                        && w.alpha > 0.0
+                        && hootkey_a11y::mac::inspect::bundle_id(w.pid).as_deref()
+                            == Some(app.as_str())
+                })
+                .map(|w| w.pid)
+        })
+        .ok_or_else(|| format!("{app} has no window on screen"))?;
+        let ax = El::app(pid);
+        let window = wait_for(Duration::from_secs(5), || {
+            ax.el("AXMainWindow").or_else(|| {
+                ax.els("AXWindows")
+                    .into_iter()
+                    .filter_map(|w| w.frame().map(|f| (w, f.w * f.h)))
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(w, _)| w)
+            })
+        })
+        .ok_or_else(|| format!("{app} has no accessibility window"))?;
+        let want = Frame {
+            x: d.frame.x,
+            y: d.frame.y + MENU_BAR_STRIP,
+            w: d.frame.w,
+            h: d.frame.h - MENU_BAR_STRIP - DOCK_STRIP,
+        };
+        let set = window.set_frame(want);
+        raise(&ax, &window);
+        let got = window.frame();
+        println!(
+            "{}: asked {}, got {}{}",
+            exe(pid),
+            want.json(),
+            got.map_or_else(|| "no frame".into(), |f| f.json().to_string()),
+            if set { "" } else { " (a set failed)" }
+        );
+        Ok(())
     }
 
     // --- run: Finder --------------------------------------------------------

@@ -11,9 +11,12 @@ use std::ptr::{self, NonNull};
 use std::time::Duration;
 
 use objc2_application_services::{
-    AXCopyMultipleAttributeOptions, AXError, AXUIElement, AXValue, AXValueType,
+    AXCopyMultipleAttributeOptions, AXError, AXIsProcessTrustedWithOptions, AXUIElement, AXValue,
+    AXValueType, kAXTrustedCheckOptionPrompt,
 };
-use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFString, CFType, CGPoint, CGSize};
+use objc2_core_foundation::{
+    CFArray, CFBoolean, CFDictionary, CFRetained, CFString, CFType, CGPoint, CGSize,
+};
 
 use crate::geom::ScreenRect;
 
@@ -51,6 +54,18 @@ impl std::fmt::Debug for SendElement {
 pub fn is_trusted() -> bool {
     // SAFETY: takes no arguments and only reads.
     unsafe { objc2_application_services::AXIsProcessTrusted() }
+}
+
+/// [`is_trusted`], but when this process isn't allowed, macOS lists it
+/// under Accessibility, switched off, and may show its own alert.
+pub fn ask_for_trust() -> bool {
+    // SAFETY: a CFString constant that lives as long as the process.
+    let prompt: &CFString = unsafe { kAXTrustedCheckOptionPrompt };
+    let options =
+        CFDictionary::<CFString, CFBoolean>::from_slices(&[prompt], &[CFBoolean::new(true)]);
+    // SAFETY: the options hold what the call reads: the prompt key, with a
+    // CFBoolean.
+    unsafe { AXIsProcessTrustedWithOptions(Some(options.as_opaque())) }
 }
 
 /// How long one message may take. Set on the system-wide element, it holds

@@ -24,6 +24,7 @@
 
 mod ax;
 mod desk;
+pub mod inspect;
 mod observe;
 pub mod roles;
 mod walk;
