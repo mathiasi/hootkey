@@ -10,7 +10,7 @@
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
-use hootkey_core::{Element, GlobalPoint, MonitorId, Rect, Timestamp};
+use hootkey_core::{Element, GlobalPoint, MonitorId, Rect, Timestamp, WindowStack};
 
 use crate::geom::ScreenRect;
 
@@ -45,6 +45,10 @@ pub struct A11ySnapshot {
     /// Where it is blind: the visible area of each window, less `known`, in
     /// whole cells ([`gaps`]). A window never walked is all gap.
     pub gaps: Vec<Rect>,
+    /// The windows it was composed of, for vision to tell what it found in
+    /// a window that is no longer there (D-079). `None` if the provider
+    /// can't tell.
+    pub windows: Option<Arc<WindowStack>>,
 }
 
 impl A11ySnapshot {
@@ -57,6 +61,7 @@ impl A11ySnapshot {
             complete: true,
             known: Vec::new(),
             gaps: Vec::new(),
+            windows: None,
         }
     }
 }
@@ -133,6 +138,15 @@ pub trait AccessibilityProvider: Send + Sync {
         let _ = points;
         None
     }
+
+    /// The windows on each monitor now, listed afresh, for vision's
+    /// background loop to note what it reads its tiles from (D-079): as
+    /// [`A11ySnapshot::windows`] has them at the hotkey. The loop asks once
+    /// for each monitor that a pass reads, just before. Empty if the
+    /// provider can't tell, as by default.
+    fn windows(&self) -> Vec<(MonitorId, Arc<WindowStack>)> {
+        Vec::new()
+    }
 }
 
 /// So the engine can own a provider that the app also keeps a handle to,
@@ -160,6 +174,10 @@ impl<T: AccessibilityProvider + ?Sized> AccessibilityProvider for Arc<T> {
 
     fn under(&self, points: &[GlobalPoint]) -> Option<Vec<Under>> {
         (**self).under(points)
+    }
+
+    fn windows(&self) -> Vec<(MonitorId, Arc<WindowStack>)> {
+        (**self).windows()
     }
 }
 

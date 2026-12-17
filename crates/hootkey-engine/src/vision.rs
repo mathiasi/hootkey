@@ -25,6 +25,13 @@
 //!   have cost on that monitor (D-046). Tiles not done by the deadline give
 //!   their last result, and those not read stay dirty. With the background
 //!   loop off, gaps are asked after it, so the next hotkey has them.
+//! - **Another window there now:** each tile's result is kept with the
+//!   windows that were listed when it was read. At the hotkey, a box in a
+//!   tile that changed since is left out if another window is on top at its
+//!   click point now, or the same one with another frame, on every monitor
+//!   (D-079). In the background the windows are listed for each monitor just
+//!   before its read. What the hotkey reads is kept with the windows the
+//!   engine has for that hotkey, so nothing is listed while it waits.
 //!
 //! Capture itself is switched by the power policy ([`crate::power`]):
 //! [`Vision::apply`] sets each monitor's [`Switch`]. While a monitor's
@@ -43,7 +50,7 @@ use hootkey_capture::{
     ScreenCapture, Switch, WAIT,
 };
 use hootkey_core::merge::VisionBox;
-use hootkey_core::{Monitor, MonitorId, Point, Rect, Timestamp};
+use hootkey_core::{Monitor, MonitorId, Point, Rect, Timestamp, WindowStack};
 use hootkey_tilecache::{Lookup, Read, TileCache, TileError, TileId, pixels};
 use hootkey_vision::{
     Detection, DetectionKind, Detector, Refresh, TileImage, VisionProvider, VisionSnapshot,
@@ -286,7 +293,45 @@ enum Hold {
 /// A monitor's part, shared between its capture thread and the worker.
 struct MonitorState {
     cache: TileCache,
+    /// The windows each tile's current result was read from, by the tile's
+    /// index. `None` until they are known: then the result isn't judged.
+    read_from: Vec<Option<Arc<WindowStack>>>,
+    press: Press,
     hold: Hold,
+}
+
+/// The newest hotkey that a monitor was refreshed at.
+#[derive(Debug, Default)]
+struct Press {
+    /// The windows there at the hotkey, once the engine gave them.
+    windows: Option<Arc<WindowStack>>,
+    /// What was read for it before that.
+    read: Vec<TileId>,
+}
+
+impl MonitorState {
+    /// Tile `id`'s current result is of `read`. `from` are the windows a
+    /// background read was made from, if they are known; one at the hotkey
+    /// is from that hotkey's.
+    fn read_from(&mut self, id: TileId, read: Read, from: Option<&Arc<WindowStack>>) {
+        let from = if read.at_hotkey {
+            if self.press.windows.is_none() {
+                self.press.read.push(id);
+            }
+            self.press.windows.as_ref()
+        } else {
+            from
+        };
+        self.read_from[id.index()] = from.cloned();
+    }
+
+    /// The engine's windows for the hotkey this monitor was refreshed at.
+    fn at_hotkey(&mut self, now: &Arc<WindowStack>) {
+        for id in self.press.read.drain(..) {
+            self.read_from[id.index()] = Some(now.clone());
+        }
+        self.press.windows = Some(now.clone());
+    }
 }
 
 struct Watched {
@@ -447,9 +492,10 @@ impl Shared {
         // Here rather than on the worker, which may be busy: so that what it
         // meant to read is known even if it never gets to it.
         let (ids, why) = {
-            let s = lock(&w.state);
+            let mut s = lock(&w.state);
             let ids = s.cache.on_demand(cursor);
             let why = s.cache.why(&ids, at);
+            s.press = Press::default();
             (ids, why)
         };
         {
@@ -517,7 +563,7 @@ impl Shared {
         Some(r)
     }
 
-    fn snapshot(&self, monitor: MonitorId) -> VisionSnapshot {
+    fn snapshot(&self, monitor: MonitorId, now: Option<&Arc<WindowStack>>) -> VisionSnapshot {
         if !self.hotkey.load(Ordering::Acquire) {
             return VisionSnapshot::default();
         }
@@ -525,17 +571,38 @@ impl Shared {
             return VisionSnapshot::default();
         };
         let refresh = self.wait_for(i);
-        let (joined, scale) = {
-            let mut s = lock(&self.monitors[i].state);
-            (s.cache.joined(), s.cache.scale())
+        let (stay, gone, s) = {
+            let mut state = lock(&self.monitors[i].state);
+            let state = &mut *state;
+            let s = f64::from(state.cache.scale());
+            if refresh.is_some()
+                && let Some(now) = now
+            {
+                state.at_hotkey(now);
+            }
+            let (stay, gone) = match now {
+                Some(now) => state.cache.joined_without(|id, d| {
+                    // What was read from a window that isn't there now.
+                    state.read_from[id.index()]
+                        .as_ref()
+                        .is_some_and(|then| !then.same_at(now, physical(d, s).click_point))
+                }),
+                None => (state.cache.joined(), Vec::new()),
+            };
+            (stay, gone, s)
         };
-        let s = f64::from(scale);
-        let boxes = joined
-            .iter()
-            .filter(|d| d.kind == DetectionKind::Element)
-            .map(|d| physical(d, s))
-            .collect();
-        VisionSnapshot { boxes, refresh }
+        let boxes = |found: &[Detection]| {
+            found
+                .iter()
+                .filter(|d| d.kind == DetectionKind::Element)
+                .map(|d| physical(d, s))
+                .collect()
+        };
+        VisionSnapshot {
+            boxes: boxes(&stay),
+            dropped: boxes(&gone),
+            refresh,
+        }
     }
 }
 
@@ -589,8 +656,8 @@ impl VisionProvider for VisionHandle {
         self.0.refresh(monitor, cursor, at, deadline);
     }
 
-    fn snapshot(&self, monitor: MonitorId) -> VisionSnapshot {
-        self.0.snapshot(monitor)
+    fn snapshot(&self, monitor: MonitorId, now: Option<&Arc<WindowStack>>) -> VisionSnapshot {
+        self.0.snapshot(monitor, now)
     }
 }
 
@@ -636,6 +703,8 @@ impl Vision {
                 screen: Rect::new(0, 0, m.size_px.0, m.size_px.1),
                 switch: stream.switch(),
                 state: Mutex::new(MonitorState {
+                    read_from: vec![None; cache.len()],
+                    press: Press::default(),
                     cache,
                     hold: Hold::Free,
                 }),
@@ -905,7 +974,11 @@ impl Worker {
                 None => continue,
             };
             passed = true;
-            if let Err(e) = self.read(i, &due, &areas, now) {
+            // Just before its read, not once for the pass: the monitors before
+            // it may have taken long. And not after it: a window is listed
+            // before its first frame comes.
+            let from = on_monitor(&self.a11y.windows(), self.shared.monitors[i].id);
+            if let Err(e) = self.read(i, &due, &areas, now, from.as_ref()) {
                 self.failed(i, now, &e);
             }
         }
@@ -1024,13 +1097,14 @@ impl Worker {
     }
 
     /// Reads monitor `i`'s due tiles in one read, hashes each, and searches
-    /// those whose pixels are new.
+    /// those whose pixels are new. `from` are the windows on it now.
     fn read(
         &mut self,
         i: usize,
         due: &[TileId],
         areas: &[Rect],
         now: Timestamp,
+        from: Option<&Arc<WindowStack>>,
     ) -> Result<(), CaptureError> {
         let start = Instant::now();
         let image = self.readers[i].read(areas, &mut self.buf)?;
@@ -1049,7 +1123,7 @@ impl Worker {
             if self.asked() {
                 break;
             }
-            let Some(work) = self.tile(i, id, area, read) else {
+            let Some(work) = self.tile(i, id, area, read, from) else {
                 continue;
             };
             tiles += 1;
@@ -1066,7 +1140,16 @@ impl Worker {
 
     /// Tile `id` of monitor `i`, from the newest read: downscaled, hashed,
     /// and searched if its pixels are new. `None` if the read left it out.
-    fn tile(&mut self, i: usize, id: TileId, area: &Rect, read: Read) -> Option<TileWork> {
+    /// `from` are the windows a background read was made from, if they are
+    /// known.
+    fn tile(
+        &mut self,
+        i: usize,
+        id: TileId,
+        area: &Rect,
+        read: Read,
+        from: Option<&Arc<WindowStack>>,
+    ) -> Option<TileWork> {
         let w = &self.shared.monitors[i];
         // Areas come back in order, but one outside the image is left out,
         // so match them by area.
@@ -1085,7 +1168,14 @@ impl Worker {
         let origin = Point::new(src.area.x, src.area.y);
         pixels::downscale_from(&image, origin, scale, bounds, &mut self.px);
         let hash = pixels::hash(&self.px);
-        let cached = lock(&w.state).cache.lookup(id, read, hash) == Lookup::Cached;
+        let cached = {
+            let mut s = lock(&w.state);
+            let cached = s.cache.lookup(id, read, hash) == Lookup::Cached;
+            if cached {
+                s.read_from(id, read, from);
+            }
+            cached
+        };
         let hashed = start.elapsed();
         if cached {
             self.learned[i].tile(hashed);
@@ -1109,7 +1199,11 @@ impl Worker {
             self.found.clear();
         }
         let found = std::mem::take(&mut self.found);
-        lock(&w.state).cache.store(id, read, hash, found);
+        {
+            let mut s = lock(&w.state);
+            s.cache.store(id, read, hash, found);
+            s.read_from(id, read, from);
+        }
         let searched = start.elapsed();
         self.learned[i].tile(hashed + searched);
         Some(TileWork {
@@ -1245,7 +1339,7 @@ impl Worker {
                     go_on = false;
                     break;
                 }
-                let Some(work) = self.tile(i, id, area, read) else {
+                let Some(work) = self.tile(i, id, area, read, None) else {
                     continue;
                 };
                 go_on = self.progress(ask.n, |a| {
@@ -1265,6 +1359,17 @@ impl Worker {
         }
         self.finish(&ask);
     }
+}
+
+/// `monitor`'s windows in what [`AccessibilityProvider::windows`] listed.
+fn on_monitor(
+    windows: &[(MonitorId, Arc<WindowStack>)],
+    monitor: MonitorId,
+) -> Option<Arc<WindowStack>> {
+    windows
+        .iter()
+        .find(|(id, _)| *id == monitor)
+        .map(|(_, w)| w.clone())
 }
 
 /// How many of `areas`, the next tiles to read at the hotkey on a monitor

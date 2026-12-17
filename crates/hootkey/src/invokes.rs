@@ -67,6 +67,14 @@ pub struct InvokeRecord {
     /// Vision's boxes before the merge, over every monitor.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vision_boxes: Option<usize>,
+    /// Boxes vision left out, over every monitor: in tiles that changed
+    /// since they were read, and found in a window no longer on top there,
+    /// or moved since (D-079). Not in `vision_boxes`. `None` before that.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vision_dropped: Option<usize>,
+    /// Of `vision_dropped`, those that would have been hints.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vision_dropped_hints: Option<usize>,
     /// What vision's refresh of `monitor` did at the hotkey.
     #[serde(flatten)]
     pub refresh: RefreshRecord,
@@ -332,7 +340,7 @@ const T1: (&str, Get) = ("hotkey to compositor (t1)", |r| r.t1_ms);
 const T2: (&str, Get) = ("hotkey to screen (t2)", |r| r.t2_ms);
 
 /// Tiles per invoke at the hotkey, and vision's part of the hints.
-const VISION: [(&str, Get); 15] = [
+const VISION: [(&str, Get); 17] = [
     ("tiles wanted", |r| r.refresh.tiles_wanted.map(f64::from)),
     ("  as capture had stopped", |r| {
         r.refresh.wanted_blind.map(f64::from)
@@ -358,6 +366,12 @@ const VISION: [(&str, Get); 15] = [
     ("  late", |r| r.refresh.tiles_late.map(f64::from)),
     ("vision boxes", |r| r.vision_boxes.map(|n| n as f64)),
     ("vision hints", |r| r.vision_hints.map(|n| n as f64)),
+    ("boxes of windows gone", |r| {
+        r.vision_dropped.map(|n| n as f64)
+    }),
+    ("  hints but for that", |r| {
+        r.vision_dropped_hints.map(|n| n as f64)
+    }),
 ];
 
 /// Nearest rank: the smallest value with at least `p` of them at or below.
@@ -398,6 +412,26 @@ fn push_row(out: &mut String, name: &str, r: &Row) {
         out,
         "  {name:<28} {:>8.1} {:>8.1} {:>8.1} {:>6}",
         r.p50, r.p95, r.max, r.n
+    );
+}
+
+/// How often boxes were left out because their window was gone, and how many
+/// hints that took away (D-079), over every invoke that counted them. Those
+/// with no hints to show count too: there it may have taken them all.
+fn push_dropped(out: &mut String, records: &[(InvokeRecord, ChoiceRecord)]) {
+    let counted: Vec<usize> = records
+        .iter()
+        .filter_map(|(r, _)| r.vision_dropped_hints)
+        .collect();
+    if counted.is_empty() {
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "Invokes that left out hints on windows gone: {} of {}, {} hints in all.",
+        counted.iter().filter(|&&n| n > 0).count(),
+        counted.len(),
+        counted.iter().sum::<usize>()
     );
 }
 
@@ -658,6 +692,7 @@ pub fn report(text: &str) -> String {
         let _ = writeln!(out, "({skipped} lines skipped: not invoke records)");
     }
     push_unavailable(&mut out, &records);
+    push_dropped(&mut out, &records);
     if shown.is_empty() {
         return out;
     }
@@ -1045,6 +1080,56 @@ mod tests {
         assert_eq!(line("all apps"), "all apps 4 2 50%");
         assert_eq!(line("photoshop.exe 3"), "photoshop.exe 3 2 67%");
         assert_eq!(line("chrome.exe 1"), "chrome.exe 1 0 0%");
+        // From before D-079: no counts, and no line about them.
+        assert!(!lines[1].contains("vision_dropped"));
+        assert!(!text.contains("windows gone"), "{text}");
+    }
+
+    #[test]
+    fn the_report_counts_the_hints_left_out_on_windows_gone() {
+        let with = |boxes, hints| InvokeRecord {
+            vision_dropped: Some(boxes),
+            vision_dropped_hints: Some(hints),
+            ..vision_rec("explorer.exe", "a11y", 2, 10)
+        };
+        let lines = [
+            with(320, 171),
+            with(0, 0),
+            // All where accessibility has its own: none would have been one.
+            with(5, 0),
+            vision_rec("chrome.exe", "a11y", 2, 0),
+            // Right after a switch: nothing was left to show.
+            InvokeRecord {
+                hints: 0,
+                outcome: "nothing".into(),
+                ..with(40, 30)
+            },
+        ]
+        .map(|r| r.to_line());
+        let back: InvokeRecord = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(back, with(320, 171));
+
+        let has = |text: &str, want: &str| {
+            assert!(
+                text.lines()
+                    .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+                    .any(|l| l == want),
+                "{want:?} not in\n{text}"
+            );
+        };
+        let text = report(&lines.join("\n"));
+        // The table is of invokes with hints, as its times are.
+        has(&text, "boxes of windows gone 5.0 320.0 320.0 3");
+        has(&text, "hints but for that 0.0 171.0 171.0 3");
+        has(
+            &text,
+            "Invokes that left out hints on windows gone: 2 of 4, 201 hints in all.",
+        );
+        // With no other invokes, too.
+        has(
+            &report(&lines[4]),
+            "Invokes that left out hints on windows gone: 1 of 1, 30 hints in all.",
+        );
     }
 
     fn ids(v: &[u32]) -> MonitorOrder {
