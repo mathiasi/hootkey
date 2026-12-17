@@ -71,7 +71,11 @@ scripts/mac-dev.sh exec bash scripts/mac-build.sh --bundle -p hootkey-bench
 open -W -n --stdout "$(tty)" --stderr "$(tty)" out/macos/hootkey-bench.app --args ...
 ```
 
-**Tests.** `scripts/mac-test.sh` builds the tests for macOS in the container, then runs each test binary on the Mac in its package's folder, as `cargo test` would. Arguments before `--` go to cargo and the rest to the test binaries, as in `scripts/mac-test.sh -p hootkey-core -- labels`. Doc tests only run in the container's `cargo test`.
+**Tests.** `scripts/mac-test.sh` builds the tests for macOS in the container, then runs the test programs on the Mac, all at once, each in its package's folder. On an M1 that is about 3 s instead of 17 s, after the build.
+
+- **Arguments before `--`** go to cargo, as in `scripts/mac-test.sh -p hootkey-core`.
+- **Those after `--`** go to the test programs, as in `scripts/mac-test.sh -p hootkey-core -- labels`. The programs then run one after another and show their output as it comes, so a measurement has nothing else beside it.
+- **Doc tests** only run in the container, with `scripts/mac-dev.sh exec bash scripts/test.sh`.
 
 ### Windows binaries
 
