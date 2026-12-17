@@ -141,8 +141,8 @@ pub trait AccessibilityProvider: Send + Sync {
 
     /// The windows on each monitor now, listed afresh, for vision's
     /// background loop to note what it reads its tiles from (D-079): as
-    /// [`A11ySnapshot::windows`] has them at the hotkey. The loop asks at
-    /// most once a pass, and after a read at the hotkey. Empty if the
+    /// [`A11ySnapshot::windows`] has them at the hotkey. The loop asks once
+    /// for each monitor that a pass reads, just before. Empty if the
     /// provider can't tell, as by default.
     fn windows(&self) -> Vec<(MonitorId, Arc<WindowStack>)> {
         Vec::new()

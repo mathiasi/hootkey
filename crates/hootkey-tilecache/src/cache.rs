@@ -42,7 +42,7 @@ use std::time::Duration;
 use hootkey_core::{Monitor, Point, Rect, Timestamp};
 use hootkey_vision::{Detection, TileImage, Wanted};
 
-use crate::seams::{self, TileDetections};
+use crate::seams::{self, Piece, TileDetections};
 use crate::{TileError, TileGrid, pixels};
 
 /// What the cache is tuned by. The defaults are the plan's.
@@ -355,6 +355,8 @@ pub struct TileCache {
     /// When capture last stopped.
     lost: Option<Timestamp>,
     joined: Arc<[Detection]>,
+    /// The tiles' detections that `joined` is made of.
+    pieces: Vec<Piece>,
     rejoin: bool,
 }
 
@@ -408,6 +410,7 @@ impl TileCache {
             dirty: Vec::new(),
             lost: None,
             joined: Arc::from([]),
+            pieces: Vec::new(),
             rejoin: false,
         })
     }
@@ -714,79 +717,98 @@ impl TileCache {
     /// blind ones none. It is joined again only after that changed.
     pub fn joined(&mut self) -> Arc<[Detection]> {
         if self.rejoin {
-            let tiles: Vec<TileDetections<'_>> = self
-                .tiles
-                .iter()
-                .filter(|t| !t.blind)
-                .filter_map(|t| {
-                    t.results.first().map(|e| TileDetections {
-                        tile: t.bounds,
-                        detections: &e.detections,
-                    })
-                })
-                .collect();
-            self.joined = seams::join(self.logical, &tiles).into();
+            let (joined, pieces) = self.join(|_, _| true);
+            self.joined = joined.into();
+            self.pieces = pieces;
             self.rejoin = false;
         }
         Arc::clone(&self.joined)
     }
 
-    /// [`TileCache::joined`] without what is `gone`, and what was, joined
-    /// the same way. `gone` is asked of each detection of each tile that
-    /// isn't clean, with the detection in the monitor's logical pixels. A
-    /// clean tile's are of what is on screen, so they always stay.
+    /// The detections that `keep` takes, asked with each one's tile and its
+    /// place there, joined at the seams.
+    fn join(&self, keep: impl Fn(usize, usize) -> bool) -> (Vec<Detection>, Vec<Piece>) {
+        let tiles: Vec<TileDetections<'_>> = self
+            .tiles
+            .iter()
+            .map(|t| TileDetections {
+                tile: t.bounds,
+                detections: match t.results.first() {
+                    Some(e) if !t.blind => &e.detections,
+                    _ => &[],
+                },
+            })
+            .collect();
+        seams::join_pieces(self.logical, &tiles, keep)
+    }
+
+    /// [`TileCache::joined`] without what is `gone`, and what that left out
+    /// of it. `gone` is asked of each detection of each tile that isn't
+    /// clean, with the detection in the monitor's logical pixels. A clean
+    /// tile's are of what is on screen, so they always stay.
+    ///
+    /// One joined from several is clicked in its own middle, so each of
+    /// those tiles is asked of it too, and the detection of one that says it
+    /// is gone goes. One that some tile still sees, in whole or in part,
+    /// isn't among those left out.
     pub fn joined_without(
         &mut self,
         mut gone: impl FnMut(TileId, &Detection) -> bool,
     ) -> (Arc<[Detection]>, Vec<Detection>) {
-        // Of each tile with any gone: its place, what stays, and what goes.
-        let mut split: Vec<(usize, Vec<Detection>, Vec<Detection>)> = Vec::new();
-        for (i, t) in self.tiles.iter().enumerate() {
-            if t.blind || t.since.is_none() {
-                continue;
-            }
-            let Some(e) = t.results.first() else {
-                continue;
-            };
-            let (goes, stays): (Vec<Detection>, Vec<Detection>) = e
-                .detections
-                .iter()
-                .partition(|d| gone(TileId(i), &on_monitor(d, &t.bounds)));
-            if !goes.is_empty() {
-                split.push((i, stays, goes));
-            }
-        }
-        if split.is_empty() {
-            return (self.joined(), Vec::new());
-        }
-        let mut next = split.iter().peekable();
-        let stay: Vec<TileDetections<'_>> = self
+        let all = self.joined();
+        // Which detections go, of each tile that has any and isn't clean.
+        let mut goes: Vec<Vec<bool>> = self
             .tiles
             .iter()
             .enumerate()
-            .filter(|(_, t)| !t.blind)
-            .filter_map(|(i, t)| {
-                let detections = match next.next_if(|s| s.0 == i) {
-                    Some((_, stays, _)) => stays,
-                    None => &t.results.first()?.detections,
-                };
-                Some(TileDetections {
-                    tile: t.bounds,
-                    detections,
-                })
+            .map(|(i, t)| match t.results.first() {
+                Some(e) if !t.blind && t.since.is_some() => e
+                    .detections
+                    .iter()
+                    .map(|d| gone(TileId(i), &on_monitor(d, &t.bounds)))
+                    .collect(),
+                _ => Vec::new(),
             })
             .collect();
-        let went: Vec<TileDetections<'_>> = split
-            .iter()
-            .map(|(i, _, goes)| TileDetections {
-                tile: self.tiles[*i].bounds,
-                detections: goes,
-            })
-            .collect();
-        (
-            seams::join(self.logical, &stay).into(),
-            seams::join(self.logical, &went),
-        )
+        let mut again = goes.iter().flatten().any(|&g| g);
+        // What stays and its pieces, once anything goes.
+        let mut stay: Option<(Vec<Detection>, Vec<Piece>)> = None;
+        // Each round leaves out one more at least, so it ends.
+        loop {
+            if again {
+                stay = Some(self.join(|t, k| !goes[t].get(k).is_some_and(|&g| g)));
+            }
+            let (list, pieces) = match &stay {
+                Some((list, pieces)) => (&list[..], &pieces[..]),
+                None => (&all[..], &self.pieces[..]),
+            };
+            let mut of = vec![0u32; list.len()];
+            for p in pieces {
+                of[p.of] += 1;
+            }
+            again = false;
+            for p in pieces.iter().filter(|p| of[p.of] > 1) {
+                if let Some(g) = goes[p.tile].get_mut(p.index)
+                    && gone(TileId(p.tile), &list[p.of])
+                {
+                    *g = true;
+                    again = true;
+                }
+            }
+            if !again {
+                break;
+            }
+        }
+        let Some((stay, _)) = stay else {
+            return (all, Vec::new());
+        };
+        let mut left_out = vec![true; all.len()];
+        for p in &self.pieces {
+            left_out[p.of] &= goes[p.tile].get(p.index).is_some_and(|&g| g);
+        }
+        let left_out = all.iter().zip(left_out).filter(|&(_, out)| out);
+        let left_out = left_out.map(|(d, _)| *d).collect();
+        (stay.into(), left_out)
     }
 }
 

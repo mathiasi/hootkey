@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use hootkey_core::merge::VisionBox;
@@ -97,8 +98,8 @@ pub trait VisionProvider: Send + Sync {
     /// that until its deadline; tiles not done by then give their last
     /// result, but for what was found in a window that isn't on top there
     /// in `now`, the monitor's windows at the hotkey (D-079). Without
-    /// `now`, all of it.
-    fn snapshot(&self, _monitor: MonitorId, _now: Option<&WindowStack>) -> VisionSnapshot {
+    /// `now`, all of it. What the refresh read is kept as `now`'s windows'.
+    fn snapshot(&self, _monitor: MonitorId, _now: Option<&Arc<WindowStack>>) -> VisionSnapshot {
         VisionSnapshot::default()
     }
 }
@@ -110,7 +111,8 @@ pub struct VisionSnapshot {
     pub boxes: Vec<VisionBox>,
     /// Boxes left out of `boxes`: in tiles that changed since they were
     /// read, and found in a window that is no longer on top there, or has
-    /// moved (D-079). For the log.
+    /// moved (D-079). Not those that `boxes` still has, from another tile.
+    /// For the log.
     pub dropped: Vec<VisionBox>,
     /// What the refresh at the hotkey did, if this monitor had one.
     pub refresh: Option<Refresh>,

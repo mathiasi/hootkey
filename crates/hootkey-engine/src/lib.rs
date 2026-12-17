@@ -583,7 +583,7 @@ where
             .iter()
             .zip(&snapshots)
             .map(|(&id, s)| {
-                let now = s.as_ref().ok().and_then(|s| s.windows.as_deref());
+                let now = s.as_ref().ok().and_then(|s| s.windows.as_ref());
                 self.vision.snapshot(id, now)
             })
             .collect();
@@ -611,16 +611,22 @@ where
                 }
             }));
         }
-        // For the log only, so asked for when nothing waits for it any more. A
-        // monitor without a snapshot has no windows to judge by, so nothing
-        // was left out there.
+        // For the log only, so asked for when nothing waits for it any more.
+        // What was left out is merged with the rest, whose places within the
+        // limit it would have had to take. A monitor without a snapshot has
+        // no windows to judge by, so nothing was left out there.
         let merge = self.config.merge;
         let dropped_hints = || -> usize {
             snapshots
                 .iter()
                 .zip(&seen)
+                .filter(|(_, v)| !v.dropped.is_empty())
                 .filter_map(|(s, v)| Some((s.as_ref().ok()?, v)))
-                .map(|(s, v)| keep_vision(&v.dropped, &s.gaps[..], &s.known, &merge).len())
+                .map(|(s, v)| {
+                    let all = [&v.boxes[..], &v.dropped[..]].concat();
+                    let kept = keep_vision(&all, &s.gaps[..], &s.known, &merge);
+                    kept.into_iter().filter(|&i| i >= v.boxes.len()).count()
+                })
                 .sum()
         };
         // Labelling, the show and the marks come after: until they run,

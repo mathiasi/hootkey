@@ -338,7 +338,17 @@ impl Rig {
             deadline,
         );
         // With the windows as accessibility has them now, as the engine does.
-        h.snapshot(MonitorId(1), self.windows(1).as_deref())
+        h.snapshot(MonitorId(1), self.windows(1).as_ref())
+    }
+
+    /// The hotkey on monitor 1 as [`Rig::hotkey`], with `now` the windows
+    /// accessibility had for it.
+    fn hotkey_with(&self, now: Option<Arc<WindowStack>>) -> VisionSnapshot {
+        let h = self.vision.handle();
+        let at = Timestamp::now();
+        let deadline = at.saturating_add(Duration::from_secs(30));
+        h.refresh(MonitorId(1), Some(Point::new(0, 0)), at, deadline);
+        h.snapshot(MonitorId(1), now.as_ref())
     }
 
     fn windows(&self, id: u32) -> Option<Arc<WindowStack>> {
@@ -351,7 +361,7 @@ impl Rig {
     /// What vision gives for monitor `id` when another one is refreshed.
     fn unrefreshed(&self, id: u32) -> VisionSnapshot {
         let now = self.windows(id);
-        self.vision.handle().snapshot(MonitorId(id), now.as_deref())
+        self.vision.handle().snapshot(MonitorId(id), now.as_ref())
     }
 }
 
@@ -1037,6 +1047,8 @@ fn a_tile_that_didnt_change_keeps_its_boxes_whatever_window_is_listed() {
 fn what_the_hotkey_just_read_is_kept_though_the_tile_changed_again() {
     let (mut rig, mut frames) = read_from_window_1(&[1]);
     let a11y = rig.a11y.clone();
+    // A hotkey on the first window, which the next one's reads aren't from.
+    assert_eq!(rig.hotkey().refresh.unwrap().wanted, 0);
     a11y.set_windows(MonitorId(1), stack(&[window(2, SCREEN), window(1, SCREEN)]));
     rig.change(1, SCREEN, 90);
     rig.frames(&mut frames, 2);
@@ -1058,16 +1070,73 @@ fn what_the_hotkey_just_read_is_kept_though_the_tile_changed_again() {
 }
 
 #[test]
+fn what_the_hotkey_reads_is_of_the_windows_at_that_hotkey() {
+    let (mut rig, mut frames) = read_from_window_1(&[1]);
+    rig.change(1, SCREEN, 90);
+    rig.frames(&mut frames, 2);
+    // Another window opens while the hotkey's tiles are read and searched.
+    let a11y = rig.a11y.clone();
+    let now = rig.windows(1);
+    a11y.set_windows(MonitorId(1), stack(&[window(2, SCREEN), window(1, SCREEN)]));
+    let got = rig.hotkey_with(now);
+    assert_eq!(got.refresh.unwrap().searched, 24);
+    calm();
+    // Its first frame, and a hotkey that reads nothing.
+    rig.change(1, SCREEN, 91);
+    rig.frames(&mut frames, 3);
+    let got = rig.hotkey_until(Timestamp::now());
+    assert_eq!(got.refresh.unwrap().late, 24);
+    assert_eq!((got.boxes.len(), got.dropped.len()), (0, 24));
+}
+
+#[test]
+fn the_background_lists_the_windows_for_each_monitor_it_reads() {
+    let a11y = MockA11y::new();
+    for id in [1, 2] {
+        a11y.set_windows(MonitorId(id), stack(&[window(1, SCREEN)]));
+    }
+    let mut rig = Rig::new(&[1, 2], false, a11y);
+    rig.first_image(1);
+    rig.first_image(2);
+    let mut frames = 0;
+    rig.frames(&mut frames, 2);
+    calm();
+    // Both monitors are due, so one pass reads both. Another window opens on
+    // the second while it is at the first.
+    *lock(&rig.log.per_area) = Duration::from_millis(20);
+    let plan = |background| PowerPlan {
+        background,
+        hotkey: true,
+        capture: Vec::new(),
+    };
+    rig.vision.apply(&plan(true));
+    assert!(until(|| lock(&rig.log.areas).len() == 1));
+    rig.a11y
+        .set_windows(MonitorId(2), stack(&[window(2, SCREEN), window(1, SCREEN)]));
+    assert!(until(|| rig.searches() == 48));
+    assert_eq!(lock(&rig.log.areas).len(), 2);
+    rig.vision.apply(&plan(false));
+
+    // So the second's boxes are the new window's, and stay when it changes.
+    rig.change(2, SCREEN, 90);
+    rig.frames(&mut frames, 3);
+    let got = rig.unrefreshed(2);
+    assert_eq!((got.boxes.len(), got.dropped.len()), (24, 0));
+}
+
+#[test]
 fn what_was_just_read_isnt_judged_by_the_windows_before_it() {
     let (mut rig, mut frames) = read_from_window_1(&[1]);
     let a11y = rig.a11y.clone();
     a11y.set_windows(MonitorId(1), stack(&[window(2, SCREEN), window(1, SCREEN)]));
-    // No list after the hotkey's read: what it read from isn't known. The
-    // same goes for a tile that changes again before the list is there.
-    a11y.list_no_windows();
+    // A hotkey that accessibility had no windows for: what it read from isn't
+    // known.
     rig.change(1, SCREEN, 90);
     rig.frames(&mut frames, 2);
-    assert_eq!(rig.hotkey().refresh.unwrap().searched, 24);
+    assert_eq!(rig.hotkey_with(None).refresh.unwrap().searched, 24);
+    // The windows at a later hotkey, on another monitor, don't tell.
+    rig.unrefreshed(1);
+    a11y.set_windows(MonitorId(1), stack(&[window(1, SCREEN)]));
     rig.change(1, SCREEN, 91);
     rig.frames(&mut frames, 3);
     let got = rig.hotkey_until(Timestamp::now());
@@ -1076,32 +1145,54 @@ fn what_was_just_read_isnt_judged_by_the_windows_before_it() {
 }
 
 #[test]
-fn the_windows_are_listed_once_a_pass_that_reads_and_after_the_hotkeys_read() {
+fn a_tile_the_hotkey_read_too_late_is_of_its_windows_too() {
+    let cache = TileCache::new(&monitor(1), params().cache, Timestamp(0)).unwrap();
+    let mut s = MonitorState {
+        read_from: vec![None; cache.len()],
+        press: Press::default(),
+        hold: Hold::Free,
+        cache,
+    };
+    let ids: Vec<TileId> = s.cache.ids().collect();
+    let read = |at_hotkey| Read {
+        at: Timestamp(1),
+        image: Timestamp(1),
+        at_hotkey,
+    };
+    let [before, at, after] = [1, 2, 3].map(|id| Arc::new(stack(&[window(id, SCREEN)])));
+    s.read_from(ids[0], read(false), Some(&before));
+    s.read_from(ids[1], read(true), None);
+    s.at_hotkey(&at);
+    // The engine has its results, and the worker is at one more.
+    s.read_from(ids[2], read(true), None);
+    s.read_from(ids[3], read(false), Some(&after));
+    let want = [Some(before), Some(at.clone()), Some(at), Some(after), None];
+    assert_eq!(s.read_from[..5], want);
+}
+
+#[test]
+fn the_windows_are_listed_once_for_each_monitor_a_pass_reads_and_never_at_the_hotkey() {
     let a11y = MockA11y::new();
     let mut rig = Rig::new(&[1, 2], true, a11y);
     rig.first_image(1);
     rig.first_image(2);
     assert!(until(|| rig.searches() == 48));
     calm();
-    let passes = rig.vision.take_stats().passes;
-    assert_eq!(rig.a11y.window_asks() as u64, passes);
+    let reads = rig.reads();
+    assert_eq!(rig.a11y.window_asks(), reads);
     // A still screen asks for nothing.
     calm();
-    assert_eq!(rig.a11y.window_asks() as u64, passes);
+    assert_eq!(rig.a11y.window_asks(), reads);
 
     rig.vision.apply(&PowerPlan {
         background: false,
         hotkey: true,
         capture: Vec::new(),
     });
-    let asks = rig.a11y.window_asks();
-    // Nothing to read: nothing to note.
-    rig.hotkey();
-    calm();
-    assert_eq!(rig.a11y.window_asks(), asks);
     let mut frames = 0;
     rig.change(1, CARET, 0);
-    rig.frames(&mut frames, 1);
-    rig.hotkey();
-    assert!(until(|| rig.a11y.window_asks() == asks + 1));
+    rig.frames(&mut frames, 3);
+    assert_eq!(rig.hotkey().refresh.unwrap().hashed, 1);
+    calm();
+    assert_eq!(rig.a11y.window_asks(), reads);
 }

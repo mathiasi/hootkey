@@ -52,31 +52,32 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **The cause, in tests:** with a fake capture, a window switch and every tile late, all 24 of the old window's boxes were given, on the refreshed monitor and on the other one. With the rule, none are.
   - **In a real Task View,** on 2026-12-17, with the rule, opened twice with three presses each: 29–192 hints were left out at each press, 113 and 192 of them at the first press of each opening, 0.7 and 0.2 s after Task View came up. Vision showed 0, 3, 3, 15, 1 and 1. On 2026-12-16 the same build still had up to 179, which led to D-080. With both, at 12 presses 1.2 s after Task View opened, 58–130 hints were left out and 0 or 1 shown.
   - **What (b) would cost,** from your invoke log of 2026-12-16 (n = 333 hotkeys where vision refreshed and hints were shown): at least 150 (45%) had 20 or more late tiles that had changed by something other than our hints, and at least 231 had one. Each would lose those tiles' hints, in the same window too. 6 of the 10 actions on vision hints that day were in such hotkeys; whether on a hint from a late tile isn't logged.
-  - **The rule's time at the hotkey,** i7-12700H, release build: 84 tiles at 150% with 855 boxes and 40 windows, 1,000 rounds. Joining the tiles' results again is what a hotkey already does after any result changed:
+  - **The rule's time at the hotkey,** i7-12700H, release build: 84 tiles at 150% with 855 boxes and 40 windows, the middle of three runs of 1,000 rounds on 2026-12-17. Joining the tiles' results again is what a hotkey already does after any result changed:
 
     | | p50 | p95 |
     | --- | --- | --- |
-    | Joining again, as before | 0.31 ms | 0.41 ms |
-    | The rule, no window gone | 0.08 ms | 0.09 ms |
-    | The rule, every box left out; includes joining again | 0.38 ms | 0.48 ms |
-    | Counting the hints left out, after the show | 0.88 ms | 1.04 ms |
+    | Joining again, as before | 0.37 ms | 0.50 ms |
+    | The rule, no window gone | 0.09 ms | 0.11 ms |
+    | The rule, 418 boxes left out; includes joining the rest again | 0.29 ms | 0.41 ms |
+    | Counting the hints left out, after the show, all 855 boxes | 0.89 ms | 1.08 ms |
 
-  - **Listing the windows,** on the worker: 0.27 ms at p50, 0.87 at p95 and 2.3 at most (200 calls, 13 windows). That is once per background pass that reads, so at most 4 times a second and never on a still screen.
+  - **Listing the windows,** on the worker: 0.27 ms at p50, 0.87 at p95 and 2.3 at most (200 calls, 13 windows). That is once for each monitor a background pass reads, so at most 4 times a second for each, and never on a still screen or for the hotkey's own reads.
   - **The canvas check,** on 2026-12-17, with D-078 and D-080 in the build, the camera off, and two monitors at 150%, in a run you approved: 100 of 100 buttons clicked on each, all on vision hints. t1 was 12.7 ms at p95 (n = 200).
     - The rule left out 81 hints, all in the first three presses after the page was moved to display 5. Those three clicked their buttons too.
     - 13 presses on display 1 had tiles late, against 52 in the check of 2026-12-09, and 77 on display 5, against 23. Something other than our hints changed 48 of display 5's 84 tiles about every 13 s. What it was isn't known. The rule doesn't touch when a tile counts as changed or is read.
-  - **Tests:** 20 new ones. With the windows noted but the rule left out, 6 of the engine's fail, and those for what must stay pass. Six mutations of the rule each fail at least one test.
+  - **Tests:** 26 new ones. With the windows noted but the rule left out, 6 of the engine's fail, and those for what must stay pass. Seven other ways of breaking it each fail at least one test.
 - **Decision:** (a), per box.
   - **Each tile's result is kept with the windows that were listed when it was read,** with their frames. Ids and frames only, in memory: no titles, and nothing of it is logged.
   - **At the hotkey, a box is left out when its tile changed since it was read, and the window on top at its click point now is another one, or the same one with another frame.** "Now" is the list the accessibility snapshot was composed from, so the hotkey lists nothing more. A window that moved or was resized counts as gone, since its boxes are in the wrong place.
   - **A clean tile is never judged:** its result is what is on screen. So the taskbar's preview, whose window covers the whole monitor but is clear around the preview, takes no hints from tiles that didn't change.
   - **On every monitor,** refreshed or not.
-  - **Boxes are left out before neighbouring tiles are joined,** so a box that a clean tile saw too stays.
-  - **Windows not known, no judging:** a result whose windows couldn't be listed keeps its boxes, and so does a hotkey with no list, such as on a monitor accessibility has nothing for (D-077). The worker lists before a background pass's first read. At the hotkey it lists only after the engine has its results.
+  - **Boxes are left out before neighbouring tiles are joined,** so a box that a clean tile saw too stays. A joined box is then judged at its own click point, which can be under a menu that covers neither part's middle.
+  - **Which windows a tile was read from:** in the background, those listed for its monitor just before the read. At the hotkey, those of that hotkey, the same list as "now", made while its first tiles are read. A list from before a read fits its pixels better than one from after, since a window is listed before its first frame is on screen.
+  - **Windows not known, no judging:** a result whose windows couldn't be listed keeps its boxes, and so does a hotkey with no list, such as on a monitor accessibility has nothing for (D-077).
   - **The same window keeps its older results,** so a caret, a video or a second hotkey in a row loses nothing.
-  - **The log:** `vision_dropped`, the boxes left out, and `vision_dropped_hints`, those that would have been hints, in `invokes.jsonl`. `hootkey report` shows both, and in how many invokes hints were left out. A press with nothing left to hint counts them too.
+  - **The log:** `vision_dropped`, the boxes left out, and `vision_dropped_hints`, those that would have been hints within a monitor's limit of 200, in `invokes.jsonl`. A box that a neighbouring tile still gives, whole or in part, isn't counted. `hootkey report` shows both for the invokes with hints, and in how many of all invokes hints were left out, those with nothing left to hint too.
 
-  Accepted by the user on 2026-12-17.
+  Accepted by the user on 2026-12-17. The review of its PR the same day added the joined box's click point, when the windows are listed, and what the counts leave out.
 - **What is lost:**
   - **Right after a switch, the new window has vision's hints only in tiles that have been read since,** at the hotkey nearest the cursor first. A canvas app just brought to the front can have few until the background has read it.
   - **With the `uiAccess` build, correct boxes under the taskbar's preview,** in tiles that changed and weren't read again: the preview's clear window is on top of them.
@@ -87,9 +88,9 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
     - **An ordinary window switch** is covered in both builds.
     - `FindWindowEx` finds these windows without `uiAccess`. Listing them that way would change accessibility's hints too, so it is a decision of its own.
   - **A change inside one window,** such as another browser tab, still leaves the old boxes in late tiles. So does Task View's own animation, if a tile was read during it.
-  - **A window that is listed but not painted yet:** a tile read in that moment keeps the old window's boxes as the new one's, until it is read again.
+  - **A window that is listed but not painted yet:** a tile read in that moment keeps the old window's boxes as the new one's, until it is read again. The other way round, a window that opens while a read is under way: its boxes can be kept as the old window's, and be left out if the tile changes before it is read again.
 - **The Mac:** nothing changes. It has no vision yet, and its provider doesn't give its windows, so nothing would be judged.
-- **Not measured:** a hotkey press right after switching between two apps' windows; the measure run with this change; daily use, which the new counts are for. `hootkey-bench` searches fresh images only, so it can't show this change.
+- **Not measured:** the live runs above again with what the review added; a hotkey press right after switching between two apps' windows; the measure run with this change; daily use, which the new counts are for. `hootkey-bench` searches fresh images only, so it can't show this change.
 
 ## D-078 · 2026-12-16 · The Windows desktop is never a gap, so vision puts no hints on the wallpaper
 

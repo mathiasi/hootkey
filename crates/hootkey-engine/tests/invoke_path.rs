@@ -792,8 +792,13 @@ impl hootkey_vision::VisionProvider for Seen {
         self.asked.lock().unwrap().push((monitor, cursor, budget));
     }
 
-    fn snapshot(&self, monitor: MonitorId, now: Option<&WindowStack>) -> VisionSnapshot {
-        self.now.lock().unwrap().push((monitor, now.cloned()));
+    fn snapshot(
+        &self,
+        monitor: MonitorId,
+        now: Option<&std::sync::Arc<WindowStack>>,
+    ) -> VisionSnapshot {
+        let windows = now.map(|w| WindowStack::clone(w));
+        self.now.lock().unwrap().push((monitor, windows));
         let asked = self.asked.lock().unwrap().iter().any(|a| a.0 == monitor);
         let on_it = |boxes: &[(MonitorId, VisionBox)]| {
             let on_it = boxes.iter().filter(|(m, _)| *m == monitor);
@@ -924,6 +929,29 @@ fn vision_hears_which_windows_are_there_now_and_what_it_dropped_is_counted() {
     let stats = rig.engine.last_invoke().unwrap();
     assert_eq!((stats.vision_hints, stats.vision_boxes), (1, 1));
     assert_eq!((stats.vision_dropped, stats.vision_dropped_hints), (4, 2));
+}
+
+/// A monitor gets 200 vision hints at most, the surest first: a box left out
+/// that wouldn't have been among them cost no hint.
+#[test]
+fn a_dropped_box_counts_as_a_hint_only_among_those_that_would_have_fit() {
+    let mut rig = rig(0, 0, None);
+    let gaps = vec![Rect::new(0, 0, 2560, 1440)];
+    rig.engine.parts().a11y.set_known(PRIMARY, Vec::new(), gaps);
+    let at = |i: i32, confidence| {
+        let (x, y) = (10 + 80 * (i % 25), 10 + 40 * (i / 25));
+        (PRIMARY, vb(x, y, 60, 20, confidence))
+    };
+    rig.engine.set_vision(std::sync::Arc::new(Seen {
+        boxes: (0..199).map(|i| at(i, 0.8)).collect(),
+        dropped: vec![at(300, 0.9), at(301, 0.7), at(302, 0.6)],
+        ..Seen::default()
+    }));
+
+    assert!(matches!(rig.hotkey(), Some(Outcome::Shown { .. })));
+    let stats = rig.engine.last_invoke().unwrap();
+    assert_eq!(stats.vision_hints, 199);
+    assert_eq!((stats.vision_dropped, stats.vision_dropped_hints), (3, 1));
 }
 
 /// A press right after a switch to a window that nothing has read yet: the
