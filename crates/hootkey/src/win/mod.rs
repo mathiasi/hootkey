@@ -56,7 +56,7 @@ use tracing_subscriber::prelude::*;
 
 use crate::config::{self, HintFont, HintStyle, Settings};
 use crate::exits::{self, RunFile};
-use crate::invokes::{ChoiceRecord, InvokeRecord, RefreshRecord, Target};
+use crate::invokes::{ChoiceRecord, InvokeRecord, RefreshRecord, Target, UnavailableRecord};
 use crate::paths::Paths;
 use calibrate::Calibrate;
 use measure::{MarkerSeen, marker_tap};
@@ -156,6 +156,31 @@ struct Pending {
     keys: u32,
     /// Where the hint acted on came from.
     source: Option<Source>,
+}
+
+impl Pending {
+    /// For the invoke `stats` describes, from what is in front `now`.
+    fn new(
+        stats: InvokeStats,
+        composed: Option<Arc<Composed>>,
+        front: Option<i64>,
+        now: Timestamp,
+    ) -> Self {
+        let ago = now.duration_since(stats.at);
+        let unix_ms = SystemTime::now()
+            .checked_sub(ago)
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0));
+        Self {
+            stats,
+            composed,
+            exe: foreground_exe().unwrap_or_else(|| "?".into()),
+            front,
+            unix_ms,
+            keys: 0,
+            source: None,
+        }
+    }
 }
 
 struct App {
@@ -399,8 +424,10 @@ impl App {
             Command::TogglePause => {
                 self.paused = !self.paused;
                 if self.paused {
-                    self.stop();
+                    // Before hints stop, so the line marks the click: the
+                    // toggle check times the camera's release from it.
                     tracing::info!("paused");
+                    self.stop();
                 } else {
                     self.start();
                 }
@@ -665,20 +692,8 @@ impl App {
         match result {
             Ok(Outcome::Shown { .. }) => {
                 if let Some(stats) = r.engine.last_invoke() {
-                    let ago = now.duration_since(stats.at);
-                    let unix_ms = SystemTime::now()
-                        .checked_sub(ago)
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0));
-                    self.pending = Some(Pending {
-                        stats,
-                        composed: r.a11y.last_composed(),
-                        exe: foreground_exe().unwrap_or_else(|| "?".into()),
-                        front,
-                        unix_ms,
-                        keys: 0,
-                        source: None,
-                    });
+                    let composed = r.a11y.last_composed();
+                    self.pending = Some(Pending::new(stats, composed, front, now));
                 }
             }
             Ok(Outcome::Narrowed { .. } | Outcome::NoMatch) => {
@@ -704,7 +719,16 @@ impl App {
             }
             Ok(Outcome::Cancelled) => self.finish_invoke("cancel", now, Target::default()),
             Ok(Outcome::Mouse) => self.finish_invoke("mouse", now, Target::default()),
-            Ok(Outcome::NothingToHint) => tracing::info!("hotkey: nothing to hint"),
+            Ok(Outcome::NothingToHint) => {
+                tracing::info!("hotkey: nothing to hint");
+                // A line too, so it says why when accessibility had nothing
+                // (D-077).
+                if let Some(stats) = r.engine.last_invoke() {
+                    let composed = r.a11y.last_composed();
+                    self.pending = Some(Pending::new(stats, composed, front, now));
+                }
+                self.finish_invoke("nothing", now, Target::default());
+            }
             Ok(Outcome::Ignored) => {}
             Err(e) => {
                 tracing::warn!("invoke failed: {e}");
@@ -721,12 +745,7 @@ impl App {
             return;
         };
         let s = p.stats;
-        // This invoke's frame on the monitor with the shortest labels, not
-        // an older one.
-        let frame = presented
-            .iter()
-            .filter(|x| x.monitor == s.target && x.at >= s.labelled)
-            .min_by_key(|x| x.at);
+        let frame = s.first_frame(&presented);
         let t1 = frame.map(|x| x.at);
         // On screen: the first frame with this show's marker colour.
         let t2 = frame.and_then(|f| {
@@ -766,7 +785,8 @@ impl App {
             exe: p.exe,
             monitor: Some(s.target.0),
             hints: s.hints,
-            complete: s.complete,
+            complete: s.complete(),
+            a11y_unavailable: UnavailableRecord::of(s.unavailable),
             snapshot_age_ms: ms_between(s.oldest_snapshot, s.at),
             queue_ms: ms_between(s.at, s.started),
             snapshot_ms: ms_between(s.started, s.snapshots),

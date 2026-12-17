@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Per image, pixel by pixel: which window shows where, and which pixels its
 //! accessibility knows under a rule. A gap is a pixel a window shows that it
-//! doesn't know. Exact for the rectangles the apps report.
+//! doesn't know; the desktop has none (D-078). Exact for the rectangles the
+//! apps report.
 
+use hootkey_a11y::compose::is_desktop_class;
 use hootkey_a11y::geom::{ScreenRect, uncovered};
 use hootkey_core::merge::Area;
 use hootkey_core::{Point, Rect};
@@ -80,7 +82,8 @@ impl Owner {
 #[derive(Clone, Debug)]
 pub struct Gaps {
     pub owner: Owner,
-    /// 1 where the window at the pixel knows it.
+    /// 1 where the window at the pixel knows it, and on all the desktop
+    /// shows, which is never a gap.
     pub known: Vec<u8>,
     /// What the rule counts as known, with covered parts cut away, in the
     /// image's pixels: what Hootkey's `A11ySnapshot::known` would hold.
@@ -117,7 +120,16 @@ impl Gaps {
         let monitor = image.rect();
         let windows: Vec<ScreenRect> = ds.windows.iter().map(|w| w.rect()).collect();
         let owner = Owner::new(monitor, &windows);
-        let mut known = vec![0u8; owner.w * owner.h];
+        let desktop: Vec<bool> = ds
+            .windows
+            .iter()
+            .map(|w| is_desktop_class(&w.class))
+            .collect();
+        let mut known: Vec<u8> = owner
+            .at
+            .iter()
+            .map(|&o| u8::from(desktop.get(usize::from(o)) == Some(&true)))
+            .collect();
         let mut known_rects = Vec::new();
         for a in ds
             .annotations
@@ -267,6 +279,19 @@ mod tests {
         let g = Gaps::new(&ds, &image, "c-text");
         assert!(g.is_gap(10, 10));
         assert!(g.known_rects.is_empty());
+    }
+
+    #[test]
+    fn the_desktop_is_no_gap_and_a_window_above_it_is() {
+        let desktop = Window {
+            class: "Progman".into(),
+            ..window(1, [-100, 0, 0, 50], false)
+        };
+        let (ds, image) = dataset(vec![window(0, [-100, 0, -50, 50], false), desktop], vec![]);
+        let g = Gaps::new(&ds, &image, "c-text");
+        assert!(g.is_gap(20, 25));
+        assert!(!g.is_gap(80, 25));
+        assert_eq!(g.gap_px(), 50 * 50);
     }
 
     #[test]

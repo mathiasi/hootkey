@@ -42,6 +42,7 @@ pub mod kind {
     pub const WINDOW_CREATED: u32 = 0x001B;
     pub const WINDOW_MOVED: u32 = 0x001C;
     pub const WINDOW_RESIZED: u32 = 0x001D;
+    pub const CREATED: u32 = 0x001E;
     pub const DESTROYED: u32 = 0x8001;
     pub const ROW_COUNT: u32 = 0x8004;
     pub const FOCUS: u32 = 0x8005;
@@ -58,8 +59,12 @@ pub mod kind {
 
 /// The notifications asked for: D-030's useful ones, the window and menu
 /// ones, and what tells which app is in front. `AXLoadComplete` is
-/// WebKit's and Chromium's, for pages.
-pub const NOTIFICATIONS: [(&str, u32); 17] = [
+/// WebKit's and Chromium's, for pages. `AXCreated` comes for windows and
+/// sheets, whose other notifications come with it, and for popovers, which
+/// may raise no other: about 0.5 s after one shows, once it has settled.
+/// Real apps sent 14 in 3 minutes, all beside an `AXWindowCreated`
+/// (2026-12-15).
+pub const NOTIFICATIONS: [(&str, u32); 18] = [
     ("AXApplicationActivated", kind::APP_ACTIVATED),
     ("AXMenuOpened", kind::MENU_OPENED),
     ("AXMenuClosed", kind::MENU_CLOSED),
@@ -70,6 +75,7 @@ pub const NOTIFICATIONS: [(&str, u32); 17] = [
     ("AXWindowCreated", kind::WINDOW_CREATED),
     ("AXWindowMoved", kind::WINDOW_MOVED),
     ("AXWindowResized", kind::WINDOW_RESIZED),
+    ("AXCreated", kind::CREATED),
     ("AXUIElementDestroyed", kind::DESTROYED),
     ("AXRowCountChanged", kind::ROW_COUNT),
     ("AXFocusedUIElementChanged", kind::FOCUS),
@@ -94,8 +100,9 @@ pub enum Scope {
     All,
     /// Its menus opening and closing, and the windows and focus its
     /// status items' menus bring, which may not be menus to accessibility:
-    /// Control Center's raise no `AXMenuOpened`. An app with status items,
-    /// or that shows their menus, and no window.
+    /// Control Center's raise no `AXMenuOpened`, and some apps' are
+    /// popovers. An app with status items, or that shows their menus, and no
+    /// window.
     Menus,
 }
 
@@ -107,6 +114,7 @@ impl Scope {
                 kind::MENU_OPENED
                     | kind::MENU_CLOSED
                     | kind::WINDOW_CREATED
+                    | kind::CREATED
                     | kind::FOCUSED_WINDOW
                     | kind::FOCUS
             )
@@ -436,12 +444,15 @@ mod tests {
         assert_eq!(kind::TITLE, 0x800C);
         assert!(kind::is_content(kind::VALUE));
         assert!(!kind::is_content(kind::WINDOW_MOVED));
+        // A popover's notice brings a listing, not a walk of every window.
+        assert!(!kind::is_content(kind::CREATED));
     }
 
     #[test]
     fn status_item_owners_hear_only_their_menus() {
         assert!(Scope::Menus.wants(kind::MENU_OPENED));
         assert!(Scope::Menus.wants(kind::WINDOW_CREATED));
+        assert!(Scope::Menus.wants(kind::CREATED));
         assert!(!Scope::Menus.wants(kind::VALUE));
         assert!(Scope::All.wants(kind::VALUE));
     }
