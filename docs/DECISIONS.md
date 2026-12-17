@@ -31,6 +31,8 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **The first walk always gets a second,** since there is none before it to compare with. That covers the skeleton that Chromium and Electron return first, so they need no rule of their own any more.
   - **"The same" means the same clickable elements in the same places,** as for the pace after events (D-013).
   - **After the 3, or once it stands still,** a window is walked after its events only, as before.
+
+  Accepted by the user on 2026-12-17.
 - **What stays wrong:**
   - **A press in the first half second or so** can still meet areas from the middle of the animation.
   - **A window that was already open and animates without an event at the end,** such as a panel that slides out, or one that is shown again, such as Start. That is (c), and no such case has been measured.
@@ -73,6 +75,8 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **Windows not known, no judging:** a result whose windows couldn't be listed keeps its boxes, and so does a hotkey with no list. The worker lists before a background pass's first read. At the hotkey it lists only after the engine has its results.
   - **The same window keeps its older results,** so a caret, a video or a second hotkey in a row loses nothing.
   - **The log:** `vision_dropped`, the boxes left out, and `vision_dropped_hints`, those that would have been hints, in `invokes.jsonl`. `hootkey report` shows both, and in how many invokes hints were left out.
+
+  Accepted by the user on 2026-12-17.
 - **What is lost:**
   - **Right after a switch, the new window has vision's hints only in tiles that have been read since,** at the hotkey nearest the cursor first. A canvas app just brought to the front can have few until the background has read it.
   - **With the `uiAccess` build, correct boxes under the taskbar's preview,** in tiles that changed and weren't read again: the preview's clear window is on top of them.
