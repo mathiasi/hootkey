@@ -11,7 +11,7 @@ use std::time::Duration;
 
 pub use super::desk::What;
 use super::desk::{self, Listed};
-use super::walk::{self, Names, Visit};
+use super::walk::{self, Bar, Names, Visit};
 pub use super::walk::{Limits, WalkError, Woke};
 use super::{Config, ax};
 use crate::clickable::RawElement;
@@ -150,10 +150,10 @@ pub fn walk(w: &Window, everywhere: ScreenRect, limits: Limits) -> Result<Found,
     Ok(found(walked, &visits))
 }
 
-/// The front app's menus and every app's status items, first level only,
-/// as the worker walks them, split by the strip each element's centre is
-/// on: one [`Found`] per strip, in their order. Asks every app for its
-/// status items, which took 0.8–2.2 s in Spike H.
+/// The front app's menus and every app's status items, each to the depth
+/// the worker walks it to ([`Bar::depth`], D-076), split by the strip each
+/// element's centre is on: one [`Found`] per strip, in their order. Asks
+/// every app for its status items, which took 0.8–2.2 s in Spike H.
 ///
 /// The front app is the focused one, unless that is this process: `open`
 /// can make an app with no menu bar of its own the focused one for a
@@ -174,7 +174,7 @@ pub fn menu_bar(
         .or(front);
     if let Some(pid) = app {
         match walk::menu_bar(pid, &names) {
-            Ok(bar) => bars.push(bar),
+            Ok(bar) => bars.push((Bar::Menus, bar)),
             Err(WalkError::Timeout) => timeouts += 1,
             Err(_) => {}
         }
@@ -184,14 +184,14 @@ pub fn menu_bar(
             continue;
         }
         match walk::extras_menu_bar(pid, &names) {
-            Ok(Some(bar)) => bars.push(bar),
+            Ok(Some(bar)) => bars.push((Bar::Status, bar)),
             Ok(None) => {}
             Err(_) => timeouts += 1,
         }
     }
     let mut all = Found::default();
-    for bar in &bars {
-        match walk::walk_recorded(bar, everywhere, None, 1, limits, &names) {
+    for (kind, bar) in &bars {
+        match walk::walk_recorded(bar, everywhere, None, kind.depth(), limits, &names) {
             Ok((walked, visits)) => {
                 let f = found(walked, &visits);
                 all.read += f.read;
