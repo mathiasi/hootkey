@@ -60,6 +60,11 @@ use windows::core::{HSTRING, Owned, PCWSTR, PWSTR, h, w};
 const WM_APP_WAKE: u32 = WM_APP + 1;
 /// Sent by `hootkey quit`.
 const WM_APP_QUIT: u32 = WM_APP + 2;
+/// Posted by the watchdog: answer when you get to it.
+const WM_APP_BEAT: u32 = WM_APP + 3;
+/// Sent by `hootkey stall`, with the `stall` feature.
+#[cfg(feature = "stall")]
+const WM_APP_STALL: u32 = WM_APP + 4;
 const CLASS: PCWSTR = w!("HootkeyApp");
 
 /// What the app window is told. [`super::on_message`] handles it.
@@ -69,6 +74,11 @@ pub enum Message {
     Wake,
     /// From `hootkey quit`.
     Quit,
+    /// The watchdog asks the main thread to answer ([`super::watched`]).
+    Beat,
+    /// From `hootkey stall`, with the `stall` feature: hold the main thread.
+    #[cfg(feature = "stall")]
+    Stall,
     Timer(usize),
     /// The displays or their scale changed.
     Displays,
@@ -128,6 +138,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     let message = match msg {
         WM_APP_WAKE => Message::Wake,
         WM_APP_QUIT => Message::Quit,
+        WM_APP_BEAT => Message::Beat,
+        #[cfg(feature = "stall")]
+        WM_APP_STALL => Message::Stall,
         WM_TIMER => Message::Timer(wparam.0),
         WM_DISPLAYCHANGE | WM_DPICHANGED => Message::Displays,
         WM_ENDSESSION => Message::EndSession(wparam.0 != 0),
@@ -237,10 +250,23 @@ impl AppWindow {
         self.post(WM_APP_QUIT)
     }
 
+    /// Posts a [`Message::Beat`].
+    pub fn beat(self) {
+        let _ = self.post(WM_APP_BEAT);
+    }
+
+    /// Posts a [`Message::Stall`], as [`AppWindow::quit`] posts its message.
+    #[cfg(feature = "stall")]
+    pub fn stall(self) -> Result<(), String> {
+        self.post(WM_APP_STALL)
+    }
+
     /// Lets `hootkey quit` through from a lower integrity level (UIPI), for
     /// a Hootkey that runs above medium: with `uiAccess` (D-048), or as
-    /// administrator.
+    /// administrator. With the `stall` feature, `hootkey stall` too.
     pub fn let_quit_through(self) -> Result<(), String> {
+        #[cfg(feature = "stall")]
+        let_through(self.0, WM_APP_STALL)?;
         let_through(self.0, WM_APP_QUIT)
     }
 
