@@ -18,14 +18,37 @@ serde_json.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2.workspace = true
+hootkey-capture.workspace = true
+hootkey-overlay.workspace = true
 objc2.workspace = true
-objc2-core-foundation = { workspace = true, features = ["CFCGTypes", "CFString"] }
+objc2-app-kit = { workspace = true, features = [
+    "NSApplication",
+    "NSGraphics",
+    "NSPanel",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSView",
+    "NSWindow",
+    "objc2-core-foundation",
+    "objc2-quartz-core",
+] }
+objc2-core-foundation = { workspace = true, features = [
+    "CFCGTypes",
+    "CFData",
+    "CFDate",
+    "CFRunLoop",
+    "CFString",
+] }
 objc2-core-graphics = { workspace = true, features = [
     "CGBitmapContext",
+    "CGColor",
     "CGColorSpace",
     "CGContext",
+    "CGDataProvider",
     "CGImage",
     "CGWindow",
+    "objc2",
 ] }
 objc2-foundation = { workspace = true, features = [
     "NSArray",
@@ -41,6 +64,13 @@ objc2-screen-capture-kit = { workspace = true, features = [
     "objc2-core-foundation",
     "objc2-core-graphics",
 ] }
+objc2-quartz-core = { workspace = true, features = [
+    "CALayer",
+    "CATransaction",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+] }
+tracing-subscriber.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [

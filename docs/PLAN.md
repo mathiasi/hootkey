@@ -152,7 +152,7 @@ In `hootkey-core`, with unit tests.
 - **`hootkey-bench run`**: each stage's p50 and p95 (downscale, hash, search, seams, merge), and per image:
   - **recall**: accessibility elements with a detection's click point inside them
   - **extras**: detections whose click point is in no accessibility element. These are the hints nobody wants.
-- **Committed fixtures** are pages of our own, drawn twice: as normal elements, which gives the truth through accessibility, and on a canvas, where accessibility sees nothing. Light and dark, at 100% and 150%.
+- **Committed fixtures** are pages of our own, drawn twice: as normal elements, which gives the truth through accessibility, and on a canvas, where accessibility sees nothing. Light and dark, at 100% and 150%. The Mac's, in `fixtures/mac/`, are the same pages at 2×, captured at points by Hootkey's own capture with `scripts/capture-run.sh fixtures` (D-050).
 - **`hootkey-bench collect`**, on Windows and the Mac, only when you run it: saves the screen as PNG and the accessibility boxes as COCO JSON (the brief's format) into `corpus/local/`, which is git-ignored. Screenshots of your apps are never committed (open question 3). On the Mac it runs as `hootkey-bench.app`, with its own Accessibility and Screen Recording grants, and saves each display at its points, as Hootkey's capture reads it (D-050).
 - **Golden tests:** detections on the committed fixtures, so a change in what's found shows in the diff.
 - **The CI gate** is the brief's 20%, but measured by building the base commit too and running both in turns on the same runner. Shared runners differ too much from one run to the next to compare with a stored number. Recall and extras on the fixtures are exact, and any drop in recall fails.
