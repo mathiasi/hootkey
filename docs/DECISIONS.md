@@ -2,16 +2,42 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-080 · 2026-12-17 · A new window is read by accessibility until it stands still, not once
+
+- **Context:** with D-079's rule, Task View still had 47, 81 and 179 vision hints at three presses in a row on 2026-12-16. A window seen for the first time was walked at once, and after that only when it raised events. Task View's thumbnails slide and grow into place as it opens, and it raises no event when they get there. So a walk in the middle of that could be its last until Task View closed. A thumbnail that walk missed counts as a gap, and everything vision finds in it gets a hint. Each opening makes new windows, so each can go wrong.
+- **Options:**
+  - **(a) New windows, until they stand still:** walk again, half a second apart, until a walk finds what the one before did, up to a limit.
+  - **(b) New windows, once more,** as Chromium's were (D-013). If that walk is in the animation too, its areas stay.
+  - **(c) Every window, after every walk that found a change.** It would also cover an animation inside a window that was already open.
+  - **(d) A walk at the hotkey.** Task View's take 33 ms at p50 and 61 at most (n = 9), and other apps' more, on the path that has 100 ms in all.
+  - A rule for Task View's class was ruled out, as in D-079.
+- **Measurements:**
+  - **The cause, live:** on 2026-12-17, Task View opened twice, with a second copy of the accessibility provider reading both monitors about 5 times a second. In the first opening it had two of the main monitor's five thumbnails missing and two more at sizes they only had on the way, and it stayed so for the 6 s Task View was open. 134–141 of vision's boxes there counted as in a gap, 127 of 134 inside the two missing thumbnails. In the second opening all five were right, and 1–4 boxes did.
+  - **What (c) would cost,** from your logs of 2026-12-03 to 12-17 (6,934 minutes): 16.3 walks a minute today, and 60,355 of 115,300 found a change. So up to 8.7 more a minute, 53%, about 1 s a minute at each app's median time.
+  - **What (a) costs:** at most 3 more walks for each window seen for the first time, and usually 1. Chromium's windows already had 1. How many new windows there are isn't logged.
+  - **Tests:** 5 new ones for the scheduler. With a fixed number of repeats, 4 of them fail.
+- **Decision:** (a), with at most 3 more walks, for every window on Windows.
+  - **The first walk always gets a second,** since there is none before it to compare with. That covers the skeleton that Chromium and Electron return first, so they need no rule of their own any more.
+  - **"The same" means the same clickable elements in the same places,** as for the pace after events (D-013).
+  - **After the 3, or once it stands still,** a window is walked after its events only, as before.
+- **What stays wrong:**
+  - **A press in the first half second or so** can still meet areas from the middle of the animation.
+  - **A window that was already open and animates without an event at the end,** such as a panel that slides out, or one that is shown again, such as Start. That is (c), and no such case has been measured.
+  - **Task View in the default build,** as in D-079: its window isn't listed there, so it isn't walked at all.
+- **The Mac:** nothing changes. Its provider asks for no repeats.
+- **Not measured:** Task View with the fix; daily use.
+
 ## D-079 · 2026-12-16 · Vision's older results are kept with the windows they were read from, and at the hotkey a box is left out when another window is on top there now
 
-- **Context:** on 2026-12-16 you pressed the hotkey in Task View, with the `uiAccess` build, and got 226–241 hints, 171–186 of them from vision, on things that don't click. A fresh read of Task View gives 1 vision hint a monitor, so they weren't from its own picture. At the hotkey vision reads the cursor's monitor until 10 ms (D-042, D-046), and tiles not done by then give their last result, as every tile of the other monitors does. An opening animation makes tiles hot, and hot tiles aren't read in the background until a second after they stop changing. Nothing recorded which window a result came from, so the old window's boxes met the new window's gaps.
+- **Context:** on 2026-12-16 you pressed the hotkey in Task View, with the `uiAccess` build, and got 226–241 hints, 171–186 of them from vision, on things that don't click. A fresh read of Task View gave 1 vision hint a monitor, so they weren't from its own picture. Two causes were found: older results, which are this decision, and thumbnails that accessibility had in the wrong place or not at all, which is D-080. How many hints each gave that evening isn't known. At the hotkey vision reads the cursor's monitor until 10 ms (D-042, D-046), and tiles not done by then give their last result, as every tile of the other monitors does. An opening animation makes tiles hot, and hot tiles aren't read in the background until a second after they stop changing. Nothing recorded which window a result came from, so the old window's boxes met the new window's gaps.
 - **Options:**
   - **(a) By window:** leave out an older result where another window is on top now. Per tile, or per box, since a tile can span several windows.
   - **(b) By change:** leave out the result of every tile that changed, other than by our own hints, and wasn't read again.
   - **(c) Read sooner** in the background after a window change. It shortens the time, but a hotkey within it still gets the old boxes.
   - A rule for Task View's window class was ruled out: the taskbar's previews have the same class, and only vision can find what is in them ([K-uiaccess.md](spikes/K-uiaccess.md), section 2).
 - **Measurements:**
-  - **The cause, in tests:** with a fake capture, a window switch and every tile late, all 24 of the old window's boxes were given, on the refreshed monitor and on the other one. With the rule, none are. No run has shown it for a real Task View.
+  - **The cause, in tests:** with a fake capture, a window switch and every tile late, all 24 of the old window's boxes were given, on the refreshed monitor and on the other one. With the rule, none are.
+  - **In a real Task View,** on 2026-12-17, with the rule, opened twice with three presses each: 29–192 hints were left out at each press, 113 and 192 of them at the first press of each opening, 0.7 and 0.2 s after Task View came up. Vision showed 0, 3, 3, 15, 1 and 1. The run before it, on 2026-12-16, still had up to 179, which led to D-080.
   - **What (b) would cost,** from your invoke log of 2026-12-16 (n = 333 hotkeys where vision refreshed and hints were shown): at least 150 (45%) had 20 or more late tiles that had changed by something other than our hints, and at least 231 had one. Each would lose those tiles' hints, in the same window too. 6 of the 10 actions on vision hints that day were in such hotkeys; whether on a hint from a late tile isn't logged.
   - **The rule's time at the hotkey,** i7-12700H, release build: 84 tiles at 150% with 855 boxes and 40 windows, 1,000 rounds. Joining the tiles' results again is what a hotkey already does after any result changed:
 
@@ -45,7 +71,7 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **A change inside one window,** such as another browser tab, still leaves the old boxes in late tiles. So does Task View's own animation, if a tile was read during it.
   - **A window that is listed but not painted yet:** a tile read in that moment keeps the old window's boxes as the new one's, until it is read again.
 - **The Mac:** nothing changes. It has no vision yet, and its provider doesn't give its windows, so nothing would be judged.
-- **Not measured:** a hotkey press in a real Task View or after a real window switch; the canvas check and the measure run with this change; daily use, which the new counts are for. `hootkey-bench` searches fresh images only, so it can't show this change.
+- **Not measured:** a hotkey press after a real window switch; the canvas check and the measure run with this change; daily use, which the new counts are for. `hootkey-bench` searches fresh images only, so it can't show this change.
 
 ## D-072 · 2026-12-11 · Caps Lock is the hotkey on every platform: on the Mac, Hootkey maps it to F18 in `UserKeyMapping` while its tap listens, and puts it back however it ends
 
