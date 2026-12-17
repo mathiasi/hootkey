@@ -21,7 +21,14 @@ const USAGE: &str = "usage:
       Windows and the Mac. Saves screenshots of every monitor into the git-ignored corpus.
       On the Mac it runs as hootkey-bench.app, for Accessibility and Screen Recording, and
       --wake switches on that app's tree as well as Hootkey's default apps' (D-030).
-  hootkey-bench fixtures RAW_DIR OUT_DIR";
+  hootkey-bench fixtures RAW_DIR OUT_DIR
+  hootkey-bench capture check
+  hootkey-bench capture frames [--scene as-is|still|scroll] [--image PNG] [--seconds N]
+  hootkey-bench capture reads [--scene as-is|still|scroll] [--image PNG] [--n N]
+  hootkey-bench capture opens [--scene as-is|still|scroll] [--image PNG] [--n N]
+  hootkey-bench capture pages --renders DIR --out DIR
+      The Mac. Hootkey's own capture on the real screen, as hootkey-bench.app, for Screen
+      Recording. scripts/capture-run.sh runs the parts.";
 
 fn main() -> ExitCode {
     match cli() {
@@ -69,6 +76,7 @@ fn cli() -> Result<ExitCode, String> {
         "run" => run_cmd(Args(all.into_iter())),
         "gate" => gate_cmd(Args(all.into_iter())),
         "collect" => collect_cmd(Args(all.into_iter())),
+        "capture" => capture_cmd(all),
         "fixtures" => match all.as_slice() {
             [raw, out] => {
                 let n = fixtures::assemble(raw.as_ref(), out.as_ref())?;
@@ -108,7 +116,9 @@ fn run_cmd(mut args: Args) -> Result<ExitCode, String> {
         }
     }
     if opts.datasets.is_empty() {
-        opts.datasets.push(run::fixtures_dir());
+        let fixtures = run::fixtures_dir();
+        opts.datasets.push(fixtures.join(fixtures::MAC));
+        opts.datasets.insert(0, fixtures);
     }
     let report = run::run(&opts)?;
     if json {
@@ -151,6 +161,62 @@ fn gate_cmd(mut args: Args) -> Result<ExitCode, String> {
     } else {
         ExitCode::FAILURE
     })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn capture_cmd(_args: Vec<String>) -> Result<ExitCode, String> {
+    Err("capture needs the Mac; run and gate work anywhere".into())
+}
+
+#[cfg(target_os = "macos")]
+fn capture_cmd(mut args: Vec<String>) -> Result<ExitCode, String> {
+    use hootkey_bench::capture::mac::{Part, Scene, run};
+
+    if args.is_empty() {
+        return Err(USAGE.into());
+    }
+    let part = args.remove(0);
+    let (mut scene, mut image) = ("as-is".to_string(), None);
+    let (mut seconds, mut n) = (60, 20);
+    let (mut renders, mut out) = (None, None);
+    let mut args = Args(args.into_iter());
+    while let Some((name, v)) = args.next_pair()? {
+        match name.as_str() {
+            "--scene" => scene = v,
+            "--image" => image = Some(PathBuf::from(v)),
+            "--seconds" => seconds = num(&name, &v)?,
+            "--n" => n = num(&name, &v)?,
+            "--renders" => renders = Some(PathBuf::from(v)),
+            "--out" => out = Some(PathBuf::from(v)),
+            _ => return Err(format!("bad option {name}\n{USAGE}")),
+        }
+    }
+    let image = || image.clone().ok_or(format!("--image is needed\n{USAGE}"));
+    let scene = match scene.as_str() {
+        "as-is" => Scene::AsIs,
+        "still" => Scene::Still,
+        "patch" => Scene::Patch,
+        "scroll" => Scene::Scroll(image()?),
+        "page" => Scene::Page(image()?),
+        other => return Err(format!("no scene {other}\n{USAGE}")),
+    };
+    let part = match (part.as_str(), renders, out) {
+        ("check", ..) => Part::Check,
+        ("frames", ..) => Part::Frames { scene, seconds },
+        ("reads", ..) => Part::Reads { scene, n },
+        ("opens", ..) => Part::Opens { scene, n },
+        ("pages", Some(renders), Some(out)) => Part::Pages { renders, out },
+        ("show", ..) => Part::Show(scene),
+        _ => return Err(USAGE.into()),
+    };
+    // Hootkey's capture says through its log what opens and ends.
+    tracing_subscriber::fmt()
+        .with_max_level(tracing_subscriber::filter::LevelFilter::DEBUG)
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .init();
+    run(part)?;
+    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]

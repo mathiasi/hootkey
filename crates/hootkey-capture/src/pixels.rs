@@ -67,6 +67,17 @@ impl PixelBuffer {
         &mut self.bytes[offset..]
     }
 
+    /// For backends: row `row` of the area pushed as number `i`, to fill.
+    pub fn row_mut(&mut self, i: usize, row: usize) -> Option<&mut [u8]> {
+        let part = self.parts.get(i)?;
+        if row >= part.area.h as usize {
+            return None;
+        }
+        let stride = part.area.w as usize * 4;
+        let at = part.offset + row * stride;
+        self.bytes.get_mut(at..at + stride)
+    }
+
     /// Bytes held, for the log.
     pub fn bytes(&self) -> usize {
         self.bytes.len()
@@ -89,6 +100,18 @@ mod tests {
         assert_eq!(b.bgra, &[2; 8]);
         assert_eq!(buf.iter().count(), 2);
         assert_eq!(buf.bytes(), 16);
+    }
+
+    #[test]
+    fn a_row_is_filled_in_its_own_area() {
+        let mut buf = PixelBuffer::default();
+        buf.push(Rect::new(0, 0, 2, 1));
+        buf.push(Rect::new(5, 5, 1, 2));
+        buf.row_mut(1, 1).unwrap().fill(7);
+        assert_eq!(buf.get(0).unwrap().bgra, &[0; 8]);
+        assert_eq!(buf.get(1).unwrap().bgra, &[0, 0, 0, 0, 7, 7, 7, 7]);
+        assert!(buf.row_mut(1, 2).is_none());
+        assert!(buf.row_mut(2, 0).is_none());
     }
 
     #[test]

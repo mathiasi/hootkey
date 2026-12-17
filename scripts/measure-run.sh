@@ -42,7 +42,9 @@
 # gets the shell's app's permissions: allow drive.app once under Privacy &
 # Security, Accessibility (`--dry-run` lists it there). Both apps are copied
 # to a folder on the internal disk and run from there: a Hootkey run from the
-# SSD would freeze with its labels up if the SSD went.
+# SSD would freeze with its labels up if the SSD went. The first run may raise
+# a dialog that asks whether Hootkey may see the screen directly, for
+# `--measure`: answer it and start again, as the driver won't start under it.
 #
 # It records executable names, roles, counts, positions and times: never
 # titles, names or text. The results, Hootkey's invoke lines for the run,
@@ -79,9 +81,14 @@ logs="$HOME/Library/Logs/Hootkey"
 invokes="$logs/invokes.jsonl"
 results="${TMPDIR:-/tmp}/hootkey-measure-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$results"
-work="$results/apps"
+# Copies keep their signatures, so their permissions too. They are always in
+# the same place, since macOS asks once for each path, and again after 30
+# days, whether the app may capture without the system's window picker.
+work="${TMPDIR:-/tmp}/hootkey-apps"
 mkdir -p "$work"
-# Copies keep their signatures, so their permissions too.
+for bundle in Hootkey.app drive.app; do
+    rm -rf "${work:?}/$bundle"
+done
 ditto "$app" "$work/Hootkey.app"
 ditto "$driver" "$work/drive.app"
 hootkey="$work/Hootkey.app/Contents/MacOS/hootkey"
