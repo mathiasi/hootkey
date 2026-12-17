@@ -52,7 +52,7 @@ The Claude window was in front for 369 ticks, and changed in 2 of them. File Exp
 
 ## The decision
 
-D-013 in [DECISIONS.md](../DECISIONS.md). In short:
+[D-013](../decisions/2026-11-10-D-013.md). In short:
 - Walk in the background, never on the hotkey path.
 - Walk only windows that are at least partly visible.
 - Refresh a window when any of its WinEvents arrive, debounced and rate-capped.

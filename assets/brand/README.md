@@ -2,7 +2,7 @@
 
 A little owl drawn in one line. It keeps its eyes open while Hootkey is on, fills in while hints are showing, and closes its eyes when Hootkey is off, including while you type a password. It watches the screen, never you.
 
-Every file here is drawn by [`scripts/brand-icons.py`](../../scripts/brand-icons.py) from one set of shapes, and so are the images the app embeds in [`crates/hootkey/icons/`](../../crates/hootkey/icons/). Change a shape there and run the script; don't edit the files by hand. [D-055](../../docs/DECISIONS.md) records how the app uses them.
+Every file here is drawn by [`scripts/brand-icons.py`](../../scripts/brand-icons.py) from one set of shapes, and so are the images the app embeds in [`crates/hootkey/icons/`](../../crates/hootkey/icons/). Change a shape there and run the script; don't edit the files by hand. [D-055](../../docs/decisions/2026-12-08-D-055.md) records how the app uses them.
 
 ## The mark
 

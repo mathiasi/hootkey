@@ -58,7 +58,7 @@ To understand the project, start with these:
 
 - [docs/BRIEF.md](docs/BRIEF.md): what Hootkey is for, and how it's meant to work.
 - [docs/PLAN.md](docs/PLAN.md) and [docs/plans/](docs/plans/): each milestone's plan, with what was measured.
-- [docs/DECISIONS.md](docs/DECISIONS.md): every design decision, with the measurements behind it.
+- [docs/decisions/](docs/decisions/): every design decision, one file each, with the measurements behind it. [docs/DECISIONS.md](docs/DECISIONS.md) says how they are named and added.
 - [docs/MODELS.md](docs/MODELS.md): the models and datasets, with their licences.
 
 ## Licence

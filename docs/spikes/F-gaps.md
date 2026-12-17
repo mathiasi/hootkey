@@ -98,7 +98,7 @@ Gaps spare few tiles: 50–91% of them hold one, because background counts. So t
 
 ## The decision
 
-D-027 in [DECISIONS.md](../DECISIONS.md):
+[D-027](../decisions/2026-11-27-D-027.md):
 - **`known` is rule C.** It is A where A works, and the only rule that keeps vision off a large text area such as VS Code's editor. B covers more, but what it adds is background, and in Bambu Studio it hides unreported controls.
 - **M2's done check is Bambu Studio,** whose tree leaves real buttons out: its tabs, the toolbars around the plate and the settings panel's icons. Fusion 360's gap is mostly the 3D model itself, with two unreported controls in it.
 

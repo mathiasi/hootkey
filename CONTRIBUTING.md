@@ -1,6 +1,6 @@
 # Contributing to Hootkey
 
-Thanks for wanting to help. Hootkey is early: the first usable version (milestone M1: hints from accessibility, on Windows) is done, and vision (M2) is being planned. The plan lives in [docs/PLAN.md](docs/PLAN.md), and every design decision, with the measurements behind it, is in [docs/DECISIONS.md](docs/DECISIONS.md).
+Thanks for wanting to help. Hootkey is early: the first usable version (milestone M1: hints from accessibility, on Windows) is done, and vision (M2) is being planned. The plan lives in [docs/PLAN.md](docs/PLAN.md), and every design decision, with the measurements behind it, is a file in [docs/decisions/](docs/decisions/) ([docs/DECISIONS.md](docs/DECISIONS.md) says how they are named and added).
 
 ## Before your first pull request: the CLA
 
@@ -89,7 +89,7 @@ The first cargo-xwin build downloads Microsoft's MSVC runtime and Windows SDK. R
 
 The default build can't see apps that run as administrator. Windows keeps a normal program from reading their windows, sending them clicks, or even seeing a key typed while one is in front, so the hotkey does nothing over them. Windows' own popups, such as Start and notifications, are drawn above its hints.
 
-A second build fixes both ([D-048](docs/DECISIONS.md)). It is the same code with `uiAccess` in its manifest. Windows starts such a program only when a certificate it trusts signed it, and when it runs from Program Files. So you sign it with a key of your own, on the Windows host, with the MSVC toolchain installed:
+A second build fixes both ([D-048](docs/decisions/2026-12-03-D-048.md)). It is the same code with `uiAccess` in its manifest. Windows starts such a program only when a certificate it trusts signed it, and when it runs from Program Files. So you sign it with a key of your own, on the Windows host, with the MSVC toolchain installed:
 
 ```powershell
 .\scripts\win-uiaccess.ps1 -NewCertificate
@@ -131,7 +131,7 @@ bash scripts/check-spdx.sh
 - **`unsafe` is denied** by the workspace lints. A file that needs it says so at its top, with the reason: `#![allow(unsafe_code, reason = "...")]`. Crates without any forbid it.
 - **Every `unsafe` block** gets a `// SAFETY:` comment saying why it is sound.
 - **Clippy warnings fail CI.** The lints are set in the workspace `Cargo.toml`.
-- **Dependencies must be permissively licensed** (MIT, Apache-2.0, BSD and similar; see [deny.toml](deny.toml)). That keeps relicensing possible. A dependency that needs anything else needs an entry in `docs/DECISIONS.md` first.
+- **Dependencies must be permissively licensed** (MIT, Apache-2.0, BSD and similar; see [deny.toml](deny.toml)). That keeps relicensing possible. A dependency that needs anything else needs a decision in `docs/decisions/` first.
 - **Models and datasets** follow the same rule. Each model is recorded in [docs/MODELS.md](docs/MODELS.md) with its source, licence, training data and SHA-256.
 - **Hot-path changes need numbers.** Anything that could change hotkey-to-hints latency comes with a measurement.
 
@@ -144,11 +144,11 @@ bash scripts/check-spdx.sh
   - A PR for a decision is titled by what it changes, with the decision's number at the end.
 - The PR's description becomes the commit's body. Describe what changed and why, and how you tested it. For anything you could only test on particular hardware, say which machine and monitors.
 - Keep commits small, and make each one compile.
-- Spikes in `spikes/` are throwaway measurement tools. They sit outside the workspace and outside CI ([D-003](docs/DECISIONS.md)).
+- Spikes in `spikes/` are throwaway measurement tools. They sit outside the workspace and outside CI ([D-003](docs/decisions/2026-11-02-D-003.md)).
 
 ## Releases
 
-Releases are made by [release-please](https://github.com/googleapis/release-please) and [.github/workflows/release.yml](.github/workflows/release.yml) ([D-060](docs/DECISIONS.md)):
+Releases are made by [release-please](https://github.com/googleapis/release-please) and [.github/workflows/release.yml](.github/workflows/release.yml) ([D-060](docs/decisions/2026-12-09-D-060.md)):
 
 1. Each merge to main updates a release PR, `chore(main): release <version>`, with the next version in `Cargo.toml` and `Cargo.lock` and its entry in `CHANGELOG.md`. Only `feat`, `fix` and `perf` changes start one. Before 1.0, `feat` bumps the minor version, and so does a breaking change.
 2. Merging the release PR tags `v<version>` and publishes the GitHub Release.
