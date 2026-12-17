@@ -29,7 +29,7 @@ use dispatch2::DispatchQueue;
 use hootkey_input::mac::GrabRelease;
 
 use crate::exits::ExitLine;
-use crate::watchdog::{self, Pace, Watched};
+use crate::watchdog::{self, Hints, Pace, Watched};
 
 /// Raised by the main thread each time the watchdog asks.
 static BEAT: AtomicU64 = AtomicU64::new(0);
@@ -72,6 +72,10 @@ struct App {
 }
 
 impl Watched for App {
+    fn hints(&self) -> Hints {
+        Hints::End
+    }
+
     fn ask(&self) {
         DispatchQueue::main().exec_async(|| {
             BEAT.fetch_add(1, Ordering::AcqRel);
@@ -103,7 +107,7 @@ impl Watched for App {
         tracing::warn!(kind = %line.kind, "the main thread: {}", line.message);
     }
 
-    fn end(&self) {
+    fn take_down(&self) {
         // SAFETY: ends the process at once. Nothing else runs, so nothing
         // can wait on the hung main thread.
         unsafe { libc::_exit(ENDED) }

@@ -62,8 +62,12 @@ mod calm {
     /// The page's buttons in the newest snapshots.
     fn buttons(a11y: &WinA11y, monitors: &[Monitor]) -> usize {
         let near = |got: u32, want: f32| (got as f32 - want).abs() <= 1.5;
+        // No window list: no buttons seen this time.
+        let Ok(composed) = a11y.compose_now() else {
+            return 0;
+        };
         let mut n = 0;
-        for (id, snapshot) in &a11y.compose_now().monitors {
+        for (id, snapshot) in &composed.monitors {
             let Some(m) = monitors.iter().find(|m| m.id == *id) else {
                 continue;
             };

@@ -1,23 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Watches the main thread, so that a hang can't leave the keyboard grabbed
-//! or the labels up (M3, D-033). For the Mac, and platform-free, so that it
-//! is tested everywhere.
+//! or the labels up (M3, D-033, D-073). For the Mac and Windows, and
+//! platform-free, so that it is tested everywhere.
 //!
-//! The keyboard tap has a thread of its own, so if the main thread hangs
-//! during a grab, every key is swallowed. AppKit can't be used from another
-//! thread either, so ending the process is the sure way to take the labels
-//! down: the window server then removes the panels.
+//! The keyboard hook or tap has a thread of its own, so if the main thread
+//! hangs during a grab, every key is swallowed. What it does with hints up
+//! is the platform's ([`Hints`]): AppKit can't be used from another thread,
+//! so on the Mac ending the process is the sure way to take the labels
+//! down, and the window server then removes the panels. On Windows each
+//! monitor's overlay has a thread of its own, which can be told to hide
+//! from here.
 //!
 //! A thread asks the main thread to answer, by raising a counter, and
-//! counts the checks without an answer. It counts checks, not time, as
-//! [`crate::exits::Stall`] does, so a Mac in standby, where every thread
-//! stops, doesn't look like a hang.
+//! counts the checks without an answer. It counts checks, not time, so a
+//! computer in standby, where every thread stops, doesn't look like a hang.
 //!
 //! | While | Checks every | Checks without an answer | It |
 //! | --- | --- | --- | --- |
-//! | idle | 5 s | 3 (15 s) | logs `stuck`, and `unstuck` once it answers, as on Windows |
+//! | idle | 5 s | 3 (15 s) | logs `stuck`, and `unstuck` once it answers |
 //! | the keyboard is grabbed | 250 ms | 4 (1 s) | releases the grab and logs `released` |
-//! | hints are up | 250 ms | 12 (3 s) | logs `ended` and ends the process |
+//! | hints are up, [`Hints::Hide`] | 250 ms | 4 (1 s) | hides them, with the release, and logs `released` |
+//! | hints are up, [`Hints::End`] | 250 ms | 12 (3 s) | logs `ended` and ends the process |
 //!
 //! The times are a first guess (M3.md, Risks). A grab that starts during a
 //! stall is released at the next check, since the main thread has missed
@@ -50,14 +53,34 @@ pub const STUCK_AFTER: u32 = 3;
 pub const RELEASE_AFTER: u32 = 4;
 pub const END_AFTER: u32 = 12;
 
+/// What the platform does with hints up when the main thread stops
+/// answering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hints {
+    /// End the process after [`END_AFTER`] checks: the Mac's, where AppKit
+    /// can't be used from another thread (D-033). Elsewhere only in tests.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    End,
+    /// Hide them with the grab's release, after [`RELEASE_AFTER`], and go on
+    /// watching: Windows', where each monitor's overlay has a thread of its
+    /// own (D-073). Elsewhere only in tests.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Hide,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
     /// No answer for [`STUCK_AFTER`] checks; once a stall.
     Stuck,
-    /// Release the grab, as at every check while it's grabbed in a stall.
-    /// `first` is false once it was released in this stall already, and
-    /// the hotkey grabbed again.
-    Release { first: bool },
+    /// Release the grab (`keyboard`) and hide the hints (`hints`, only with
+    /// [`Hints::Hide`]), at least one of them, as at every check while
+    /// either is up in a stall. `first` is false once this stall released
+    /// something already, and the hotkey grabbed again.
+    Release {
+        keyboard: bool,
+        hints: bool,
+        first: bool,
+    },
     /// End the process.
     End,
     /// It answers again, after this many checks without.
@@ -70,11 +93,23 @@ impl Act {
     pub fn line(self, missed: u32) -> Option<ExitLine> {
         let (kind, message) = match self {
             Self::Stuck => ("stuck", format!("no answer for {missed} checks")),
-            Self::Release { first: true } => (
-                "released",
-                format!("the keyboard, after {missed} checks without an answer"),
-            ),
-            Self::Release { first: false } => return None,
+            Self::Release {
+                keyboard,
+                hints,
+                first: true,
+            } => {
+                let what = match (keyboard, hints) {
+                    (true, false) => "the keyboard",
+                    (true, true) => "the keyboard and the hints",
+                    (false, true) => "the hints",
+                    (false, false) => "nothing",
+                };
+                (
+                    "released",
+                    format!("{what}, after {missed} checks without an answer"),
+                )
+            }
+            Self::Release { first: false, .. } => return None,
             Self::End => (
                 "ended",
                 format!("with hints up, after {missed} checks without an answer"),
@@ -86,8 +121,9 @@ impl Act {
 }
 
 /// What the watchdog decides at each check.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Watchdog {
+    hints: Hints,
     last: Option<u64>,
     missed: u32,
     /// What it did in this stall.
@@ -96,6 +132,16 @@ pub struct Watchdog {
 }
 
 impl Watchdog {
+    pub fn new(hints: Hints) -> Self {
+        Self {
+            hints,
+            last: None,
+            missed: 0,
+            stuck: false,
+            released: false,
+        }
+    }
+
     /// One check. `beat` is the counter the main thread raises when asked;
     /// `grabbed` and `shown` are what the keyboard and the overlay say now.
     pub fn check(&mut self, beat: u64, grabbed: bool, shown: bool) -> Option<Act> {
@@ -106,12 +152,20 @@ impl Watchdog {
             return noted.then_some(Act::Unstuck(missed));
         }
         self.missed = self.missed.saturating_add(1);
-        if shown && self.missed >= END_AFTER {
+        let (end, hide) = match self.hints {
+            Hints::End => (shown, false),
+            Hints::Hide => (false, shown),
+        };
+        if end && self.missed >= END_AFTER {
             return Some(Act::End);
         }
-        if grabbed && self.missed >= RELEASE_AFTER {
+        if (grabbed || hide) && self.missed >= RELEASE_AFTER {
             let first = !std::mem::replace(&mut self.released, true);
-            return Some(Act::Release { first });
+            return Some(Act::Release {
+                keyboard: grabbed,
+                hints: hide,
+                first,
+            });
         }
         if self.missed >= STUCK_AFTER && !self.stuck {
             self.stuck = true;
@@ -128,6 +182,8 @@ impl Watchdog {
 
 /// What the watchdog thread watches and does: the app's to give.
 pub trait Watched: Send + 'static {
+    /// What it does with hints up. Asked once, as the thread starts.
+    fn hints(&self) -> Hints;
     /// Asks the main thread to raise the beat when it gets to it. Asked
     /// again only once it has.
     fn ask(&self);
@@ -137,13 +193,15 @@ pub trait Watched: Send + 'static {
     fn release(&self);
     /// Writes the line to `exits.jsonl`.
     fn log(&self, line: &ExitLine);
-    /// Ends the process. If it returns, as in tests, the thread stops.
-    fn end(&self);
+    /// Takes the hints down as [`Watched::hints`] says: hides them and
+    /// returns, or ends the process. If an end returns, as in tests, the
+    /// thread stops.
+    fn take_down(&self);
 }
 
 /// Starts the watchdog thread. Unpark the thread when a grab starts (from
-/// the tap's waker), so that the grab is checked at the busy pace at once
-/// rather than after the idle one.
+/// the hook's or the tap's waker), so that the grab is checked at the busy
+/// pace at once rather than after the idle one.
 pub fn spawn(watched: impl Watched, pace: Pace) -> io::Result<JoinHandle<()>> {
     thread::Builder::new()
         .name("hootkey-watchdog".into())
@@ -151,7 +209,7 @@ pub fn spawn(watched: impl Watched, pace: Pace) -> io::Result<JoinHandle<()>> {
 }
 
 fn watch(w: &impl Watched, pace: Pace) {
-    let mut dog = Watchdog::default();
+    let mut dog = Watchdog::new(w.hints());
     let mut checked: Option<Instant> = None;
     // The beat when the main thread was last asked.
     let mut asked: Option<u64> = None;
@@ -175,8 +233,17 @@ fn watch(w: &impl Watched, pace: Pace) {
         checked = Some(Instant::now());
         let beat = w.beat();
         match dog.check(beat, grabbed, shown) {
-            Some(act @ Act::Release { .. }) => {
-                w.release();
+            Some(
+                act @ Act::Release {
+                    keyboard, hints, ..
+                },
+            ) => {
+                if keyboard {
+                    w.release();
+                }
+                if hints {
+                    w.take_down();
+                }
                 if let Some(line) = act.line(dog.missed()) {
                     w.log(&line);
                 }
@@ -185,7 +252,7 @@ fn watch(w: &impl Watched, pace: Pace) {
                 if let Some(line) = Act::End.line(dog.missed()) {
                     w.log(&line);
                 }
-                w.end();
+                w.take_down();
                 return;
             }
             Some(act) => {
@@ -211,70 +278,112 @@ mod tests {
 
     use super::*;
 
+    /// The first release of the grab alone in a stall, and the next ones.
+    const RELEASE: Act = Act::Release {
+        keyboard: true,
+        hints: false,
+        first: true,
+    };
+    const AGAIN: Act = Act::Release {
+        keyboard: true,
+        hints: false,
+        first: false,
+    };
+
     /// Checks a [`Watchdog`] with a beat that stands still, and returns
     /// what it did at each check after the first.
-    fn stall(checks: usize, grabbed: bool, shown: bool) -> Vec<Option<Act>> {
-        let mut dog = Watchdog::default();
+    fn stall(hints: Hints, checks: usize, grabbed: bool, shown: bool) -> Vec<Option<Act>> {
+        let mut dog = Watchdog::new(hints);
         assert_eq!(dog.check(7, grabbed, shown), None);
         (0..checks).map(|_| dog.check(7, grabbed, shown)).collect()
     }
 
     #[test]
     fn a_main_thread_that_answers_is_left_alone() {
-        let mut dog = Watchdog::default();
-        assert!((0..100).all(|beat| dog.check(beat, true, true).is_none()));
+        for hints in [Hints::End, Hints::Hide] {
+            let mut dog = Watchdog::new(hints);
+            assert!((0..100).all(|beat| dog.check(beat, true, true).is_none()));
+        }
     }
 
     #[test]
     fn an_idle_stall_is_only_logged() {
-        let acts = stall(20, false, false);
-        assert_eq!(acts[..3], [None, None, Some(Act::Stuck)]);
-        assert!(acts[3..].iter().all(Option::is_none));
+        for hints in [Hints::End, Hints::Hide] {
+            let acts = stall(hints, 20, false, false);
+            assert_eq!(acts[..3], [None, None, Some(Act::Stuck)]);
+            assert!(acts[3..].iter().all(Option::is_none));
+        }
     }
 
     #[test]
     fn a_grab_is_released_after_four_checks_and_again_if_grabbed_again() {
-        let acts = stall(6, true, false);
-        assert_eq!(
-            acts,
-            [
-                None,
-                None,
-                Some(Act::Stuck),
-                Some(Act::Release { first: true }),
-                Some(Act::Release { first: false }),
-                Some(Act::Release { first: false }),
-            ]
-        );
+        for hints in [Hints::End, Hints::Hide] {
+            let acts = stall(hints, 6, true, false);
+            assert_eq!(
+                acts,
+                [
+                    None,
+                    None,
+                    Some(Act::Stuck),
+                    Some(RELEASE),
+                    Some(AGAIN),
+                    Some(AGAIN),
+                ]
+            );
+        }
     }
 
     #[test]
     fn hints_up_end_the_process_after_twelve_checks() {
-        let acts = stall(12, true, true);
+        let acts = stall(Hints::End, 12, true, true);
         assert_eq!(acts[2], Some(Act::Stuck));
-        assert_eq!(acts[3], Some(Act::Release { first: true }));
+        assert_eq!(acts[3], Some(RELEASE), "the hints aren't hidden");
         assert_eq!(acts[11], Some(Act::End));
-        let acts = stall(12, false, true);
+        let acts = stall(Hints::End, 12, false, true);
         assert_eq!(acts[3..11], [None; 8], "nothing to release");
         assert_eq!(acts[11], Some(Act::End));
     }
 
     #[test]
+    fn hidden_hints_go_with_the_release_and_nothing_ends() {
+        let acts = stall(Hints::Hide, 20, true, true);
+        assert_eq!(acts[2], Some(Act::Stuck));
+        assert_eq!(
+            acts[3],
+            Some(Act::Release {
+                keyboard: true,
+                hints: true,
+                first: true,
+            })
+        );
+        assert!(!acts.contains(&Some(Act::End)));
+        // Hints up without a grab, as with calibration's note.
+        let acts = stall(Hints::Hide, 20, false, true);
+        assert_eq!(acts[..3], [None, None, Some(Act::Stuck)]);
+        assert_eq!(
+            acts[3],
+            Some(Act::Release {
+                keyboard: false,
+                hints: true,
+                first: true,
+            })
+        );
+        assert!(!acts.contains(&Some(Act::End)));
+    }
+
+    #[test]
     fn a_grab_during_an_idle_stall_is_released_at_once() {
-        let mut dog = Watchdog::default();
+        let mut dog = Watchdog::new(Hints::End);
         dog.check(1, false, false);
         for _ in 0..5 {
             dog.check(1, false, false);
         }
-        assert_eq!(
-            dog.check(1, true, false),
-            Some(Act::Release { first: true })
-        );
+        assert_eq!(dog.check(1, true, false), Some(RELEASE));
     }
 
     #[test]
     fn an_answer_ends_the_stall() {
-        let mut dog = Watchdog::default();
+        let mut dog = Watchdog::new(Hints::End);
         dog.check(1, true, false);
         for _ in 0..4 {
             dog.check(1, true, false);
@@ -285,15 +394,12 @@ mod tests {
         assert_eq!(dog.check(2, true, false), None);
         assert_eq!(dog.check(2, true, false), None);
         assert_eq!(dog.check(2, true, false), Some(Act::Stuck));
-        assert_eq!(
-            dog.check(2, true, false),
-            Some(Act::Release { first: true })
-        );
+        assert_eq!(dog.check(2, true, false), Some(RELEASE));
     }
 
     #[test]
     fn a_short_pause_is_nothing() {
-        let mut dog = Watchdog::default();
+        let mut dog = Watchdog::new(Hints::Hide);
         dog.check(1, true, true);
         dog.check(1, true, true);
         dog.check(1, true, true);
@@ -304,11 +410,8 @@ mod tests {
     fn acts_have_lines_except_a_repeated_release() {
         let kind = |act: Act, missed| act.line(missed).map(|l| l.kind);
         assert_eq!(kind(Act::Stuck, 3).as_deref(), Some("stuck"));
-        assert_eq!(
-            kind(Act::Release { first: true }, 4).as_deref(),
-            Some("released")
-        );
-        assert_eq!(kind(Act::Release { first: false }, 5), None);
+        assert_eq!(kind(RELEASE, 4).as_deref(), Some("released"));
+        assert_eq!(kind(AGAIN, 5), None);
         assert_eq!(kind(Act::End, 12).as_deref(), Some("ended"));
         assert_eq!(kind(Act::Unstuck(9), 0).as_deref(), Some("unstuck"));
         let line = Act::End.line(12).unwrap();
@@ -318,9 +421,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_release_says_what_it_released() {
+        let message = |keyboard, hints| {
+            let act = Act::Release {
+                keyboard,
+                hints,
+                first: true,
+            };
+            act.line(4).unwrap().message
+        };
+        let after = ", after 4 checks without an answer";
+        assert_eq!(message(true, false), format!("the keyboard{after}"));
+        assert_eq!(
+            message(true, true),
+            format!("the keyboard and the hints{after}")
+        );
+        assert_eq!(message(false, true), format!("the hints{after}"));
+    }
+
     /// A stand-in for the app: a main thread that answers unless `hung`.
     #[derive(Clone)]
     struct Fake {
+        hints: Hints,
         beat: Arc<AtomicU64>,
         hung: Arc<AtomicBool>,
         grabbed: Arc<AtomicBool>,
@@ -331,6 +454,9 @@ mod tests {
     }
 
     impl Watched for Fake {
+        fn hints(&self) -> Hints {
+            self.hints
+        }
         fn ask(&self) {
             let _ = self.asks.send(());
         }
@@ -349,16 +475,22 @@ mod tests {
         fn log(&self, line: &ExitLine) {
             self.lines.lock().unwrap().push(line.kind.clone());
         }
-        fn end(&self) {
-            let _ = self.ended.send(());
+        fn take_down(&self) {
+            match self.hints {
+                Hints::Hide => self.shown.store(false, Ordering::Release),
+                Hints::End => {
+                    let _ = self.ended.send(());
+                }
+            }
         }
     }
 
     /// The fake, its main thread, and what tells the test it ended.
-    fn fake() -> (Fake, mpsc::Receiver<()>) {
+    fn fake(hints: Hints) -> (Fake, mpsc::Receiver<()>) {
         let (asks, asked) = mpsc::channel::<()>();
         let (ended, end) = mpsc::channel();
         let fake = Fake {
+            hints,
             beat: Arc::default(),
             hung: Arc::default(),
             grabbed: Arc::default(),
@@ -384,9 +516,22 @@ mod tests {
         fake.lines.lock().unwrap().clone()
     }
 
+    /// Waits up to 5 s for the fake to have `n` lines.
+    fn wait_for_lines(fake: &Fake, n: usize) {
+        let since = Instant::now();
+        while lines(fake).len() < n {
+            assert!(
+                since.elapsed() < Duration::from_secs(5),
+                "{:?}",
+                lines(fake)
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     #[test]
     fn the_thread_leaves_an_answering_main_thread_alone_then_ends_a_hung_one() {
-        let (fake, end) = fake();
+        let (fake, end) = fake(Hints::End);
         fake.grabbed.store(true, Ordering::Release);
         fake.shown.store(true, Ordering::Release);
         let pace = Pace {
@@ -407,8 +552,33 @@ mod tests {
     }
 
     #[test]
+    fn the_thread_hides_the_hints_with_the_release_and_goes_on_watching() {
+        let (fake, end) = fake(Hints::Hide);
+        fake.grabbed.store(true, Ordering::Release);
+        fake.shown.store(true, Ordering::Release);
+        let pace = Pace {
+            idle: Duration::from_millis(10),
+            busy: Duration::from_millis(10),
+        };
+        spawn(fake.clone(), pace).unwrap();
+        fake.hung.store(true, Ordering::Release);
+        wait_for_lines(&fake, 2);
+        assert_eq!(lines(&fake), ["stuck", "released"]);
+        assert!(!fake.grabbed());
+        assert!(!fake.shown());
+
+        // Long past the Mac's end: still watching, and it sees the answer.
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(lines(&fake), ["stuck", "released"]);
+        fake.hung.store(false, Ordering::Release);
+        wait_for_lines(&fake, 3);
+        assert_eq!(lines(&fake), ["stuck", "released", "unstuck"]);
+        assert!(end.try_recv().is_err(), "never ended");
+    }
+
+    #[test]
     fn a_grab_wakes_the_thread_from_its_idle_pace() {
-        let (fake, end) = fake();
+        let (fake, end) = fake(Hints::End);
         fake.hung.store(true, Ordering::Release);
         let pace = Pace {
             idle: Duration::from_secs(60),
@@ -418,13 +588,9 @@ mod tests {
         // Its first check is at once; the next would be a minute later.
         thread::sleep(Duration::from_millis(50));
         fake.grabbed.store(true, Ordering::Release);
-        let woken = Instant::now();
         watchdog.thread().unpark();
         // The grab is released first, then the line written.
-        while lines(&fake).len() < 2 {
-            assert!(woken.elapsed() < Duration::from_secs(5), "never released");
-            thread::sleep(Duration::from_millis(1));
-        }
+        wait_for_lines(&fake, 2);
         assert_eq!(lines(&fake), ["stuck", "released"]);
         assert!(!fake.grabbed());
 

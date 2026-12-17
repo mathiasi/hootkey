@@ -6,9 +6,9 @@
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
-use hootkey_a11y::Under;
 use hootkey_a11y::geom::ScreenRect;
 use hootkey_a11y::mock::MockA11y;
+use hootkey_a11y::{Unavailable, Under};
 use hootkey_core::merge::VisionBox;
 use hootkey_core::{
     Element, GlobalPoint, Modifiers, Monitor, MonitorId, PhysicalKey, Point, Rect, Role, Source,
@@ -19,6 +19,7 @@ use hootkey_gaze::mock::MockGaze;
 use hootkey_gaze::{GazeEstimate, MonitorOrder};
 use hootkey_input::mock::{InputCall, InputLog, MockInjector, MockKeyboard, QwertyLayout};
 use hootkey_input::{HookEvent, Hotkey, KeyboardGrab, MouseButton};
+use hootkey_overlay::Presented;
 use hootkey_overlay::mock::{MockOverlay, OverlayCall, OverlayLog};
 use hootkey_vision::{Refresh, VisionSnapshot};
 
@@ -728,7 +729,8 @@ fn an_invoke_records_its_step_times() {
 
     let stats = rig.engine.last_invoke().unwrap();
     assert_eq!((stats.hints, stats.target), (5, PRIMARY));
-    assert!(stats.complete);
+    assert!(stats.complete());
+    assert!(stats.unavailable.is_empty());
     assert!(stats.at <= stats.started);
     assert!(stats.started <= stats.snapshots);
     assert!(stats.snapshots <= stats.vision);
@@ -896,6 +898,98 @@ fn vision_alone_has_hints_to_show() {
             target: PRIMARY
         })
     );
+}
+
+#[test]
+fn vision_runs_alone_on_a_monitor_accessibility_has_nothing_for() {
+    let mut rig = rig(3, 2, None);
+    // LEFT's window list failed; PRIMARY knows its buttons and has no gaps.
+    rig.engine
+        .parts()
+        .a11y
+        .set_unavailable(LEFT, Unavailable::NoWindowList);
+    rig.engine.set_vision(std::sync::Arc::new(Seen {
+        boxes: vec![
+            // Anywhere on LEFT: all of it is a gap.
+            (LEFT, vb(100, 100, 60, 20, 0.8)),
+            (LEFT, vb(2400, 1300, 60, 20, 0.9)),
+            // Still not sure enough.
+            (LEFT, vb(1000, 700, 60, 20, 0.3)),
+            // Not in a gap on PRIMARY.
+            (PRIMARY, vb(1000, 700, 60, 20, 0.9)),
+        ],
+        ..Seen::default()
+    }));
+
+    // PRIMARY's 3 buttons and LEFT's 2 boxes; LEFT's own buttons went
+    // with its snapshot.
+    assert_eq!(
+        rig.hotkey(),
+        Some(Outcome::Shown {
+            hints: 5,
+            target: PRIMARY
+        })
+    );
+    let stats = rig.engine.last_invoke().unwrap();
+    assert_eq!(stats.vision_hints, 2);
+    assert_eq!(
+        stats.unavailable.iter().collect::<Vec<_>>(),
+        [(LEFT, Unavailable::NoWindowList)]
+    );
+    assert!(stats.composed_complete);
+    assert!(!stats.complete());
+}
+
+#[test]
+fn a_press_with_nothing_to_hint_records_why() {
+    let mut rig = rig(0, 0, None);
+    let a11y = &rig.engine.parts().a11y;
+    a11y.set_unavailable(PRIMARY, Unavailable::UnknownMonitor);
+    a11y.set_unavailable(LEFT, Unavailable::UnknownMonitor);
+
+    assert_eq!(rig.hotkey(), Some(Outcome::NothingToHint));
+    let stats = rig.engine.last_invoke().unwrap();
+    assert_eq!((stats.hints, stats.vision_hints), (0, 0));
+    // The target first, then as the monitors are listed.
+    assert_eq!(
+        stats.unavailable.iter().collect::<Vec<_>>(),
+        [
+            (PRIMARY, Unavailable::UnknownMonitor),
+            (LEFT, Unavailable::UnknownMonitor)
+        ]
+    );
+    // Nothing was labelled, shown or marked.
+    assert!(stats.snapshots <= stats.vision);
+    assert_eq!(stats.vision, stats.labelled);
+    assert_eq!(stats.labelled, stats.shown);
+    assert_eq!(stats.shown, stats.marked);
+}
+
+#[test]
+fn an_invokes_first_frame_is_its_own_and_a_press_with_nothing_has_none() {
+    let frame = |monitor, at, show| Presented { monitor, at, show };
+    let later = |t: Timestamp, ms| t.saturating_add(Duration::from_millis(ms));
+
+    let mut shown = rig(3, 2, None);
+    shown.hotkey();
+    let s = shown.engine.last_invoke().unwrap();
+    let first = frame(PRIMARY, later(s.labelled, 5), 2);
+    let presented = [
+        // An older show's, the other monitor's, and a later one.
+        frame(PRIMARY, s.at, 1),
+        frame(LEFT, later(s.labelled, 1), 1),
+        frame(PRIMARY, later(s.labelled, 9), 3),
+        first,
+    ];
+    assert_eq!(s.first_frame(&presented), Some(first));
+    assert_eq!(s.first_frame(&presented[..2]), None);
+
+    // The last invoke's frame, drawn only after the press with nothing.
+    let mut nothing = rig(0, 0, None);
+    assert_eq!(nothing.hotkey(), Some(Outcome::NothingToHint));
+    let s = nothing.engine.last_invoke().unwrap();
+    let late = frame(s.target, later(s.marked, 5), 1);
+    assert_eq!(s.first_frame(&[late]), None);
 }
 
 #[test]

@@ -120,6 +120,48 @@ impl WinKeyboard {
         keyboard.waker = Some(Arc::new(waker));
         keyboard
     }
+
+    /// Whether the keyboard is grabbed now.
+    pub fn is_grabbed(&self) -> bool {
+        self.grabbed.load(Ordering::Acquire)
+    }
+
+    /// For another thread to end the grab, as the app's watchdog does when
+    /// the main thread stops answering (D-073). Take it after
+    /// [`KeyboardGrab::start`], so that it can reach the hook's thread.
+    pub fn grab_release(&self) -> GrabRelease {
+        GrabRelease {
+            grabbed: self.grabbed.clone(),
+            hook: self.thread.as_ref().map(|(tid, _)| *tid),
+        }
+    }
+}
+
+/// Ends a [`WinKeyboard`]'s grab from any thread, as `set_grabbed(false)`
+/// does: the hook lets keys through again, and its thread takes the mouse
+/// hook out. A key whose key-down was swallowed still has its key-up
+/// swallowed, as after any release.
+///
+/// Drop it with the keyboard: once the hook's thread has ended, another
+/// thread may get its id.
+#[derive(Clone, Debug)]
+pub struct GrabRelease {
+    grabbed: Arc<AtomicBool>,
+    /// The hook's thread, if it was started.
+    hook: Option<u32>,
+}
+
+impl GrabRelease {
+    pub fn is_grabbed(&self) -> bool {
+        self.grabbed.load(Ordering::Acquire)
+    }
+
+    pub fn release(&self) {
+        self.grabbed.store(false, Ordering::Release);
+        if let Some(tid) = self.hook {
+            post(tid, MOUSE_OFF);
+        }
+    }
 }
 
 impl KeyboardGrab for WinKeyboard {
@@ -538,6 +580,17 @@ mod tests {
             let scan = map_key(vk, MAPVK_VK_TO_VSC_EX, None);
             assert_eq!(scancode::to_physical(scan), key, "VK {vk:#x}");
         }
+    }
+
+    #[test]
+    fn a_grab_release_ends_the_keyboards_grab() {
+        let keyboard = WinKeyboard::new();
+        let release = keyboard.grab_release();
+        keyboard.set_grabbed(true);
+        assert!(release.is_grabbed());
+        release.release();
+        assert!(!keyboard.is_grabbed());
+        assert!(!release.is_grabbed());
     }
 
     #[test]
