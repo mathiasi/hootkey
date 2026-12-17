@@ -199,12 +199,48 @@ impl PixelReader for FakeReader {
     }
 }
 
+/// The worker's raises, as they began (true) and ended.
+#[derive(Clone, Default)]
+struct Raises(Arc<Mutex<Vec<bool>>>);
+
+impl Raises {
+    fn hook(&self) -> RaiseWorker {
+        let raises = self.clone();
+        Box::new(move || {
+            lock(&raises.0).push(true);
+            Box::new(Raise(raises.clone()))
+        })
+    }
+
+    /// How many began, and how many ended.
+    fn counts(&self) -> (usize, usize) {
+        let log = lock(&self.0);
+        let began = log.iter().filter(|&&began| began).count();
+        (began, log.len() - began)
+    }
+
+    fn lasts(&self) -> bool {
+        let (began, ended) = self.counts();
+        began > ended
+    }
+}
+
+struct Raise(Raises);
+
+impl Drop for Raise {
+    fn drop(&mut self) {
+        lock(&self.0.0).push(false);
+    }
+}
+
 /// Finds one element per tile, counts its searches, and keeps the scale it
-/// was last given.
+/// was last given, and whether the worker was raised at each search.
 #[derive(Clone, Default)]
 struct Counting {
     searches: Arc<AtomicUsize>,
     scale: Arc<Mutex<Option<f32>>>,
+    raises: Raises,
+    raised: Arc<Mutex<Vec<bool>>>,
 }
 
 impl Detector for Counting {
@@ -221,6 +257,7 @@ impl Detector for Counting {
         tile.check()?;
         self.searches.fetch_add(1, Ordering::Relaxed);
         *lock(&self.scale) = Some(scale);
+        lock(&self.raised).push(self.raises.lasts());
         let bounds = Rect::new(1, 1, 8, 8);
         out.push(Detection {
             bounds,
@@ -269,7 +306,7 @@ impl Rig {
     }
 
     /// Every monitor's images are `W` × `H`.
-    fn start(monitors: Vec<Monitor>, a11y: MockA11y, options: Options) -> Self {
+    fn start(monitors: Vec<Monitor>, a11y: MockA11y, mut options: Options) -> Self {
         let (mut feeds, mut rxs, mut images) = (HashMap::new(), HashMap::new(), HashMap::new());
         for m in &monitors {
             let (tx, rx) = channel();
@@ -287,6 +324,7 @@ impl Rig {
             log: log.clone(),
         };
         let detector = Counting::default();
+        options.raise_worker = Some(detector.raises.hook());
         let a11y = Arc::new(a11y);
         let vision = Vision::start(
             &capture,
@@ -1464,4 +1502,135 @@ fn at_points_windows_are_in_the_monitors_pixels() {
     assert_eq!(got.refresh.unwrap().late, 2);
     assert_eq!((got.boxes.len(), got.dropped.len()), (23, 1));
     assert_eq!(got.dropped[0].bounds, Rect::new(450, 2, 16, 16));
+}
+
+/// Monitor 1 with every tile to read, with the loop off, and reads that take
+/// 20 ms a tile: the hotkey's first, of 11 tiles, takes 220 ms.
+fn slow_reads() -> Rig {
+    let rig = Rig::new(&[1], false, MockA11y::new());
+    *lock(&rig.log.per_area) = Duration::from_millis(20);
+    rig.first_image(1);
+    let mut frames = 0;
+    rig.frames(&mut frames, 1);
+    rig
+}
+
+/// The hotkey on monitor 1, whose answer nobody has taken yet.
+fn ask(h: &VisionHandle, within: Duration) {
+    let at = Timestamp::now();
+    let deadline = at.saturating_add(within);
+    h.refresh(MonitorId(1), Some(Point::new(0, 0)), at, deadline);
+}
+
+const LONG: Duration = Duration::from_secs(30);
+
+#[test]
+fn the_worker_is_raised_for_the_hotkey_and_not_for_the_background() {
+    let mut rig = Rig::new(&[1], true, MockA11y::new());
+    let raises = rig.detector.raises.clone();
+    rig.first_image(1);
+    assert!(until(|| rig.searches() == 24));
+    assert_eq!(raises.counts(), (0, 0));
+    rig.vision.apply(&PowerPlan {
+        background: false,
+        hotkey: true,
+        capture: Vec::new(),
+    });
+
+    let mut frames = 0;
+    rig.change(1, SCREEN, 90);
+    rig.frames(&mut frames, 2);
+    lock(&rig.detector.raised).clear();
+    assert_eq!(rig.hotkey().refresh.unwrap().searched, 24);
+    assert_eq!(*lock(&rig.detector.raised), [true; 24]);
+    assert_eq!(raises.counts(), (1, 1));
+    // With nothing to read, too: the engine waits for the worker to say so.
+    assert_eq!(rig.hotkey().refresh.unwrap().wanted, 0);
+    assert_eq!(raises.counts(), (2, 2));
+}
+
+#[test]
+fn an_answer_taken_at_its_deadline_ends_the_raise() {
+    let rig = slow_reads();
+    let raises = rig.detector.raises.clone();
+    // Before the worker got to it, most likely.
+    rig.hotkey_until(Timestamp::now());
+    assert_eq!(raises.counts(), (1, 1));
+    // In the middle of a read.
+    let h = rig.vision.handle();
+    lock(&rig.log.areas).clear();
+    ask(&h, Duration::from_millis(60));
+    assert_eq!(raises.counts().0, 2);
+    assert!(h.snapshot(MonitorId(1), None).refresh.is_some());
+    assert_eq!(raises.counts(), (2, 2));
+}
+
+#[test]
+fn an_answer_nobody_takes_ends_the_raise() {
+    let rig = slow_reads();
+    let raises = rig.detector.raises.clone();
+    ask(&rig.vision.handle(), LONG);
+    assert_eq!(raises.counts().0, 1);
+    assert!(until(|| raises.counts() == (1, 1)));
+    assert_eq!(rig.searches(), 24);
+}
+
+#[test]
+fn a_newer_hotkey_keeps_the_worker_raised_until_its_own_answer() {
+    let rig = slow_reads();
+    *lock(&rig.log.per_area) = Duration::from_millis(40);
+    let raises = rig.detector.raises.clone();
+    let h = rig.vision.handle();
+    ask(&h, LONG);
+    assert!(until(|| !lock(&rig.log.areas).is_empty()));
+    // The worker is at the first one's read, and gives up on it after that.
+    *lock(&rig.log.per_area) = Duration::ZERO;
+    ask(&h, LONG);
+    // Never lowered in between.
+    assert_eq!(lock(&raises.0)[..], [true, true, false]);
+    let r = h.snapshot(MonitorId(1), None).refresh.unwrap();
+    assert_eq!(r.late, 0, "{r:?}");
+    assert_eq!(*lock(&rig.detector.raised), [true; 24]);
+    assert_eq!(raises.counts(), (2, 2));
+}
+
+#[test]
+fn vision_going_off_during_a_hotkey_ends_the_raise() {
+    let rig = slow_reads();
+    let raises = rig.detector.raises.clone();
+    let h = rig.vision.handle();
+    let off = PowerPlan {
+        background: false,
+        hotkey: false,
+        capture: vec![(MonitorId(1), Capture::Parked)],
+    };
+    ask(&h, LONG);
+    rig.vision.apply(&off);
+    // The engine isn't given an answer then, so it doesn't take it.
+    assert_eq!(h.snapshot(MonitorId(1), None), VisionSnapshot::default());
+    assert!(until(|| raises.counts() == (1, 1)));
+    // Off, a hotkey raises nothing.
+    ask(&h, LONG);
+    assert_eq!(raises.counts(), (1, 1));
+}
+
+#[test]
+fn no_raise_outlives_the_worker() {
+    let rig = slow_reads();
+    *lock(&rig.log.per_area) = Duration::from_millis(40);
+    let raises = rig.detector.raises.clone();
+    let h = rig.vision.handle();
+    ask(&h, LONG);
+    assert!(until(|| !lock(&rig.log.areas).is_empty()));
+    assert!(raises.lasts());
+    // The worker is in the middle of a read, and is still there when the
+    // raise ends: what it searches after that isn't raised.
+    let raised = rig.detector.raised.clone();
+    drop(rig.vision);
+    assert_eq!(raises.counts(), (1, 1));
+    assert!(!lock(&raised).contains(&true));
+    // The engine may still hold the handle. The thread is gone.
+    ask(&h, Duration::ZERO);
+    h.snapshot(MonitorId(1), None);
+    assert_eq!(raises.counts(), (1, 1));
 }

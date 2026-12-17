@@ -25,6 +25,9 @@
 //!   have cost on that monitor (D-046). Tiles not done by the deadline give
 //!   their last result, and those not read stay dirty. With the background
 //!   loop off, gaps are asked after it, so the next hotkey has them.
+//! - **The worker's priority** is low, but for the hotkey's reads: whoever
+//!   asks raises it ([`Options::raise_worker`]), and the raise goes with the
+//!   answer.
 //! - **Another window there now:** each tile's result is kept with the
 //!   windows that were listed when it was read. At the hotkey, a box in a
 //!   tile that changed since is left out if another window is on top at its
@@ -215,6 +218,13 @@ impl Learned {
     }
 }
 
+/// Keeps the worker thread's priority raised until it's dropped, on any
+/// thread.
+pub type Raised = Box<dyn Send>;
+
+/// Raises the worker thread's priority, from another thread.
+pub type RaiseWorker = Box<dyn Fn() -> Raised + Send>;
+
 /// How [`Vision::start`] starts.
 pub struct Options {
     pub params: Params,
@@ -227,6 +237,12 @@ pub struct Options {
     pub background: bool,
     /// Runs first on the worker thread, to lower its priority.
     pub on_worker_start: Option<Box<dyn FnOnce() + Send>>,
+    /// Raises it again for the hotkey: called on the hotkey's own thread,
+    /// since the worker may be in the middle of a read. The raise lasts until
+    /// the worker is done with that hotkey or the engine took what there was,
+    /// or until a newer hotkey's has begun. It isn't called, and no raise
+    /// lasts, once the worker thread may be gone.
+    pub raise_worker: Option<RaiseWorker>,
 }
 
 impl Default for Options {
@@ -236,6 +252,7 @@ impl Default for Options {
             capture_scale: None,
             background: true,
             on_worker_start: None,
+            raise_worker: None,
         }
     }
 }
@@ -390,16 +407,17 @@ struct Ask {
 }
 
 /// The newest ask, and how far the worker got with it.
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct Demand {
     asks: u64,
     /// Asked, and the worker hasn't started on it: with the tiles to read,
     /// nearest the cursor first.
     waiting: Option<(Ask, Vec<TileId>)>,
     current: Option<Answer>,
+    /// [`Options::raise_worker`], until the worker is told to stop.
+    raise: Option<RaiseWorker>,
 }
 
-#[derive(Clone, Copy, Debug)]
 struct Answer {
     ask: Ask,
     /// `wanted` is set when asked, the rest by the worker.
@@ -414,6 +432,8 @@ struct Answer {
     finished: bool,
     /// The engine took what there was: the worker stops.
     taken: bool,
+    /// Keeps the worker's priority raised, until it's finished or taken.
+    raised: Option<Raised>,
 }
 
 struct Shared {
@@ -549,6 +569,8 @@ impl Shared {
                 begun: false,
                 finished: false,
                 taken: false,
+                // Before the one it replaces goes, and its raise with it.
+                raised: d.raise.as_ref().map(|raise| raise()),
             });
             d.waiting = Some((ask, ids));
         }
@@ -564,7 +586,8 @@ impl Shared {
     /// the budget.
     fn wait_for(&self, i: usize) -> Option<Refresh> {
         let mut d = lock(&self.demand);
-        let ask = d.current.filter(|a| a.ask.monitor == i && !a.taken)?.ask;
+        let current = d.current.as_ref();
+        let ask = current.filter(|a| a.ask.monitor == i && !a.taken)?.ask;
         loop {
             let a = d.current.as_ref()?;
             if a.ask.n != ask.n || a.finished || Timestamp::now() >= ask.deadline {
@@ -580,6 +603,7 @@ impl Shared {
         }
         let a = d.current.as_mut()?;
         a.taken = true;
+        a.raised = None;
         let mut r = a.refresh;
         if !a.finished {
             r.ended = now.duration_since(ask.at);
@@ -752,7 +776,10 @@ impl Vision {
             hotkey: AtomicBool::new(true),
             wake: Mutex::new(Wake::default()),
             changed: Condvar::new(),
-            demand: Mutex::new(Demand::default()),
+            demand: Mutex::new(Demand {
+                raise: options.raise_worker,
+                ..Demand::default()
+            }),
             stats: Mutex::new(Stats::default()),
         });
 
@@ -870,6 +897,15 @@ impl Vision {
 
     /// Stops the worker and every capture thread, and waits for them.
     fn shut_down(&mut self) {
+        {
+            // While the thread is there for sure. The engine may ask again
+            // later, through its handle.
+            let mut d = lock(&self.shared.demand);
+            d.raise = None;
+            if let Some(a) = &mut d.current {
+                a.raised = None;
+            }
+        }
         lock(&self.shared.wake).stop = true;
         self.shared.changed.notify_all();
         for t in &self.threads {
@@ -1281,6 +1317,7 @@ impl Worker {
         let ended = Timestamp::now().duration_since(ask.at);
         self.progress(ask.n, |a| {
             a.finished = true;
+            a.raised = None;
             a.refresh.ended = ended;
         });
     }
