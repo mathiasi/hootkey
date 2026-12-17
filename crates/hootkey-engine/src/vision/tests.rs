@@ -396,9 +396,14 @@ fn settled_tiles_are_read_together_and_a_still_screen_wakes_nothing() {
     assert_eq!(rig.reads(), 1);
 
     rig.change(1, CARET, 0);
-    assert!(until(|| rig.searches() == 25));
-    let s = rig.vision.take_stats();
+    // The worker counts a read after its searches, all at once.
+    let mut s = Stats::default();
+    assert!(until(|| {
+        s = rig.vision.take_stats();
+        s.reads > 0
+    }));
     assert_eq!((s.reads, s.tiles_read, s.searched), (1, 1, 1), "{s:?}");
+    assert_eq!(rig.searches(), 25);
 }
 
 #[test]
@@ -544,11 +549,17 @@ fn a_failed_read_is_tried_again_later() {
             image: None,
         })
         .unwrap();
-    assert!(until(|| rig.vision.take_stats().read_errors >= 1));
+    let mut start = Instant::now();
+    assert!(until(|| {
+        start = Instant::now();
+        rig.vision.take_stats().read_errors >= 1
+    }));
     calm();
-    // Once per `retry_after` at most, not in a loop.
+    // Once per `retry_after` at most, not in a loop: 4 in the 300 ms above,
+    // if they took no longer.
     let s = rig.vision.take_stats();
-    assert!(s.read_errors <= 4, "{s:?}");
+    let most = start.elapsed().as_millis() / params().retry_after.as_millis() + 1;
+    assert!(u128::from(s.read_errors) <= most, "{s:?}");
     rig.first_image(1);
     assert!(until(|| rig.searches() == 24));
 }
@@ -1178,7 +1189,9 @@ fn the_windows_are_listed_once_for_each_monitor_a_pass_reads_and_never_at_the_ho
     rig.first_image(2);
     assert!(until(|| rig.searches() == 48));
     calm();
-    let reads = rig.reads();
+    // Also the reads that failed: a monitor may be read before its first
+    // image came.
+    let reads = lock(&rig.log.areas).len();
     assert_eq!(rig.a11y.window_asks(), reads);
     // A still screen asks for nothing.
     calm();

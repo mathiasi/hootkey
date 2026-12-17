@@ -569,7 +569,13 @@ fn a_refused_frame_clears_the_estimate_between_scheduled_frames() {
 
 #[test]
 fn refused_frames_dont_feed_the_watchdog() {
-    let (gaze, control, world, _file) = start("refused-watchdog");
+    // No stall during the test, however slow it is: the camera opened again
+    // would be progress too.
+    let timing = Timing {
+        stall: Duration::from_secs(60),
+        ..TIMING
+    };
+    let (gaze, control, world, _file) = start_timed("refused-watchdog", timing);
     control.set_on(true);
     until("tracking", || tracking(&gaze));
     world.hang.store(true, Ordering::SeqCst);

@@ -6,9 +6,11 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::thread;
 
+use hootkey_bench::fixtures;
 use hootkey_bench::pipeline::Config;
-use hootkey_bench::{fixtures, run};
+use hootkey_bench::run::{self, Loaded};
 
 fn fixtures_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures")
@@ -34,32 +36,51 @@ fn differences(dir: &Path) -> Result<String, String> {
     if update {
         fs::create_dir_all(&golden).map_err(|e| e.to_string())?;
     }
-    let mut differ = String::new();
-    for (k, img) in fixtures.ds.images.iter().enumerate() {
-        let got = run::golden(&fixtures, k, &Config::default())?;
-        let path = golden.join(img.file_name.replace(".png", ".txt"));
-        if update {
-            fs::write(&path, &got).map_err(|e| e.to_string())?;
-            continue;
-        }
-        // Git may check text out with CRLF on Windows.
-        let want = fs::read_to_string(&path)
-            .unwrap_or_default()
-            .replace("\r\n", "\n");
-        if want != got {
-            let line = want
-                .lines()
-                .zip(got.lines())
-                .position(|(a, b)| a != b)
-                .unwrap_or_else(|| want.lines().count().min(got.lines().count()));
-            differ += &format!(
-                "{}: from line {}: want {:?}, got {:?} (HOOTKEY_UPDATE_GOLDEN=1 writes it again)\n",
-                img.file_name,
-                line + 1,
-                want.lines().nth(line),
-                got.lines().nth(line)
-            );
-        }
+    // A thread for each fixture: one after another, they took longer than
+    // any other test in the workspace.
+    thread::scope(|s| {
+        let threads: Vec<_> = (0..fixtures.ds.images.len())
+            .map(|k| {
+                let (fixtures, golden) = (&fixtures, &golden);
+                s.spawn(move || difference(fixtures, k, golden, update))
+            })
+            .collect();
+        threads
+            .into_iter()
+            .map(|t| {
+                t.join()
+                    .unwrap_or_else(|_| Err("a fixture's thread panicked".into()))
+            })
+            .collect()
+    })
+}
+
+/// Where fixture `k`'s detections first differ from its golden file, as a
+/// line, or nothing. With `update`, it writes the file again instead.
+fn difference(fixtures: &Loaded, k: usize, golden: &Path, update: bool) -> Result<String, String> {
+    let name = &fixtures.ds.images[k].file_name;
+    let got = run::golden(fixtures, k, &Config::default())?;
+    let path = golden.join(name.replace(".png", ".txt"));
+    if update {
+        fs::write(&path, &got).map_err(|e| format!("{}: {e}", path.display()))?;
+        return Ok(String::new());
     }
-    Ok(differ)
+    // Git may check text out with CRLF on Windows.
+    let want = fs::read_to_string(&path)
+        .unwrap_or_default()
+        .replace("\r\n", "\n");
+    if want == got {
+        return Ok(String::new());
+    }
+    let line = want
+        .lines()
+        .zip(got.lines())
+        .position(|(a, b)| a != b)
+        .unwrap_or_else(|| want.lines().count().min(got.lines().count()));
+    Ok(format!(
+        "{name}: from line {}: want {:?}, got {:?} (HOOTKEY_UPDATE_GOLDEN=1 writes it again)\n",
+        line + 1,
+        want.lines().nth(line),
+        got.lines().nth(line)
+    ))
 }
