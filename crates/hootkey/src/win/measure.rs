@@ -16,19 +16,11 @@
 use std::sync::mpsc::Sender;
 
 use hootkey_capture::{CaptureError, MonitorStream, PixelBuffer};
-use hootkey_core::{MonitorId, Rect, Timestamp};
+use hootkey_core::Rect;
 use hootkey_engine::vision::Tap;
 use hootkey_overlay::win::{MARKER, marker_parity};
 
-/// The marker appeared on `monitor` in the colour of shows with this
-/// parity, in the frame put on screen `at`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MarkerSeen {
-    pub monitor: MonitorId,
-    /// `show % 2` of the show that painted it (see [`hootkey_overlay::Presented::show`]).
-    pub parity: u64,
-    pub at: Timestamp,
-}
+use crate::invokes::MarkerSeen;
 
 fn marker() -> Rect {
     let (x, y, side) = MARKER;

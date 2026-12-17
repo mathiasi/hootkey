@@ -6,60 +6,44 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use hootkey_a11y::win::{WalkOutcome, WalkReport};
 
-#[derive(Default)]
-struct PerApp {
-    ms: Vec<f64>,
-    changed: u32,
-    events: u32,
-    gave_up: u32,
-    clickable: usize,
-}
+use crate::walks::{self, Walk};
 
-#[derive(Default)]
-pub struct WalkStats {
-    apps: BTreeMap<(Arc<str>, Arc<str>), PerApp>,
-}
+/// By executable and window class.
+#[derive(Debug, Default)]
+pub struct WalkStats(walks::WalkStats<(Arc<str>, Arc<str>)>);
 
 impl WalkStats {
     pub fn add(&mut self, r: &WalkReport) {
-        let a = self
-            .apps
-            .entry((r.exe.clone(), r.class.clone()))
-            .or_default();
-        a.events = a.events.saturating_add(r.events);
-        if r.outcome == WalkOutcome::Ok {
-            a.ms.push(r.duration.as_secs_f64() * 1000.0);
-            a.clickable = r.clickable;
-            if r.changed > 0 {
-                a.changed += 1;
+        let walk = match r.outcome {
+            WalkOutcome::Ok => Walk::Done {
+                took: r.duration,
+                clickable: r.clickable,
+                changed: r.changed > 0,
+            },
+            WalkOutcome::Timeout | WalkOutcome::Hung | WalkOutcome::Gone | WalkOutcome::Failed => {
+                Walk::GaveUp
             }
-        } else {
-            a.gave_up += 1;
-        }
+        };
+        self.0.add((r.exe.clone(), r.class.clone()), r.events, walk);
     }
 
     /// One log line per app since the last call, then starts over.
     pub fn log_and_clear(&mut self) {
-        for ((exe, class), a) in std::mem::take(&mut self.apps) {
-            let mut ms = a.ms;
-            ms.sort_by(f64::total_cmp);
-            let p50 = ms.get(ms.len() / 2).copied().unwrap_or(0.0);
-            let max = ms.last().copied().unwrap_or(0.0);
+        for ((exe, class), s) in self.0.take() {
             tracing::info!(
                 exe = %exe,
                 class = %class,
-                walks = ms.len(),
-                p50_ms = format!("{p50:.0}"),
-                max_ms = format!("{max:.0}"),
-                clickable = a.clickable,
-                changed = a.changed,
-                events = a.events,
-                gave_up = a.gave_up,
+                walks = s.walks,
+                p50_ms = s.p50_ms,
+                max_ms = s.max_ms,
+                clickable = s.clickable,
+                changed = s.changed,
+                events = s.notices,
+                gave_up = s.gave_up,
                 "walks in the last minute"
             );
         }

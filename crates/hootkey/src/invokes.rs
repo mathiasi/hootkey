@@ -9,8 +9,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::fs::{File, OpenOptions};
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use hootkey_engine::{Choice, UnavailableMonitors};
+use hootkey_core::{MonitorId, Source, Timestamp};
+use hootkey_engine::{Action, Choice, InvokeStats, UnavailableMonitors};
+use hootkey_overlay::Presented;
 use serde::{Deserialize, Serialize};
 
 /// One invoke, from the hotkey to its click or cancel. Times in ms.
@@ -315,6 +321,202 @@ impl InvokeRecord {
             choice,
         })
         .unwrap_or_default()
+    }
+}
+
+/// The overlay's marker appeared on `monitor` in the colour of shows with
+/// this parity, in the frame put on screen `at`: `--measure` only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MarkerSeen {
+    pub monitor: MonitorId,
+    /// `show % 2` of the show that painted it (see [`Presented::show`]).
+    pub parity: u64,
+    pub at: Timestamp,
+}
+
+/// An invoke the engine handled, until its line is written.
+#[derive(Clone, Debug)]
+pub struct Invoke {
+    pub stats: InvokeStats,
+    /// The foreground app's executable name.
+    pub exe: String,
+    /// When the hotkey was pressed, in ms since the Unix epoch.
+    pub unix_ms: u64,
+    /// Keys typed after the hotkey.
+    pub keys: u32,
+    /// Where the hint acted on came from.
+    pub source: Option<Source>,
+}
+
+/// How an invoke ended, and what the app knows of it beside the engine.
+#[derive(Debug)]
+pub struct Ended<'a> {
+    /// As [`InvokeRecord::outcome`] lists them.
+    pub outcome: &'a str,
+    pub at: Timestamp,
+    pub target: Target,
+    pub composing: Option<Composing>,
+    /// Vision runs. Without it, nothing of it is logged.
+    pub vision: bool,
+}
+
+/// What composing the snapshots at the hotkey took.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Composing {
+    pub list: Duration,
+    pub compose: Duration,
+    /// `None` where the provider doesn't count them.
+    pub occluded: Option<usize>,
+    pub unwalked: usize,
+}
+
+impl Invoke {
+    /// For the invoke `stats` describes, at `now`. `front` gives the app in
+    /// front, and is asked only once the clock has been read, which it would
+    /// otherwise put off.
+    pub fn new(stats: InvokeStats, now: Timestamp, front: impl FnOnce() -> Option<String>) -> Self {
+        let ago = now.duration_since(stats.at);
+        let unix_ms = SystemTime::now()
+            .checked_sub(ago)
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0));
+        Self {
+            stats,
+            exe: front().unwrap_or_else(|| "?".into()),
+            unix_ms,
+            keys: 0,
+            source: None,
+        }
+    }
+
+    /// Its line, with the frames the overlay `presented` since the last one,
+    /// and the markers `seen`.
+    pub fn record(
+        self,
+        ended: Ended<'_>,
+        presented: &[Presented],
+        seen: &[MarkerSeen],
+    ) -> InvokeRecord {
+        let s = self.stats;
+        let frame = s.first_frame(presented);
+        let t1 = frame.map(|x| x.at);
+        // On screen: the first frame with this show's marker colour.
+        let t2 = frame.and_then(|f| {
+            seen.iter()
+                .filter(|m| m.monitor == s.target && m.parity == f.show % 2 && m.at >= s.at)
+                .map(|m| m.at)
+                .min()
+        });
+        let refresh = s
+            .refresh
+            .map_or_else(RefreshRecord::default, |r| RefreshRecord {
+                tiles_wanted: Some(r.wanted),
+                wanted_blind: Some(r.why.blind),
+                wanted_ours: Some(r.why.ours),
+                wanted_hot: Some(r.why.hot),
+                wanted_unsettled: Some(r.why.unsettled),
+                wanted_waiting: Some(r.why.waiting),
+                wanted_due: Some(r.why.due),
+                reads: Some(r.reads),
+                tiles_read: Some(r.read),
+                tiles_reading: Some(r.reading),
+                tiles_hashed: Some(r.hashed),
+                tiles_searched: Some(r.searched),
+                tiles_late: Some(r.late),
+                refresh_start_ms: Some(ms(r.started)),
+                read_ms: Some(ms(r.read_time)),
+                hash_ms: Some(ms(r.hash_time)),
+                search_ms: Some(ms(r.search_time)),
+                refresh_end_ms: Some(ms(r.ended)),
+            });
+        let (c, vision) = (ended.composing, ended.vision);
+        InvokeRecord {
+            unix_ms: self.unix_ms,
+            exe: self.exe,
+            monitor: Some(s.target.0),
+            hints: s.hints,
+            complete: s.complete(),
+            a11y_unavailable: UnavailableRecord::of(s.unavailable),
+            snapshot_age_ms: ms_between(s.oldest_snapshot, s.at),
+            queue_ms: ms_between(s.at, s.started),
+            snapshot_ms: ms_between(s.started, s.snapshots),
+            vision_ms: vision.then(|| ms_between(s.snapshots, s.vision)),
+            labels_ms: ms_between(s.vision, s.labelled),
+            show_ms: ms_between(s.labelled, s.shown),
+            mark_ms: Some(ms_between(s.shown, s.marked)),
+            t1_ms: t1.map(|t| ms_between(s.at, t)),
+            t2_ms: t2.map(|t| ms_between(s.at, t)),
+            list_ms: c.map(|c| ms(c.list)),
+            compose_ms: c.map(|c| ms(c.compose)),
+            occluded: c.and_then(|c| c.occluded),
+            unwalked: c.map(|c| c.unwalked),
+            vision_hints: vision.then_some(s.vision_hints),
+            vision_boxes: vision.then_some(s.vision_boxes),
+            vision_dropped: vision.then_some(s.vision_dropped),
+            vision_dropped_hints: vision.then_some(s.vision_dropped_hints),
+            refresh,
+            source: self.source.map(|x| {
+                match x {
+                    Source::Accessibility => "a11y",
+                    Source::Vision => "vision",
+                }
+                .into()
+            }),
+            outcome: ended.outcome.into(),
+            keys: self.keys,
+            total_ms: ms_between(s.at, ended.at),
+            target: ended.target,
+        }
+    }
+}
+
+fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
+}
+
+fn ms_between(a: Timestamp, b: Timestamp) -> f64 {
+    ms(b.duration_since(a))
+}
+
+/// The outcome of an invoke that ended with `a`.
+pub fn action_name(a: Action) -> &'static str {
+    match a {
+        Action::Click => "click",
+        Action::RightClick => "right_click",
+        Action::DoubleClick => "double_click",
+        Action::Move => "move",
+    }
+}
+
+/// `invokes.jsonl`, opened at the first line, and again after one that
+/// couldn't be written.
+#[derive(Debug)]
+pub struct Lines {
+    path: PathBuf,
+    file: Option<File>,
+}
+
+impl Lines {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path, file: None }
+    }
+
+    pub fn write(&mut self, line: &str) {
+        if self.file.is_none() {
+            match OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)
+            {
+                Ok(f) => self.file = Some(f),
+                Err(e) => tracing::warn!("can't open invokes.jsonl: {e}"),
+            }
+        }
+        if let Some(f) = &mut self.file
+            && writeln!(f, "{line}").is_err()
+        {
+            self.file = None;
+        }
     }
 }
 
@@ -1182,6 +1384,199 @@ mod tests {
         assert_eq!(back, r);
         let back: ChoiceRecord = serde_json::from_str(&line).unwrap();
         assert_eq!(back, c);
+    }
+
+    /// `ms` after the hotkey, which came 10 s into the run.
+    fn after(ms: u64) -> Timestamp {
+        Timestamp(10_000_000_000 + ms * 1_000_000)
+    }
+
+    /// An invoke on monitor 5 with 12 hints, each step a ms longer than the
+    /// one before.
+    fn stats() -> InvokeStats {
+        InvokeStats {
+            at: after(0),
+            started: after(1),
+            snapshots: after(3),
+            vision: after(6),
+            labelled: after(10),
+            shown: after(15),
+            marked: after(21),
+            hints: 12,
+            vision_hints: 4,
+            vision_boxes: 9,
+            vision_dropped: 3,
+            vision_dropped_hints: 2,
+            refresh: None,
+            target: MonitorId(5),
+            choice: Choice {
+                order: ids(&[5]),
+                by: ChosenBy::Cursor,
+                cursor: Some(MonitorId(5)),
+                gaze: GazeRead {
+                    at: after(0),
+                    status: GazeStatus::Off,
+                    newest: None,
+                    usable: false,
+                },
+            },
+            composed_complete: true,
+            unavailable: UnavailableMonitors::default(),
+            oldest_snapshot: Timestamp(after(0).0 - 250_000_000),
+        }
+    }
+
+    fn invoke(stats: InvokeStats) -> Invoke {
+        Invoke::new(stats, stats.marked, || Some("Finder".into()))
+    }
+
+    fn ended(outcome: &str, vision: bool) -> Ended<'_> {
+        Ended {
+            outcome,
+            at: after(900),
+            target: Target::default(),
+            composing: None,
+            vision,
+        }
+    }
+
+    #[test]
+    fn an_invoke_knows_its_app_and_when_its_hotkey_came() {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let i = Invoke::new(stats(), after(5_000), || None);
+        // The hotkey came 5 s before.
+        let ago = now.as_millis() as i128 - i128::from(i.unix_ms);
+        assert!((4_000..=5_000).contains(&ago), "{ago}");
+        assert_eq!((i.exe.as_str(), i.keys, i.source), ("?", 0, None));
+    }
+
+    #[test]
+    fn a_record_has_each_steps_time() {
+        let mut i = invoke(stats());
+        i.keys = 2;
+        i.source = Some(Source::Accessibility);
+        let unix_ms = i.unix_ms;
+        let target = Target {
+            target_exe: Some("Dock".into()),
+            ..Target::default()
+        };
+        let ended = Ended {
+            target: target.clone(),
+            composing: Some(Composing {
+                list: Duration::from_micros(1500),
+                compose: Duration::from_micros(500),
+                occluded: None,
+                unwalked: 3,
+            }),
+            ..ended("click", false)
+        };
+        let r = i.record(ended, &[], &[]);
+        assert_eq!(
+            r,
+            InvokeRecord {
+                unix_ms,
+                exe: "Finder".into(),
+                monitor: Some(5),
+                hints: 12,
+                complete: true,
+                snapshot_age_ms: 250.0,
+                queue_ms: 1.0,
+                snapshot_ms: 2.0,
+                labels_ms: 4.0,
+                show_ms: 5.0,
+                mark_ms: Some(6.0),
+                list_ms: Some(1.5),
+                compose_ms: Some(0.5),
+                unwalked: Some(3),
+                outcome: "click".into(),
+                source: Some("a11y".into()),
+                keys: 2,
+                total_ms: 900.0,
+                target,
+                // Vision doesn't run, so nothing of it is there.
+                ..InvokeRecord::default()
+            }
+        );
+        assert!(!r.to_line().contains("vision"), "{}", r.to_line());
+    }
+
+    #[test]
+    fn with_vision_a_record_has_its_hints_and_its_refresh() {
+        let mut s = stats();
+        let r = s.refresh.insert(Default::default());
+        (r.wanted, r.late, r.hashed) = (7, 1, 6);
+        r.why.hot = 2;
+        r.started = Duration::from_micros(250);
+        r.ended = Duration::from_millis(9);
+        let mut i = invoke(s);
+        i.source = Some(Source::Vision);
+        let r = i.record(ended("move", true), &[], &[]);
+        assert_eq!(r.vision_ms, Some(3.0));
+        assert_eq!((r.vision_hints, r.vision_boxes), (Some(4), Some(9)));
+        assert_eq!(
+            (r.vision_dropped, r.vision_dropped_hints),
+            (Some(3), Some(2))
+        );
+        assert_eq!(r.source.as_deref(), Some("vision"));
+        let f = &r.refresh;
+        assert_eq!(
+            (f.tiles_wanted, f.wanted_hot, f.tiles_hashed, f.tiles_late),
+            (Some(7), Some(2), Some(6), Some(1))
+        );
+        assert_eq!(
+            (f.refresh_start_ms, f.refresh_end_ms),
+            (Some(0.25), Some(9.0))
+        );
+        // The composition's are there only with one.
+        assert_eq!((r.list_ms, r.occluded, r.unwalked), (None, None, None));
+    }
+
+    #[test]
+    fn hints_are_on_screen_with_the_first_marker_of_their_own_show() {
+        let frame = |monitor, at, show| Presented {
+            monitor: MonitorId(monitor),
+            at: after(at),
+            show,
+        };
+        let seen = |monitor, parity, at| MarkerSeen {
+            monitor: MonitorId(monitor),
+            parity,
+            at: after(at),
+        };
+        let presented = [frame(6, 11, 3), frame(5, 16, 7), frame(5, 12, 7)];
+        let times = |markers: &[MarkerSeen]| {
+            let r = invoke(stats()).record(ended("cancel", false), &presented, markers);
+            (r.t1_ms, r.t2_ms)
+        };
+        // Another monitor's, and the colour of the show before, don't count.
+        let markers = [
+            seen(6, 1, 20),
+            seen(5, 0, 22),
+            seen(5, 1, 40),
+            seen(5, 1, 30),
+        ];
+        assert_eq!(times(&markers), (Some(12.0), Some(30.0)));
+        assert_eq!(times(&markers[..2]), (Some(12.0), None));
+        // Without a frame of its own, neither is known.
+        let r = invoke(stats()).record(ended("cancel", false), &presented[..1], &markers);
+        assert_eq!((r.t1_ms, r.t2_ms), (None, None));
+    }
+
+    #[test]
+    fn lines_are_appended_and_the_file_is_made_again_if_it_could_not_be() {
+        let dir = std::env::temp_dir().join(format!("hootkey-lines-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("invokes.jsonl");
+        let mut lines = Lines::new(path.clone());
+        // No folder yet: the line is lost, and nothing else.
+        lines.write("lost");
+        std::fs::create_dir_all(&dir).unwrap();
+        lines.write("one");
+        lines.write("two");
+        // Another run's go after them.
+        Lines::new(path.clone()).write("three");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\ntwo\nthree\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

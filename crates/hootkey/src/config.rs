@@ -14,6 +14,7 @@ use hootkey_core::{DEFAULT_ALPHABET, Modifiers, PhysicalKey};
 use hootkey_engine::power::VisionMode;
 use hootkey_engine::{ActionModifier, Actions};
 use hootkey_input::Hotkey;
+use hootkey_overlay::{LabelFont, Style};
 use tracing_subscriber::filter::{LevelFilter, Targets};
 
 /// What the default file says differently on the Mac: what Caps Lock does
@@ -268,6 +269,30 @@ pub struct HintStyle {
     pub keyline: [f32; 4],
     pub keyline_width: f32,
     pub shadow: [f32; 4],
+}
+
+/// As the overlay takes it.
+impl From<&HintStyle> for Style {
+    fn from(s: &HintStyle) -> Self {
+        Self {
+            font: match s.font {
+                HintFont::Nunito => LabelFont::Nunito,
+                HintFont::System => LabelFont::System,
+            },
+            font_size: s.font_size,
+            pad_x: s.pad_x,
+            pad_y: s.pad_y,
+            radius: s.radius,
+            border_width: s.border_width,
+            fill: s.fill,
+            border: s.border,
+            ink: s.ink,
+            typed_ink: s.typed_ink,
+            keyline: s.keyline,
+            keyline_width: s.keyline_width,
+            shadow: s.shadow,
+        }
+    }
 }
 
 /// The settings the app runs with.
@@ -1074,6 +1099,46 @@ mod tests {
         let (file, notes) = read(text).unwrap();
         assert!(notes.is_empty(), "{notes:?}");
         file
+    }
+
+    #[test]
+    fn the_overlay_gets_the_style_as_it_is_set() {
+        let set = HintStyle {
+            font: HintFont::System,
+            font_size: 1.0,
+            pad_x: 2.0,
+            pad_y: 3.0,
+            radius: 4.0,
+            border_width: 5.0,
+            fill: [0.1; 4],
+            border: [0.2; 4],
+            ink: [0.3; 4],
+            typed_ink: [0.4; 4],
+            keyline: [0.5; 4],
+            keyline_width: 6.0,
+            shadow: [0.6; 4],
+        };
+        let style = Style {
+            font: LabelFont::System,
+            font_size: 1.0,
+            pad_x: 2.0,
+            pad_y: 3.0,
+            radius: 4.0,
+            border_width: 5.0,
+            fill: [0.1; 4],
+            border: [0.2; 4],
+            ink: [0.3; 4],
+            typed_ink: [0.4; 4],
+            keyline: [0.5; 4],
+            keyline_width: 6.0,
+            shadow: [0.6; 4],
+        };
+        assert_eq!(Style::from(&set), style);
+        let nunito = HintStyle {
+            font: HintFont::Nunito,
+            ..set
+        };
+        assert_eq!(Style::from(&nunito).font, LabelFont::Nunito);
     }
 
     #[test]

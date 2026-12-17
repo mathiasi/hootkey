@@ -36,10 +36,19 @@ mod icons;
 mod instance;
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 mod invokes;
+#[cfg(any(windows, target_os = "macos"))]
+mod logging;
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 mod paths;
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "vision comes to the Mac in M3 Part B")
+)]
+mod vision;
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+mod walks;
 // The apps' on Windows and the Mac (D-033, D-073), and platform-free so
 // that it is tested everywhere.
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
