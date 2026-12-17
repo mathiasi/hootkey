@@ -419,7 +419,12 @@ fn windows_now(listed: &[Listed], dock_area: Option<ScreenRect>) -> Vec<WindowNo
                 What::Dock => dock_area?,
                 _ => l.rect,
             };
-            Some(WindowNow { key: l.id, rect })
+            // The list leaves the desktop out.
+            Some(WindowNow {
+                key: l.id,
+                rect,
+                desktop: false,
+            })
         })
         .collect()
 }
@@ -994,7 +999,7 @@ mod tests {
         assert_eq!(without, [1, 3]);
         let area = ScreenRect::new(300, 740, 700, 800);
         let with = windows_now(&list, Some(area));
-        assert_eq!(with[1], WindowNow { key: 2, rect: area });
+        assert_eq!((with[1].key, with[1].rect), (2, area));
     }
 
     #[test]
