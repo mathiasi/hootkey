@@ -19,6 +19,7 @@ use hootkey_gaze::mock::MockGaze;
 use hootkey_gaze::{GazeEstimate, MonitorOrder};
 use hootkey_input::mock::{InputCall, InputLog, MockInjector, MockKeyboard, QwertyLayout};
 use hootkey_input::{HookEvent, Hotkey, KeyboardGrab, MouseButton};
+use hootkey_overlay::Presented;
 use hootkey_overlay::mock::{MockOverlay, OverlayCall, OverlayLog};
 use hootkey_vision::{Refresh, VisionSnapshot};
 
@@ -962,6 +963,33 @@ fn a_press_with_nothing_to_hint_records_why() {
     assert_eq!(stats.vision, stats.labelled);
     assert_eq!(stats.labelled, stats.shown);
     assert_eq!(stats.shown, stats.marked);
+}
+
+#[test]
+fn an_invokes_first_frame_is_its_own_and_a_press_with_nothing_has_none() {
+    let frame = |monitor, at, show| Presented { monitor, at, show };
+    let later = |t: Timestamp, ms| t.saturating_add(Duration::from_millis(ms));
+
+    let mut shown = rig(3, 2, None);
+    shown.hotkey();
+    let s = shown.engine.last_invoke().unwrap();
+    let first = frame(PRIMARY, later(s.labelled, 5), 2);
+    let presented = [
+        // An older show's, the other monitor's, and a later one.
+        frame(PRIMARY, s.at, 1),
+        frame(LEFT, later(s.labelled, 1), 1),
+        frame(PRIMARY, later(s.labelled, 9), 3),
+        first,
+    ];
+    assert_eq!(s.first_frame(&presented), Some(first));
+    assert_eq!(s.first_frame(&presented[..2]), None);
+
+    // The last invoke's frame, drawn only after the press with nothing.
+    let mut nothing = rig(0, 0, None);
+    assert_eq!(nothing.hotkey(), Some(Outcome::NothingToHint));
+    let s = nothing.engine.last_invoke().unwrap();
+    let late = frame(s.target, later(s.marked, 5), 1);
+    assert_eq!(s.first_frame(&[late]), None);
 }
 
 #[test]

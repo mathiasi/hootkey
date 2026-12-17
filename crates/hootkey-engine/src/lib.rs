@@ -43,7 +43,7 @@ use hootkey_gaze::{GazeRead, GazeSource, MonitorOrder, NoEstimate};
 use hootkey_input::{
     HookEvent, InputError, InputInjector, KeyboardGrab, KeyboardLayout, MouseButton,
 };
-use hootkey_overlay::{Hint, OverlayError, OverlayRenderer};
+use hootkey_overlay::{Hint, OverlayError, OverlayRenderer, Presented};
 use hootkey_vision::{NoVision, Refresh, VisionProvider};
 
 #[derive(Clone, Debug)]
@@ -292,6 +292,20 @@ impl InvokeStats {
     /// Accessibility had every monitor, each snapshot complete.
     pub fn complete(&self) -> bool {
         self.composed_complete && self.unavailable.is_empty()
+    }
+
+    /// The first frame with this invoke's hints on the target monitor, of
+    /// those the overlay `presented`. `None` when it had nothing to hint: it
+    /// drew nothing, so a frame after it is an older invoke's, drawn late.
+    pub fn first_frame(&self, presented: &[Presented]) -> Option<Presented> {
+        if self.hints == 0 {
+            return None;
+        }
+        presented
+            .iter()
+            .filter(|p| p.monitor == self.target && p.at >= self.labelled)
+            .min_by_key(|p| p.at)
+            .copied()
     }
 }
 

@@ -1035,7 +1035,10 @@ mod mac {
         })
     }
 
-    /// An invoke that only shows the hints and cancels them, for t2.
+    /// An invoke that only shows the hints and cancels them, for t2. If it
+    /// has its line before the cancel, it had nothing to hint (D-077) or its
+    /// hints are gone, and the hotkey again would show new ones and leave
+    /// them up.
     fn show_and_cancel(at: (f64, f64)) -> Result<Value, String> {
         safe_to_press()?;
         move_cursor(at);
@@ -1043,6 +1046,9 @@ mod mac {
         let from = log_len();
         hotkey();
         sleep(ms(400));
+        if let Some(line) = log_since(from).pop() {
+            return Ok(line);
+        }
         hotkey();
         line_after(from, true)
     }

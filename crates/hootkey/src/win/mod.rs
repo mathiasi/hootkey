@@ -700,12 +700,7 @@ impl App {
             return;
         };
         let s = p.stats;
-        // This invoke's frame on the monitor with the shortest labels, not
-        // an older one.
-        let frame = presented
-            .iter()
-            .filter(|x| x.monitor == s.target && x.at >= s.labelled)
-            .min_by_key(|x| x.at);
+        let frame = s.first_frame(&presented);
         let t1 = frame.map(|x| x.at);
         // On screen: the first frame with this show's marker colour.
         let t2 = frame.and_then(|f| {
