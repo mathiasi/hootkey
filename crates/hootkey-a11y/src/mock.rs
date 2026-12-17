@@ -84,6 +84,12 @@ impl MockA11y {
         lock(&self.gaps).insert(monitor, gaps.into());
     }
 
+    /// [`AccessibilityProvider::gaps`] has none for `monitor` from now, as
+    /// before any were set.
+    pub fn clear_gaps(&self, monitor: MonitorId) {
+        lock(&self.gaps).remove(&monitor);
+    }
+
     /// How often [`AccessibilityProvider::gaps`] was called.
     pub fn gap_asks(&self) -> usize {
         self.gap_asks.load(Ordering::Relaxed)

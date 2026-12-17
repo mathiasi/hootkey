@@ -316,8 +316,8 @@ pub fn downscale(src: &TileImage<'_>, scale: f32, area: Rect, out: &mut Vec<u8>)
 
 /// As [`downscale`], from part of a monitor's image, such as a tile's
 /// [`TileCache::area_px`](crate::TileCache::area_px): `src`'s top-left pixel
-/// is `origin` in the monitor's physical pixels, and `area` is in the
-/// monitor's logical pixels.
+/// is `origin` in the image's pixels, and `area` is in the monitor's logical
+/// pixels. `scale` is the image's, which on the Mac isn't the monitor's.
 pub fn downscale_from(
     src: &TileImage<'_>,
     origin: Point,

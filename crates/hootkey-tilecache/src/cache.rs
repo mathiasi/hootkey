@@ -32,6 +32,12 @@
 //! every tile dirty, and **blind** until a read of an image from after it,
 //! so a result from before is never taken for what is on screen.
 //!
+//! **Two scales.** Frames and reads are in the pixels of capture's images;
+//! gaps and the cursor are in the monitor's own. They are the same on
+//! Windows, but the Mac's images have one pixel per point, while a Retina
+//! monitor has two (D-050). Tiles and results are in logical pixels, so each
+//! side is mapped to them by its own scale.
+//!
 //! A dirty tile's result may be of something no longer there too. The cache
 //! can't tell, but its owner may: [`TileCache::joined_without`] leaves out
 //! what it says is gone, such as what was in another window (D-079).
@@ -186,7 +192,7 @@ struct Entry {
 struct Tile {
     /// In the monitor's logical pixels.
     bounds: Rect,
-    /// What to read for it, in physical pixels.
+    /// What to read for it, in the image's pixels.
     area_px: Rect,
     /// Read in the background, and at the hotkey.
     watched: bool,
@@ -345,9 +351,12 @@ impl Tile {
 #[derive(Debug)]
 pub struct TileCache {
     params: Params,
-    size_px: (u32, u32),
     logical: (u32, u32),
+    /// The monitor's physical pixels per logical one.
     scale: f32,
+    /// The image's pixels per logical one, and its size in them.
+    capture_scale: f32,
+    image: (u32, u32),
     tiles: Vec<Tile>,
     frames: Frames,
     /// A frame's dirty rects in logical pixels, kept to save allocating.
@@ -362,25 +371,36 @@ pub struct TileCache {
 
 impl TileCache {
     /// Every tile starts dirty since `at`, with nothing read.
-    pub fn new(monitor: &Monitor, params: Params, at: Timestamp) -> Result<Self, TileError> {
+    /// `capture_scale` is how many of its images' pixels capture has per
+    /// logical one: the monitor's own scale if it gives the monitor's
+    /// pixels.
+    pub fn new(
+        monitor: &Monitor,
+        capture_scale: f32,
+        params: Params,
+        at: Timestamp,
+    ) -> Result<Self, TileError> {
         // Below 1, a tile would be read from fewer pixels than it has.
-        let scale = if monitor.scale.is_finite() && monitor.scale >= 1.0 {
-            monitor.scale
-        } else {
-            1.0
-        };
-        let s = f64::from(scale);
+        let at_least_1 = |s: f32| if s.is_finite() && s >= 1.0 { s } else { 1.0 };
+        let (scale, capture_scale) = (at_least_1(monitor.scale), at_least_1(capture_scale));
+        let (s, c) = (f64::from(scale), f64::from(capture_scale));
         let (w, h) = monitor.size_px;
         let logical = (
             (f64::from(w) / s).round() as u32,
             (f64::from(h) / s).round() as u32,
+        );
+        // Not from `logical`, which is rounded: at the monitor's own scale
+        // this is its size exactly.
+        let image = (
+            (f64::from(w) * c / s).round() as u32,
+            (f64::from(h) * c / s).round() as u32,
         );
         let grid = TileGrid::new(logical, params.tile, params.overlap)?;
         let tiles = grid
             .tiles()
             .map(|bounds| Tile {
                 bounds,
-                area_px: physical(&bounds, s, monitor.size_px),
+                area_px: physical(&bounds, c, image),
                 watched: true,
                 last_change: None,
                 last_own: None,
@@ -399,9 +419,10 @@ impl TileCache {
             .collect();
         Ok(Self {
             params,
-            size_px: monitor.size_px,
             logical,
             scale,
+            capture_scale,
+            image,
             tiles,
             frames: Frames {
                 at: [Timestamp::default(); FRAMES as usize],
@@ -419,9 +440,9 @@ impl TileCache {
         &self.params
     }
 
-    /// The monitor's size in physical pixels.
-    pub fn size_px(&self) -> (u32, u32) {
-        self.size_px
+    /// The size of capture's images, in their own pixels.
+    pub fn image_size(&self) -> (u32, u32) {
+        self.image
     }
 
     /// The monitor's size in logical pixels, which tiles are in.
@@ -429,9 +450,16 @@ impl TileCache {
         self.logical
     }
 
-    /// Physical pixels per logical one.
+    /// The monitor's physical pixels per logical one: for gaps, the cursor
+    /// and what is done with the results.
     pub fn scale(&self) -> f32 {
         self.scale
+    }
+
+    /// The image's pixels per logical one: for frames, reads and the
+    /// detector.
+    pub fn capture_scale(&self) -> f32 {
+        self.capture_scale
     }
 
     pub fn len(&self) -> usize {
@@ -452,19 +480,19 @@ impl TileCache {
         self.tiles[id.0].bounds
     }
 
-    /// What to read for the tile, in the monitor's physical pixels: every
-    /// physical pixel its logical ones cover, within the monitor.
+    /// What to read for the tile, in the image's pixels: every one its
+    /// logical pixels cover, within the image.
     pub fn area_px(&self, id: TileId) -> Rect {
         self.tiles[id.0].area_px
     }
 
-    /// A frame put on screen at `at` changed `dirty`, in the monitor's
-    /// physical pixels, move rects included.
+    /// A frame put on screen at `at` changed `dirty`, in the image's pixels,
+    /// move rects included.
     pub fn frame(&mut self, at: Timestamp, dirty: &[Rect]) {
         self.set_dirty(dirty);
         let n = self.frames.push(at);
         let recent = self.frames.within(at, self.params.hot_window);
-        let (w, h) = self.size_px;
+        let (w, h) = self.image;
         let whole = dirty.iter().any(|r| {
             r.x <= 0
                 && r.y <= 0
@@ -500,9 +528,9 @@ impl TileCache {
         }
     }
 
-    /// `dirty`, in physical pixels, as logical rects within the monitor.
+    /// `dirty`, in the image's pixels, as logical rects within the monitor.
     fn set_dirty(&mut self, dirty: &[Rect]) {
-        let s = f64::from(self.scale);
+        let s = f64::from(self.capture_scale);
         self.dirty.clear();
         self.dirty
             .extend(dirty.iter().filter_map(|r| logical(r, s, self.logical)));
@@ -546,8 +574,8 @@ impl TileCache {
     }
 
     /// Tiles the background reads, and at the hotkey: those that overlap
-    /// `areas`, in physical pixels (the gaps). All of them until it is
-    /// called.
+    /// `areas`, in the monitor's physical pixels (the gaps). All of them
+    /// until it is called.
     pub fn watch(&mut self, areas: &[Rect]) {
         let s = f64::from(self.scale);
         let areas: Vec<Rect> = areas
@@ -599,7 +627,8 @@ impl TileCache {
     }
 
     /// The tiles to read at the hotkey: watched and not clean, hot or
-    /// unsettled ones too, nearest `cursor` (physical pixels) first.
+    /// unsettled ones too, nearest `cursor` (the monitor's physical pixels)
+    /// first.
     pub fn on_demand(&self, cursor: Point) -> Vec<TileId> {
         let s = f64::from(self.scale);
         let (cx, cy) = (f64::from(cursor.x) / s, f64::from(cursor.y) / s);
@@ -642,11 +671,17 @@ impl TileCache {
         w
     }
 
-    /// The tile's logical pixels, from `src`: physical pixels whose top-left
-    /// one is `origin` on the monitor, such as what was read for
+    /// The tile's logical pixels, from `src`: part of the image, whose
+    /// top-left pixel is `origin` in it, such as what was read for
     /// [`TileCache::area_px`]. Hash them with [`pixels::hash`].
     pub fn tile_pixels(&self, id: TileId, src: &TileImage<'_>, origin: Point, out: &mut Vec<u8>) {
-        pixels::downscale_from(src, origin, self.scale, self.tiles[id.0].bounds, out);
+        pixels::downscale_from(
+            src,
+            origin,
+            self.capture_scale,
+            self.tiles[id.0].bounds,
+            out,
+        );
     }
 
     /// A read of the tile found pixels that hash to `hash`. If the tile
@@ -822,7 +857,8 @@ fn on_monitor(d: &Detection, tile: &Rect) -> Detection {
     }
 }
 
-/// The logical pixels a physical rect touches, within `size`.
+/// The logical pixels that `r`, at `s` pixels per logical one, touches,
+/// within `size`.
 fn logical(r: &Rect, s: f64, size: (u32, u32)) -> Option<Rect> {
     let x0 = (f64::from(r.x) / s).floor();
     let y0 = (f64::from(r.y) / s).floor();
@@ -832,14 +868,15 @@ fn logical(r: &Rect, s: f64, size: (u32, u32)) -> Option<Rect> {
     r.intersection(&Rect::new(0, 0, size.0, size.1))
 }
 
-/// The physical pixels a logical rect covers, within `size_px`.
-fn physical(r: &Rect, s: f64, size_px: (u32, u32)) -> Rect {
+/// The pixels that a logical rect covers, at `s` per logical one, within
+/// `size`.
+fn physical(r: &Rect, s: f64, size: (u32, u32)) -> Rect {
     let x0 = (f64::from(r.x) * s).floor();
     let y0 = (f64::from(r.y) * s).floor();
     let x1 = ((f64::from(r.x) + f64::from(r.w)) * s).ceil();
     let y1 = ((f64::from(r.y) + f64::from(r.h)) * s).ceil();
     let r = Rect::new(x0 as i32, y0 as i32, (x1 - x0) as u32, (y1 - y0) as u32);
-    r.intersection(&Rect::new(0, 0, size_px.0, size_px.1))
+    r.intersection(&Rect::new(0, 0, size.0, size.1))
         .unwrap_or_default()
 }
 

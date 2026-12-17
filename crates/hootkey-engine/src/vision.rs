@@ -216,6 +216,10 @@ impl Learned {
 /// How [`Vision::start`] starts.
 pub struct Options {
     pub params: Params,
+    /// The images' pixels per logical pixel. `None` if they are the
+    /// monitor's own pixels, as on Windows; 1 on the Mac, whose images are
+    /// at its points (D-050).
+    pub capture_scale: Option<f32>,
     /// Whether the background loop runs at first; [`Vision::apply`]
     /// changes it.
     pub background: bool,
@@ -227,6 +231,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             params: Params::default(),
+            capture_scale: None,
             background: true,
             on_worker_start: None,
         }
@@ -237,6 +242,7 @@ impl std::fmt::Debug for Options {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Options")
             .field("params", &self.params)
+            .field("capture_scale", &self.capture_scale)
             .field("background", &self.background)
             .finish_non_exhaustive()
     }
@@ -339,6 +345,9 @@ struct Watched {
     /// The whole monitor, in its physical pixels: what is watched while
     /// accessibility has no gaps.
     screen: Rect,
+    /// The size of its images, in their own pixels, which what is read is
+    /// in.
+    image: (u32, u32),
     switch: Switch,
     state: Mutex<MonitorState>,
 }
@@ -697,10 +706,12 @@ impl Vision {
         for m in monitors {
             let stream = capture.open(m.id)?;
             readers.push(stream.reader()?);
-            let cache = TileCache::new(m, options.params.cache, now)?;
+            let capture_scale = options.capture_scale.unwrap_or(m.scale);
+            let cache = TileCache::new(m, capture_scale, options.params.cache, now)?;
             watched.push(Watched {
                 id: m.id,
-                screen: Rect::new(0, 0, m.size_px.0, m.size_px.1),
+                screen: m.bounds(),
+                image: cache.image_size(),
                 switch: stream.switch(),
                 state: Mutex::new(MonitorState {
                     read_from: vec![None; cache.len()],
@@ -1157,7 +1168,7 @@ impl Worker {
         let start = Instant::now();
         let (bounds, scale) = {
             let s = lock(&w.state);
-            (s.cache.bounds(id), s.cache.scale())
+            (s.cache.bounds(id), s.cache.capture_scale())
         };
         let image = TileImage {
             bgra: src.bgra,
@@ -1215,8 +1226,7 @@ impl Worker {
     /// A read of `areas` on monitor `i` took `took`. One that copied the
     /// whole image doesn't count: its time doesn't follow the tiles in it.
     fn timed(&mut self, i: usize, areas: &[Rect], took: Duration) {
-        let screen = self.shared.monitors[i].screen;
-        if !whole_image_pays(areas, (screen.w, screen.h)) {
+        if !whole_image_pays(areas, self.shared.monitors[i].image) {
             self.learned[i].read(self.buf.len(), took);
         }
     }
@@ -1227,8 +1237,8 @@ impl Worker {
         let left = deadline
             .duration_since(Timestamp::now())
             .saturating_sub(self.shared.params.read_margin);
-        let screen = self.shared.monitors[i].screen;
-        chunk(&self.learned[i], left, first, areas, (screen.w, screen.h))
+        let image = self.shared.monitors[i].image;
+        chunk(&self.learned[i], left, first, areas, image)
     }
 
     /// Changes the answer to ask `n` with `f`, unless the engine took it
@@ -1372,8 +1382,8 @@ fn on_monitor(
         .map(|(_, w)| w.clone())
 }
 
-/// How many of `areas`, the next tiles to read at the hotkey on a monitor
-/// of `screen` pixels, the next read takes (D-046): those that fit in
+/// How many of `areas`, the next tiles to read at the hotkey from an image
+/// of `image` pixels, the next read takes (D-046): those that fit in
 /// `left`, with their hashing and search. The first read takes what fits in
 /// half of it, so the nearest tiles are in even if it runs long, but at
 /// least one tile if one fits at all. Never so many that the reader would
@@ -1383,7 +1393,7 @@ fn chunk(
     left: Duration,
     first: bool,
     areas: &[Rect],
-    screen: (u32, u32),
+    image: (u32, u32),
 ) -> usize {
     let n = if first {
         learned.fits(left / 2).max(learned.fits(left).min(1))
@@ -1391,7 +1401,7 @@ fn chunk(
         learned.fits(left)
     };
     let mut n = n.min(areas.len());
-    while n > 0 && whole_image_pays(&areas[..n], screen) {
+    while n > 0 && whole_image_pays(&areas[..n], image) {
         n -= 1;
     }
     n

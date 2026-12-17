@@ -33,6 +33,17 @@ fn monitor(id: u32) -> Monitor {
     }
 }
 
+/// Monitor 1 as a Mac's display: 200%, with images at its points, `W` × `H`
+/// (D-050). It has the same tiles as [`monitor`].
+fn at_200_percent() -> Monitor {
+    Monitor {
+        size_px: (2 * W, 2 * H),
+        scale: 2.0,
+        px_per_global: 2.0,
+        ..monitor(1)
+    }
+}
+
 /// Short times, so tests are quick.
 fn params() -> Params {
     Params {
@@ -177,8 +188,13 @@ impl PixelReader for FakeReader {
     }
 }
 
-/// Finds one element per tile, and counts its searches.
-struct Counting(Arc<AtomicUsize>);
+/// Finds one element per tile, counts its searches, and keeps the scale it
+/// was last given.
+#[derive(Clone, Default)]
+struct Counting {
+    searches: Arc<AtomicUsize>,
+    scale: Arc<Mutex<Option<f32>>>,
+}
 
 impl Detector for Counting {
     fn name(&self) -> &'static str {
@@ -188,11 +204,12 @@ impl Detector for Counting {
     fn detect(
         &mut self,
         tile: &TileImage<'_>,
-        _scale: f32,
+        scale: f32,
         out: &mut Vec<Detection>,
     ) -> Result<(), DetectError> {
         tile.check()?;
-        self.0.fetch_add(1, Ordering::Relaxed);
+        self.searches.fetch_add(1, Ordering::Relaxed);
+        *lock(&self.scale) = Some(scale);
         let bounds = Rect::new(1, 1, 8, 8);
         out.push(Detection {
             bounds,
@@ -210,7 +227,7 @@ struct Rig {
     screens: HashMap<MonitorId, Vec<u8>>,
     reads: Arc<AtomicUsize>,
     log: Reads,
-    searches: Arc<AtomicUsize>,
+    detector: Counting,
     a11y: Arc<MockA11y>,
 }
 
@@ -220,7 +237,28 @@ impl Rig {
     }
 
     fn with(ids: &[u32], background: bool, a11y: MockA11y, params: Params) -> Self {
-        let monitors: Vec<Monitor> = ids.iter().map(|&id| monitor(id)).collect();
+        let monitors = ids.iter().map(|&id| monitor(id)).collect();
+        let options = Options {
+            params,
+            background,
+            ..Options::default()
+        };
+        Self::start(monitors, a11y, options)
+    }
+
+    /// A Mac's display, captured at its points, with the loop off.
+    fn at_points(a11y: MockA11y) -> Self {
+        let options = Options {
+            params: params(),
+            capture_scale: Some(1.0),
+            background: false,
+            ..Options::default()
+        };
+        Self::start(vec![at_200_percent()], a11y, options)
+    }
+
+    /// Every monitor's images are `W` × `H`.
+    fn start(monitors: Vec<Monitor>, a11y: MockA11y, options: Options) -> Self {
         let (mut feeds, mut rxs, mut images) = (HashMap::new(), HashMap::new(), HashMap::new());
         for m in &monitors {
             let (tx, rx) = channel();
@@ -237,18 +275,13 @@ impl Rig {
             reads: reads.clone(),
             log: log.clone(),
         };
-        let searches = Arc::new(AtomicUsize::new(0));
+        let detector = Counting::default();
         let a11y = Arc::new(a11y);
-        let options = Options {
-            params,
-            background,
-            on_worker_start: None,
-        };
         let vision = Vision::start(
             &capture,
             &monitors,
             a11y.clone(),
-            Box::new(Counting(searches.clone())),
+            Box::new(detector.clone()),
             options,
             |_| None,
         )
@@ -263,7 +296,7 @@ impl Rig {
             screens,
             reads,
             log,
-            searches,
+            detector,
             a11y,
         }
     }
@@ -302,7 +335,7 @@ impl Rig {
     }
 
     fn searches(&self) -> usize {
-        self.searches.load(Ordering::Relaxed)
+        self.detector.searches.load(Ordering::Relaxed)
     }
 
     /// Waits until the capture threads handed over `n` frames in all.
@@ -330,13 +363,12 @@ impl Rig {
     }
 
     fn hotkey_until(&self, deadline: Timestamp) -> VisionSnapshot {
+        self.hotkey_at(Some(Point::new(0, 0)), deadline)
+    }
+
+    fn hotkey_at(&self, cursor: Option<Point>, deadline: Timestamp) -> VisionSnapshot {
         let h = self.vision.handle();
-        h.refresh(
-            MonitorId(1),
-            Some(Point::new(0, 0)),
-            Timestamp::now(),
-            deadline,
-        );
+        h.refresh(MonitorId(1), cursor, Timestamp::now(), deadline);
         // With the windows as accessibility has them now, as the engine does.
         h.snapshot(MonitorId(1), self.windows(1).as_ref())
     }
@@ -854,7 +886,7 @@ fn a_read_at_the_hotkey_never_copies_the_whole_image() {
 /// The fake monitor's tiles, nearest (0, 0) first, as the hotkey reads
 /// them.
 fn nearest_first() -> Vec<Rect> {
-    let mut cache = TileCache::new(&monitor(1), params().cache, Timestamp::now()).unwrap();
+    let mut cache = TileCache::new(&monitor(1), 1.0, params().cache, Timestamp::now()).unwrap();
     cache.frame(Timestamp::now(), &[Rect::new(0, 0, W, H)]);
     cache
         .on_demand(Point::new(0, 0))
@@ -1157,7 +1189,7 @@ fn what_was_just_read_isnt_judged_by_the_windows_before_it() {
 
 #[test]
 fn a_tile_the_hotkey_read_too_late_is_of_its_windows_too() {
-    let cache = TileCache::new(&monitor(1), params().cache, Timestamp(0)).unwrap();
+    let cache = TileCache::new(&monitor(1), 1.0, params().cache, Timestamp(0)).unwrap();
     let mut s = MonitorState {
         read_from: vec![None; cache.len()],
         press: Press::default(),
@@ -1208,4 +1240,157 @@ fn the_windows_are_listed_once_for_each_monitor_a_pass_reads_and_never_at_the_ho
     assert_eq!(rig.hotkey().refresh.unwrap().hashed, 1);
     calm();
     assert_eq!(rig.a11y.window_asks(), reads);
+}
+
+/// The tile that [`FAR`] is in, as a Mac's images have it.
+const FAR_TILE: Rect = Rect::new(1024, 544, 256, 256);
+
+#[test]
+fn at_points_tiles_are_read_from_the_image_and_boxes_are_in_the_monitors_pixels() {
+    let mut rig = Rig::at_points(MockA11y::new());
+    let mut frames = 0;
+    rig.first_image(1);
+    rig.frames(&mut frames, 1);
+    let got = rig.hotkey();
+    let r = got.refresh.unwrap();
+    assert_eq!(
+        (r.wanted, r.read, r.searched, r.late),
+        (24, 24, 24, 0),
+        "{r:?}"
+    );
+    // The same tiles as of a monitor as large as the image, and in as many
+    // reads: past 11 tiles, a read would copy the whole image.
+    let reads = lock(&rig.log.areas).clone();
+    assert_eq!(reads.concat(), nearest_first());
+    let sizes: Vec<usize> = reads.iter().map(Vec::len).collect();
+    assert_eq!(sizes, [11, 11, 2]);
+    // Nothing was downscaled.
+    assert_eq!(*lock(&rig.detector.scale), Some(1.0));
+
+    // Logical (1, 1, 8, 8) in the first tile and in the last, at 200%.
+    assert_eq!(got.boxes.len(), 24);
+    for (bounds, click_point) in [
+        (Rect::new(2, 2, 16, 16), Point::new(10, 10)),
+        (Rect::new(2050, 1090, 16, 16), Point::new(2058, 1098)),
+    ] {
+        let want = VisionBox {
+            bounds,
+            click_point,
+            confidence: 0.5,
+        };
+        assert!(got.boxes.contains(&want), "{want:?} in {:?}", got.boxes);
+    }
+
+    // A frame's dirty rects are in the image's pixels too.
+    rig.change(1, FAR, 0);
+    rig.frames(&mut frames, 2);
+    let r = rig.hotkey().refresh.unwrap();
+    assert_eq!((r.wanted, r.searched, r.late), (1, 1, 0), "{r:?}");
+    assert_eq!(lock(&rig.log.areas).last().unwrap(), &[FAR_TILE]);
+}
+
+#[test]
+fn at_points_the_cursor_is_in_the_monitors_pixels() {
+    let mut rig = Rig::at_points(MockA11y::new());
+    let mut frames = 0;
+    rig.first_image(1);
+    // Logical (600, 360), and the monitor's centre when the cursor isn't
+    // known, (640, 400): in this tile alone.
+    let nearest = Rect::new(448, 224, 256, 256);
+    for (k, cursor) in [Some(Point::new(1200, 720)), None].into_iter().enumerate() {
+        rig.frames(&mut frames, 1 + k as u64);
+        lock(&rig.log.areas).clear();
+        let deadline = Timestamp::now().saturating_add(Duration::from_secs(30));
+        let r = rig.hotkey_at(cursor, deadline).refresh.unwrap();
+        assert_eq!((r.wanted, r.late), (24, 0), "{r:?}");
+        assert_eq!(lock(&rig.log.areas)[0][0], nearest, "{cursor:?}");
+        rig.change(1, SCREEN, 90);
+    }
+}
+
+#[test]
+fn at_points_gaps_are_in_the_monitors_pixels() {
+    let a11y = MockA11y::new();
+    // `FAR`, in the monitor's pixels.
+    a11y.set_gaps(MonitorId(1), vec![Rect::new(2400, 1440, 20, 20)]);
+    let mut rig = Rig::at_points(a11y);
+    let mut frames = 0;
+    rig.first_image(1);
+    rig.frames(&mut frames, 1);
+    // With the loop off, gaps are asked after a hotkey.
+    assert_eq!(rig.hotkey().refresh.unwrap().wanted, 24);
+    rig.change(1, SCREEN, 90);
+    rig.frames(&mut frames, 2);
+    assert!(until(|| rig.on_demand(1).len() == 1));
+    assert_eq!(rig.hotkey().refresh.unwrap().wanted, 1);
+    assert_eq!(lock(&rig.log.areas).last().unwrap(), &[FAR_TILE]);
+
+    // Without any, the whole monitor is watched again, once they may be
+    // asked again.
+    rig.a11y.clear_gaps(MonitorId(1));
+    thread::sleep(params().gaps_every * 2);
+    rig.hotkey();
+    rig.change(1, SCREEN, 100);
+    rig.frames(&mut frames, 3);
+    assert!(until(|| rig.on_demand(1).len() == 24));
+}
+
+#[test]
+fn at_points_a_copy_of_the_whole_image_says_nothing_of_what_tiles_cost() {
+    let rig = Rig::at_points(MockA11y::new());
+    let start = Learned::new(Costs::default());
+    // A worker of its own, told what its reads took.
+    let mut worker = Worker {
+        shared: rig.vision.shared.clone(),
+        a11y: rig.a11y,
+        detector: Box::new(Counting::default()),
+        readers: Vec::new(),
+        learned: vec![start],
+        failed_until: vec![None],
+        last_error: String::new(),
+        gaps: vec![None],
+        last_gaps: None,
+        last_pass: None,
+        buf: PixelBuffer::default(),
+        px: Vec::new(),
+        found: Vec::new(),
+    };
+    let areas = nearest_first();
+    let mut learns = |n: usize| {
+        worker.learned[0] = start;
+        worker.buf.clear();
+        for a in &areas[..n] {
+            worker.buf.push(*a);
+        }
+        worker.timed(0, &areas[..n], ms(5.0));
+        worker.learned[0] != start
+    };
+    // From 12 tiles on, three quarters of the image, a read copies all of it.
+    assert!(learns(11));
+    assert!(!learns(12));
+}
+
+#[test]
+fn at_points_windows_are_in_the_monitors_pixels() {
+    let a11y = MockA11y::new();
+    let all = Rect::new(0, 0, 2 * W, 2 * H);
+    a11y.set_windows(MonitorId(1), stack(&[window(1, all)]));
+    let mut rig = Rig::at_points(a11y);
+    let mut frames = 0;
+    rig.first_image(1);
+    rig.frames(&mut frames, 1);
+    assert_eq!(rig.hotkey().boxes.len(), 24);
+
+    // A menu over logical (200, 0, 200, 150): the right end of the first
+    // tile, and the left of the next, whose box is at logical (225, 1, 8,
+    // 8) and clicked at (229, 5).
+    let menu = Rect::new(400, 0, 400, 300);
+    rig.a11y
+        .set_windows(MonitorId(1), stack(&[window(2, menu), window(1, all)]));
+    rig.change(1, Rect::new(200, 0, 200, 150), 90);
+    rig.frames(&mut frames, 2);
+    let got = rig.hotkey_until(Timestamp::now());
+    assert_eq!(got.refresh.unwrap().late, 2);
+    assert_eq!((got.boxes.len(), got.dropped.len()), (23, 1));
+    assert_eq!(got.dropped[0].bounds, Rect::new(450, 2, 16, 16));
 }
