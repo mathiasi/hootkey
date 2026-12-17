@@ -176,6 +176,41 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   Accepted by the user on 2026-12-13.
 - **Not measured:** a failed `CGWindowListCopyWindowInfo` or `EnumWindows`. Neither can be caused by hand, and nothing stands in for either in a test, so the providers' changes were checked by lint and review only, and the engine's with the mock. No real trigger of `UnknownMonitor` is known, so #82's manual check, an invoke right after plugging in a monitor, wasn't made. The Mac's hotkey path wasn't timed: its change is `listing()` to `try_listing()`, the same call with its result checked.
 
+## D-076 · 2026-12-13 · The menu bar's walk goes into each status item bar down to depth 3, so Apple's status items get accessibility hints
+
+- **Context:** the menu bar's walk read each bar to depth 1: the front app's menu titles, and the status items of every app with an `AXExtrasMenuBar`. MenuBarAgent's items (Wi-Fi, battery, Bluetooth, the clock, Control Center and the others macOS shows) are each inside a SwiftUI group (`AXGroup`, subrole `AXHostingView`), so the walk read the groups and stopped. A group has no action, so it got no hint, and under rule D (D-047) a small group with nothing inside and no action is a gap. M3's step 10 (D-075) found that only vision hinted these items, 9–10 hints a run on the active display's strip, all on the items, and left a deeper walk undecided. `walk.rs` already went down to depth 3 (`STATUS_DEPTH`) for the `live` example's scan.
+- **Options:**
+  - Keep depth 1 and leave the items to vision. Vision needs Screen Recording, and the Mac has no capture backend yet (M3's step 11), so Hootkey hints none of Apple's status items today.
+  - Walk MenuBarAgent's bar alone deeper, by its executable name.
+  - Walk every status item bar to depth 3. A status item (`AXMenuBarItem`) is a leaf, so the walk doesn't go below one. A bar whose items are its children, as every other app's are here, is read as at depth 1, and the closed menus below FluidVoice's and Amphetamine's items aren't read.
+- **Measurements:** MacBook Air M1, macOS 27.2.1, the Dell at 3008 × 1692 pt with the built-in display beside it, the Dell active. The `live` example's `scan` walks the menu bar as the worker does, with the status item bars to depth 1 and to depth 3 in turn, and counts the hints per display strip as the worker does (`on_strip`). It ran 4 times, 30 walks at each depth per run. The front app was Claude, whose menus give 8 hints.
+  - **What MenuBarAgent's bar holds:** 9–10 groups, one per item, each with one `AXMenuBarItem` at depth 2. Each group spans the bar's height, 30 pt; its item is 22 pt high, 4 pt below the group's top, with the same left and right edges. Nothing was deeper than 2. The other 8 apps with status items each have one `AXMenuBarItem` at depth 1.
+
+    | Status item bars walked to | Elements | Hints | MenuBarAgent's items with a hint | On the item's own frame | Gap under D, active strip | Other strip | Walk p50 / p95 / max, ms |
+    | --- | --- | --- | --- | --- | --- | --- | --- |
+    | depth 1, before | 35 | 16 | 0 of 9 | | 79.5% | 100% | 32.3–33.5 / 43.8–48.3 / 44.4–59.3 |
+    | depth 3, now | 44 | 25 | 9 of 9 | 9 | 72.6% | 100% | 35.4–36.7 / 50.6–52.6 / 52.3–55.7 |
+
+  - Every other app's bar gave the same hint at both depths, 1 each, on its item's frame.
+  - **The walk costs 2–4 ms more at the median and 3–7 ms more at p95,** for 9 more elements read and 9 more children asked for, both of MenuBarAgent.
+  - **The gap left on the active strip** is the bar's empty middle and the 4 pt above and below each of MenuBarAgent's items, inside its group. The groups now hold their items, so they're no longer leaves under D.
+  - **Hootkey's own walk summary** (`hootkey::mac::walks`), with your OK, 2026-12-13: main's `Hootkey.app` and this change's, each run alone for 2.5 minutes while `open -b` switched the front app between Finder and System Settings 30 times, 2 s apart. Your Hootkey was quit for the run and started again after. Each build walked the menu bar 47 times. Per minute, with each front app, as the lines give them:
+
+    | Build | Front app | Walks | Clickable | p50 per minute, ms | Max, ms |
+    | --- | --- | --- | --- | --- | --- |
+    | main | Finder | 24, 4 | 15 | 45, 111 | 158 |
+    | main | System Settings | 14, 3 | 13 | 62, 61 | 114 |
+    | this change | Finder | 22, 3 | 24 | 87, 45 | 144 |
+    | this change | System Settings | 18, 4 | 22 | 66, 31 | 128 |
+
+    The app gives 9 more clickable elements on the menu bar with either app in front, MenuBarAgent's 9 items. A walk right after an app switch waits on the app that just came forward, so its time spreads from 31 to 158 ms under both builds. That's far wider than the scan's 2–4 ms difference, which these lines can't show.
+  - **Unit tests,** with no Mac calls: the depth of each kind of bar, and `on_strip` on three of MenuBarAgent's items with the frames above: no hint and no known area with the groups alone, one hint each, on the item's own frame, with the items inside their groups, and nothing on another display's strip.
+- **Decision:**
+  - **Every status item bar is walked to `STATUS_DEPTH`, 3** (`walk::Bar::Status`), and the front app's menus to depth 1, as before (`walk::Bar::Menus`). No app is named: a SwiftUI menu bar extra of another app's would be reached the same way.
+  - **Apple's status items get accessibility hints,** as menu items, on their own frames. Vision isn't needed for them, though rule D still leaves it the slivers above and below them.
+  - The other display's menu bar still has no elements: macOS reports the items on the active display only (D-075). Vision will hint that one.
+- **Not measured:** each walk's own time in the app, which logs one line a minute per app; light mode; a bar with Now Playing, screen sharing or the microphone indicator showing, which may add items; a third-party SwiftUI menu bar extra with groups of its own; the time a hint takes to show after an item appears or moves.
+
 ## D-074 · 2026-12-12 · In `config.toml`, a value of the wrong type or a name Hootkey doesn't know costs only that value, with the dot; only text that isn't TOML gives every default
 
 - **Context:** #81, from a code review of `main` at 0726eab. `File` and its two tables were read by serde with `deny_unknown_fields`, and `parse` took any error as text that isn't TOML. So a value of the wrong TOML type, such as `snapshot_budget_ms = 5.5` or `restore_cursor = "yes"`, or a name Hootkey doesn't know, such as `hotky`, reset every setting, the hotkey and the label keys included. The README promised that value's default alone, with the dot (D-065). A name Hootkey doesn't know also hits an older build run with a config a newer one wrote. D-070 recorded that an older Hootkey starts with every default when it meets `gaze` or `camera`, and made the tray's switch refuse to write a file that wouldn't load as Hootkey's config.

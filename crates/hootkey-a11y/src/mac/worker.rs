@@ -13,7 +13,7 @@ use hootkey_core::{MonitorId, Timestamp};
 use super::ax::{self, Element};
 use super::desk::{self, What};
 use super::observe::{self, Notice, Scope, Watcher, kind};
-use super::walk::{self, MenuFound, Names, WalkError, Woke};
+use super::walk::{self, Bar, MenuFound, Names, WalkError, Woke};
 use super::{
     Config, Msg, Shared, State, Target, WalkOutcome, WalkReport, dock_shows, front, lock,
     windows_now,
@@ -1295,8 +1295,10 @@ impl Worker {
         Some(woke)
     }
 
-    /// The front app's menus and every app's status items, first level
-    /// only, as one walk, split by the display strip each item is on.
+    /// The front app's menus and every app's status items as one walk,
+    /// split by the display strip each item is on. The menus are walked to
+    /// their titles, the status items into the groups MenuBarAgent puts
+    /// Apple's in ([`Bar::depth`], D-076).
     fn walk_menu_bar(&mut self) {
         let target = Target::MenuBar;
         let started = Timestamp::now();
@@ -1314,22 +1316,22 @@ impl Worker {
         let app = walk::focused_app(&self.names).or(self.front_pid);
         if let Some(pid) = app {
             match walk::menu_bar(pid, &self.names) {
-                Ok(bar) => bars.push(bar),
+                Ok(bar) => bars.push((Bar::Menus, bar)),
                 Err(WalkError::Timeout) => timeouts += 1,
                 Err(_) => {}
             }
         }
         for &pid in &self.extras.owners {
             match walk::extras_menu_bar(pid, &self.names) {
-                Ok(Some(bar)) => bars.push(bar),
+                Ok(Some(bar)) => bars.push((Bar::Status, bar)),
                 Ok(None) => {}
                 Err(_) => timeouts += 1,
             }
         }
         let mut raw: Vec<RawElement> = Vec::new();
         let (mut elements, mut truncated) = (0, false);
-        for bar in &bars {
-            match walk::walk(bar, clip, None, 1, limits, None, &self.names) {
+        for (kind, bar) in &bars {
+            match walk::walk(bar, clip, None, kind.depth(), limits, None, &self.names) {
                 Ok(found) => {
                     elements += found.elements;
                     truncated |= found.truncated;
@@ -1344,16 +1346,7 @@ impl Worker {
         let (mut n, mut changed) = (0, 0);
         let mut state = lock(&self.shared.state);
         for &(id, strip) in &self.strips {
-            let on: Vec<RawElement> = raw
-                .iter()
-                .filter(|e| {
-                    let (x, y) = e.bounds.center();
-                    strip.contains(x, y)
-                })
-                .copied()
-                .collect();
-            let items = clickable(&on, strip);
-            let known = known(&on, strip);
+            let (items, known) = on_strip(&raw, strip);
             n += items.len();
             let (c, same_known) = state
                 .snapshots
@@ -1455,6 +1448,21 @@ fn mark_incomplete(state: &mut State, id: u32) {
 }
 
 /// How many items appeared, moved or went.
+/// The hints and the known area of one display's strip of the menu bar,
+/// from the elements of every bar the menu bar's walk read: those whose
+/// centre is on the strip.
+pub(super) fn on_strip(raw: &[RawElement], strip: ScreenRect) -> (Vec<Item>, Vec<ScreenRect>) {
+    let on: Vec<RawElement> = raw
+        .iter()
+        .filter(|e| {
+            let (x, y) = e.bounds.center();
+            strip.contains(x, y)
+        })
+        .copied()
+        .collect();
+    (clickable(&on, strip), known(&on, strip))
+}
+
 pub(super) fn changed_count(old: &[Item], new: &[Item]) -> usize {
     let old: HashSet<&Item> = old.iter().collect();
     let new: HashSet<&Item> = new.iter().collect();
@@ -1482,7 +1490,10 @@ fn dock_rewalks<'a>(
 
 #[cfg(test)]
 mod tests {
+    use hootkey_core::Role;
+
     use super::*;
+    use crate::clickable::Kind;
 
     fn window(pid: i32, what: What, listed: bool) -> Window {
         Window {
@@ -1519,6 +1530,77 @@ mod tests {
             .collect();
         assert_eq!(secs, [1, 3, 10, 30]);
         assert!(wanted.iter().all(|&(_, pid)| pid == 20));
+    }
+
+    fn element(bounds: ScreenRect, kind: Kind) -> RawElement {
+        RawElement {
+            bounds,
+            kind,
+            enabled: true,
+            has_action: kind.role().is_some(),
+        }
+    }
+
+    /// Three of MenuBarAgent's status items on the Dell's strip, as the
+    /// `live` example's scan read them on macOS 27.2 (D-076): each item's
+    /// group spans the bar's 30 points, the item 22 of them.
+    fn status_groups_and_items() -> (Vec<RawElement>, Vec<RawElement>, Vec<ScreenRect>) {
+        let at = [(2577, 20), (2613, 26), (2721, 22)];
+        let group = |(x, w): (i32, i32)| element(ScreenRect::new(x, 0, x + w, 30), Kind::Other);
+        let item = |(x, w): (i32, i32)| ScreenRect::new(x, 4, x + w, 26);
+        let bar = element(ScreenRect::new(2258, 0, 2988, 30), Kind::Other);
+        let to_depth_1: Vec<RawElement> = std::iter::once(bar)
+            .chain(at.into_iter().map(group))
+            .collect();
+        let to_depth_3: Vec<RawElement> = std::iter::once(bar)
+            .chain(at.into_iter().flat_map(|a| {
+                [
+                    group(a),
+                    element(item(a), Kind::Interactive(Role::MenuItem)),
+                ]
+            }))
+            .collect();
+        (to_depth_1, to_depth_3, at.into_iter().map(item).collect())
+    }
+
+    #[test]
+    fn apples_status_items_get_no_hint_while_only_their_groups_are_walked() {
+        let strip = ScreenRect::new(0, 0, 3008, 30);
+        let (to_depth_1, _, _) = status_groups_and_items();
+
+        let (items, known) = on_strip(&to_depth_1, strip);
+
+        assert!(items.is_empty());
+        // Small groups with nothing inside and no action: gaps under D.
+        assert!(known.is_empty());
+    }
+
+    #[test]
+    fn apples_status_items_get_a_hint_each_on_their_own_frame_inside_their_groups() {
+        let strip = ScreenRect::new(0, 0, 3008, 30);
+        let (_, to_depth_3, frames) = status_groups_and_items();
+
+        let (items, mut known) = on_strip(&to_depth_3, strip);
+
+        let hinted: Vec<ScreenRect> = items.iter().map(|i| i.bounds).collect();
+        assert_eq!(hinted, frames);
+        assert!(items.iter().all(|i| i.role == Role::MenuItem));
+        // The groups hold the items, so they are no longer leaves: what is
+        // known is the items, and only the strips above and below them
+        // are left to vision.
+        known.sort_by_key(|r| r.left);
+        assert_eq!(known, frames);
+    }
+
+    #[test]
+    fn status_items_count_on_the_strip_their_centre_is_on() {
+        let (_, to_depth_3, _) = status_groups_and_items();
+        let other = ScreenRect::new(-1680, 0, 0, 24);
+
+        let (items, known) = on_strip(&to_depth_3, other);
+
+        assert!(items.is_empty());
+        assert!(known.is_empty());
     }
 
     #[test]
