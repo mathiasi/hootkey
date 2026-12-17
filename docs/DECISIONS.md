@@ -60,6 +60,9 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
     | Counting the hints left out, after the show | 0.88 ms | 1.04 ms |
 
   - **Listing the windows,** on the worker: 0.27 ms at p50, 0.87 at p95 and 2.3 at most (200 calls, 13 windows). That is once per background pass that reads, so at most 4 times a second and never on a still screen.
+  - **The canvas check,** on 2026-12-17, with D-078 and D-080 in the build, the camera off, and two monitors at 150%, in a run you approved: 100 of 100 buttons clicked on each, all on vision hints. t1 was 12.7 ms at p95 (n = 200).
+    - The rule left out 81 hints, all in the first three presses after the page was moved to display 5. Those three clicked their buttons too.
+    - 13 presses on display 1 had tiles late, against 52 in the check of 2026-12-09, and 77 on display 5, against 23. Something other than our hints changed 48 of display 5's 84 tiles about every 13 s. What it was isn't known. The rule doesn't touch when a tile counts as changed or is read.
   - **Tests:** 19 new ones. With the windows noted but the rule left out, 6 of the engine's fail, and those for what must stay pass. Six mutations of the rule each fail at least one test.
 - **Decision:** (a), per box.
   - **Each tile's result is kept with the windows that were listed when it was read,** with their frames. Ids and frames only, in memory: no titles, and nothing of it is logged.
@@ -82,7 +85,7 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **A change inside one window,** such as another browser tab, still leaves the old boxes in late tiles. So does Task View's own animation, if a tile was read during it.
   - **A window that is listed but not painted yet:** a tile read in that moment keeps the old window's boxes as the new one's, until it is read again.
 - **The Mac:** nothing changes. It has no vision yet, and its provider doesn't give its windows, so nothing would be judged.
-- **Not measured:** a hotkey press after a real window switch; the canvas check and the measure run with this change; daily use, which the new counts are for. `hootkey-bench` searches fresh images only, so it can't show this change.
+- **Not measured:** a hotkey press right after switching between two apps' windows; the measure run with this change; daily use, which the new counts are for. `hootkey-bench` searches fresh images only, so it can't show this change.
 
 ## D-078 · 2026-12-16 · The Windows desktop is never a gap, so vision puts no hints on the wallpaper
 
