@@ -12,6 +12,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::Arc;
+
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
@@ -145,11 +147,11 @@ impl MenuBar {
             (quit.id().clone(), Command::Quit),
             (access.id().clone(), Command::ShowAccess),
         ];
-        MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
+        MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
             if let Some((_, c)) = ids.iter().find(|(id, _)| *id == e.id) {
                 commands(*c);
             }
-        }));
+        })));
         // Clicks and mouse moves over the icon would queue up unread.
         TrayIconEvent::set_event_handler(Some(|_: TrayIconEvent| {}));
 

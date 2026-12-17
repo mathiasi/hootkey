@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, Owned, PWSTR};
 
-use crate::compose::WindowNow;
+use crate::compose::{WindowNow, is_desktop_class};
 use crate::geom::ScreenRect;
 
 /// A top-level window, by its handle's value: plain data, so it is `Send`.
@@ -142,7 +142,9 @@ pub fn try_list() -> windows::core::Result<Vec<WindowNow<Key>>> {
             continue;
         }
         if let Some(rect) = frame(h) {
-            out.push(WindowNow { key: key(h), rect });
+            let key = key(h);
+            let desktop = is_desktop_class(&class_of(key));
+            out.push(WindowNow { key, rect, desktop });
         }
     }
     Ok(out)

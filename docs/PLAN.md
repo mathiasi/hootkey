@@ -62,7 +62,7 @@ Not in M2:
 
 `A11ySnapshot` gets two lists per monitor, made when it is composed, in z-order and with covered parts cut away as for elements:
 - `known`: the bounds of what accessibility accounts for, plain text included. That an element is there and *isn't* clickable is worth as much as that one is: without it, every word on a web page would get a hint.
-- `gaps`: the visible area of each window, less `known`.
+- `gaps`: the visible area of each window, less `known`. The Windows desktop has none (D-078).
 
 Which elements count as known, from Spike F (D-027): an element smaller than a quarter of its window that is clickable or has no smaller element inside it, and a Text or Edit element of any size, or a Document of any size with nothing inside. A large container says nothing about what's drawn in it, but large text does: VS Code reports its whole editor as one Text. "Inside" is by bounds, so deciding it costs no extra UI Automation calls.
 

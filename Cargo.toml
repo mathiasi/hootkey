@@ -63,7 +63,7 @@ tracing-appender = "0.2.5"
 tracing-subscriber = "0.3.23"
 # Windows only, so without its Linux backend (libappindicator), which pulls
 # in an MPL-2.0 crate.
-tray-icon = { version = "0.26.1", default-features = false }
+tray-icon = { version = "0.28.0", default-features = false }
 # 0.25.1's core imports `inputs::MouseButton` whatever the features, so it
 # needs `input`. `UIAutomation::new()` makes the old client without timeouts;
 # hootkey-a11y creates `CUIAutomation8` itself (D-013).

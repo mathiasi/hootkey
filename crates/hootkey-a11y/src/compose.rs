@@ -20,6 +20,15 @@ use crate::visibility::visible_pieces;
 pub struct WindowNow<K> {
     pub key: K,
     pub rect: ScreenRect,
+    /// The desktop itself, behind every app: the wallpaper and its icons.
+    /// It is never a gap, so vision puts no hints on the wallpaper (D-078).
+    pub desktop: bool,
+}
+
+/// Whether a top-level window of this class on Windows is the desktop:
+/// `Progman`, or the `WorkerW` that some versions move the icons to.
+pub fn is_desktop_class(class: &str) -> bool {
+    matches!(class, "Progman" | "WorkerW")
 }
 
 /// The newest walk of one window.
@@ -141,7 +150,7 @@ impl Composition {
 ///
 /// Each window's known areas are cut the same way, and go to every monitor
 /// they are on. Its visible area, less those, is its gaps; a window with
-/// no walk is all gap.
+/// no walk is all gap. The desktop has none, walked or not.
 pub fn compose<K: Copy + Eq + Hash>(
     windows: &[WindowNow<K>],
     snapshots: &HashMap<K, Arc<WindowSnapshot>>,
@@ -167,8 +176,10 @@ pub fn compose<K: Copy + Eq + Hash>(
         let mut shows_on: Vec<usize> = Vec::new();
         for (j, m) in monitors.iter().enumerate() {
             let pieces = visible_pieces(&rects, i, &m.rect);
-            for p in &pieces {
-                cells[j].shown(&m.local(p));
+            if !w.desktop {
+                for p in &pieces {
+                    cells[j].shown(&m.local(p));
+                }
             }
             if !pieces.is_empty() {
                 shows_on.push(j);
@@ -329,10 +340,12 @@ mod tests {
             WindowNow {
                 key: 1,
                 rect: r(0, 0, 500, 500),
+                desktop: false,
             },
             WindowNow {
                 key: 2,
                 rect: r(0, 0, 1000, 1000),
+                desktop: false,
             },
         ];
         let snapshots = HashMap::from([
@@ -360,10 +373,12 @@ mod tests {
             WindowNow {
                 key: 1,
                 rect: r(0, 0, 120, 1000),
+                desktop: false,
             },
             WindowNow {
                 key: 2,
                 rect: r(0, 0, 1000, 1000),
+                desktop: false,
             },
         ];
         let snapshots = HashMap::from([(
@@ -383,6 +398,7 @@ mod tests {
         let windows = [WindowNow {
             key: 1,
             rect: r(-1000, 100, 1000, 900),
+            desktop: false,
         }];
         let items = vec![
             button(r(-900, 200, -800, 240)),
@@ -404,6 +420,7 @@ mod tests {
         let windows = [WindowNow {
             key: 1,
             rect: walked.offset(300, 50),
+            desktop: false,
         }];
         let snapshots = HashMap::from([(1, snap(walked, vec![button(r(10, 10, 30, 30))], 1))]);
         let c = compose_all(&windows, &snapshots, &[PANEL]);
@@ -416,6 +433,7 @@ mod tests {
         let windows = [WindowNow {
             key: 1,
             rect: r(0, 0, 400, 600),
+            desktop: false,
         }];
         let items = vec![button(r(10, 10, 30, 30)), button(r(500, 10, 530, 30))];
         let snapshots = HashMap::from([(1, snap(r(0, 0, 800, 600), items, 1))]);
@@ -430,15 +448,18 @@ mod tests {
             WindowNow {
                 key: 1,
                 rect: r(-500, 0, -100, 400),
+                desktop: false,
             },
             WindowNow {
                 key: 2,
                 rect: r(0, 0, 2560, 1600),
+                desktop: false,
             },
             // Hidden under 2: doesn't matter.
             WindowNow {
                 key: 3,
                 rect: r(10, 10, 300, 300),
+                desktop: false,
             },
         ];
         let snapshots = HashMap::from([(2, snap(windows[1].rect, vec![], 1))]);
@@ -453,6 +474,7 @@ mod tests {
         let windows = [WindowNow {
             key: 1,
             rect: r(0, 0, 800, 600),
+            desktop: false,
         }];
         let items = vec![button(r(10, 10, 30, 30)), button(r(100, 10, 130, 30))];
         let snapshots = HashMap::from([(1, snap(windows[0].rect, items, 1))]);
@@ -475,10 +497,12 @@ mod tests {
             WindowNow {
                 key: 1,
                 rect: r(0, 0, 500, 500),
+                desktop: false,
             },
             WindowNow {
                 key: 2,
                 rect: r(400, 0, 1000, 500),
+                desktop: false,
             },
         ];
         let snapshots = HashMap::from([
@@ -542,6 +566,7 @@ mod tests {
         let windows = [WindowNow {
             key: 1,
             rect: r(3104, 706, 3904, 1306),
+            desktop: false,
         }];
         let snapshots = HashMap::from([(
             1,
@@ -565,10 +590,12 @@ mod tests {
             WindowNow {
                 key: 1,
                 rect: r(0, 0, 300, 300),
+                desktop: false,
             },
             WindowNow {
                 key: 2,
                 rect: r(-1000, 0, 1000, 1000),
+                desktop: false,
             },
         ];
         let mut text = (*snap(windows[1].rect, vec![], 1)).clone();
@@ -591,6 +618,7 @@ mod tests {
         let windows = [WindowNow {
             key: 1,
             rect: r(0, 0, 2560, 1600),
+            desktop: false,
         }];
         let snapshots = HashMap::from([(
             1,
@@ -610,10 +638,12 @@ mod tests {
             WindowNow {
                 key: 1,
                 rect: r(0, 0, 1200, 1600),
+                desktop: false,
             },
             WindowNow {
                 key: 2,
                 rect: r(1200, 0, 2400, 1600),
+                desktop: false,
             },
         ];
         let mut failed = (*snap(windows[1].rect, vec![button(r(1200, 0, 2400, 1600))], 1)).clone();
@@ -626,5 +656,72 @@ mod tests {
         assert_eq!(gap_area(&c, PANEL.id), 1200 * 1600);
         assert!(in_gap(&c, PANEL.id, Point::new(600, 800)));
         assert!(!in_gap(&c, PANEL.id, Point::new(1800, 800)));
+    }
+
+    /// The desktop over the whole panel, behind every window.
+    const DESKTOP: WindowNow<u32> = WindowNow {
+        key: 9,
+        rect: PANEL.rect,
+        desktop: true,
+    };
+
+    #[test]
+    fn the_desktop_is_no_gap_walked_never_walked_or_after_a_failed_walk() {
+        let icon = r(12, 12, 108, 132);
+        let walked = snap(DESKTOP.rect, vec![button(icon)], 1);
+        let mut failed = (*walked).clone();
+        failed.complete = false;
+        let cases = [
+            ("walked", Some(walked), 1, true),
+            ("never walked", None, 0, false),
+            ("failed", Some(Arc::new(failed)), 1, false),
+        ];
+        for (name, walk, icons, complete) in cases {
+            let snapshots = walk.map(|s| (DESKTOP.key, s)).into_iter().collect();
+            let c = compose_all(&[DESKTOP], &snapshots, &[PANEL]);
+            assert_eq!(gap_area(&c, PANEL.id), 0, "{name}");
+            let points: Vec<Point> = elements(&c, PANEL.id)
+                .iter()
+                .map(|e| e.click_point)
+                .collect();
+            assert_eq!(points, vec![Point::new(60, 72); icons], "{name}");
+            let panel = c.get(PANEL.id).cloned().unwrap();
+            assert_eq!(panel.known.len(), icons, "{name}");
+            assert_eq!(panel.complete, complete, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_window_above_the_desktop_keeps_its_gaps() {
+        // On whole 12 px cells, with one button; and one never walked.
+        let walked = WindowNow {
+            key: 1,
+            rect: r(120, 120, 1320, 1080),
+            desktop: false,
+        };
+        let unwalked = WindowNow {
+            key: 2,
+            rect: r(1440, 120, 2040, 720),
+            desktop: false,
+        };
+        let items = vec![button(r(240, 240, 360, 300))];
+        let snapshots = HashMap::from([
+            (walked.key, snap(walked.rect, items, 1)),
+            (DESKTOP.key, snap(DESKTOP.rect, vec![], 1)),
+        ]);
+        let c = compose_all(&[walked, unwalked, DESKTOP], &snapshots, &[PANEL]);
+        let (first, second) = (1200 * 960 - 120 * 60, 600 * 600);
+        assert_eq!(gap_area(&c, PANEL.id), first + second);
+        assert!(in_gap(&c, PANEL.id, Point::new(600, 600)));
+        assert!(in_gap(&c, PANEL.id, Point::new(1700, 400)));
+        assert!(!in_gap(&c, PANEL.id, Point::new(60, 60)), "the wallpaper");
+    }
+
+    #[test]
+    fn the_desktops_classes_are_progman_and_workerw() {
+        assert!(is_desktop_class("Progman") && is_desktop_class("WorkerW"));
+        for class in ["CabinetWClass", "Shell_TrayWnd", "Chrome_WidgetWin_1", ""] {
+            assert!(!is_desktop_class(class), "{class}");
+        }
     }
 }
