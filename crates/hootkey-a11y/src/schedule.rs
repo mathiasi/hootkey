@@ -7,6 +7,10 @@
 //! a page with a clock, is walked less and less often, until its events look
 //! different from those: a kind it didn't raise before, or more of them at
 //! once. One whose fruitless events were all renames may wait longer.
+//!
+//! A new window can be walked a few more times without any event, until a
+//! walk finds what the one before did: many slide or grow into place as
+//! they open, and don't say when they are there (D-080).
 
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -66,7 +70,10 @@ impl Default for Policy {
 pub enum Reason {
     /// The window was seen for the first time.
     New,
-    /// Chromium and Electron return a skeleton at the first query (D-013).
+    /// A new window, walked again without an event: the walk before was its
+    /// first, or found something else than the one before it. The window may
+    /// still have been opening (D-080), or have returned a skeleton, as
+    /// Chromium and Electron do at the first query (D-013).
     Repeat,
     /// The window raised WinEvents.
     Events,
@@ -133,6 +140,10 @@ struct Slot {
     pending: Option<Pending>,
     last_start: Option<Timestamp>,
     failures: u32,
+    /// A walk has succeeded.
+    walked: bool,
+    /// How many more times a new window may still be walked without an
+    /// event, until a walk finds what the one before did.
     repeats: u8,
     /// What the walk under way was for.
     cause: Cause,
@@ -196,7 +207,9 @@ impl<K: Copy + Eq + Hash + Ord> Scheduler<K> {
     }
 
     /// A window seen for the first time: walked as soon as it is visible,
-    /// then `repeats` more times, each after the gap.
+    /// then again after the gap until a walk finds what the one before did,
+    /// up to `repeats` more times. With any repeats, it is walked at least
+    /// twice: the first walk has none before it.
     pub fn add(&mut self, k: K, now: Timestamp, repeats: u8) {
         if self.slots.contains_key(&k) {
             return;
@@ -407,7 +420,7 @@ impl<K: Copy + Eq + Hash + Ord> Scheduler<K> {
     }
 
     /// The walk of `k` ended. A failed walk is retried after the backoff;
-    /// a successful one is repeated if the window asked for repeats.
+    /// a new window's is repeated until the window stands still.
     pub fn finished(&mut self, k: K, how: Walked) {
         let idle = self.idle;
         let Some(slot) = self.slots.get_mut(&k) else {
@@ -427,6 +440,10 @@ impl<K: Copy + Eq + Hash + Ord> Scheduler<K> {
             Walked::Same => {}
         }
         slot.failures = 0;
+        let first = !std::mem::replace(&mut slot.walked, true);
+        if !first && how == Walked::Same {
+            slot.repeats = 0;
+        }
         if slot.repeats > 0 {
             slot.repeats -= 1;
             self.want(k, start, Reason::Repeat, true, 0);
@@ -552,15 +569,79 @@ mod tests {
         assert_eq!(s.next_wake(), None);
     }
 
-    #[test]
-    fn chromium_windows_are_walked_twice_when_first_seen() {
+    /// When a window that asked for up to 3 repeats is walked, if its walks
+    /// end like this and it raises no events.
+    fn walks_of_a_new_window(ends: &[Walked]) -> Vec<(u64, Reason)> {
         let mut s = sched();
-        s.add(1, t(0), 1);
+        s.add(1, t(0), 3);
         s.set_visible(1, true);
-        s.started(1, t(0));
-        s.finished(1, Walked::Changed);
-        assert_eq!(s.due_at(1), Some(t(500)));
-        assert_eq!(s.started(1, t(500)).map(|w| w.reason), Some(Reason::Repeat));
+        let mut walks = Vec::new();
+        for &how in ends {
+            let Some(due) = s.due_at(1) else { break };
+            let why = s.started(1, due).map(|w| w.reason);
+            walks.extend(why.map(|r| (due.0 / MS, r)));
+            s.finished(1, how);
+        }
+        walks
+    }
+
+    /// Task View's thumbnails slide and grow into place as it opens, and it
+    /// raises no event when they get there. On 2026-12-17 a walk in the
+    /// middle of that was the only one, and the areas it gave were wrong for
+    /// the 6 s Task View was open.
+    #[test]
+    fn a_new_window_caught_opening_is_walked_until_it_stands_still() {
+        use Walked::{Changed, Same};
+        assert_eq!(
+            walks_of_a_new_window(&[Changed, Changed, Same, Same]),
+            [
+                (0, Reason::New),
+                (500, Reason::Repeat),
+                (1000, Reason::Repeat)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_new_window_that_stands_still_is_walked_twice() {
+        use Walked::{Changed, Same};
+        let twice = [(0, Reason::New), (500, Reason::Repeat)];
+        assert_eq!(walks_of_a_new_window(&[Changed, Same, Same]), twice);
+        // Chromium's and Electron's first answer can have nothing to click,
+        // the same as before the first walk (D-013).
+        assert_eq!(walks_of_a_new_window(&[Same, Same, Same]), twice);
+    }
+
+    #[test]
+    fn a_new_window_that_never_stands_still_is_left_to_its_events() {
+        let walks = walks_of_a_new_window(&[Walked::Changed; 10]);
+        assert_eq!(walks.len(), 4, "{walks:?}");
+    }
+
+    #[test]
+    fn a_new_window_whose_first_walk_fails_still_gets_its_repeat() {
+        use Walked::{Changed, Failed, Same};
+        assert_eq!(
+            walks_of_a_new_window(&[Failed, Changed, Same, Same]),
+            [
+                (0, Reason::New),
+                (5000, Reason::Retry),
+                (5500, Reason::Repeat)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_window_that_stood_still_once_isnt_repeated_after_its_events() {
+        let mut s = sched();
+        s.add(1, t(0), 3);
+        s.set_visible(1, true);
+        for (at, how) in [(0, Walked::Changed), (500, Walked::Same)] {
+            s.started(1, t(at));
+            s.finished(1, how);
+        }
+        s.event(1, SHOW, t(2000));
+        s.started(1, t(2150));
         s.finished(1, Walked::Changed);
         assert_eq!(s.due_at(1), None);
     }

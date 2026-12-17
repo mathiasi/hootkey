@@ -26,10 +26,24 @@ pub struct TileDetections<'a> {
     pub detections: &'a [Detection],
 }
 
+/// A tile's detection that went into a joined one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Piece {
+    /// Its tile's place in what was joined.
+    pub tile: usize,
+    /// Its place in that tile's detections.
+    pub index: usize,
+    /// The joined one's place in the list. One that is a single tile's has
+    /// one piece.
+    pub of: usize,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Item {
     b: Rect,
     tile: usize,
+    /// Its place in the tile's detections.
+    index: usize,
     /// Reaches a cut left or right edge of its tile.
     cut_x: bool,
     /// Reaches a cut top or bottom edge.
@@ -115,6 +129,17 @@ fn find(parent: &mut [usize], mut i: usize) -> usize {
 /// pixels, sorted top to bottom, then left to right. `monitor` is the
 /// monitor's logical size, whose edges aren't cuts.
 pub fn join(monitor: (u32, u32), tiles: &[TileDetections<'_>]) -> Vec<Detection> {
+    join_pieces(monitor, tiles, |_, _| true).0
+}
+
+/// [`join`] of the detections that `keep` takes, asked with each one's tile
+/// and its place there; and the pieces of every joined one. A sliver that
+/// gave way is no piece of any.
+pub(crate) fn join_pieces(
+    monitor: (u32, u32),
+    tiles: &[TileDetections<'_>],
+    keep: impl Fn(usize, usize) -> bool,
+) -> (Vec<Detection>, Vec<Piece>) {
     let mut items: Vec<Item> = Vec::new();
     let mut dets: Vec<Detection> = Vec::new();
     // For each piece cut by its tile, the other tiles that saw it whole and
@@ -123,7 +148,8 @@ pub fn join(monitor: (u32, u32), tiles: &[TileDetections<'_>]) -> Vec<Detection>
     let screen = Rect::new(0, 0, monitor.0, monitor.1);
     for (t, td) in tiles.iter().enumerate() {
         let tile = td.tile;
-        for d in td.detections {
+        let kept = td.detections.iter().enumerate();
+        for (index, d) in kept.filter(|&(k, _)| keep(t, k)) {
             let b = Rect::new(
                 tile.x + d.bounds.x,
                 tile.y + d.bounds.y,
@@ -153,6 +179,7 @@ pub fn join(monitor: (u32, u32), tiles: &[TileDetections<'_>]) -> Vec<Detection>
             items.push(Item {
                 b,
                 tile: t,
+                index,
                 cut_x: own & (LEFT | RIGHT) != 0,
                 cut_y: own & (TOP | BOTTOM) != 0,
                 shared,
@@ -226,11 +253,17 @@ pub fn join(monitor: (u32, u32), tiles: &[TileDetections<'_>]) -> Vec<Detection>
     let mut members: Vec<u32> = Vec::new();
     let mut largest: Vec<u64> = Vec::new();
     let mut slot: Vec<Option<usize>> = vec![None; items.len()];
+    let mut pieces: Vec<Piece> = Vec::with_capacity(items.len());
     for (i, d) in dets.iter().enumerate() {
         if dropped[i] {
             continue;
         }
         let root = find(&mut parent, i);
+        pieces.push(Piece {
+            tile: items[i].tile,
+            index: items[i].index,
+            of: slot[root].unwrap_or(out.len()),
+        });
         match slot[root] {
             None => {
                 slot[root] = Some(out.len());
@@ -257,8 +290,19 @@ pub fn join(monitor: (u32, u32), tiles: &[TileDetections<'_>]) -> Vec<Detection>
             o.click_point = o.bounds.center();
         }
     }
-    out.sort_by_key(|d| (d.bounds.y, d.bounds.x, d.bounds.w, d.bounds.h));
-    out
+    let mut order: Vec<usize> = (0..out.len()).collect();
+    order.sort_by_key(|&k| {
+        let b = out[k].bounds;
+        (b.y, b.x, b.w, b.h)
+    });
+    let mut place = vec![0; out.len()];
+    for (to, &from) in order.iter().enumerate() {
+        place[from] = to;
+    }
+    for p in &mut pieces {
+        p.of = place[p.of];
+    }
+    (order.into_iter().map(|k| out[k]).collect(), pieces)
 }
 
 #[cfg(test)]

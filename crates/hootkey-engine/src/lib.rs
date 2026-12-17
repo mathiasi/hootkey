@@ -273,6 +273,12 @@ pub struct InvokeStats {
     pub vision_hints: usize,
     /// Vision's boxes before the merge, over every monitor.
     pub vision_boxes: usize,
+    /// Boxes vision left out, over every monitor: in tiles that changed
+    /// since they were read, and found in a window no longer on top there
+    /// (D-079).
+    pub vision_dropped: usize,
+    /// Of `vision_dropped`, those the merge would have made hints.
+    pub vision_dropped_hints: usize,
     /// What vision's refresh of the target did, if it had one.
     pub refresh: Option<Refresh>,
     /// The monitor with the shortest labels, `choice`'s first.
@@ -572,7 +578,15 @@ where
         let composed = Timestamp::now();
 
         // The refreshed monitor's waits for its deadline; the rest don't.
-        let seen: Vec<_> = order.iter().map(|&id| self.vision.snapshot(id)).collect();
+        // Each leaves out what it found in windows that aren't there now.
+        let seen: Vec<_> = order
+            .iter()
+            .zip(&snapshots)
+            .map(|(&id, s)| {
+                let now = s.as_ref().ok().and_then(|s| s.windows.as_ref());
+                self.vision.snapshot(id, now)
+            })
+            .collect();
         let vision = Timestamp::now();
         let refresh = order
             .iter()
@@ -597,6 +611,24 @@ where
                 }
             }));
         }
+        // For the log only, so asked for when nothing waits for it any more.
+        // What was left out is merged with the rest, whose places within the
+        // limit it would have had to take. A monitor without a snapshot has
+        // no windows to judge by, so nothing was left out there.
+        let merge = self.config.merge;
+        let dropped_hints = || -> usize {
+            snapshots
+                .iter()
+                .zip(&seen)
+                .filter(|(_, v)| !v.dropped.is_empty())
+                .filter_map(|(s, v)| Some((s.as_ref().ok()?, v)))
+                .map(|(s, v)| {
+                    let all = [&v.boxes[..], &v.dropped[..]].concat();
+                    let kept = keep_vision(&all, &s.gaps[..], &s.known, &merge);
+                    kept.into_iter().filter(|&i| i >= v.boxes.len()).count()
+                })
+                .sum()
+        };
         // Labelling, the show and the marks come after: until they run,
         // each took no time and gave no hints.
         let mut stats = InvokeStats {
@@ -610,6 +642,8 @@ where
             hints: 0,
             vision_hints: 0,
             vision_boxes,
+            vision_dropped: seen.iter().map(|v| v.dropped.len()).sum(),
+            vision_dropped_hints: 0,
             refresh,
             target,
             choice,
@@ -619,6 +653,7 @@ where
         };
         if found.is_empty() {
             // Logged too, so a press that showed nothing says why (D-077).
+            stats.vision_dropped_hints = dropped_hints();
             self.last_invoke = Some(stats);
             self.finish();
             return Ok(Outcome::NothingToHint);
@@ -688,6 +723,7 @@ where
         stats.marked = marked;
         stats.hints = hints;
         stats.vision_hints = vision_hints;
+        stats.vision_dropped_hints = dropped_hints();
         self.last_invoke = Some(stats);
         let elapsed_us = u64::try_from(shown.duration_since(at).as_micros()).unwrap_or(u64::MAX);
         tracing::debug!(

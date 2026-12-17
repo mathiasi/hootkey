@@ -2,6 +2,96 @@
 
 Newest first. Each entry: date, context, options, measurements, decision. Decisions without numbers say so.
 
+## D-080 · 2026-12-17 · A new window is read by accessibility until it stands still, not once
+
+- **Context:** with D-079's rule, Task View still had 47, 81 and 179 vision hints at three presses in a row on 2026-12-16. A window seen for the first time was walked at once, and after that only when it raised events. Task View's thumbnails slide and grow into place as it opens, and it raises no event when they get there. So a walk in the middle of that could be its last until Task View closed. A thumbnail that walk missed counts as a gap, and everything vision finds in it gets a hint. Each opening makes new windows, so each can go wrong.
+- **Options:**
+  - **(a) New windows, until they stand still:** walk again, half a second apart, until a walk finds what the one before did, up to a limit.
+  - **(b) New windows, once more,** as Chromium's were (D-013). If that walk is in the animation too, its areas stay.
+  - **(c) Every window, after every walk that found a change.** It would also cover an animation inside a window that was already open.
+  - **(d) A walk at the hotkey.** Task View's take 33 ms at p50 and 61 at most (n = 9), and other apps' more, on the path that has 100 ms in all.
+  - A rule for Task View's class was ruled out, as in D-079.
+- **Measurements:**
+  - **The cause, live:** on 2026-12-17, Task View opened twice, with a second copy of the accessibility provider reading both monitors about 5 times a second. In the first opening it had two of the main monitor's five thumbnails missing and two more at sizes they only had on the way, and it stayed so for the 6 s Task View was open. 134–141 of vision's boxes there counted as in a gap, 127 of 134 inside the two missing thumbnails. In the second opening all five were right, and 1–4 boxes did.
+  - **Before and after, live:** the same day, 12 openings in a run you approved, 6 with the old walks and 6 with the new, in the order old, new, new, old. Each opening was judged by a walk asked for 2 s after it, of the 11 thumbnails on both monitors:
+
+    | | Old | New |
+    | --- | --- | --- |
+    | Walks of each window without an event | 1 | 3 |
+    | Thumbnails wrong at 0.3 s, of 11 | 10 in all 6 openings | 10 in all 6 |
+    | at 0.6 s | 10 in all 6 | 0 in 5, 4 in 1 |
+    | at 0.9, 1.2, 1.6 and 2 s | 10 in all 6 | 0 in all 6 |
+
+    The second walk, about half a second after the first, always found the final places, and the third found the same. A walk took 8–44 ms, but for one of 523 ms.
+  - **Hootkey with the fix,** in the same 12 openings, one press 1.2 s after each: 0 or 1 vision hint each time, against 47–179 on 2026-12-16. The hints were ready (t1) in 9.6 ms at p50 and 11.4 at most.
+  - **What (c) would cost,** from your logs of 2026-12-03 to 12-17 (6,934 minutes): 16.3 walks a minute today, and 60,355 of 115,300 found a change. So up to 8.7 more a minute, 53%, about 1 s a minute at each app's median time.
+  - **What (a) costs:** at most 3 more walks for each window seen for the first time: 1 if it stands still, and 2 for Task View. Chromium's windows already had 1. How many new windows there are isn't logged.
+  - **Tests:** 5 new ones for the scheduler. With a fixed number of repeats, 4 of them fail.
+- **Decision:** (a), with at most 3 more walks, for every window on Windows.
+  - **The first walk always gets a second,** since there is none before it to compare with. That covers the skeleton that Chromium and Electron return first, so they need no rule of their own any more.
+  - **"The same" means the same clickable elements in the same places,** as for the pace after events (D-013).
+  - **After the 3, or once it stands still,** a window is walked after its events only, as before.
+
+  Accepted by the user on 2026-12-17.
+- **What stays wrong:**
+  - **A press in the first half second or so** can still meet areas from the middle of the animation.
+  - **A window that was already open and animates without an event at the end,** such as a panel that slides out, or one that is shown again, such as Start. That is (c), and no such case has been measured.
+  - **Task View in the default build,** as in D-079: its window isn't listed there, so it isn't walked at all.
+- **The Mac:** nothing changes. Its provider asks for no repeats.
+- **Not measured:** daily use; other apps that animate as they open.
+
+## D-079 · 2026-12-16 · Vision's older results are kept with the windows they were read from, and at the hotkey a box is left out when another window is on top there now
+
+- **Context:** on 2026-12-16 you pressed the hotkey in Task View, with the `uiAccess` build, and got 226–241 hints, 171–186 of them from vision, on things that don't click. A fresh read of Task View gave 1 vision hint a monitor, so they weren't from its own picture. Two causes were found: older results, which are this decision, and thumbnails that accessibility had in the wrong place or not at all, which is D-080. How many hints each gave that evening isn't known. At the hotkey vision reads the cursor's monitor until 10 ms (D-042, D-046), and tiles not done by then give their last result, as every tile of the other monitors does. An opening animation makes tiles hot, and hot tiles aren't read in the background until a second after they stop changing. Nothing recorded which window a result came from, so the old window's boxes met the new window's gaps.
+- **Options:**
+  - **(a) By window:** leave out an older result where another window is on top now. Per tile, or per box, since a tile can span several windows.
+  - **(b) By change:** leave out the result of every tile that changed, other than by our own hints, and wasn't read again.
+  - **(c) Read sooner** in the background after a window change. It shortens the time, but a hotkey within it still gets the old boxes.
+  - A rule for Task View's window class was ruled out: the taskbar's previews have the same class, and only vision can find what is in them ([K-uiaccess.md](spikes/K-uiaccess.md), section 2).
+- **Measurements:**
+  - **The cause, in tests:** with a fake capture, a window switch and every tile late, all 24 of the old window's boxes were given, on the refreshed monitor and on the other one. With the rule, none are.
+  - **In a real Task View,** on 2026-12-17, with the rule, opened twice with three presses each: 29–192 hints were left out at each press, 113 and 192 of them at the first press of each opening, 0.7 and 0.2 s after Task View came up. Vision showed 0, 3, 3, 15, 1 and 1. On 2026-12-16 the same build still had up to 179, which led to D-080. With both, at 12 presses 1.2 s after Task View opened, 58–130 hints were left out and 0 or 1 shown.
+  - **What (b) would cost,** from your invoke log of 2026-12-16 (n = 333 hotkeys where vision refreshed and hints were shown): at least 150 (45%) had 20 or more late tiles that had changed by something other than our hints, and at least 231 had one. Each would lose those tiles' hints, in the same window too. 6 of the 10 actions on vision hints that day were in such hotkeys; whether on a hint from a late tile isn't logged.
+  - **The rule's time at the hotkey,** i7-12700H, release build: 84 tiles at 150% with 855 boxes and 40 windows, the middle of three runs of 1,000 rounds on 2026-12-17. Joining the tiles' results again is what a hotkey already does after any result changed:
+
+    | | p50 | p95 |
+    | --- | --- | --- |
+    | Joining again, as before | 0.37 ms | 0.50 ms |
+    | The rule, no window gone | 0.09 ms | 0.11 ms |
+    | The rule, 418 boxes left out; includes joining the rest again | 0.29 ms | 0.41 ms |
+    | Counting the hints left out, after the show, all 855 boxes | 0.89 ms | 1.08 ms |
+
+  - **Listing the windows,** on the worker: 0.27 ms at p50, 0.87 at p95 and 2.3 at most (200 calls, 13 windows). That is once for each monitor a background pass reads, so at most 4 times a second for each, and never on a still screen or for the hotkey's own reads.
+  - **The canvas check,** on 2026-12-17, with D-078 and D-080 in the build, the camera off, and two monitors at 150%, in a run you approved: 100 of 100 buttons clicked on each, all on vision hints. t1 was 12.7 ms at p95 (n = 200).
+    - The rule left out 81 hints, all in the first three presses after the page was moved to display 5. Those three clicked their buttons too.
+    - 13 presses on display 1 had tiles late, against 52 in the check of 2026-12-09, and 77 on display 5, against 23. Something other than our hints changed 48 of display 5's 84 tiles about every 13 s. What it was isn't known. The rule doesn't touch when a tile counts as changed or is read.
+  - **Tests:** 26 new ones. With the windows noted but the rule left out, 6 of the engine's fail, and those for what must stay pass. Seven other ways of breaking it each fail at least one test.
+- **Decision:** (a), per box.
+  - **Each tile's result is kept with the windows that were listed when it was read,** with their frames. Ids and frames only, in memory: no titles, and nothing of it is logged.
+  - **At the hotkey, a box is left out when its tile changed since it was read, and the window on top at its click point now is another one, or the same one with another frame.** "Now" is the list the accessibility snapshot was composed from, so the hotkey lists nothing more. A window that moved or was resized counts as gone, since its boxes are in the wrong place.
+  - **A clean tile is never judged:** its result is what is on screen. So the taskbar's preview, whose window covers the whole monitor but is clear around the preview, takes no hints from tiles that didn't change.
+  - **On every monitor,** refreshed or not.
+  - **Boxes are left out before neighbouring tiles are joined,** so a box that a clean tile saw too stays. A joined box is then judged at its own click point, which can be under a menu that covers neither part's middle.
+  - **Which windows a tile was read from:** in the background, those listed for its monitor just before the read. At the hotkey, those of that hotkey, the same list as "now", made while its first tiles are read. A list from before a read fits its pixels better than one from after, since a window is listed before its first frame is on screen.
+  - **Windows not known, no judging:** a result whose windows couldn't be listed keeps its boxes, and so does a hotkey with no list, such as on a monitor accessibility has nothing for (D-077).
+  - **The same window keeps its older results,** so a caret, a video or a second hotkey in a row loses nothing.
+  - **The log:** `vision_dropped`, the boxes left out, and `vision_dropped_hints`, those that would have been hints within a monitor's limit of 200, in `invokes.jsonl`. A box that a neighbouring tile still gives, whole or in part, isn't counted. `hootkey report` shows both for the invokes with hints, and in how many of all invokes hints were left out, those with nothing left to hint too.
+
+  Accepted by the user on 2026-12-17. The review of its PR the same day added the joined box's click point, when the windows are listed, and what the counts leave out.
+- **What is lost:**
+  - **Right after a switch, the new window has vision's hints only in tiles that have been read since,** at the hotkey nearest the cursor first. A canvas app just brought to the front can have few until the background has read it.
+  - **With the `uiAccess` build, correct boxes under the taskbar's preview,** in tiles that changed and weren't read again: the preview's clear window is on top of them.
+- **What stays wrong:**
+  - **Task View in the default build.** Without `uiAccess`, `EnumWindows` leaves its window out, so `desk::list` gives only the windows underneath. They count as still on top, and the old boxes stay. The taskbar's previews are left out the same way.
+    - **The default build:** on 2026-12-16, `desk::list` run without `uiAccess`, with Task View in front, gave 4 windows, none of them Task View's. A listing later that day, without Task View, left out 68 of 439 top-level windows: every one in bands 3 to 15 and 17. The previews are in band 7.
+    - **The `uiAccess` build** (D-048) lists them all (9 of 9 hotkeys in K-uiaccess.md, section 3), so there the rule should cover Task View. At your presses none of the hints underneath were logged as covered by another window, which fits Task View having been listed.
+    - **An ordinary window switch** is covered in both builds.
+    - `FindWindowEx` finds these windows without `uiAccess`. Listing them that way would change accessibility's hints too, so it is a decision of its own.
+  - **A change inside one window,** such as another browser tab, still leaves the old boxes in late tiles. So does Task View's own animation, if a tile was read during it.
+  - **A window that is listed but not painted yet:** a tile read in that moment keeps the old window's boxes as the new one's, until it is read again. The other way round, a window that opens while a read is under way: its boxes can be kept as the old window's, and be left out if the tile changes before it is read again.
+- **The Mac:** nothing changes. It has no vision yet, and its provider doesn't give its windows, so nothing would be judged.
+- **Not measured:** the live runs above again with what the review added; a hotkey press right after switching between two apps' windows; the measure run with this change; daily use, which the new counts are for. `hootkey-bench` searches fresh images only, so it can't show this change.
+
 ## D-078 · 2026-12-16 · The Windows desktop is never a gap, so vision puts no hints on the wallpaper
 
 - **Context:** you pressed the hotkey on the desktop on 2026-12-16 and got hints that matched no file or folder. The log had 366 hints over two monitors: 79 from accessibility (37 in the desktop, 42 in the taskbars) and 287 from vision. The desktop is a window like any other to `compose`, so all the wallpaper between the icons was a gap (D-041), and vision takes a photo's shapes for labels and icons. With that many hints, 296 of the 366 labels had three letters; 79 hints need no more than two.
@@ -128,6 +218,27 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
 - **Not decided here:** walking MenuBarAgent's bar deeper (`walk.rs` already knows its items are at depth 3), so that Apple's status items get accessibility hints and vision isn't needed there; and giving the other display's menu bar the active one's elements. Vision hints both today.
 - **Not measured:** light mode; other states of the apps, such as Finder's other views and menus open; Spotify's other pages; Chrome with a page that has a `<canvas>`; how many of vision's hints a person would use, beyond whether they land on a control; Obsidian with a vault larger than this one.
 
+## D-074 · 2026-12-12 · In `config.toml`, a value of the wrong type or a name Hootkey doesn't know costs only that value, with the dot; only text that isn't TOML gives every default
+
+- **Context:** #81, from a code review of `main` at 0726eab. `File` and its two tables were read by serde with `deny_unknown_fields`, and `parse` took any error as text that isn't TOML. So a value of the wrong TOML type, such as `snapshot_budget_ms = 5.5` or `restore_cursor = "yes"`, or a name Hootkey doesn't know, such as `hotky`, reset every setting, the hotkey and the label keys included. The README promised that value's default alone, with the dot (D-065). A name Hootkey doesn't know also hits an older build run with a config a newer one wrote. D-070 recorded that an older Hootkey starts with every default when it meets `gaze` or `camera`, and made the tray's switch refuse to write a file that wouldn't load as Hootkey's config.
+- **Options:**
+  - **Reading:** drop `deny_unknown_fields` and keep the derive, which ignores an unknown name with no note and still drops the whole file on a wrong type; a deserializer of its own for each field, to pass a note out; or parse a `toml::Table` and take each known key out of it, as its field's type.
+  - **The tray's check on what it writes:** the file, read back, gives `gaze` as written, with no note about `gaze`; it gives no note at all, so one typo anywhere stops the switch; or no check beyond `set_top_level`'s.
+- **Decision:**
+  - **`config::read` parses a `toml::Table` and takes each key out of it** as its field's type. A missing key takes its default, as before. A value of the wrong type takes its default with a note, such as `snapshot_budget_ms: 5.5 is not a whole number, 0 or more; using the default`. `[actions]` and `[style]` work the same way, with dotted names. A table of the wrong type, such as `actions = 5`, gives each of its keys its default, with one note. Types convert as serde converted them, so an integer is still a number (`border_width = 1`), and a file that loaded before loads the same.
+  - **The keys left once every known one is taken are unknown:** a note each, such as `hotky: this Hootkey has no such setting, so it is ignored`, an unknown table once, and nothing else changes. Taking keys out as they are read keeps the list of names in one place. "Setting", not the issue's "unknown key", since in Hootkey's notes a key is a key on the keyboard, as in `hotkey: unknown key "F99"`.
+  - **Only text that isn't TOML gives every default,** with the note it had.
+  - **`parse` is `read`, then `resolve` as before,** read's notes first. They come in the order the fields are read, and each table's unknown names come after its known ones, by name, so the tooltip's first note is the same at each reload. `File` no longer derives `Deserialize`, so there is one way to read the file.
+  - **The tray's switch writes a file only if `read` gives `gaze` back as written, with no note about `gaze`.** A note about another value doesn't stop it, as that value alone takes its default, so a file with a typo elsewhere can be switched. `set_top_level` still checks that every other value is as it was.
+  - **D-070's lines on a name Hootkey doesn't know are superseded** from the release with this change. Releases before it still start with every default on `gaze` or `camera`.
+  - **D-065's rule covers both:** a value of the wrong type and a name Hootkey doesn't know put the dot on the owl, and never stop the app.
+
+  You chose a decision of its own, and the tray's check, on 2026-12-12. Accepted by the user on 2026-12-13.
+- **Measurements:** nothing timed: the file is read at the start and at a reload only.
+  - **Unit tests in `config.rs`,** on Windows. A full config with no value at its default: a test takes out each of its lines in turn and checks that the file reads differently. Then each of `snapshot_budget_ms = 5.5`, `vision_budget_ms = -1`, `camera = 920`, `restore_cursor = "yes"` under `[actions]`, `font_size = "big"` under `[style]` and `alphabet = ["KeyQ", 5]`: that value takes its default, every other is as written, and one note names it. `hotky`, `middle_click` under `[actions]`, `colour` under `[style]` and a table `[sound]`: nothing changes, and one note each. `actions = 5` and `style = "big"`, an integer where a number is read, text that isn't TOML, and the tray's check.
+  - **The same tests on the old reader:** the five on wrong types, unknown names, tables of the wrong type, the switch's file with `visoin` in it, and the tray's check failed, each because the whole file was refused.
+- **Not measured:** the app itself with such a file: that would change the config of the Hootkey running here.
+
 ## D-073 · 2026-12-12 · On Windows, the watchdog gives back a grab the main thread stops answering in, and hides the hints with it, from its own thread; nothing ends the process
 
 - **Context:** D-033 gave the Mac a watchdog and left Windows "until M2 ends". Windows' keyboard hook has a thread of its own too, and grabs at the hotkey before the main thread has done anything, so a hung main thread swallowed every key until the process ended. `exits.rs`'s stall watch only logged `stuck` and `unstuck`, after 15 s. Issue #80, from the code review of `main` at 0726eab.
@@ -244,6 +355,7 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
 
   Accepted by the user on 2026-12-11.
 - **Not measured:** anything live. The camera opening at Hootkey's start with gaze on, a hotkey whose labels gaze ordered, the tray's switch writing a real `config.toml`, its words changing as you turn your head, and sleep and resume with the camera. Whether this laptop sends `PBT_APMSUSPEND` when it goes into Modern Standby: the lock and the idle pause close the camera there too. The time the read takes at the hotkey: it is lock-free, and wasn't timed. Step 8 measures gaze's share of invokes and where actions went.
+- **Later:** D-074 (2026-12-12) supersedes the lines on a name Hootkey doesn't know. From the release with it, such a name is a note and is ignored, and the tray's switch checks that the file it writes gives `gaze` back as written, with no note about `gaze`, so a file with a typo elsewhere can be switched.
 
 ## D-069 · 2026-12-11 · Calibration draws its dots on the hint overlays, reads the camera on the gaze thread, saves only a calibration that fits, and asks again at each start of hints
 
@@ -407,6 +519,7 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
 - **Not measured:**
   - The Mac by hand: no keyboard here has F13 to F20. Its unit tests run on CI's macOS runner.
   - The app itself with `hotkey = "F24"`, and the owl's dot: that would change the config of the Hootkey running here.
+- **Later:** D-074 (2026-12-12) extends the rule to a value of the wrong type and a name Hootkey doesn't know. Before, either reset every value in the file.
 
 ## D-064 · 2026-12-11 · The mouse, or another app or Space in front, ends a hint session, and a label clicks only if its window is still under it
 
