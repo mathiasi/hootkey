@@ -13,10 +13,12 @@ mod keys;
 pub mod labels;
 pub mod merge;
 pub mod rank;
+mod stack;
 mod time;
 
 pub use element::{Element, Role, Source};
 pub use geometry::{GlobalPoint, Monitor, MonitorId, Point, Rect};
 pub use keys::{DEFAULT_ALPHABET, HOME_ROW, Modifiers, PhysicalKey};
 pub use labels::{Label, Narrowed};
+pub use stack::{StackedWindow, WindowStack};
 pub use time::Timestamp;

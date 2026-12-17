@@ -172,37 +172,6 @@ pub fn install_panic_hook(path: PathBuf) {
     }));
 }
 
-/// Notices when a counter that the main thread keeps raising stands still.
-/// It counts checks rather than time, so a laptop in standby, where every
-/// thread stops, doesn't look like a hang.
-#[derive(Debug, Default)]
-pub struct Stall {
-    last: Option<u64>,
-    same: u32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StallChange {
-    Stuck,
-    /// It moves again, after this many checks without a beat.
-    Unstuck(u32),
-}
-
-impl Stall {
-    /// Checks in a row without a beat that count as stuck.
-    pub const LIMIT: u32 = 3;
-
-    pub fn check(&mut self, beat: u64) -> Option<StallChange> {
-        if self.last != Some(beat) {
-            let same = std::mem::take(&mut self.same);
-            self.last = Some(beat);
-            return (same >= Self::LIMIT).then_some(StallChange::Unstuck(same));
-        }
-        self.same = self.same.saturating_add(1);
-        (self.same == Self::LIMIT).then_some(StallChange::Stuck)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,32 +263,5 @@ mod tests {
             ("stuck", "two")
         );
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_counter_that_moves_is_never_stuck() {
-        let mut s = Stall::default();
-        assert!((0..20).all(|beat| s.check(beat).is_none()));
-    }
-
-    #[test]
-    fn a_still_counter_is_stuck_once_then_unstuck() {
-        let mut s = Stall::default();
-        assert_eq!(s.check(5), None);
-        assert_eq!(s.check(5), None);
-        assert_eq!(s.check(5), None);
-        assert_eq!(s.check(5), Some(StallChange::Stuck));
-        assert_eq!(s.check(5), None, "reported once");
-        assert_eq!(s.check(6), Some(StallChange::Unstuck(4)));
-        assert_eq!(s.check(7), None);
-    }
-
-    #[test]
-    fn a_short_pause_is_not_stuck() {
-        let mut s = Stall::default();
-        s.check(1);
-        s.check(1);
-        s.check(1);
-        assert_eq!(s.check(2), None);
     }
 }

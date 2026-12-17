@@ -268,15 +268,12 @@ pub struct Listing {
 /// desktop, windows with no alpha or below the normal layer, and the
 /// skipped owners' windows.
 pub fn list() -> Vec<Listed> {
-    listing().windows
+    try_listing().map(|l| l.windows).unwrap_or_default()
 }
 
-/// [`list`], and where Mission Control is up.
-pub fn listing() -> Listing {
-    try_listing().unwrap_or_default()
-}
-
-/// [`listing`], or `None` if the window server gave no list.
+/// [`list`], and where Mission Control is up, or `None` if the window
+/// server gave no list. No list isn't no windows: the hints' snapshots
+/// say so rather than compose an empty desktop (D-077).
 pub fn try_listing() -> Option<Listing> {
     let option =
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;

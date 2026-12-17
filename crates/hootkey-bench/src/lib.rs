@@ -5,7 +5,8 @@
 //!   stage's p50 and p95, and per image and app the recall and extras
 //!   ([`score`]).
 //! - [`gate`]: the base commit's bench and this one in turns, for CI.
-//! - [`collect`]: on Windows, the local corpus, only when the user runs it.
+//! - [`collect`]: on Windows and the Mac, the local corpus, only when the
+//!   user runs it.
 //! - [`fixtures`]: the committed fixtures' annotations, from our own pages.
 //!
 //! Corpus pictures stay in the git-ignored `corpus/local/`; nothing here

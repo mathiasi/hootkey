@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `config.toml`: what can be set, the defaults, and turning the file into
-//! the engine's settings. A bad value is reported and its default used, so
-//! a typo never stops the app.
+//! the engine's settings. A value of the wrong type or that Hootkey can't
+//! use is reported and its default used, and a name Hootkey doesn't know is
+//! reported and ignored, so a typo never stops the app or costs another
+//! value. Only text that isn't TOML gives every default.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,7 +14,6 @@ use hootkey_core::{DEFAULT_ALPHABET, Modifiers, PhysicalKey};
 use hootkey_engine::power::VisionMode;
 use hootkey_engine::{ActionModifier, Actions};
 use hootkey_input::Hotkey;
-use serde::Deserialize;
 use tracing_subscriber::filter::{LevelFilter, Targets};
 
 /// What the default file says differently on the Mac: what Caps Lock does
@@ -140,9 +141,9 @@ shadow = "#00000000"
 "##,
 );
 
-/// The file as written. Missing fields take their defaults.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(default, deny_unknown_fields)]
+/// The file as written, as [`read`] reads it: a missing key, or one of the
+/// wrong type, takes its default.
+#[derive(Clone, Debug, PartialEq)]
 pub struct File {
     pub hotkey: String,
     pub alphabet: Vec<String>,
@@ -186,8 +187,7 @@ impl Default for File {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ActionsFile {
     pub right_click: String,
     pub double_click: String,
@@ -206,8 +206,7 @@ impl Default for ActionsFile {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct StyleFile {
     pub font: String,
     pub font_size: f32,
@@ -666,8 +665,8 @@ fn insertions<'a>(text: &'a str, line: &'a str) -> impl Iterator<Item = String> 
 
 /// Sets `gaze` in the config file at `path` (see [`set_top_level`]), by
 /// writing a whole new file and renaming it over the old one (see
-/// [`replace`]). The result must be one Hootkey loads: a file it can't
-/// load, it starts with every default, so the switch wouldn't hold.
+/// [`replace`]). The result must be one Hootkey reads `gaze` back from
+/// (see [`gaze_reads_back`]), so the switch holds.
 #[cfg_attr(
     not(windows),
     allow(dead_code, reason = "gaze comes to the Mac in M4's Part B")
@@ -678,12 +677,35 @@ pub fn write_gaze(path: &Path, on: bool) -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.to_string()),
     };
-    let value = if on { "\"on\"" } else { "\"off\"" };
+    let (value, wanted) = if on {
+        ("\"on\"", "on")
+    } else {
+        ("\"off\"", "off")
+    };
     let out = set_top_level(read.as_deref().unwrap_or(DEFAULT_FILE), "gaze", value)?;
-    if let Err(e) = toml::from_str::<File>(&out) {
-        return Err(format!("Hootkey can't load the file: {}", e.message()));
-    }
+    gaze_reads_back(&out, wanted)?;
     replace(path, read.as_deref(), &out)
+}
+
+/// Whether Hootkey reads `gaze` from `text`, a config file, as `wanted`,
+/// with no note about it: a file that isn't TOML loads with every
+/// default, and a `gaze` it can't read with its default. A note about
+/// another value doesn't matter here, as that value alone takes its
+/// default (D-074).
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "gaze comes to the Mac in M4's Part B")
+)]
+fn gaze_reads_back(text: &str, wanted: &str) -> Result<(), String> {
+    let (file, notes) =
+        read(text).map_err(|e| format!("Hootkey can't load the file: {}", e.message()))?;
+    if file.gaze == wanted && !notes.iter().any(|n| n.starts_with("gaze: ")) {
+        Ok(())
+    } else {
+        Err(format!(
+            "Hootkey wouldn't read gaze = \"{wanted}\" from the file"
+        ))
+    }
 }
 
 /// Writes `out` to a staging file of its own beside `path` (see
@@ -839,10 +861,167 @@ pub fn utf16_prefix(s: &str, max: usize) -> String {
         .collect()
 }
 
-/// Parses the text of a config file.
+/// A type a value in the file is read as, and what a note says it should
+/// be.
+trait Kind: serde::de::DeserializeOwned {
+    const WHAT: &'static str;
+}
+
+impl Kind for u64 {
+    const WHAT: &'static str = "a whole number, 0 or more";
+}
+
+/// An integer too: `border_width = 1` is 1.0.
+impl Kind for f32 {
+    const WHAT: &'static str = "a number";
+}
+
+impl Kind for bool {
+    const WHAT: &'static str = "true or false";
+}
+
+impl Kind for String {
+    const WHAT: &'static str = "text in quotes";
+}
+
+impl Kind for Vec<String> {
+    const WHAT: &'static str = "a list of names in quotes";
+}
+
+/// One table of the file, its keys taken out one by one as they are read,
+/// so the keys left are the ones Hootkey doesn't know.
+struct Keys {
+    table: toml::Table,
+    /// What goes before a key's name in a note: "" at the top, or
+    /// "actions." in `[actions]`.
+    prefix: String,
+    notes: Vec<String>,
+}
+
+impl Keys {
+    /// `key`'s value as a `T`: `default` without one, and `default` and a
+    /// note for one that isn't a `T`.
+    fn take<T: Kind>(&mut self, key: &str, default: T) -> T {
+        let Some(v) = self.table.remove(key) else {
+            return default;
+        };
+        v.clone().try_into().unwrap_or_else(|_| {
+            let what = T::WHAT;
+            let prefix = &self.prefix;
+            self.notes.push(format!(
+                "{prefix}{key}: {v} is not {what}; using the default"
+            ));
+            default
+        })
+    }
+
+    /// The table at `key`, to read its keys: an empty one without it, and
+    /// an empty one and a note if `key` holds something else.
+    fn table(&mut self, key: &str) -> Keys {
+        let prefix = &self.prefix;
+        let table = match self.table.remove(key) {
+            None => toml::Table::new(),
+            Some(toml::Value::Table(t)) => t,
+            Some(v) => {
+                self.notes.push(format!(
+                    "{prefix}{key}: {v} is not a table; using its defaults"
+                ));
+                toml::Table::new()
+            }
+        };
+        Keys {
+            table,
+            prefix: format!("{prefix}{key}."),
+            notes: Vec::new(),
+        }
+    }
+
+    /// The notes, and one for each key left, in the order of their names:
+    /// none Hootkey knows, so each is ignored, a table once.
+    fn finish(mut self) -> Vec<String> {
+        let mut left: Vec<&String> = self.table.keys().collect();
+        left.sort();
+        let prefix = &self.prefix;
+        self.notes.extend(left.into_iter().map(|key| {
+            format!("{prefix}{key}: this Hootkey has no such setting, so it is ignored")
+        }));
+        self.notes
+    }
+}
+
+/// Reads the text of a config file key by key: each key it can't read as
+/// its type takes its default, with a note, and each key Hootkey doesn't
+/// know gets a note and is ignored, so neither costs another value
+/// (D-074). `Err` only for text that isn't TOML.
+pub fn read(text: &str) -> Result<(File, Vec<String>), toml::de::Error> {
+    let mut top = Keys {
+        table: toml::from_str(text)?,
+        prefix: String::new(),
+        notes: Vec::new(),
+    };
+    let d = File::default();
+    let hotkey = top.take("hotkey", d.hotkey);
+    let alphabet = top.take("alphabet", d.alphabet);
+    let snapshot_budget_ms = top.take("snapshot_budget_ms", d.snapshot_budget_ms);
+    let vision = top.take("vision", d.vision);
+    let vision_budget_ms = top.take("vision_budget_ms", d.vision_budget_ms);
+    let gaze = top.take("gaze", d.gaze);
+    let camera = top.take("camera", d.camera);
+    let log = top.take("log", d.log);
+
+    let mut a = top.table("actions");
+    let da = d.actions;
+    let actions = ActionsFile {
+        right_click: a.take("right_click", da.right_click),
+        double_click: a.take("double_click", da.double_click),
+        move_only: a.take("move_only", da.move_only),
+        restore_cursor: a.take("restore_cursor", da.restore_cursor),
+    };
+    top.notes.extend(a.finish());
+
+    let mut s = top.table("style");
+    let ds = d.style;
+    let style = StyleFile {
+        font: s.take("font", ds.font),
+        font_size: s.take("font_size", ds.font_size),
+        padding_x: s.take("padding_x", ds.padding_x),
+        padding_y: s.take("padding_y", ds.padding_y),
+        radius: s.take("radius", ds.radius),
+        border_width: s.take("border_width", ds.border_width),
+        fill: s.take("fill", ds.fill),
+        border: s.take("border", ds.border),
+        ink: s.take("ink", ds.ink),
+        typed_ink: s.take("typed_ink", ds.typed_ink),
+        keyline: s.take("keyline", ds.keyline),
+        keyline_width: s.take("keyline_width", ds.keyline_width),
+        shadow: s.take("shadow", ds.shadow),
+    };
+    top.notes.extend(s.finish());
+
+    let file = File {
+        hotkey,
+        alphabet,
+        snapshot_budget_ms,
+        vision,
+        vision_budget_ms,
+        gaze,
+        camera,
+        log,
+        actions,
+        style,
+    };
+    Ok((file, top.finish()))
+}
+
+/// Parses the text of a config file: [`read`], then [`resolve`], with the
+/// notes of both.
 pub fn parse(text: &str) -> (Settings, Vec<String>) {
-    match toml::from_str::<File>(text) {
-        Ok(file) => resolve(&file),
+    match read(text) {
+        Ok((file, mut notes)) => {
+            let (settings, more) = resolve(&file);
+            notes.extend(more);
+            (settings, notes)
+        }
         Err(e) => (
             Settings::default(),
             vec![format!(
@@ -890,9 +1069,17 @@ mod tests {
 
     use super::*;
 
+    /// `text`, read with no note.
+    fn read_ok(text: &str) -> File {
+        let (file, notes) = read(text).unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        file
+    }
+
     #[test]
     fn the_default_file_is_the_defaults() {
-        let file: File = toml::from_str(DEFAULT_FILE).unwrap();
+        // A key the reader forgets would be a note here.
+        let file = read_ok(DEFAULT_FILE);
         assert_eq!(file, File::default());
         let (settings, problems) = parse(DEFAULT_FILE);
         assert!(problems.is_empty(), "{problems:?}");
@@ -946,7 +1133,7 @@ mod tests {
     #[test]
     fn the_trays_switch_sets_gaze_and_leaves_the_rest() {
         let on = set_top_level(DEFAULT_FILE, "gaze", "\"on\"").unwrap();
-        let file: File = toml::from_str(&on).unwrap();
+        let file = read_ok(&on);
         assert_eq!(file.gaze, "on");
         assert_eq!(
             File {
@@ -970,7 +1157,7 @@ mod tests {
             assert!(on.ends_with('\n'));
         }
         let off = set_top_level(&on, "gaze", "\"off\"").unwrap();
-        assert_eq!(toml::from_str::<File>(&off).unwrap().gaze, "off");
+        assert_eq!(read_ok(&off).gaze, "off");
     }
 
     #[test]
@@ -1089,12 +1276,7 @@ mod tests {
         let path = dir.0.join("config.toml");
         // Without a file, the default one, switched.
         write_gaze(&path, true).unwrap();
-        assert_eq!(
-            toml::from_str::<File>(&fs::read_to_string(&path).unwrap())
-                .unwrap()
-                .gaze,
-            "on"
-        );
+        assert_eq!(read_ok(&fs::read_to_string(&path).unwrap()).gaze, "on");
         fs::write(&path, "# mine\nvision = \"off\"\n").unwrap();
         write_gaze(&path, true).unwrap();
         assert_eq!(
@@ -1104,14 +1286,37 @@ mod tests {
         fs::write(&path, "hotkey = ").unwrap();
         assert!(write_gaze(&path, true).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "hotkey = ");
-        // A file Hootkey can't load, as with a name it doesn't know: it
-        // would start with every default, so the switch wouldn't hold.
+        // A name Hootkey doesn't know resets nothing (D-074), so the switch
+        // holds there too.
         fs::write(&path, "visoin = \"off\"\n").unwrap();
-        let e = write_gaze(&path, true).unwrap_err();
-        assert!(e.starts_with("Hootkey can't load the file: "), "{e}");
-        assert_eq!(fs::read_to_string(&path).unwrap(), "visoin = \"off\"\n");
+        write_gaze(&path, true).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "visoin = \"off\"\ngaze = \"on\"\n"
+        );
         // Nothing staged is left behind.
         assert_eq!(dir.count(), 1);
+    }
+
+    #[test]
+    fn the_switch_writes_only_a_file_that_reads_gaze_back() {
+        // A name Hootkey doesn't know, or a bad value elsewhere, costs only
+        // that value, so gaze holds.
+        assert_eq!(
+            gaze_reads_back("visoin = \"off\"\ngaze = \"on\"\n", "on"),
+            Ok(())
+        );
+        assert_eq!(
+            gaze_reads_back("hotkey = \"F99\"\ngaze = \"off\"\n", "off"),
+            Ok(())
+        );
+        // A gaze of the wrong type reads as the default, "off", with a note.
+        assert!(gaze_reads_back("gaze = 0\n", "off").is_err());
+        assert!(gaze_reads_back("gaze = \"on\"\n", "off").is_err());
+        // In a table, it is that table's.
+        assert!(gaze_reads_back("[style]\ngaze = \"on\"\n", "on").is_err());
+        let e = gaze_reads_back("hotkey = ", "on").unwrap_err();
+        assert!(e.starts_with("Hootkey can't load the file: "), "{e}");
     }
 
     #[test]
@@ -1317,11 +1522,265 @@ mod tests {
         assert_eq!(problems.len(), 2, "{problems:?}");
     }
 
+    /// A whole config with no value at its default (a test checks), so a
+    /// test can tell a value kept from one reset.
+    const MINE: &str = r##"hotkey = "F13"
+alphabet = ["KeyQ", "KeyW", "KeyE", "KeyR"]
+snapshot_budget_ms = 20
+vision = "on-demand"
+vision_budget_ms = 30
+# "Off" as written isn't the default's "off", so a reset shows.
+gaze = "Off"
+camera = "Integrated Camera"
+log = "warn"
+
+[actions]
+right_click = "Ctrl"
+double_click = "Shift"
+move_only = ""
+restore_cursor = true
+
+[style]
+font = "system"
+font_size = 14.0
+padding_x = 4.0
+padding_y = 2.0
+radius = 4.0
+border_width = 2.0
+fill = "#00FF00"
+border = "#FF0000"
+ink = "#0000FF"
+typed_ink = "#FFFFFF"
+keyline = "#000000"
+keyline_width = 1.0
+shadow = "#00000066"
+"##;
+
+    /// [`MINE`], as read.
+    fn mine() -> File {
+        File {
+            hotkey: "F13".into(),
+            alphabet: ["KeyQ", "KeyW", "KeyE", "KeyR"].map(String::from).to_vec(),
+            snapshot_budget_ms: 20,
+            vision: "on-demand".into(),
+            vision_budget_ms: 30,
+            gaze: "Off".into(),
+            camera: "Integrated Camera".into(),
+            log: "warn".into(),
+            actions: ActionsFile {
+                right_click: "Ctrl".into(),
+                double_click: "Shift".into(),
+                move_only: String::new(),
+                restore_cursor: true,
+            },
+            style: StyleFile {
+                font: "system".into(),
+                font_size: 14.0,
+                padding_x: 4.0,
+                padding_y: 2.0,
+                radius: 4.0,
+                border_width: 2.0,
+                fill: "#00FF00".into(),
+                border: "#FF0000".into(),
+                ink: "#0000FF".into(),
+                typed_ink: "#FFFFFF".into(),
+                keyline: "#000000".into(),
+                keyline_width: 1.0,
+                shadow: "#00000066".into(),
+            },
+        }
+    }
+
+    /// `text`'s settings keep [`MINE`]'s hotkey, label keys and fill, and
+    /// its notes, which put the dot on the owl, are `notes`.
+    fn keeps_mine(text: &str, notes: &[&str]) {
+        let (settings, problems) = parse(text);
+        assert_eq!(problems, notes, "{text}");
+        assert_eq!(settings.hotkey.key, PhysicalKey::F13, "{text}");
+        assert_eq!(
+            settings.engine.alphabet,
+            [
+                PhysicalKey::KeyQ,
+                PhysicalKey::KeyW,
+                PhysicalKey::KeyE,
+                PhysicalKey::KeyR
+            ],
+            "{text}"
+        );
+        assert_eq!(settings.style.fill, [0.0, 1.0, 0.0, 1.0], "{text}");
+    }
+
     #[test]
-    fn an_unknown_field_is_reported() {
-        let (_, problems) = parse("hotkye = \"CapsLock\"\n");
-        assert_eq!(problems.len(), 1);
-        assert!(problems[0].contains("hotkye"), "{problems:?}");
+    fn mine_reads_as_written_and_holds_no_default() {
+        assert_eq!(read(MINE).unwrap(), (mine(), Vec::new()));
+        keeps_mine(MINE, &[]);
+        // Without any one of its lines it reads differently, so each value
+        // is one a reset would change.
+        for (i, line) in MINE.lines().enumerate().filter(|(_, l)| l.contains(" = ")) {
+            let without: String = MINE
+                .lines()
+                .enumerate()
+                .filter(|&(j, _)| j != i)
+                .map(|(_, l)| format!("{l}\n"))
+                .collect();
+            assert_ne!(read(&without).unwrap().0, mine(), "{line} is its default");
+        }
+    }
+
+    #[test]
+    fn a_value_of_the_wrong_type_takes_its_default_and_leaves_the_rest() {
+        let d = File::default();
+        let cases = [
+            (
+                "snapshot_budget_ms = 20",
+                "snapshot_budget_ms = 5.5",
+                File {
+                    snapshot_budget_ms: d.snapshot_budget_ms,
+                    ..mine()
+                },
+                "snapshot_budget_ms: 5.5 is not a whole number, 0 or more; using the default",
+            ),
+            (
+                "vision_budget_ms = 30",
+                "vision_budget_ms = -1",
+                File {
+                    vision_budget_ms: d.vision_budget_ms,
+                    ..mine()
+                },
+                "vision_budget_ms: -1 is not a whole number, 0 or more; using the default",
+            ),
+            (
+                "camera = \"Integrated Camera\"",
+                "camera = 920",
+                File {
+                    camera: d.camera.clone(),
+                    ..mine()
+                },
+                "camera: 920 is not text in quotes; using the default",
+            ),
+            (
+                "restore_cursor = true",
+                "restore_cursor = \"yes\"",
+                File {
+                    actions: ActionsFile {
+                        restore_cursor: d.actions.restore_cursor,
+                        ..mine().actions
+                    },
+                    ..mine()
+                },
+                "actions.restore_cursor: \"yes\" is not true or false; using the default",
+            ),
+            (
+                "font_size = 14.0",
+                "font_size = \"big\"",
+                File {
+                    style: StyleFile {
+                        font_size: d.style.font_size,
+                        ..mine().style
+                    },
+                    ..mine()
+                },
+                "style.font_size: \"big\" is not a number; using the default",
+            ),
+        ];
+        for (line, bad, want, note) in cases {
+            let text = MINE.replace(line, bad);
+            assert_ne!(text, MINE, "{line} isn't in MINE");
+            let (file, notes) = read(&text).unwrap();
+            assert_eq!(file, want, "{bad}");
+            assert_eq!(notes, [note], "{bad}");
+            keeps_mine(&text, &[note]);
+        }
+        // The label keys too, though then they are the default's.
+        let text = MINE.replace(
+            "alphabet = [\"KeyQ\", \"KeyW\", \"KeyE\", \"KeyR\"]",
+            "alphabet = [\"KeyQ\", 5]",
+        );
+        let (file, notes) = read(&text).unwrap();
+        assert_eq!(
+            file,
+            File {
+                alphabet: d.alphabet,
+                ..mine()
+            }
+        );
+        let note = "alphabet: [\"KeyQ\", 5] is not a list of names in quotes; using the default";
+        assert_eq!(notes, [note]);
+        let (settings, problems) = parse(&text);
+        assert_eq!(problems, [note]);
+        assert_eq!(settings.engine.alphabet, DEFAULT_ALPHABET.to_vec());
+        assert_eq!(settings.hotkey.key, PhysicalKey::F13);
+    }
+
+    #[test]
+    fn a_whole_number_is_a_number() {
+        // `border_width = 1` has always read as 1.0.
+        let text = MINE.replace("border_width = 2.0", "border_width = 2");
+        assert_ne!(text, MINE);
+        assert_eq!(read(&text).unwrap(), (mine(), Vec::new()));
+    }
+
+    #[test]
+    fn a_name_hootkey_doesnt_know_is_noted_and_resets_nothing() {
+        let unknown =
+            |name: &str| format!("{name}: this Hootkey has no such setting, so it is ignored");
+        for (text, name) in [
+            // A typo, or a name another version of Hootkey has.
+            (format!("hotky = \"CapsLock\"\n{MINE}"), "hotky"),
+            (
+                MINE.replace("[actions]\n", "[actions]\nmiddle_click = \"Alt\"\n"),
+                "actions.middle_click",
+            ),
+            (format!("{MINE}colour = \"red\"\n"), "style.colour"),
+            // A table, once.
+            (
+                format!("{MINE}\n[sound]\nvolume = 3\nmuted = true\n"),
+                "sound",
+            ),
+        ] {
+            let (file, notes) = read(&text).unwrap();
+            assert_eq!(file, mine(), "{text}");
+            assert_eq!(notes, [unknown(name)], "{text}");
+            keeps_mine(&text, &[&unknown(name)]);
+        }
+        // Each, in the order of their names.
+        let (file, notes) = read(&format!("zoom = 2\nhotkye = \"F13\"\n{MINE}")).unwrap();
+        assert_eq!(file, mine());
+        assert_eq!(notes, [unknown("hotkye"), unknown("zoom")]);
+    }
+
+    #[test]
+    fn a_table_of_the_wrong_type_takes_its_defaults_and_leaves_the_rest() {
+        let (head, rest) = MINE.split_once("[actions]").unwrap();
+        let (_, style) = rest.split_once("[style]").unwrap();
+        let text = format!("actions = 5\n{head}[style]{style}");
+        let (file, notes) = read(&text).unwrap();
+        assert_eq!(
+            file,
+            File {
+                actions: ActionsFile::default(),
+                ..mine()
+            }
+        );
+        let note = "actions: 5 is not a table; using its defaults";
+        assert_eq!(notes, [note]);
+        keeps_mine(&text, &[note]);
+        // The style, with the fill in it.
+        let (head, _) = MINE.split_once("[style]").unwrap();
+        let text = format!("style = \"big\"\n{head}");
+        let (file, notes) = read(&text).unwrap();
+        assert_eq!(
+            file,
+            File {
+                style: StyleFile::default(),
+                ..mine()
+            }
+        );
+        let note = "style: \"big\" is not a table; using its defaults";
+        assert_eq!(notes, [note]);
+        let (settings, problems) = parse(&text);
+        assert_eq!(problems, [note]);
+        assert_eq!(settings.hotkey.key, PhysicalKey::F13);
     }
 
     #[test]
@@ -1340,7 +1799,7 @@ mod tests {
 
     #[test]
     fn the_default_hotkey_is_caps_lock_on_every_platform() {
-        let file: File = toml::from_str(DEFAULT_FILE).unwrap();
+        let file = read_ok(DEFAULT_FILE);
         // D-014, and on the Mac D-072, through the remap to F18.
         assert_eq!(file.hotkey, "CapsLock");
         assert_eq!(Hotkey::DEFAULT, Hotkey::CAPS_LOCK);
@@ -1449,6 +1908,16 @@ mod tests {
         let (settings, problems) = parse("hotkey = ");
         assert_eq!(settings.hotkey, Hotkey::DEFAULT);
         assert_eq!(problems.len(), 1);
+        // Only text that isn't TOML loses the values it does hold.
+        let text = format!("{MINE}fill = ");
+        assert!(read(&text).is_err());
+        let (settings, problems) = parse(&text);
+        assert_eq!(settings.hotkey, Hotkey::DEFAULT);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].starts_with("the file doesn't parse, so every default is used: "),
+            "{problems:?}"
+        );
     }
 
     #[test]

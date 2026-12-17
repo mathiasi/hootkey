@@ -10,7 +10,7 @@
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
-use hootkey_core::{Element, GlobalPoint, MonitorId, Rect, Timestamp};
+use hootkey_core::{Element, GlobalPoint, MonitorId, Rect, Timestamp, WindowStack};
 
 use crate::geom::ScreenRect;
 
@@ -28,8 +28,10 @@ pub mod visibility;
 #[cfg(windows)]
 pub mod win;
 
-/// One monitor, as accessibility sees it, in its physical pixels.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// One monitor, as accessibility sees it, in its physical pixels. No
+/// `Default`: an empty snapshot says there is nothing on the monitor, which
+/// a provider that failed must not say ([`Unavailable`], D-077).
+#[derive(Clone, Debug, PartialEq)]
 pub struct A11ySnapshot {
     pub taken_at: Timestamp,
     pub generation: u64,
@@ -43,6 +45,46 @@ pub struct A11ySnapshot {
     /// Where it is blind: the visible area of each window, less `known`, in
     /// whole cells ([`gaps`]). A window never walked is all gap.
     pub gaps: Vec<Rect>,
+    /// The windows it was composed of, for vision to tell what it found in
+    /// a window that is no longer there (D-079). `None` if the provider
+    /// can't tell.
+    pub windows: Option<Arc<WindowStack>>,
+}
+
+impl A11ySnapshot {
+    /// Composed, with nothing on the monitor: no window, so no gaps either.
+    pub fn empty(taken_at: Timestamp, generation: u64) -> Self {
+        Self {
+            taken_at,
+            generation,
+            elements: Vec::new(),
+            complete: true,
+            known: Vec::new(),
+            gaps: Vec::new(),
+            windows: None,
+        }
+    }
+}
+
+/// Why a provider has no snapshot for a monitor (D-077). Then all of the
+/// monitor is a gap, as a window never walked is. A closed set, since the
+/// invoke log names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Unavailable {
+    /// The system gave no window list, so nothing was composed.
+    NoWindowList,
+    /// The composition has no such monitor: the provider wasn't given it.
+    UnknownMonitor,
+}
+
+impl Unavailable {
+    /// Its name in the invoke log.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::NoWindowList => "no_window_list",
+            Self::UnknownMonitor => "unknown_monitor",
+        }
+    }
 }
 
 /// What is on top at a point on screen, so the engine can tell before a
@@ -68,7 +110,13 @@ pub enum A11yEvent {
 pub trait AccessibilityProvider: Send + Sync {
     /// The newest snapshot for `monitor`. Waits for an in-flight refresh only
     /// until `deadline` and never walks the tree on the calling thread.
-    fn snapshot(&self, monitor: MonitorId, deadline: Timestamp) -> Arc<A11ySnapshot>;
+    /// `Err` when the provider has nothing for `monitor`: then all of it is
+    /// a gap (D-077).
+    fn snapshot(
+        &self,
+        monitor: MonitorId,
+        deadline: Timestamp,
+    ) -> Result<Arc<A11ySnapshot>, Unavailable>;
     /// Ask the worker to refresh soon; `None` means every monitor.
     fn invalidate(&self, monitor: Option<MonitorId>);
     fn subscribe(&self) -> Receiver<A11yEvent>;
@@ -90,12 +138,25 @@ pub trait AccessibilityProvider: Send + Sync {
         let _ = points;
         None
     }
+
+    /// The windows on each monitor now, listed afresh, for vision's
+    /// background loop to note what it reads its tiles from (D-079): as
+    /// [`A11ySnapshot::windows`] has them at the hotkey. The loop asks once
+    /// for each monitor that a pass reads, just before. Empty if the
+    /// provider can't tell, as by default.
+    fn windows(&self) -> Vec<(MonitorId, Arc<WindowStack>)> {
+        Vec::new()
+    }
 }
 
 /// So the engine can own a provider that the app also keeps a handle to,
 /// for display changes and stats.
 impl<T: AccessibilityProvider + ?Sized> AccessibilityProvider for Arc<T> {
-    fn snapshot(&self, monitor: MonitorId, deadline: Timestamp) -> Arc<A11ySnapshot> {
+    fn snapshot(
+        &self,
+        monitor: MonitorId,
+        deadline: Timestamp,
+    ) -> Result<Arc<A11ySnapshot>, Unavailable> {
         (**self).snapshot(monitor, deadline)
     }
 
@@ -113,6 +174,10 @@ impl<T: AccessibilityProvider + ?Sized> AccessibilityProvider for Arc<T> {
 
     fn under(&self, points: &[GlobalPoint]) -> Option<Vec<Under>> {
         (**self).under(points)
+    }
+
+    fn windows(&self) -> Vec<(MonitorId, Arc<WindowStack>)> {
+        (**self).windows()
     }
 }
 

@@ -85,7 +85,13 @@ pub struct Annotation {
     pub iscrowd: u8,
     /// Index into [`Dataset::windows`].
     pub window: usize,
+    /// UI Automation's control type. On the Mac, the one of its kind
+    /// ([`crate::collect::control_type_of`]), with its own role in `role`.
     pub control_type: i32,
+    /// The Mac's role, with its subrole after a `/` where it has one, such
+    /// as `AXRow/AXOutlineRow`. Empty on Windows.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub role: String,
     /// M1 gives it a hint.
     pub clickable: bool,
     /// No smaller element lies inside it.

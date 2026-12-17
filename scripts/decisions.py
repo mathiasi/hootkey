@@ -8,7 +8,7 @@
     python scripts/decisions.py check           what CI runs
 
 A file is named <date>-<id>.md and starts with "# <id> · <date> · <title>".
-D-001 to D-075 keep the numbers they were given in order; every later
+D-001 to D-080 keep the numbers they were given in order; every later
 decision gets a random id, such as D-k7m2q, so branches made at the same
 time never need to agree on the next number.
 """
@@ -22,7 +22,7 @@ from pathlib import Path
 DIR = Path(__file__).resolve().parent.parent / "docs" / "decisions"
 
 # The last decision numbered in order. Later ones get a random id.
-LAST_NUMBERED = 75
+LAST_NUMBERED = 80
 # Lowercase letters and digits, without the look-alikes 0, 1, i, l and o.
 LETTERS = "abcdefghjkmnpqrstuvwxyz"
 ALPHABET = LETTERS + "23456789"

@@ -186,6 +186,7 @@ pub fn take(opts: &Options) -> Result<(Dataset, Vec<Bgra>), String> {
             outcome: "ok".into(),
             elements: Vec::new(),
             control_types: Vec::new(),
+            roles: Vec::new(),
         })
         .collect();
     for round in 0..opts.walks.max(1) {

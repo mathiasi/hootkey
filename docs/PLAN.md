@@ -62,13 +62,13 @@ Not in M2:
 
 `A11ySnapshot` gets two lists per monitor, made when it is composed, in z-order and with covered parts cut away as for elements:
 - `known`: the bounds of what accessibility accounts for, plain text included. That an element is there and *isn't* clickable is worth as much as that one is: without it, every word on a web page would get a hint.
-- `gaps`: the visible area of each window, less `known`.
+- `gaps`: the visible area of each window, less `known`. The Windows desktop has none (D-078).
 
 Which elements count as known, from Spike F (D-027): an element smaller than a quarter of its window that is clickable or has no smaller element inside it, and a Text or Edit element of any size, or a Document of any size with nothing inside. A large container says nothing about what's drawn in it, but large text does: VS Code reports its whole editor as one Text. "Inside" is by bounds, so deciding it costs no extra UI Automation calls.
 
 Blank areas are gaps too, and cost little: they rarely change, and nothing is found in them.
 
-A window whose newest walk failed keeps its old `known`. One that was never walked is all gap.
+A window whose newest walk failed keeps its old `known`. One that was never walked is all gap. So is a monitor the provider has nothing for, as when the system gave no window list: `snapshot()` says why instead of composing an empty desktop (D-077).
 
 ### Capture
 
@@ -130,8 +130,8 @@ M1's full-screen rule counts Alt-Tab as a full-screen app. With this it would al
 | Merge and labels | 1 ms | the brief |
 
 - **What to read** comes from the gaps of the last background composition, so the worker can start at the hotkey instead of after the compose.
-- **Nearest the cursor first.** When the deadline comes, tiles that aren't done use their last result. The log says how many.
-- **Only the cursor's monitor is refreshed.** The others use the cache.
+- **Nearest the cursor first.** When the deadline comes, tiles that aren't done use their last result, without the boxes found in a window that isn't on top there any more (D-079). The log says how many.
+- **Only the cursor's monitor is refreshed.** The others use the cache, by the same rule.
 - **Hints never change after they are shown.** The brief lets other monitors finish a moment later, but a label that moves while you type it is worse than one that's missing.
 
 ### Merge
@@ -145,7 +145,7 @@ In `hootkey-core`, with unit tests.
 
 ### Log and report
 
-`invokes.jsonl` gets, per invoke: vision hints shown, tiles read, hashed, searched and late, the time of each, why the tiles wanted weren't clean (D-049), and, for an action, whether its element came from accessibility or vision. `hootkey report` adds them, and the share of actions on vision hints per app. Still no titles, text or pixels.
+`invokes.jsonl` gets, per invoke: vision hints shown, tiles read, hashed, searched and late, the time of each, why the tiles wanted weren't clean (D-049), the boxes left out because their window was gone (D-079), and, for an action, whether its element came from accessibility or vision. `hootkey report` adds them, and the share of actions on vision hints per app. Still no titles, text or pixels.
 
 ## Bench and fixtures
 
@@ -153,7 +153,7 @@ In `hootkey-core`, with unit tests.
   - **recall**: accessibility elements with a detection's click point inside them
   - **extras**: detections whose click point is in no accessibility element. These are the hints nobody wants.
 - **Committed fixtures** are pages of our own, drawn twice: as normal elements, which gives the truth through accessibility, and on a canvas, where accessibility sees nothing. Light and dark, at 100% and 150%.
-- **`hootkey-bench collect`**, on Windows, only when you run it: saves the screen as PNG and the accessibility boxes as COCO JSON (the brief's format) into `corpus/local/`, which is git-ignored. Screenshots of your apps are never committed (open question 3).
+- **`hootkey-bench collect`**, on Windows and the Mac, only when you run it: saves the screen as PNG and the accessibility boxes as COCO JSON (the brief's format) into `corpus/local/`, which is git-ignored. Screenshots of your apps are never committed (open question 3). On the Mac it runs as `hootkey-bench.app`, with its own Accessibility and Screen Recording grants, and saves each display at its points, as Hootkey's capture reads it (D-050).
 - **Golden tests:** detections on the committed fixtures, so a change in what's found shows in the diff.
 - **The CI gate** is the brief's 20%, but measured by building the base commit too and running both in turns on the same runner. Shared runners differ too much from one run to the next to compare with a stored number. Recall and extras on the fixtures are exact, and any drop in recall fails.
 

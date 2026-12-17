@@ -66,7 +66,7 @@ use super::{signals, timer};
 use crate::config::{self, HintFont, HintStyle, Settings};
 use crate::exits::{self, RunFile};
 use crate::instance;
-use crate::invokes::{InvokeRecord, RefreshRecord, Target};
+use crate::invokes::{InvokeRecord, RefreshRecord, Target, UnavailableRecord};
 use crate::paths::Paths;
 
 type MacEngine = Engine<Arc<MacA11y>, MacInjector, MacOverlay, MacKeyboard, NoGaze, MacLayout>;
@@ -144,6 +144,25 @@ struct Pending {
     keys: u32,
     /// Where the hint acted on came from.
     source: Option<Source>,
+}
+
+impl Pending {
+    /// For the invoke `stats` describes, from what is in front `now`.
+    fn new(stats: InvokeStats, composed: Option<Arc<Composed>>, now: Timestamp) -> Self {
+        let ago = now.duration_since(stats.at);
+        let unix_ms = SystemTime::now()
+            .checked_sub(ago)
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0));
+        Self {
+            stats,
+            composed,
+            exe: front_exe().unwrap_or_else(|| "?".into()),
+            unix_ms,
+            keys: 0,
+            source: None,
+        }
+    }
 }
 
 struct App {
@@ -524,32 +543,19 @@ impl App {
         match result {
             Ok(Outcome::Shown { .. }) => {
                 if let Some(stats) = r.engine.last_invoke() {
-                    let ago = now.duration_since(stats.at);
-                    let unix_ms = SystemTime::now()
-                        .checked_sub(ago)
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0));
-                    let exe = front_exe().unwrap_or_else(|| "?".into());
-                    let composed = r.a11y.last_composed();
+                    let p = Pending::new(stats, r.a11y.last_composed(), now);
                     if self.save_hints {
                         let invoke = hint_dump::Invoke {
                             hints: r.engine.hints_up(),
                             monitors: r.engine.monitors().to_vec(),
-                            exe: exe.clone(),
-                            front: composed.as_ref().and_then(|c| c.front),
+                            exe: p.exe.clone(),
+                            front: p.composed.as_ref().and_then(|c| c.front),
                             hotkey: stats.at,
-                            unix_ms,
+                            unix_ms: p.unix_ms,
                         };
                         hint_dump::start(&self.saving, r.a11y.clone(), invoke, &self.paths.logs);
                     }
-                    self.pending = Some(Pending {
-                        stats,
-                        composed,
-                        exe,
-                        unix_ms,
-                        keys: 0,
-                        source: None,
-                    });
+                    self.pending = Some(p);
                 }
             }
             Ok(Outcome::Narrowed { .. } | Outcome::NoMatch) => {
@@ -582,7 +588,15 @@ impl App {
             }
             Ok(Outcome::Cancelled) => self.finish_invoke("cancel", now, Target::default(), None),
             Ok(Outcome::Mouse) => self.finish_invoke("mouse", now, Target::default(), None),
-            Ok(Outcome::NothingToHint) => tracing::info!("hotkey: nothing to hint"),
+            Ok(Outcome::NothingToHint) => {
+                tracing::info!("hotkey: nothing to hint");
+                // A line too, so it says why when accessibility had nothing
+                // (D-077).
+                if let Some(stats) = r.engine.last_invoke() {
+                    self.pending = Some(Pending::new(stats, r.a11y.last_composed(), now));
+                }
+                self.finish_invoke("nothing", now, Target::default(), None);
+            }
             Ok(Outcome::Ignored) => {}
             Err(e) => {
                 tracing::warn!("invoke failed: {e}");
@@ -701,11 +715,7 @@ impl App {
             return;
         };
         let s = p.stats;
-        // This invoke's frame on the cursor's monitor, not an older one.
-        let frame = presented
-            .iter()
-            .filter(|x| x.monitor == s.target && x.at >= s.labelled)
-            .min_by_key(|x| x.at);
+        let frame = s.first_frame(&presented);
         let t1 = frame.map(|x| x.at);
         // On screen: the first frame with this show's marker colour.
         let t2 = frame.and_then(|f| {
@@ -721,7 +731,8 @@ impl App {
             exe: p.exe,
             monitor: Some(s.target.0),
             hints: s.hints,
-            complete: s.complete,
+            complete: s.complete(),
+            a11y_unavailable: UnavailableRecord::of(s.unavailable),
             snapshot_age_ms: ms_between(s.oldest_snapshot, s.at),
             queue_ms: ms_between(s.at, s.started),
             snapshot_ms: ms_between(s.started, s.snapshots),
@@ -737,6 +748,8 @@ impl App {
             unwalked: c.map(|c| c.unwalked),
             vision_hints: None,
             vision_boxes: None,
+            vision_dropped: None,
+            vision_dropped_hints: None,
             refresh: RefreshRecord::default(),
             source: p.source.map(|x| {
                 match x {

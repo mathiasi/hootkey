@@ -4,8 +4,8 @@
 //! - A worker thread (MTA, owns no windows) keeps one snapshot per
 //!   top-level window. It lists the windows in z-order and walks only those
 //!   that can be seen at least in part. A window is walked when it is first
-//!   seen (Chromium and Electron windows twice), then again after its
-//!   WinEvents, debounced and rate-capped per window ([`Policy`]).
+//!   seen, until two walks agree (D-080), then again after its WinEvents,
+//!   debounced and rate-capped per window ([`Policy`]).
 //! - A listener thread hooks WinEvents out of context and tells the worker
 //!   which window each came from.
 //! - [`AccessibilityProvider::snapshot`] never walks: it composes the newest
@@ -27,11 +27,11 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use hootkey_core::{GlobalPoint, Monitor, MonitorId, Rect, Timestamp};
+use hootkey_core::{GlobalPoint, Monitor, MonitorId, Rect, Timestamp, WindowStack};
 
 use crate::compose::{Composition, MonitorArea, WindowNow, WindowSnapshot, compose};
 use crate::schedule::{Policy, Reason};
-use crate::{A11yError, A11yEvent, A11ySnapshot, AccessibilityProvider, Under};
+use crate::{A11yError, A11yEvent, A11ySnapshot, AccessibilityProvider, Unavailable, Under};
 use desk::Key;
 use events::{Filter, Listener, RawEvent};
 
@@ -173,6 +173,12 @@ impl State {
     }
 }
 
+/// Those of `windows`, as [`desk::list`] gave them, on `m`. `None` without
+/// any: the desktop is always listed, so there was no list.
+fn stack(windows: &[WindowNow<Key>], m: &MonitorArea) -> Option<Arc<WindowStack>> {
+    (!windows.is_empty()).then(|| Arc::new(m.stack(windows.iter().map(|w| (w.key as i64, w.rect)))))
+}
+
 /// The newest background composition, for [`AccessibilityProvider::gaps`].
 struct Background {
     key: (u64, u64),
@@ -203,14 +209,17 @@ impl Shared {
     }
 }
 
+/// One invoke's composition, or why it had none.
+type InvokeComposition = Result<Arc<Composed>, Unavailable>;
+
 pub struct WinA11y {
     shared: Arc<Shared>,
     tx: Sender<Msg>,
     worker: Option<JoinHandle<()>>,
     listener: Listener,
     /// The engine asks once per monitor with the same deadline, so one
-    /// composition serves the whole invoke.
-    last: Mutex<Option<(Timestamp, Arc<Composed>)>>,
+    /// composition, or one failed listing, serves the whole invoke.
+    last: Mutex<Option<(Timestamp, InvokeComposition)>>,
     gaps_every: Duration,
     background: Mutex<Option<Background>>,
     gap_stats: Mutex<GapStats>,
@@ -325,10 +334,13 @@ impl WinA11y {
 
     /// Lists the windows and composes every monitor's snapshot now, on the
     /// calling thread. [`AccessibilityProvider::snapshot`] uses this once
-    /// per invoke.
-    pub fn compose_now(&self) -> Composed {
+    /// per invoke. No list isn't no windows: then nothing is composed.
+    pub fn compose_now(&self) -> Result<Composed, Unavailable> {
         let t = Instant::now();
-        let windows = desk::list();
+        let windows = desk::try_list().map_err(|e| {
+            tracing::warn!("no window list for the hints: {e}");
+            Unavailable::NoWindowList
+        })?;
         let list_time = t.elapsed();
         let (snapshots, monitors, generation) = {
             let state = lock(&self.shared.state);
@@ -350,22 +362,30 @@ impl WinA11y {
             Timestamp::now(),
             |k, x, y| desk::root_at(x, y) == k,
         );
-        Composed {
+        Ok(Composed {
+            // One snapshot per monitor, in the monitors' order.
             monitors: per_monitor
                 .into_iter()
-                .map(|(id, s)| (id, Arc::new(s)))
+                .zip(&monitors)
+                .map(|((id, mut s), m)| {
+                    s.windows = stack(&windows, m);
+                    (id, Arc::new(s))
+                })
                 .collect(),
             windows: windows.len(),
             unwalked,
             occluded,
             list_time,
             compose_time: t.elapsed().saturating_sub(list_time),
-        }
+        })
     }
 
-    /// The composition the newest invoke used, for its log line.
+    /// The composition the newest invoke used, for its log line; `None`
+    /// when it had none.
     pub fn last_composed(&self) -> Option<Arc<Composed>> {
-        lock(&self.last).as_ref().map(|(_, c)| c.clone())
+        lock(&self.last)
+            .as_ref()
+            .and_then(|(_, c)| c.as_ref().ok().cloned())
     }
 
     /// Waits until `deadline` at most while the foreground window is being
@@ -391,7 +411,11 @@ impl WinA11y {
 }
 
 impl AccessibilityProvider for WinA11y {
-    fn snapshot(&self, monitor: MonitorId, deadline: Timestamp) -> Arc<A11ySnapshot> {
+    fn snapshot(
+        &self,
+        monitor: MonitorId,
+        deadline: Timestamp,
+    ) -> Result<Arc<A11ySnapshot>, Unavailable> {
         let cached = lock(&self.last)
             .as_ref()
             .filter(|(d, _)| *d == deadline)
@@ -400,18 +424,12 @@ impl AccessibilityProvider for WinA11y {
             Some(c) => c,
             None => {
                 self.wait_for_foreground_walk(deadline);
-                let c = Arc::new(self.compose_now());
+                let c = self.compose_now().map(Arc::new);
                 *lock(&self.last) = Some((deadline, c.clone()));
                 c
             }
-        };
-        composed.get(monitor).unwrap_or_else(|| {
-            Arc::new(A11ySnapshot {
-                taken_at: Timestamp::now(),
-                complete: true,
-                ..A11ySnapshot::default()
-            })
-        })
+        }?;
+        composed.get(monitor).ok_or(Unavailable::UnknownMonitor)
     }
 
     fn invalidate(&self, monitor: Option<MonitorId>) {
@@ -441,6 +459,15 @@ impl AccessibilityProvider for WinA11y {
             })
         };
         points.iter().map(under).collect()
+    }
+
+    fn windows(&self) -> Vec<(MonitorId, Arc<WindowStack>)> {
+        let monitors = lock(&self.shared.state).monitors.clone();
+        let windows = desk::list();
+        monitors
+            .iter()
+            .filter_map(|m| Some((m.id, stack(&windows, m)?)))
+            .collect()
     }
 
     fn gaps(&self, monitor: MonitorId) -> Option<Arc<[Rect]>> {
