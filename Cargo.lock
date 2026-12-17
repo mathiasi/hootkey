@@ -361,17 +361,22 @@ version = "0.3.0"
 dependencies = [
  "block2",
  "hootkey-a11y",
+ "hootkey-capture",
  "hootkey-core",
+ "hootkey-overlay",
  "hootkey-tilecache",
  "hootkey-vision",
  "objc2",
+ "objc2-app-kit",
  "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-foundation",
+ "objc2-quartz-core",
  "objc2-screen-capture-kit",
  "png",
  "serde",
  "serde_json",
+ "tracing-subscriber",
  "windows 0.62.2",
 ]
 
@@ -379,8 +384,18 @@ dependencies = [
 name = "hootkey-capture"
 version = "0.3.0"
 dependencies = [
+ "block2",
+ "dispatch2",
  "hootkey-core",
  "hootkey-overlay",
+ "libc",
+ "objc2",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-media",
+ "objc2-core-video",
+ "objc2-foundation",
+ "objc2-screen-capture-kit",
  "thiserror",
  "tracing",
  "windows 0.62.2",
@@ -886,6 +901,7 @@ checksum = "74b7c5390f477482f001bc354d6571a70db7e4f8d5288e860c45521fbce11394"
 dependencies = [
  "block2",
  "dispatch2",
+ "libc",
  "objc2",
  "objc2-core-foundation",
  "objc2-core-graphics",

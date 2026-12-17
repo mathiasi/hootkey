@@ -8,12 +8,15 @@
 //! - [`collect`]: on Windows and the Mac, the local corpus, only when the
 //!   user runs it.
 //! - [`fixtures`]: the committed fixtures' annotations, from our own pages.
+//! - [`capture`]: on the Mac, Hootkey's own capture on the real screen:
+//!   frames, reads and opening, and the fixtures as it delivers them.
 //!
 //! Corpus pictures stay in the git-ignored `corpus/local/`; nothing here
 //! logs a title, an element's name or text.
 
 #![deny(unsafe_code)]
 
+pub mod capture;
 pub mod coco;
 pub mod collect;
 pub mod draw;

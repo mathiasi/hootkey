@@ -8,6 +8,11 @@
 //! The page drawn as normal elements is a window accessibility sees; the
 //! one drawn on a canvas is a blind window: its truth is what it would
 //! report if it were normal elements, and none of it is known.
+//!
+//! The Mac's fixtures, in a folder of their own ([`MAC`]), are the same
+//! pages rendered at 2×, shown on a 2× display and captured by Hootkey's
+//! own backend at points (`scripts/capture-run.sh fixtures`): the window
+//! server's scaling is part of what they test (D-050).
 
 use std::fs;
 use std::path::Path;
@@ -18,6 +23,9 @@ use serde::Deserialize;
 
 use crate::coco::{self, Annotation, Dataset, Image, Info, Window};
 use crate::rules::{self, DOCUMENT, IMAGE, RULES, category, counts};
+
+/// The Mac's fixtures' folder, inside the fixtures'.
+pub const MAC: &str = "mac";
 
 /// What a page writes about itself.
 #[derive(Clone, Debug, Deserialize)]
@@ -39,6 +47,34 @@ pub struct RawBox {
     pub h: i32,
     #[serde(rename = "type")]
     pub kind: String,
+}
+
+impl Raw {
+    /// The same page at one pixel per CSS pixel, as the Mac's capture
+    /// delivers it from a display of any scale (D-050). Edges are rounded,
+    /// as the page rounds them.
+    pub fn at_points(&self) -> Self {
+        let edge = |v: i32| (f64::from(v) / self.dpr).round() as i32;
+        let size = |v: u32| (f64::from(v) / self.dpr).round() as u32;
+        let elements = self.elements.iter().map(|b| {
+            let (x, y) = (edge(b.x), edge(b.y));
+            RawBox {
+                x,
+                y,
+                w: edge(b.x + b.w) - x,
+                h: edge(b.y + b.h) - y,
+                kind: b.kind.clone(),
+            }
+        });
+        Self {
+            page: self.page.clone(),
+            theme: self.theme.clone(),
+            dpr: 1.0,
+            width: size(self.width),
+            height: size(self.height),
+            elements: elements.collect(),
+        }
+    }
 }
 
 fn control_type(kind: &str) -> Result<i32, String> {
@@ -160,6 +196,12 @@ pub fn file_name(r: &Raw) -> String {
     )
 }
 
+/// What a page wrote about itself, from its file.
+pub fn load_raw(path: &Path) -> Result<Raw, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// Reads every `*.json` in `raw_dir`, sorted, and writes the fixtures'
 /// annotations into `out_dir`, after checking each image is there and of
 /// the size its page says.
@@ -172,8 +214,7 @@ pub fn assemble(raw_dir: &Path, out_dir: &Path) -> Result<usize, String> {
     paths.sort();
     let mut raws = Vec::new();
     for p in &paths {
-        let text = fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
-        let r: Raw = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", p.display()))?;
+        let r = load_raw(p)?;
         let png = out_dir.join(file_name(&r));
         let img = crate::image::load(&png)?;
         if (img.w, img.h) != (r.width as usize, r.height as usize) {
@@ -235,6 +276,25 @@ mod tests {
         assert_eq!(second[0].bbox, [10, 10, 60, 30]);
         assert!(second[0].clickable && second[0].is_known("c-text"));
         assert!(!second[1].clickable && second[1].is_known("c-text"));
+    }
+
+    #[test]
+    fn a_page_at_points_has_its_edges_rounded() {
+        let mut r = raw("canvas");
+        r.dpr = 2.0;
+        r.elements[0] = RawBox {
+            x: 11,
+            y: 10,
+            w: 60,
+            h: 30,
+            kind: "button".into(),
+        };
+        let p = r.at_points();
+        assert_eq!((p.dpr, p.width, p.height), (1.0, 150, 100));
+        let b = &p.elements[0];
+        // 5.5 to 35.5, and 5 to 20.
+        assert_eq!((b.x, b.y, b.w, b.h), (6, 5, 30, 15));
+        assert_eq!(file_name(&p), "canvas-dark-100.png");
     }
 
     #[test]
