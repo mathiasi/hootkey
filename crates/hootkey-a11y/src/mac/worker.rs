@@ -68,6 +68,12 @@ const MAX_MENUS: usize = 8;
 /// before each miss counts as a failure and the wait doubles: its element
 /// may only just be coming, or its window still changing.
 const MENU_RETRIES: u8 = 10;
+/// A window not found is looked for again this many times at its normal
+/// pace (`Policy::min_gap`), before each miss counts as a failure, which
+/// waits 5 s and more. A sheet slides in for 250 ms, and until it has, the
+/// window list and accessibility disagree on where it is: its first lookup
+/// missed, and it had no hints for its first 5 s (2026-12-15).
+const WINDOW_RETRIES: u8 = 3;
 /// While a menu shows, the windows are listed this often: sliding along the
 /// menu bar resizes and moves a menu's window, often without a
 /// notification.
@@ -115,10 +121,10 @@ struct Window {
     unlisted_since: Option<Timestamp>,
     root: Option<Element>,
     subrole: Option<Arc<str>>,
-    /// For a menu: how its element was found and its frame then, and the
-    /// walks in a row that didn't find it.
+    /// For a menu: how its element was found and its frame then.
     found: Option<MenuFound>,
     frame: Option<ScreenRect>,
+    /// The walks in a row that didn't find its element.
     misses: u8,
     /// Its last walk stopped for a menu, so this one won't, which keeps an
     /// app that keeps opening menus from starving it.
@@ -428,6 +434,7 @@ impl Worker {
             kind::FOCUSED_WINDOW
             | kind::MAIN_WINDOW
             | kind::WINDOW_CREATED
+            | kind::CREATED
             | kind::WINDOW_MOVED
             | kind::WINDOW_RESIZED
             | kind::MINIATURIZED
@@ -1205,11 +1212,15 @@ impl Worker {
                 report.outcome = WalkOutcome::Moved;
             }
             (Err(outcome), _) => {
-                let retry = what == What::Menu
-                    && outcome == WalkOutcome::NotFound
+                let retries = match what {
+                    What::Menu => MENU_RETRIES,
+                    What::Window => WINDOW_RETRIES,
+                    What::MenuBar | What::Dock => 0,
+                };
+                let retry = outcome == WalkOutcome::NotFound
                     && self.windows.get_mut(&id).is_some_and(|w| {
-                        w.misses += 1;
-                        w.misses <= MENU_RETRIES
+                        w.misses = w.misses.saturating_add(1);
+                        w.misses <= retries
                     });
                 if what == What::Menu && outcome == WalkOutcome::NotFound {
                     let misses = self.windows.get(&id).map_or(0, |w| w.misses);
