@@ -824,3 +824,126 @@ fn why_counts_each_wanted_tile_once_by_its_first_reason() {
         }
     );
 }
+
+/// Every tile read at `at`, with a box at (40, 40) and one at (150, 40) in
+/// each.
+fn two_each(c: &mut TileCache, at: u64) {
+    for id in c.ids() {
+        let found = vec![det(40, 40, 20, 20), det(150, 40, 20, 20)];
+        c.store(id, read(at), id.index() as u64, found);
+    }
+}
+
+#[test]
+fn what_is_gone_is_left_out_of_dirty_tiles_only() {
+    let mut c = cache();
+    two_each(&mut c, 0);
+    assert_eq!(c.joined().len(), 48);
+    // Nothing is dirty: nothing is asked, and nothing goes.
+    let (stay, gone) = c.joined_without(|_, _| panic!("a clean tile's are there"));
+    assert_eq!((stay.len(), gone.len()), (48, 0));
+
+    // The second tile (x 224) is dirty, and what is left of x 300 is gone.
+    c.frame(ms(2000), &[Rect::new(400, 100, 4, 4)]);
+    let second = id_at(&c, 224, 0);
+    let mut asked = Vec::new();
+    let (stay, gone) = c.joined_without(|id, d| {
+        asked.push((id, d.bounds, d.click_point));
+        d.bounds.x < 300
+    });
+    // In the monitor's pixels.
+    let first = Rect::new(264, 40, 20, 20);
+    let other = Rect::new(374, 40, 20, 20);
+    assert_eq!(
+        asked,
+        [
+            (second, first, first.center()),
+            (second, other, other.center())
+        ]
+    );
+    assert_eq!(gone.iter().map(|d| d.bounds).collect::<Vec<_>>(), [first]);
+    assert_eq!(stay.len(), 47);
+    assert!(stay.iter().all(|d| d.bounds != first));
+
+    // It is only left out of this list: the tile still has its result.
+    assert_eq!(c.joined().len(), 48);
+    let (stay, gone) = c.joined_without(|_, _| false);
+    assert_eq!((stay.len(), gone.len()), (48, 0));
+}
+
+#[test]
+fn a_box_found_twice_at_a_seam_stays_while_one_tile_still_sees_it() {
+    let mut c = cache();
+    // In the 32 px the first two tiles share, found by both.
+    for (x, b) in [(0, det(230, 40, 20, 20)), (224, det(6, 40, 20, 20))] {
+        let id = id_at(&c, x, 0);
+        c.store(id, read(0), 1, vec![b]);
+    }
+    assert_eq!(c.joined().len(), 1);
+    // Only the first tile changed. The box is still given, so it isn't one
+    // that was left out.
+    c.frame(ms(2000), &[CARET]);
+    let (stay, gone) = c.joined_without(|_, _| true);
+    assert_eq!((stay.len(), gone.len()), (1, 0));
+    // Once the second did too, nobody sees it any more: one box less.
+    c.frame(ms(2001), &[Rect::new(400, 100, 4, 4)]);
+    let (stay, gone) = c.joined_without(|_, _| true);
+    assert_eq!((stay.len(), gone.len()), (0, 1));
+}
+
+/// A button at 200..300, which the first two tiles each see a part of: its
+/// parts are clicked at (228, 52) and (262, 52), and it at (250, 52).
+fn cut_in_two(c: &mut TileCache) {
+    for (x, b) in [(0, det(200, 40, 56, 24)), (224, det(0, 40, 76, 24))] {
+        let id = id_at(c, x, 0);
+        c.store(id, read(0), 1, vec![b]);
+    }
+    let joined = c.joined();
+    assert_eq!(joined.len(), 1);
+    assert_eq!(joined[0].click_point, Point::new(250, 52));
+}
+
+#[test]
+fn a_box_joined_at_a_seam_is_asked_where_it_would_be_clicked() {
+    let mut c = cache();
+    cut_in_two(&mut c);
+    // In both tiles.
+    c.frame(ms(2000), &[Rect::new(230, 100, 4, 4)]);
+    // Over the middle of the button, and of neither part.
+    let menu = Rect::new(248, 0, 4, 150);
+    let (stay, gone) = c.joined_without(|_, d| menu.contains(d.click_point));
+    assert_eq!(stay.len(), 0);
+    let gone: Vec<Rect> = gone.iter().map(|d| d.bounds).collect();
+    assert_eq!(gone, [Rect::new(200, 40, 100, 24)]);
+}
+
+#[test]
+fn the_part_of_a_joined_box_that_a_clean_tile_saw_stays() {
+    let mut c = cache();
+    cut_in_two(&mut c);
+    // Only the first tile changed.
+    c.frame(ms(2000), &[CARET]);
+    let first = id_at(&c, 0, 0);
+    let mut asked = Vec::new();
+    let (stay, gone) = c.joined_without(|id, d| {
+        asked.push((id, d.click_point));
+        d.click_point == Point::new(250, 52)
+    });
+    let stay: Vec<Rect> = stay.iter().map(|d| d.bounds).collect();
+    assert_eq!(stay, [Rect::new(224, 40, 76, 24)]);
+    assert_eq!(gone.len(), 0);
+    // The clean tile's part is never asked about.
+    assert_eq!(
+        asked,
+        [(first, Point::new(228, 52)), (first, Point::new(250, 52))]
+    );
+}
+
+#[test]
+fn a_blind_tile_has_nothing_to_leave_out() {
+    let mut c = cache();
+    two_each(&mut c, 0);
+    c.lost(ms(1000));
+    let (stay, gone) = c.joined_without(|_, _| true);
+    assert_eq!((stay.len(), gone.len()), (0, 0));
+}
