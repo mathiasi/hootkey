@@ -440,7 +440,8 @@ mod tests {
         assert_eq!(message(false, true), format!("the hints{after}"));
     }
 
-    /// A stand-in for the app: a main thread that answers unless `hung`.
+    /// A stand-in for the app: a main thread that answers at once, however
+    /// busy the computer is, unless `hung`, and then once it no longer is.
     #[derive(Clone)]
     struct Fake {
         hints: Hints,
@@ -458,7 +459,11 @@ mod tests {
             self.hints
         }
         fn ask(&self) {
-            let _ = self.asks.send(());
+            if self.hung.load(Ordering::Acquire) {
+                let _ = self.asks.send(());
+            } else {
+                self.beat.fetch_add(1, Ordering::AcqRel);
+            }
         }
         fn beat(&self) -> u64 {
             self.beat.load(Ordering::Acquire)
@@ -485,7 +490,8 @@ mod tests {
         }
     }
 
-    /// The fake, its main thread, and what tells the test it ended.
+    /// The fake, its main thread while hung, and what tells the test it
+    /// ended.
     fn fake(hints: Hints) -> (Fake, mpsc::Receiver<()>) {
         let (asks, asked) = mpsc::channel::<()>();
         let (ended, end) = mpsc::channel();
@@ -539,7 +545,7 @@ mod tests {
             busy: Duration::from_millis(100),
         };
         spawn(fake.clone(), pace).unwrap();
-        // 10 checks, each answered well within 100 ms.
+        // 10 checks, each answered.
         thread::sleep(Duration::from_secs(1));
         assert_eq!(lines(&fake), Vec::<String>::new());
         assert!(fake.grabbed());
