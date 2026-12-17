@@ -163,7 +163,7 @@ With Accessibility switched on, `CGPreflightListenEventAccess` (Input Monitoring
 
 ## The decision
 
-Accepted on 2026-11-26; the default hotkey was chosen on 2026-11-27. It is D-032 in [DECISIONS.md](../DECISIONS.md).
+Accepted on 2026-11-26; the default hotkey was chosen on 2026-11-27. It is [D-032](../decisions/2026-11-26-D-032.md).
 
 - **The Mac's keyboard hook is an active event tap** at the session level, at the head, on its own thread with its own run loop, needing Accessibility only. It runs M1's `grab.rs` unchanged on Mac key codes translated to scan codes.
 - **The hotkey's ⌘ and ⌥ releases go through.** The Windows release disguise is off on the Mac.

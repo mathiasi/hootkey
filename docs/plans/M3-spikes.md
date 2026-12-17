@@ -1,6 +1,6 @@
 # M3 spikes: what hints cost on macOS
 
-Status: **done 2026-11-26.** Approved 2026-11-25 with the answers to its open questions at the end; all three spikes have numbers and an accepted decision: D-030 to D-032 in [DECISIONS.md](../DECISIONS.md), with the Mac's dev setup as D-028 and D-029. The current milestone is still M2 ([PLAN.md](../PLAN.md)); this plan runs beside it and changes none of its steps.
+Status: **done 2026-11-26.** Approved 2026-11-25 with the answers to its open questions at the end; all three spikes have numbers and an accepted decision: [D-030](../decisions/2026-11-25-D-030.md) to [D-032](../decisions/2026-11-26-D-032.md), with the Mac's dev setup as D-028 and D-029. The current milestone is still M2 ([PLAN.md](../PLAN.md)); this plan runs beside it and changes none of its steps.
 
 ## Goal
 

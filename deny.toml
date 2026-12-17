@@ -7,7 +7,7 @@ unmaintained = "workspace"
 
 [licenses]
 # Permissive only, so the CLA's relicensing option stays open. Anything else
-# needs a DECISIONS.md entry and a per-crate `exceptions` line.
+# needs a decision in docs/decisions/ and a per-crate `exceptions` line.
 allow = [
     "MIT",
     "Apache-2.0",

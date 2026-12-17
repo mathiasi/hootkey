@@ -89,7 +89,7 @@ crates/
   hootkey-bench      offline benchmark over a screenshot corpus, latency and recall report
 app/                 Tauri v2: tray, settings, calibration UI, overlay windows (behind OverlayRenderer)
 training/            Python: data export, teacher inference, student training, ONNX export (later)
-docs/                BRIEF.md (this file), PLAN.md, DECISIONS.md, MODELS.md
+docs/                BRIEF.md (this file), PLAN.md, DECISIONS.md, decisions/, MODELS.md
 ```
 
 Core traits to start from (refine them in PLAN.md):
@@ -248,7 +248,7 @@ Plan before code, measure before deciding, and stop and ask when reality disagre
 - **Plan first.** For each milestone, write or update `docs/PLAN.md` (layout, trait signatures, open questions), then wait for my approval.
 - **Small commits.** Each one compiles and passes tests.
 - **Tests:** unit tests for label assignment, merge and dedupe, tile hashing and dirty tracking, scroll-offset detection and gaze hysteresis; golden tests on screenshot fixtures.
-- **Decisions with numbers:** log each one in `docs/DECISIONS.md` with date, context, options, measurements and the decision.
+- **Decisions with numbers:** log each one as a file of its own in `docs/decisions/`, with date, context, options, measurements and the decision. Start it with `python scripts/decisions.py new "<title>"`, which gives it an id; [DECISIONS.md](DECISIONS.md) has the rules.
 - **Hygiene:** no telemetry, no runtime network calls, no `unsafe` without a `SAFETY:` comment, no `unwrap` on the hot path.
 - **My hardware:** when something can only be tested on my machine (overlay feel, gaze, latency), give me the exact commands to run and what to report back.
 - **Push back:** if something in this brief turns out to be wrong, for example an API can't do what's assumed, stop and tell me with evidence instead of quietly working around it.
