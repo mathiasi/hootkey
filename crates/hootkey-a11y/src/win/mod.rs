@@ -4,8 +4,8 @@
 //! - A worker thread (MTA, owns no windows) keeps one snapshot per
 //!   top-level window. It lists the windows in z-order and walks only those
 //!   that can be seen at least in part. A window is walked when it is first
-//!   seen (Chromium and Electron windows twice), then again after its
-//!   WinEvents, debounced and rate-capped per window ([`Policy`]).
+//!   seen, until two walks agree (D-080), then again after its WinEvents,
+//!   debounced and rate-capped per window ([`Policy`]).
 //! - A listener thread hooks WinEvents out of context and tells the worker
 //!   which window each came from.
 //! - [`AccessibilityProvider::snapshot`] never walks: it composes the newest

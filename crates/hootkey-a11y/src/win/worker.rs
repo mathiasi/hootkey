@@ -21,9 +21,12 @@ use crate::known::known;
 use crate::schedule::{Scheduler, Started, Walked};
 use crate::visibility::visible_windows;
 
-/// Chromium and Electron top-level windows: their first query returns a
-/// skeleton, so they are walked twice when first seen (D-013).
-const CHROMIUM_CLASS: &str = "Chrome_WidgetWin_1";
+/// A window seen for the first time is walked again without an event, half a
+/// second apart, until two walks agree, but no more than this many times.
+/// Task View's thumbnails slide and grow into place as it opens, and a walk
+/// in the middle of that was often its last (D-080). Chromium and Electron
+/// windows need it too: their first query returns a skeleton (D-013).
+const OPENING_REPEATS: u8 = 3;
 /// After an event that may change which windows can be seen, the list is
 /// read again this soon, so a burst of events costs one listing...
 const RELIST_SOON: Duration = Duration::from_millis(30);
@@ -348,16 +351,14 @@ impl Worker {
                 known.rect = w.rect;
                 known.listed = true;
             } else {
-                let class = desk::class_of(w.key);
-                let repeats = u8::from(class == CHROMIUM_CLASS);
                 let window = Window {
                     exe: desk::exe_of(w.key).into(),
-                    class: class.into(),
+                    class: desk::class_of(w.key).into(),
                     rect: w.rect,
                     listed: true,
                 };
                 self.windows.insert(w.key, window);
-                self.sched.add(w.key, now, repeats);
+                self.sched.add(w.key, now, OPENING_REPEATS);
             }
             self.sched.set_visible(w.key, visible);
         }
