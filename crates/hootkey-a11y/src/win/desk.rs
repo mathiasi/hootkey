@@ -109,8 +109,8 @@ fn pid_of(h: HWND) -> u32 {
     pid
 }
 
-/// Every top-level window, topmost first.
-fn all_windows() -> Vec<HWND> {
+/// Every top-level window, topmost first, or why there is no list.
+fn all_windows() -> windows::core::Result<Vec<HWND>> {
     unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
         // SAFETY: lp is the &mut Vec passed below, alive for EnumWindows.
         let all = unsafe { &mut *(lp.0 as *mut Vec<HWND>) };
@@ -119,8 +119,8 @@ fn all_windows() -> Vec<HWND> {
     }
     let mut all: Vec<HWND> = Vec::with_capacity(512);
     // SAFETY: the callback only uses `all` during the call.
-    let _ = unsafe { EnumWindows(Some(each), LPARAM(&raw mut all as isize)) };
-    all
+    unsafe { EnumWindows(Some(each), LPARAM(&raw mut all as isize)) }?;
+    Ok(all)
 }
 
 /// The top-level windows a hint could be on, topmost first: shown, not
@@ -128,9 +128,16 @@ fn all_windows() -> Vec<HWND> {
 /// an area, not ours, and not transparent to the mouse (layered and
 /// `WS_EX_TRANSPARENT`, as our own overlays are).
 pub fn list() -> Vec<WindowNow<Key>> {
+    try_list().unwrap_or_default()
+}
+
+/// [`list`], or why Windows gave no list. Our callback never stops the
+/// enumeration, so an error is its own, and the windows listed before it
+/// are thrown away: a short list would read as fewer gaps (D-077).
+pub fn try_list() -> windows::core::Result<Vec<WindowNow<Key>>> {
     let own = std::process::id();
     let mut out = Vec::new();
-    for h in all_windows() {
+    for h in all_windows()? {
         if !listable(h, own) {
             continue;
         }
@@ -140,7 +147,7 @@ pub fn list() -> Vec<WindowNow<Key>> {
             out.push(WindowNow { key, rect, desktop });
         }
     }
-    out
+    Ok(out)
 }
 
 /// What [`list`] asks of a window, but its area.

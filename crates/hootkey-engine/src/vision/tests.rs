@@ -344,8 +344,8 @@ impl Rig {
     fn windows(&self, id: u32) -> Option<Arc<WindowStack>> {
         self.a11y
             .snapshot(MonitorId(id), Timestamp::now())
-            .windows
-            .clone()
+            .ok()
+            .and_then(|s| s.windows.clone())
     }
 
     /// What vision gives for monitor `id` when another one is refreshed.

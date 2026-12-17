@@ -42,7 +42,7 @@ use crate::compose::{Composition, MonitorArea, WindowNow, WindowSnapshot, compos
 use crate::geom::ScreenRect;
 use crate::schedule::{Policy, Reason};
 use crate::visibility::visible_pieces;
-use crate::{A11yError, A11yEvent, A11ySnapshot, AccessibilityProvider, Under};
+use crate::{A11yError, A11yEvent, A11ySnapshot, AccessibilityProvider, Unavailable, Under};
 use desk::{Listed, Listing, NORMAL_LAYER, OVERVIEW_LAYER};
 pub use desk::{What, process_cycles};
 use observe::{Listener, Notice};
@@ -520,14 +520,17 @@ fn front(listed: &[Listed]) -> Option<&Listed> {
         .find(|l| l.what == What::Window && l.layer == NORMAL_LAYER)
 }
 
+/// One invoke's composition, or why it had none.
+type InvokeComposition = Result<Arc<Composed>, Unavailable>;
+
 pub struct MacA11y {
     shared: Arc<Shared>,
     tx: Sender<Msg>,
     worker: Option<JoinHandle<()>>,
     listener: Listener,
     /// The engine asks once per monitor with the same deadline, so one
-    /// composition serves the whole invoke.
-    last: Mutex<Option<(Timestamp, Arc<Composed>)>>,
+    /// composition, or one failed listing, serves the whole invoke.
+    last: Mutex<Option<(Timestamp, InvokeComposition)>>,
     gaps_every: Duration,
     background: Mutex<Option<Background>>,
     gap_stats: Mutex<GapStats>,
@@ -644,11 +647,12 @@ impl MacA11y {
     }
 
     /// Lists the windows and composes every monitor's snapshot now, on the
-    /// calling thread, without waiting for a walk.
-    pub fn compose_now(&self) -> Composed {
+    /// calling thread, without waiting for a walk. No list isn't no
+    /// windows: then nothing is composed.
+    pub fn compose_now(&self) -> Result<Composed, Unavailable> {
         let t = Instant::now();
-        let listing = desk::listing();
-        self.compose_listed(&listing, t, t.elapsed())
+        let listing = desk::try_listing().ok_or(Unavailable::NoWindowList)?;
+        Ok(self.compose_listed(&listing, t, t.elapsed()))
     }
 
     fn compose_listed(&self, listing: &Listing, t: Instant, list_time: Duration) -> Composed {
@@ -855,9 +859,27 @@ impl MacA11y {
             .collect()
     }
 
-    /// The composition the newest invoke used, for its log line.
+    /// The composition the newest invoke used, for its log line; `None`
+    /// when it had none.
     pub fn last_composed(&self) -> Option<Arc<Composed>> {
-        lock(&self.last).as_ref().map(|(_, c)| c.clone())
+        lock(&self.last)
+            .as_ref()
+            .and_then(|(_, c)| c.as_ref().ok().cloned())
+    }
+
+    /// The hotkey's composition: one listing, then the walks it waits for
+    /// until `deadline`. No list isn't no windows.
+    fn compose_for(&self, deadline: Timestamp) -> InvokeComposition {
+        let t = Instant::now();
+        let listing = desk::try_listing().ok_or(Unavailable::NoWindowList)?;
+        let list_time = t.elapsed();
+        self.wait_for_walks(&listing.windows, deadline);
+        let c = Arc::new(self.compose_listed(&listing, t, list_time));
+        if c.menus_walked < c.menus {
+            // Walked for the next press, not this one (D-013).
+            let _ = self.tx.send(Msg::Relist);
+        }
+        Ok(c)
     }
 
     /// Waits until `deadline` at most while the front window, or a menu or
@@ -890,7 +912,11 @@ impl MacA11y {
 }
 
 impl AccessibilityProvider for MacA11y {
-    fn snapshot(&self, monitor: MonitorId, deadline: Timestamp) -> Arc<A11ySnapshot> {
+    fn snapshot(
+        &self,
+        monitor: MonitorId,
+        deadline: Timestamp,
+    ) -> Result<Arc<A11ySnapshot>, Unavailable> {
         let cached = lock(&self.last)
             .as_ref()
             .filter(|(d, _)| *d == deadline)
@@ -898,26 +924,12 @@ impl AccessibilityProvider for MacA11y {
         let composed = match cached {
             Some(c) => c,
             None => {
-                let t = Instant::now();
-                let listing = desk::listing();
-                let list_time = t.elapsed();
-                self.wait_for_walks(&listing.windows, deadline);
-                let c = Arc::new(self.compose_listed(&listing, t, list_time));
-                if c.menus_walked < c.menus {
-                    // Walked for the next press, not this one (D-013).
-                    let _ = self.tx.send(Msg::Relist);
-                }
+                let c = self.compose_for(deadline);
                 *lock(&self.last) = Some((deadline, c.clone()));
                 c
             }
-        };
-        composed.get(monitor).unwrap_or_else(|| {
-            Arc::new(A11ySnapshot {
-                taken_at: Timestamp::now(),
-                complete: true,
-                ..A11ySnapshot::default()
-            })
-        })
+        }?;
+        composed.get(monitor).ok_or(Unavailable::UnknownMonitor)
     }
 
     fn invalidate(&self, monitor: Option<MonitorId>) {

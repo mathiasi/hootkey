@@ -4,11 +4,13 @@
 //! The lines hold executable names, counts and times: never titles, text or
 //! pixels. On Windows, since M4's step 7, also what chose the monitor with
 //! the shortest labels, and gaze's numbers: angles, never camera frames.
+//! Since D-077, a press with nothing to hint has a line too, and a line
+//! names the monitors accessibility had nothing for, and why.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use hootkey_engine::Choice;
+use hootkey_engine::{Choice, UnavailableMonitors};
 use serde::{Deserialize, Serialize};
 
 /// One invoke, from the hotkey to its click or cancel. Times in ms.
@@ -24,8 +26,13 @@ pub struct InvokeRecord {
     /// Mac; since, [`ChoiceRecord`] says what chose it.
     pub monitor: Option<u32>,
     pub hints: usize,
-    /// Every monitor's snapshot was complete.
+    /// Every monitor's snapshot was complete. Since D-077, false too when
+    /// accessibility had nothing for one: see `a11y_unavailable`.
     pub complete: bool,
+    /// The monitors accessibility had nothing for, and why (D-077). Vision
+    /// alone gave hints there. Left out when it had every monitor.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub a11y_unavailable: Vec<UnavailableRecord>,
     /// How old the oldest window walk in the snapshots was.
     pub snapshot_age_ms: f64,
     /// Hotkey to engine: the hook's channel and the message loop.
@@ -75,7 +82,7 @@ pub struct InvokeRecord {
     /// or released; since D-064, also `mouse` (the user's mouse took the
     /// hints down), `app` or `space` (another app or Space came to the
     /// front), and `stale` (a label typed, but its window had changed, so
-    /// nothing was clicked).
+    /// nothing was clicked); since D-077, `nothing` (no hints to show).
     pub outcome: String,
     /// Where the hint acted on came from: `a11y` or `vision`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -88,6 +95,29 @@ pub struct InvokeRecord {
     /// not the foreground app.
     #[serde(flatten)]
     pub target: Target,
+}
+
+/// A monitor accessibility had nothing for at an invoke (D-077).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct UnavailableRecord {
+    /// By display number.
+    pub display: u32,
+    /// `no_window_list` or `unknown_monitor`.
+    pub why: String,
+}
+
+impl UnavailableRecord {
+    /// The engine's list, as the line holds it.
+    pub fn of(unavailable: UnavailableMonitors) -> Vec<Self> {
+        unavailable
+            .iter()
+            .map(|(monitor, why)| Self {
+                display: monitor.0,
+                why: why.name().into(),
+            })
+            .collect()
+    }
 }
 
 /// The window an action went to. Read after the action.
@@ -595,6 +625,31 @@ fn push_targets(out: &mut String, shown: &[&InvokeRecord]) {
     }
 }
 
+/// How often accessibility had nothing for a monitor, and why, over every
+/// line: those with hints and those without (D-077).
+fn push_unavailable(out: &mut String, records: &[(InvokeRecord, ChoiceRecord)]) {
+    let blind = records
+        .iter()
+        .filter(|(r, _)| !r.a11y_unavailable.is_empty())
+        .count();
+    if blind == 0 {
+        return;
+    }
+    let mut why: BTreeMap<&str, usize> = BTreeMap::new();
+    for u in records.iter().flat_map(|(r, _)| &r.a11y_unavailable) {
+        *why.entry(u.why.as_str()).or_default() += 1;
+    }
+    let monitors: usize = why.values().sum();
+    let reasons: Vec<String> = why.iter().map(|(w, n)| format!("{w} {n}")).collect();
+    let _ = writeln!(
+        out,
+        "Accessibility unavailable in {blind} of {} invokes, on {monitors} monitor{}: {}.",
+        records.len(),
+        if monitors == 1 { "" } else { "s" },
+        reasons.join(", ")
+    );
+}
+
 /// The report for the lines of an `invokes.jsonl`.
 pub fn report(text: &str) -> String {
     let mut records = Vec::new();
@@ -622,9 +677,17 @@ pub fn report(text: &str) -> String {
 
     let mut out = String::new();
     let _ = writeln!(out, "{} invokes with hints", shown.len());
+    let nothing = records
+        .iter()
+        .filter(|(r, _)| r.outcome == "nothing")
+        .count();
+    if nothing > 0 {
+        let _ = writeln!(out, "{nothing} presses with nothing to hint");
+    }
     if skipped > 0 {
         let _ = writeln!(out, "({skipped} lines skipped: not invoke records)");
     }
+    push_unavailable(&mut out, &records);
     if shown.is_empty() {
         return out;
     }
@@ -744,7 +807,7 @@ pub fn report(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use hootkey_core::{MonitorId, Timestamp};
-    use hootkey_engine::ChosenBy;
+    use hootkey_engine::{ChosenBy, Unavailable, UnavailableMonitors};
     use hootkey_gaze::{GazeEstimate, GazeRead, GazeStatus, MonitorOrder};
 
     use super::*;
@@ -858,6 +921,79 @@ mod tests {
         assert!(!text.contains("Vision at the hotkey") && !text.contains("vision hints"));
         assert!(!text.contains("chosen by") && !text.contains("Actions on the monitor"));
         assert!(!r.to_line().contains("tiles_") && !r.to_line().contains("vision"));
+        assert!(r.a11y_unavailable.is_empty());
+        assert!(!text.contains("nothing to hint") && !text.contains("unavailable"));
+    }
+
+    fn blind(display: u32, why: &str) -> UnavailableRecord {
+        UnavailableRecord {
+            display,
+            why: why.into(),
+        }
+    }
+
+    #[test]
+    fn where_accessibility_had_nothing_round_trips_and_is_left_out_without_it() {
+        let r = InvokeRecord {
+            a11y_unavailable: vec![blind(2, "no_window_list")],
+            ..rec("chrome.exe", 3.0, 150)
+        };
+        let line = r.to_line();
+        assert!(
+            line.contains(r#""a11y_unavailable":[{"display":2,"why":"no_window_list"}]"#),
+            "{line}"
+        );
+        assert_eq!(serde_json::from_str::<InvokeRecord>(&line).unwrap(), r);
+        assert!(
+            !rec("chrome.exe", 3.0, 150)
+                .to_line()
+                .contains("a11y_unavailable")
+        );
+    }
+
+    #[test]
+    fn the_engines_unavailable_monitors_become_display_numbers_and_names() {
+        let mut u = UnavailableMonitors::default();
+        u.push(MonitorId(2), Unavailable::NoWindowList);
+        u.push(MonitorId(1), Unavailable::UnknownMonitor);
+        assert_eq!(
+            UnavailableRecord::of(u),
+            [blind(2, "no_window_list"), blind(1, "unknown_monitor")]
+        );
+    }
+
+    #[test]
+    fn the_report_counts_presses_with_nothing_and_where_accessibility_had_nothing() {
+        let line = |outcome: &str, hints: usize, why: Vec<UnavailableRecord>| {
+            InvokeRecord {
+                outcome: outcome.into(),
+                a11y_unavailable: why,
+                ..rec("claude.exe", 5.0, hints)
+            }
+            .to_line()
+        };
+        let lines = [
+            line("click", 100, vec![]),
+            line("cancel", 40, vec![blind(2, "no_window_list")]),
+            line(
+                "nothing",
+                0,
+                vec![blind(1, "no_window_list"), blind(2, "unknown_monitor")],
+            ),
+            line("nothing", 0, vec![]),
+        ];
+        let text = report(&lines.join("\n"));
+        assert!(
+            text.starts_with("2 invokes with hints\n2 presses with nothing to hint\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "Accessibility unavailable in 2 of 4 invokes, on 3 monitors: \
+                 no_window_list 2, unknown_monitor 1."
+            ),
+            "{text}"
+        );
     }
 
     fn vision_rec(exe: &str, source: &str, vision_hints: usize, late: u32) -> InvokeRecord {

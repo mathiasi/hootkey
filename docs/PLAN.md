@@ -68,7 +68,7 @@ Which elements count as known, from Spike F (D-027): an element smaller than a q
 
 Blank areas are gaps too, and cost little: they rarely change, and nothing is found in them.
 
-A window whose newest walk failed keeps its old `known`. One that was never walked is all gap.
+A window whose newest walk failed keeps its old `known`. One that was never walked is all gap. So is a monitor the provider has nothing for, as when the system gave no window list: `snapshot()` says why instead of composing an empty desktop (D-077).
 
 ### Capture
 

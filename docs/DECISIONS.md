@@ -65,16 +65,16 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - **The canvas check,** on 2026-12-17, with D-078 and D-080 in the build, the camera off, and two monitors at 150%, in a run you approved: 100 of 100 buttons clicked on each, all on vision hints. t1 was 12.7 ms at p95 (n = 200).
     - The rule left out 81 hints, all in the first three presses after the page was moved to display 5. Those three clicked their buttons too.
     - 13 presses on display 1 had tiles late, against 52 in the check of 2026-12-09, and 77 on display 5, against 23. Something other than our hints changed 48 of display 5's 84 tiles about every 13 s. What it was isn't known. The rule doesn't touch when a tile counts as changed or is read.
-  - **Tests:** 19 new ones. With the windows noted but the rule left out, 6 of the engine's fail, and those for what must stay pass. Six mutations of the rule each fail at least one test.
+  - **Tests:** 20 new ones. With the windows noted but the rule left out, 6 of the engine's fail, and those for what must stay pass. Six mutations of the rule each fail at least one test.
 - **Decision:** (a), per box.
   - **Each tile's result is kept with the windows that were listed when it was read,** with their frames. Ids and frames only, in memory: no titles, and nothing of it is logged.
   - **At the hotkey, a box is left out when its tile changed since it was read, and the window on top at its click point now is another one, or the same one with another frame.** "Now" is the list the accessibility snapshot was composed from, so the hotkey lists nothing more. A window that moved or was resized counts as gone, since its boxes are in the wrong place.
   - **A clean tile is never judged:** its result is what is on screen. So the taskbar's preview, whose window covers the whole monitor but is clear around the preview, takes no hints from tiles that didn't change.
   - **On every monitor,** refreshed or not.
   - **Boxes are left out before neighbouring tiles are joined,** so a box that a clean tile saw too stays.
-  - **Windows not known, no judging:** a result whose windows couldn't be listed keeps its boxes, and so does a hotkey with no list. The worker lists before a background pass's first read. At the hotkey it lists only after the engine has its results.
+  - **Windows not known, no judging:** a result whose windows couldn't be listed keeps its boxes, and so does a hotkey with no list, such as on a monitor accessibility has nothing for (D-077). The worker lists before a background pass's first read. At the hotkey it lists only after the engine has its results.
   - **The same window keeps its older results,** so a caret, a video or a second hotkey in a row loses nothing.
-  - **The log:** `vision_dropped`, the boxes left out, and `vision_dropped_hints`, those that would have been hints, in `invokes.jsonl`. `hootkey report` shows both, and in how many invokes hints were left out.
+  - **The log:** `vision_dropped`, the boxes left out, and `vision_dropped_hints`, those that would have been hints, in `invokes.jsonl`. `hootkey report` shows both, and in how many invokes hints were left out. A press with nothing left to hint counts them too.
 
   Accepted by the user on 2026-12-17.
 - **What is lost:**
@@ -123,6 +123,57 @@ Newest first. Each entry: date, context, options, measurements, decision. Decisi
   - A window's edge over the desktop can be up to one cell (8 logical px) short as a gap, as next to something known (D-041). A target of 16 × 16 logical px or more still has its middle in a gap.
 - **The Mac:** nothing changes. It has no vision yet, and its window list leaves Finder's desktop out, so that is no gap already. If Finder's desktop is listed one day, for its icons' hints, it needs `desktop: true`.
 - **Not measured:** a hotkey press on the real desktop with this change, and a Windows version that shows the icons in a `WorkerW`.
+
+## D-077 · 2026-12-13 · A provider that has nothing for a monitor says so, and the engine counts all of that monitor as a gap, so vision's hints still show there
+
+- **Context:** #82, from the code review of `main` at 0726eab on 2026-12-12. When accessibility had nothing for a monitor, its provider returned a snapshot that read as complete with no gaps. Vision's merge keeps a box only in a gap, so vision's hints on that monitor went too, and nothing said why. It came in three ways:
+  - **A monitor the composition doesn't have:** Windows, the Mac and the mock each built `A11ySnapshot { complete: true, ..default }`. No way to reach it is known today: the provider and the engine are built from the same monitors, and `compose` gives each monitor one snapshot.
+  - **The Mac's failed window listing:** `listing()` was `try_listing().unwrap_or_default()`, an empty desktop.
+  - **Windows' failed window listing:** `all_windows` dropped `EnumWindows`' error, so a failed enumeration was an empty or short list.
+
+  A press with nothing to hint wrote no line to `invokes.jsonl`, so where vision found nothing either, no line said why.
+- **Options:**
+  - **(a)** A state on the snapshot in place of `complete`, as `Composed { complete } | Unavailable(why)`. The unavailable state would still carry elements, known areas and gaps.
+  - **(b)** `snapshot()` returns a snapshot or why it has none, and the snapshot stays as it is: as a `Result`, or as a named enum of the same shape.
+  - **(c)** A field `unavailable: Option<why>` beside `complete`, so "unavailable, complete, with elements" could be built.
+  - The reason: a closed enum, or text.
+  - A monitor the mock was never given: composed and empty, as before; or unavailable, as the real providers say.
+  - A press with nothing to hint: a line in `invokes.jsonl`; or a warning in the app log only.
+- **Measurements:**
+  - **Unit tests:** 10 new ones run on all three OSes, one replacing an old one, and 3 changed. The engine with the mock: an unavailable monitor keeps vision's boxes anywhere on it, under the usual confidence rule, while a monitor accessibility has keeps them only in its gaps, and the invoke says which monitor and why (1); a press with nothing to hint keeps its stats, with the monitors in the invoke's order (1), and takes no older invoke's late frame for its own (1); the list of unavailable monitors keeps its order and its first 8 (1). The mock: a monitor never given is `UnknownMonitor`, one given nothing is composed and complete, and one set unavailable stays so until it is given elements again (3). The invoke log: the new field round-trips and is left out without it, the engine's list becomes display numbers and names, and the report counts presses with nothing and where accessibility was unavailable (3). **A mutation check:** with the whole-monitor gap taken out, with `complete()` ignoring the unavailable monitors, with a press with nothing to hint keeping no stats, or with no unavailable monitor recorded, one or two of the engine's tests fail each time.
+  - **Times, `measure-run.ps1 -PerCase 30`,** 2026-12-13, in two hands-off runs you approved, back to back: a release build of `main` at 0726eab, then one of this change. One monitor was connected (display 1, 2560 × 1600), so each run had 90 invokes, 30 a window, all with hints and none incomplete, with 295 and 297 hints at p50. Gaze was off.
+
+    | | `main`, p50 / p95 / max | This change, p50 / p95 / max |
+    | --- | --- | --- |
+    | Snapshots | 1.5 / 4.3 / 16.6 ms | 1.6 / 3.0 / 4.2 ms |
+    | Listing windows | 0.5 / 1.0 / 2.6 ms | 0.6 / 0.9 / 1.2 ms |
+    | Composing | 0.9 / 2.0 / 4.2 ms | 1.0 / 2.3 / 3.2 ms |
+    | Merge and labels | 0.2 / 0.3 / 2.6 ms | 0.2 / 0.3 / 0.4 ms |
+    | Hotkey to compositor (t1) | 5.0 / 11.7 / 19.0 ms | 5.3 / 12.5 / 15.1 ms |
+    | Hotkey to screen (t2) | 12.7 / 23.8 / 39.2 ms | 14.3 / 27.8 / 33.1 ms |
+
+    The steps this change touches, the snapshots and the merge, moved within noise. t2 is 1.6 ms slower at p50 and 4.0 at p95, all of it after t1: from the compositor to the screen took over 14 ms in 20 of this change's invokes, 11 of them in a row in Explorer's case, against 5 of `main`'s. After a show the app does the same work in the same order as before, so this is likely the screen's doing, not the change's, but one run each doesn't prove it.
+- **Decision:** (b), as a `Result`.
+  - **`AccessibilityProvider::snapshot` returns `Result<Arc<A11ySnapshot>, Unavailable>`.** Nothing is ever unavailable because of `compose`. It is unavailable only when a provider has no composition at all, or one without the monitor. So `A11ySnapshot` and `Composition` stay as they are, and `complete` still means only "the refresh hit its time limit". `Result` is the language's own type for a value or why not.
+  - **`Unavailable` is closed:** `NoWindowList` (the system gave no list, so nothing was composed) and `UnknownMonitor`. The invoke log names them `no_window_list` and `unknown_monitor`.
+  - **`A11ySnapshot` has no `Default`.** An empty snapshot says the monitor has nothing on it, the answer a failed provider gave. With a `Default`, `unwrap_or_default()` on the `Result` would bring the bug back, as it brought it on the Mac. `A11ySnapshot::empty(taken_at, generation)` builds a composed, complete one with nothing on it.
+  - **No list isn't no windows,** on both platforms, as `under` already had it on the Mac (D-064):
+    - **The Mac:** `desk::listing()` is gone. The hotkey's composition and `compose_now` use `try_listing()`. `list()`, for the rest, still reads a missing list as empty.
+    - **Windows:** `desk::try_list()` returns `EnumWindows`' error. Our callback never stops the enumeration, so an error is the enumeration's own, and the windows listed before it are thrown away: a short list would read as fewer gaps. `compose_now` returns it as `NoWindowList`, and logs a warning that names the error. The worker's relist and `inspect` still read it as an empty list.
+    - **Vision's background loop is unchanged.** When the worker's listing fails, `gaps()` keeps the last gaps it composed, and the loop goes on reading those. It reads all of a monitor only when there are none yet. So on a press with no window list, vision is up to date only in the last gaps. Elsewhere on the monitor it has only what it read there before, if anything, and that can be out of date.
+    - **The wallpaper** is never a gap (D-078), but only the window list tells where it is. Without one, a box vision has there is kept.
+    - Each provider keeps one answer per press, a composition or a failed listing, so all the monitors of one press are answered from one listing, as before.
+  - **The engine counts all of an unavailable monitor as a gap,** in its own physical pixels (D-001), with nothing known. Vision's boxes are kept anywhere on it under the usual rules, as on a window never walked (D-047). That monitor's elements went with its snapshot.
+  - **`InvokeStats` stays `Copy`:** `composed_complete` (no composed snapshot hit its time limit), and `unavailable`, up to 8 monitors with why, in the invoke's order, as many as the choice keeps (`MonitorOrder::MAX`). `complete()` is worked out from both, so they can't disagree.
+  - **The mock answers a monitor it was never given with `UnknownMonitor`,** as the real providers do, and `set_unavailable` sets either reason. No test relied on the old default: the rig gives both its monitors.
+  - **The invoke log** (`invokes.jsonl`):
+    - **`a11y_unavailable`:** the monitors by display number, and why, as `[{"display":2,"why":"no_window_list"}]`. It is left out when accessibility had every monitor, and older lines read as none.
+    - **`complete`** is false too when a monitor was unavailable.
+    - **A press with nothing to hint writes a line,** with outcome `nothing` and 0 hints. Its step times run up to vision; labels, the show and the marks didn't run, so they are 0 ms. It drew nothing, so it has no t1 or t2: a frame that comes after it is an older invoke's, drawn late (`InvokeStats::first_frame`). `hootkey report` counts only lines with hints for its times, so those don't move.
+    - **`hootkey report`** says how many presses had nothing to hint, and in how many invokes accessibility was unavailable, on how many monitors, by reason.
+
+  Accepted by the user on 2026-12-13.
+- **Not measured:** a failed `CGWindowListCopyWindowInfo` or `EnumWindows`. Neither can be caused by hand, and nothing stands in for either in a test, so the providers' changes were checked by lint and review only, and the engine's with the mock. No real trigger of `UnknownMonitor` is known, so #82's manual check, an invoke right after plugging in a monitor, wasn't made. The Mac's hotkey path wasn't timed: its change is `listing()` to `try_listing()`, the same call with its result checked.
 
 ## D-072 · 2026-12-11 · Caps Lock is the hotkey on every platform: on the Mac, Hootkey maps it to F18 in `UserKeyMapping` while its tap listens, and puts it back however it ends
 
