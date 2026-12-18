@@ -569,6 +569,9 @@ impl App {
                 self.settings.vision
             },
             battery_saver: BATTERY_SAVER.load(Ordering::Relaxed),
+            // The Mac's: nothing here says either.
+            hot: false,
+            away: false,
             capture_allowed: true,
             measuring: self.measure,
             input_idle: sys::input_idle(),

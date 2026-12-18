@@ -23,6 +23,8 @@ use crate::icons::{self, Look};
 pub enum Command {
     /// The pause item was clicked; its check mark says which way.
     TogglePause,
+    /// The vision item was clicked; its check mark says which way.
+    ToggleVision,
     OpenConfig,
     ReloadConfig,
     OpenLogs,
@@ -89,6 +91,7 @@ pub struct MenuBar {
     icon: TrayIcon,
     menu: Menu,
     pause: CheckMenuItem,
+    vision: CheckMenuItem,
     save: CheckMenuItem,
     access: MenuItem,
     separator: PredefinedMenuItem,
@@ -119,6 +122,7 @@ impl MenuBar {
         state: State,
     ) -> Result<Self, String> {
         let pause = CheckMenuItem::new("Pause hints", true, false, None);
+        let vision = CheckMenuItem::new("Pause vision", true, false, None);
         let open_config = MenuItem::new("Open config file", true, None);
         let reload = MenuItem::new("Reload config", true, None);
         let open_logs = MenuItem::new("Open log folder", true, None);
@@ -128,6 +132,7 @@ impl MenuBar {
         let menu = Menu::new();
         menu.append_items(&[
             &pause,
+            &vision,
             &PredefinedMenuItem::separator(),
             &open_config,
             &reload,
@@ -140,6 +145,7 @@ impl MenuBar {
 
         let ids = [
             (pause.id().clone(), Command::TogglePause),
+            (vision.id().clone(), Command::ToggleVision),
             (open_config.id().clone(), Command::OpenConfig),
             (reload.id().clone(), Command::ReloadConfig),
             (open_logs.id().clone(), Command::OpenLogs),
@@ -165,6 +171,7 @@ impl MenuBar {
             icon,
             menu,
             pause,
+            vision,
             save,
             access,
             separator: PredefinedMenuItem::separator(),
@@ -192,6 +199,13 @@ impl MenuBar {
         {
             tracing::warn!("the menu's Accessibility line: {e}");
         }
+    }
+
+    /// Shows whether vision is paused. With `vision = "off"` in the config
+    /// there is nothing to resume, so the item is ticked and greyed.
+    pub fn show_vision(&self, paused: bool, off_in_config: bool) {
+        self.vision.set_checked(paused || off_in_config);
+        self.vision.set_enabled(!off_in_config);
     }
 
     /// Ticks "Save hints at each hotkey" while hotkeys' hints are saved. A

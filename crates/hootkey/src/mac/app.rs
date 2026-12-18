@@ -25,6 +25,11 @@
 //! it the streams stay stopped and the hints are accessibility's alone. macOS
 //! went on giving a running app its old answer after a switch (M3 step 12),
 //! so a change may only be seen at the next start.
+//!
+//! What else switches vision (M3.md, the power table): Low Power Mode, heat,
+//! a lock and the displays' sleep come as notifications ([`power`]),
+//! full-screen apps and the time since the last input are looked at once a
+//! second, and "Pause vision" is in the menu.
 
 use std::cell::RefCell;
 use std::path::Path;
@@ -40,7 +45,7 @@ use hootkey_a11y::mac::{
     Composed, Config as A11yConfig, MacA11y, WalkReport, exe_of, front_exe, seconds_since_input,
 };
 use hootkey_capture::mac::{MacCapture, allowed as screen_recording};
-use hootkey_core::{GlobalPoint, Monitor, Timestamp};
+use hootkey_core::{GlobalPoint, Monitor, MonitorId, Timestamp};
 use hootkey_engine::power::{PowerInputs, VisionMode};
 use hootkey_engine::vision::{Options as VisionOptions, Vision};
 use hootkey_engine::{Action, Engine, InvokeStats, Outcome, Parts};
@@ -67,6 +72,7 @@ use super::guard::{self, Guard};
 use super::hint_dump;
 use super::measure::{self, Measure};
 use super::menu::{Command, MenuBar, State};
+use super::power::{self, Change, Power};
 use super::walks::{WalkStats, what_name};
 use super::watched::{self, Slot, Watching};
 use super::{qos, signals, timer};
@@ -142,6 +148,8 @@ struct Running {
     _clicks: Option<ClickWatch>,
     /// Times macOS had switched the tap off, as last logged.
     tap_off_logged: u64,
+    /// The display a full-screen app is in front on, since when.
+    fullscreen: Option<(MonitorId, Timestamp)>,
 }
 
 /// An invoke whose hints are up, until a click or cancel ends it.
@@ -171,6 +179,10 @@ struct App {
     _displays: Watch,
     /// Another app or Space coming to the front ends the hints (D-064).
     _front: front::Watch,
+    _power: power::Watch,
+    power: Power,
+    /// The menu's "Pause vision".
+    vision_paused: bool,
     state: State,
     /// Whether Hootkey may record the screen, as of the last second.
     screen_recording: bool,
@@ -303,6 +315,7 @@ impl App {
                 return;
             }
         }
+        self.show_vision();
         if !self.state.trusted {
             self.access.show(self.mtm);
         }
@@ -506,6 +519,7 @@ impl App {
             measure,
             _clicks: clicks,
             tap_off_logged: 0,
+            fullscreen: None,
         })
     }
 
@@ -544,20 +558,64 @@ impl App {
         let Some(v) = &r.vision else {
             return;
         };
+        let now = Timestamp::now();
         let inputs = PowerInputs {
-            mode: self.settings.vision,
-            // Low Power Mode and full-screen apps aren't watched yet (M3
-            // step 12).
-            battery_saver: false,
-            fullscreen: None,
+            mode: if self.vision_paused {
+                VisionMode::Off
+            } else {
+                self.settings.vision
+            },
+            battery_saver: self.power.low_power,
+            hot: self.power.hot,
+            away: self.power.away(),
+            fullscreen: r
+                .fullscreen
+                .map(|(m, since)| (m, now.duration_since(since))),
             capture_allowed: self.screen_recording,
             // `--measure` has streams of its own, so capture parks as it
             // does without it.
             measuring: false,
-            input_idle: input_idle(seconds_since_input(), self.used, Timestamp::now()),
+            input_idle: input_idle(seconds_since_input(), self.used, now),
             invoking: invoking || r.engine.is_showing(),
         };
         vision::apply_power(v, &inputs);
+    }
+
+    /// What macOS said about power, a lock or the displays.
+    fn set_power(&mut self, power: Power) {
+        if power == self.power {
+            return;
+        }
+        self.power = power;
+        log_power(power);
+        self.apply_power(false);
+    }
+
+    /// Whether a full-screen app is in front, by the accessibility worker's
+    /// newest window list.
+    fn check_fullscreen(&mut self) {
+        let Some(r) = &mut self.running else {
+            return;
+        };
+        let found = r.a11y.fullscreen();
+        let now = found.as_ref().map(|(m, _)| *m);
+        if now == r.fullscreen.map(|(m, _)| m) {
+            return;
+        }
+        match &found {
+            Some((m, exe)) => {
+                tracing::info!(monitor = m.0, %exe, "a full-screen app is in front");
+            }
+            None => tracing::info!("no full-screen app in front any more"),
+        }
+        r.fullscreen = now.map(|m| (m, Timestamp::now()));
+    }
+
+    /// The menu's "Pause vision".
+    fn show_vision(&self) {
+        if let Some(menu) = &self.menu {
+            menu.show_vision(self.vision_paused, self.settings.vision == VisionMode::Off);
+        }
     }
 
     /// Stops the hints and ends the provider.
@@ -890,8 +948,8 @@ impl App {
 
     /// Once a second: Accessibility, Screen Recording and secure input, as
     /// M3.md says, a grab that something else ended, the tap switched off by
-    /// macOS, vision's power, and once a minute the walks, the tap's and
-    /// vision's numbers and the run record.
+    /// macOS, full-screen apps and vision's power. Once a minute the walks,
+    /// the tap's and vision's numbers and the run record.
     fn tick(&mut self) {
         let mut now = State {
             trusted: accessibility_trusted(),
@@ -930,6 +988,7 @@ impl App {
             // Switched on: the hints start without a restart.
             self.start(None);
         }
+        self.check_fullscreen();
         self.apply_power(false);
         self.ticks += 1;
         if self.ticks.is_multiple_of(60) {
@@ -937,9 +996,11 @@ impl App {
         }
     }
 
-    /// Once a minute: the walk summary, the tap's and vision's numbers, and
-    /// that this run is still alive.
+    /// Once a minute: the walk summary, the tap's and vision's numbers, that
+    /// this run is still alive, and the power signals read again, in case a
+    /// notification was missed.
     fn minute(&mut self) {
+        self.set_power(power::now());
         self.log_walks();
         self.log_tap();
         if let Some(r) = &self.running
@@ -985,6 +1046,15 @@ impl App {
                     self.start(None);
                 }
             }
+            Command::ToggleVision => {
+                self.vision_paused = !self.vision_paused;
+                tracing::info!(
+                    paused = self.vision_paused,
+                    "vision switched from the menu bar"
+                );
+                self.apply_power(false);
+                self.show_vision();
+            }
             Command::OpenConfig => open(&self.paths.config, true),
             Command::ReloadConfig => {
                 let (settings, notes) = config::load(&self.paths.config);
@@ -995,6 +1065,7 @@ impl App {
                 }
                 self.settings = settings;
                 tracing::info!("config reloaded");
+                self.show_vision();
                 self.set_state(State {
                     failed: false,
                     bad_config,
@@ -1063,6 +1134,24 @@ fn on_front_changed(front: Front) {
             app.apply_power(false);
         });
     });
+}
+
+/// From the power watch, on any thread, inside the notification: on to the
+/// app on the main thread.
+fn on_power_changed(change: Change) {
+    DispatchQueue::main().exec_async(move || {
+        with_app(|app| app.set_power(app.power.after(change)));
+    });
+}
+
+fn log_power(p: Power) {
+    tracing::info!(
+        low_power = p.low_power,
+        hot = p.hot,
+        locked = p.locked,
+        displays_asleep = p.asleep,
+        "power"
+    );
 }
 
 /// Ends `NSApplication::run`. `stop` takes effect after the next event, and
@@ -1165,6 +1254,10 @@ pub fn run(measure: bool) -> ExitCode {
     tracing::info!(on = state.trusted, "Accessibility");
     let screen_recording = screen_recording();
     tracing::info!(on = screen_recording, "Screen Recording");
+    // Watched first, so no change is missed in between.
+    let power_watch = power::Watch::new(on_power_changed);
+    let power = power::now();
+    log_power(power);
     let watched = Slot::default();
     let watchdog = watched::start(paths.exits(), watched.clone(), || {
         with_app(App::released);
@@ -1184,6 +1277,9 @@ pub fn run(measure: bool) -> ExitCode {
         settle: Settle::default(),
         _displays: Watch::new(mtm, on_screens_changed),
         _front: front::Watch::new(mtm, on_front_changed),
+        _power: power_watch,
+        power,
+        vision_paused: false,
         state,
         screen_recording,
         used: None,
