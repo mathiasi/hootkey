@@ -16,39 +16,36 @@ jobs:
         with:
           save-if: false
       - run: cargo test -p hootkey-overlay --all-features --locked --no-run
-      - name: Repeat, and print each crash's stacks
+      - name: Repeat under a debugger, and print the first crashes' stacks
         shell: pwsh
         run: |
-          $dumps = "$env:RUNNER_TEMP\dumps"; mkdir $dumps | Out-Null
-          $key = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps'
-          New-Item $key -Force | Out-Null
-          Set-ItemProperty $key DumpFolder $dumps
-          Set-ItemProperty $key DumpType 2 -Type DWord
-          Set-ItemProperty $key DumpCount 8 -Type DWord
-          'd3d10warp','d3d11on12','D3D12Core','d3d11','d2d1','dcomp','dxgi' | % { "$_ $((Get-Item C:\Windows\System32\$_.dll).VersionInfo.FileVersionRaw)" }
           $exe = (Get-ChildItem target\debug\deps\hootkey_overlay-*.exe | Select-Object -First 1).FullName
-          $tests = & $exe --list 2>$null | Select-String '^win::tests::.*: test$' | % { $_.Line -replace ': test$' } |
-            Where-Object { $_ -match 'lost|loss|device|without_a_gpu' }
-          function Repeat([string]$what, [string[]]$a, [int]$n) {
-            $r = 1..$n | ForEach-Object -ThrottleLimit 4 -Parallel {
-              $o = & $using:exe @using:a 2>&1 | Out-String
-              [pscustomobject]@{ Code = $LASTEXITCODE; Out = $o }
-            }
-            $bad = @($r | Where-Object Code -ne 0)
-            '{0}: {1} of {2} failed {3}' -f $what, $bad.Count, $n, (($bad | Group-Object Code | % { "$($_.Name) x$($_.Count)" }) -join ', ')
-            $bad | Select-Object -First 2 | % { ($_.Out -split "`n" | Where-Object { $_ -match 'win::tests|panicked|assert' } | Select-Object -Last 10) -join "`n" }
-          }
-          Repeat 'every test' @('--test-threads', '4') 200
-          foreach ($t in $tests) { Repeat $t @($t, '--exact') 100 }
-          Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='Application Error'} -ErrorAction SilentlyContinue |
-            Select-Object -First 10 | % { ($_.Message -split "`n" | Select-Object -First 8) -join ' | ' }
           $cdb = 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe'
-          "cdb: $(Test-Path $cdb)"
-          if (Test-Path $cdb) {
-            $sym = "srv*$env:RUNNER_TEMP\sym*https://msdl.microsoft.com/download/symbols;$PWD\target\debug\deps"
-            Get-ChildItem $dumps -Filter *.dmp | Select-Object -First 4 | % {
-              "##### $($_.Name)"
-              & $cdb -z $_.FullName -y $sym -c '.ecxr; r; kn 40; !analyze -v; ~*kn 25; q' 2>&1 | Select-Object -Last 320
+          $sym = "srv*$env:RUNNER_TEMP\sym*https://msdl.microsoft.com/download/symbols;$PWD\target\debug\deps"
+          $cmds = "$env:RUNNER_TEMP\crash.txt"
+          # It runs at the first stop, which with -g is the crash.
+          @('.echo CRASHED', ".sympath $sym", '.reload', '.lastevent', 'r', '.echo STACK', 'kn 40', '.echo ALL', '~*kn 30', '.echo MODULES', 'lm', 'q') | Set-Content -Encoding ascii $cmds
+          function Debugged([string]$log, [string]$program, [string[]]$a) {
+            $null | & $cdb -hd -g -G -logo $log -c "`$`$<$cmds" $program @a *> $null
+          }
+          $test = "$env:RUNNER_TEMP\self-test.txt"
+          Debugged $test (Get-Command python).Source @('-c', 'import ctypes;ctypes.string_at(0)')
+          '##### self-test'; Get-Content $test | Select-String 'CRASHED|c0000005|^0[0-3] ' | Select-Object -First 8 | % Line
+          $debugged = ${function:Debugged}.ToString()
+          $end = (Get-Date).AddMinutes(14)
+          $n = 0; $seen = 0
+          while ((Get-Date) -lt $end -and $seen -lt 3) {
+            $r = 1..40 | ForEach-Object -ThrottleLimit 4 -Parallel {
+              $cdb = $using:cdb; $cmds = $using:cmds
+              ${function:Debugged} = $using:debugged
+              $log = "$env:RUNNER_TEMP\run-$($using:n)-$_.txt"
+              Debugged $log $using:exe @('--test-threads', '4')
+              if (Select-String -Quiet -Path $log -Pattern 'CRASHED' -SimpleMatch) { $log } else { Remove-Item $log }
+            }
+            $n += 40
+            foreach ($log in @($r | Where-Object { $_ })) {
+              $seen++; "##### crash $seen, by run $n"; Get-Content $log | Where-Object { $_ -notmatch '^ModLoad' } | Select-Object -Last 330
             }
           }
+          "##### $seen crashes in $n runs"
           exit 0
