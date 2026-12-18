@@ -28,9 +28,9 @@
     reason = "ScreenCaptureKit's classes and completion handlers, Core Media's attachments, Core Video's pixel buffers and the host clock"
 )]
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
@@ -79,8 +79,8 @@ const SLICE: Duration = Duration::from_millis(50);
 
 /// What macOS said when something was really tried, since this app started.
 static TRIED: Tried = Tried(AtomicU8::new(Tried::NOTHING));
-/// A [`look`] is waiting for its answer.
-static LOOKING: AtomicBool = AtomicBool::new(false);
+/// The [`look`] that waits for its answer.
+static LOOKING: Looking = Looking(Mutex::new(None));
 
 /// The newest real answer about Screen Recording.
 struct Tried(AtomicU8);
@@ -105,6 +105,36 @@ impl Tried {
     }
 }
 
+/// Lets one look ask at a time, known by when it asked. One without an
+/// answer for [`ANSWER`] is given up on: macOS may keep its handler and never
+/// call it, and then no look would ask again until a restart.
+struct Looking(Mutex<Option<Instant>>);
+
+impl Looking {
+    fn asked(&self) -> MutexGuard<'_, Option<Instant>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether a look may ask at `now`. If so, it's the one that waits.
+    fn begin(&self, now: Instant) -> bool {
+        let mut asked = self.asked();
+        if asked.is_some_and(|at| now.duration_since(at) < ANSWER) {
+            return false;
+        }
+        *asked = Some(now);
+        true
+    }
+
+    /// The look that asked at `at` is over. One that was given up on leaves
+    /// the one after it waiting.
+    fn end(&self, at: Instant) {
+        let mut asked = self.asked();
+        if *asked == Some(at) {
+            *asked = None;
+        }
+    }
+}
+
 /// Whether this app may record the screen, as far as it knows: by the newest
 /// real try, or else by what macOS said when the app started.
 pub fn allowed() -> bool {
@@ -113,23 +143,24 @@ pub fn allowed() -> bool {
 
 /// Asks macOS what can be captured, so that [`allowed`] knows about a change
 /// in System Settings. It doesn't wait for the answer, and does nothing while
-/// an earlier one is still to come.
+/// an earlier one is still to come, unless that is overdue.
 ///
 /// Only for an app that macOS lists under Screen Recording, as it does after
 /// [`ask`] or a refused stream: then it answers without a question, also when
 /// the answer is no. An app that isn't listed makes it ask the user.
 pub fn look() {
     /// Goes with the handler, whether or not that was ever called.
-    struct Waiting;
+    struct Waiting(Instant);
     impl Drop for Waiting {
         fn drop(&mut self) {
-            LOOKING.store(false, Ordering::Release);
+            LOOKING.end(self.0);
         }
     }
-    if LOOKING.swap(true, Ordering::AcqRel) {
+    let now = Instant::now();
+    if !LOOKING.begin(now) {
         return;
     }
-    let waiting = Waiting;
+    let waiting = Waiting(now);
     ask_for_content(move |_| {
         let _ = &waiting;
     });
@@ -835,6 +866,31 @@ mod tests {
         assert!(tried.or(|| false));
         tried.note(false);
         assert!(!tried.or(|| true));
+    }
+
+    #[test]
+    fn one_look_asks_at_a_time() {
+        let looking = Looking(Mutex::new(None));
+        let start = Instant::now();
+        assert!(looking.begin(start));
+        assert!(!looking.begin(start + SLICE));
+        looking.end(start);
+        assert!(looking.begin(start + SLICE));
+    }
+
+    #[test]
+    fn a_look_that_is_never_answered_is_given_up_on() {
+        let looking = Looking(Mutex::new(None));
+        let first = Instant::now();
+        let second = first + ANSWER;
+        assert!(looking.begin(first));
+        assert!(!looking.begin(second - SLICE));
+        assert!(looking.begin(second));
+        // The first one's answer, after all.
+        looking.end(first);
+        assert!(!looking.begin(second + SLICE));
+        looking.end(second);
+        assert!(looking.begin(second + SLICE));
     }
 
     #[test]
