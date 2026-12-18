@@ -112,9 +112,11 @@ unsafe fn battery_saver(lparam: LPARAM) -> Option<bool> {
     if header.PowerSetting != GUID_POWER_SAVING_STATUS || header.DataLength < 4 {
         return None;
     }
-    // SAFETY: `Data` holds `DataLength` bytes, at least 4 here, and may not
-    // be aligned for a u32.
-    let on = unsafe { header.Data.as_ptr().cast::<u32>().read_unaligned() };
+    // SAFETY: the setting is valid for this call, as the caller promises, with
+    // `DataLength` bytes from `Data` on, at least 4 here. The pointer comes
+    // from `setting`, as one from `header` may reach only `Data`'s declared
+    // byte. It may not be aligned for a u32.
+    let on = unsafe { (&raw const (*setting).Data).cast::<u32>().read_unaligned() };
     Some(on != 0)
 }
 
@@ -723,5 +725,32 @@ mod tests {
         // WTS_SESSIONSTATE_UNKNOWN is 0xFFFFFFFF.
         assert_eq!(lock_state(-1), None);
         assert_eq!(lock_state(2), None);
+    }
+
+    /// A `POWERBROADCAST_SETTING` as Windows sends battery saver's: its value
+    /// is a u32, longer than the one byte `Data` is declared with.
+    #[repr(C)]
+    struct Setting {
+        about: windows::core::GUID,
+        len: u32,
+        value: u32,
+    }
+
+    #[test]
+    fn battery_saver_is_read_from_its_own_whole_setting_only() {
+        let read = |about, len, value| {
+            let setting = Setting { about, len, value };
+            // SAFETY: laid out as the message's, and alive for the call.
+            unsafe { battery_saver(LPARAM(&raw const setting as isize)) }
+        };
+        let ours = GUID_POWER_SAVING_STATUS;
+        assert_eq!(read(ours, 4, 0), Some(false));
+        assert_eq!(read(ours, 4, 1), Some(true));
+        // Beyond the first byte, so all four are read.
+        assert_eq!(read(ours, 4, 0x0100_0000), Some(true));
+        assert_eq!(read(ours, 1, 1), None, "too short");
+        assert_eq!(read(windows::core::GUID::zeroed(), 4, 1), None, "another");
+        // SAFETY: null is checked.
+        assert_eq!(unsafe { battery_saver(LPARAM(0)) }, None);
     }
 }
