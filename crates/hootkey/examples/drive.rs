@@ -50,6 +50,7 @@ mod mac {
     use std::thread::{self, sleep};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+    use hootkey_a11y::mac::screen_locked as locked;
     use hootkey_input::mackeys;
     use objc2::MainThreadMarker;
     use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
@@ -59,8 +60,8 @@ mod mac {
     use objc2_core_graphics::{
         CGEvent, CGEventFlags, CGEventTapInformation, CGEventTapLocation, CGEventTapOptions,
         CGEventType, CGGetEventTapList, CGMouseButton, CGScrollEventUnit,
-        CGSessionCopyCurrentDictionary, CGWindowListCopyWindowInfo, CGWindowListOption,
-        kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer, kCGWindowOwnerPID,
+        CGWindowListCopyWindowInfo, CGWindowListOption, kCGWindowAlpha, kCGWindowBounds,
+        kCGWindowLayer, kCGWindowOwnerPID,
     };
     use serde_json::{Value, json};
 
@@ -463,24 +464,6 @@ mod mac {
 
     fn exe(pid: i32) -> String {
         hootkey_a11y::mac::exe_of(pid)
-    }
-
-    /// Whether the screen is locked: the session says so.
-    fn locked() -> bool {
-        let Some(d) = CGSessionCopyCurrentDictionary() else {
-            return false;
-        };
-        // SAFETY: the session dictionary has CFString keys.
-        let d: CFRetained<CFDictionary<CFString, CFType>> =
-            unsafe { CFRetained::cast_unchecked(d) };
-        let key = CFString::from_static_str("CGSSessionScreenIsLocked");
-        d.get(&key).is_some_and(|v| {
-            v.downcast_ref::<CFBoolean>()
-                .is_some_and(CFBoolean::as_bool)
-                || v.downcast_ref::<CFNumber>()
-                    .and_then(CFNumber::as_i64)
-                    .is_some_and(|n| n != 0)
-        })
     }
 
     /// Hootkey's process, by its panels in the window list.

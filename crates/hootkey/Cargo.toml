@@ -136,7 +136,6 @@ objc2-core-graphics = { workspace = true, features = [
     "CGEvent",
     "CGEventSource",
     "CGEventTypes",
-    "CGSession",
     "CGWindow",
     "libc",
 ] }
