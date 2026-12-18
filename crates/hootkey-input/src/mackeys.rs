@@ -291,7 +291,7 @@ mod tests {
 
     use super::KeyboardKind::{Ansi, Iso, Jis};
     use super::*;
-    use crate::grab::{GrabState, RawKey};
+    use crate::grab::{Decision, GrabState, RawKey};
     use crate::{HookEvent, Hotkey};
 
     const KINDS: [KeyboardKind; 3] = [Ansi, Iso, Jis];
@@ -432,8 +432,10 @@ mod tests {
             at,
         };
         let d = s.on_key(space, |m| down_in(flags, m));
-        assert!(d.swallow);
-        assert!(matches!(d.report, Some(HookEvent::Hotkey { .. })));
+        assert!(matches!(
+            d,
+            Decision::Swallow(Some(HookEvent::Hotkey { .. }))
+        ));
     }
 
     #[test]
@@ -504,21 +506,20 @@ mod tests {
             s.on_key(key, |_| true)
         };
 
-        assert!(!press(LEFT_COMMAND, true).swallow);
-        assert!(!press(LEFT_SHIFT, true).swallow);
-        let hotkey = press(SPACE, true);
-        assert!(hotkey.swallow);
-        assert!(matches!(hotkey.report, Some(HookEvent::Hotkey { .. })));
+        assert_eq!(press(LEFT_COMMAND, true), Decision::Pass);
+        assert_eq!(press(LEFT_SHIFT, true), Decision::Pass);
+        assert!(matches!(
+            press(SPACE, true),
+            Decision::Swallow(Some(HookEvent::Hotkey { .. }))
+        ));
         assert!(grabbed.load(Ordering::Acquire));
-        assert!(press(SPACE, false).swallow);
-        assert!(!press(LEFT_SHIFT, false).swallow);
-        assert!(press(LEFT_COMMAND, false).disguise_release);
+        assert_eq!(press(SPACE, false), Decision::Swallow(None));
+        assert_eq!(press(LEFT_SHIFT, false), Decision::Pass);
+        assert_eq!(press(LEFT_COMMAND, false), Decision::DisguiseRelease);
 
         // Semicolon's code: Æ on the Danish layout.
-        let label = press(0x29, true);
-        assert!(label.swallow);
-        match label.report {
-            Some(HookEvent::Key(k)) => {
+        match press(0x29, true) {
+            Decision::Swallow(Some(HookEvent::Key(k))) => {
                 assert_eq!(k.key, PhysicalKey::Semicolon);
                 assert_eq!(k.modifiers, Modifiers::NONE);
             }

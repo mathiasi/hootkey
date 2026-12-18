@@ -14,7 +14,7 @@ use std::thread::{self, JoinHandle, sleep};
 use std::time::{Duration, Instant};
 
 use hootkey_core::{Modifiers, PhysicalKey, Timestamp};
-use hootkey_input::grab::{GrabState, RawKey};
+use hootkey_input::grab::{Decision, GrabState, RawKey};
 use hootkey_input::scancode::{self, ModifierKey};
 use hootkey_input::{HookEvent, Hotkey};
 use objc2_app_kit::NSEvent;
@@ -724,7 +724,11 @@ unsafe extern "C-unwind" fn callback(
                 return pass;
             };
             decisions.for_each(drop);
-            match first.report {
+            let (swallow, report) = match first {
+                Decision::Swallow(report) => (true, report),
+                Decision::Pass | Decision::DisguiseRelease => (false, None),
+            };
+            match report {
                 Some(HookEvent::Hotkey { .. }) => {
                     log.hotkeys += 1;
                     log.this_grab = 0;
@@ -747,14 +751,14 @@ unsafe extern "C-unwind" fn callback(
             // harmless key first, against Windows' menus and Start. Nothing
             // on the Mac needs that, and the spike injects nothing, so the
             // release goes through; swallowing it would leave ⌘ stuck.
-            if first.disguise_release {
+            if first == Decision::DisguiseRelease {
                 log.disguises += 1;
                 log.timeline
                     .push((clock::now_ns(), "hotkey modifier released, passed", false));
                 return pass;
             }
             if matches!(shared.mode, Mode::Grab | Mode::Remap) {
-                let what = match (&first.report, kind) {
+                let what = match (&report, kind) {
                     (Some(HookEvent::Hotkey { .. }), _) => "HOTKEY",
                     (Some(HookEvent::Key(_)), _) => "label key down",
                     (Some(HookEvent::Mouse { .. }), _) => "mouse",
@@ -764,9 +768,9 @@ unsafe extern "C-unwind" fn callback(
                     (None, CGEventType::KeyUp) => "key up",
                     (None, _) => "modifier",
                 };
-                log.timeline.push((clock::now_ns(), what, first.swallow));
+                log.timeline.push((clock::now_ns(), what, swallow));
             }
-            if first.swallow {
+            if swallow {
                 log.swallowed += 1;
                 return ptr::null_mut();
             }

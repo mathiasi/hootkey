@@ -61,33 +61,18 @@ pub struct RawKey {
     pub at: Timestamp,
 }
 
+/// What the hook does with a key event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Decision {
-    /// Keep the event from every app.
-    pub swallow: bool,
-    pub report: Option<HookEvent>,
-    /// This is the release of the hotkey's own Alt or Windows key. The hook
-    /// swallows it and injects a harmless key, then this release, so the
-    /// app doesn't treat it as "show the menu" (or "open Start").
-    pub disguise_release: bool,
-}
-
-impl Decision {
-    const PASS: Self = Self {
-        swallow: false,
-        report: None,
-        disguise_release: false,
-    };
-    const SWALLOW: Self = Self {
-        swallow: true,
-        report: None,
-        disguise_release: false,
-    };
-    const DISGUISE: Self = Self {
-        swallow: true,
-        report: None,
-        disguise_release: true,
-    };
+pub enum Decision {
+    /// Let it through to the apps.
+    Pass,
+    /// Keep it from every app, and report this, if anything.
+    Swallow(Option<HookEvent>),
+    /// This is the release of the hotkey's own Alt or Windows key. Windows'
+    /// hook swallows it and injects a harmless key, then this release, so
+    /// the app doesn't treat it as "show the menu" (or "open Start"). The
+    /// Mac needs no disguise, and lets it through.
+    DisguiseRelease,
 }
 
 #[derive(Debug)]
@@ -187,11 +172,11 @@ impl GrabState {
         // key-up was lost.
         if let Some(last) = self.held.remove(&k.scan) {
             if !k.down {
-                return Decision::SWALLOW;
+                return Decision::Swallow(None);
             }
             if self.may_repeat(last, k.at) {
                 self.held.insert(k.scan, k.at);
-                return Decision::SWALLOW;
+                return Decision::Swallow(None);
             }
         }
 
@@ -200,7 +185,7 @@ impl GrabState {
             && let Some(m) = modifier
             && self.disguise.remove(&m)
         {
-            return Decision::DISGUISE;
+            return Decision::DisguiseRelease;
         }
 
         let key = scancode::to_physical(k.scan);
@@ -219,34 +204,26 @@ impl GrabState {
                 .filter(|&m| is_alt_or_meta(m) && !self.held.contains_key(&scancode_of(m)))
                 .collect();
             self.disguise.extend(disguise);
-            return Decision {
-                swallow: true,
-                report: Some(HookEvent::Hotkey { at: k.at }),
-                disguise_release: false,
-            };
+            return Decision::Swallow(Some(HookEvent::Hotkey { at: k.at }));
         }
 
         if !self.is_grabbed() {
-            return Decision::PASS;
+            return Decision::Pass;
         }
         if !k.down {
             // Its key-down happened before the grab and reached the app.
-            return Decision::PASS;
+            return Decision::Pass;
         }
         self.held.insert(k.scan, k.at);
         if modifier.is_some() {
-            return Decision::SWALLOW;
+            return Decision::Swallow(None);
         }
-        Decision {
-            swallow: true,
-            report: Some(HookEvent::Key(KeyEvent {
-                key,
-                down: true,
-                modifiers: self.grab_modifiers(),
-                at: k.at,
-            })),
-            disguise_release: false,
-        }
+        Decision::Swallow(Some(HookEvent::Key(KeyEvent {
+            key,
+            down: true,
+            modifiers: self.grab_modifiers(),
+            at: k.at,
+        })))
     }
 }
 
@@ -328,10 +305,14 @@ mod tests {
     }
 
     fn reported_key(d: Decision) -> Option<(PhysicalKey, Modifiers)> {
-        match d.report {
-            Some(HookEvent::Key(k)) => Some((k.key, k.modifiers)),
+        match d {
+            Decision::Swallow(Some(HookEvent::Key(k))) => Some((k.key, k.modifiers)),
             _ => None,
         }
+    }
+
+    fn is_hotkey(d: Decision) -> bool {
+        matches!(d, Decision::Swallow(Some(HookEvent::Hotkey { .. })))
     }
 
     /// Presses Ctrl + Alt + Space and lets go of everything, the way people do.
@@ -348,8 +329,8 @@ mod tests {
     #[test]
     fn keys_pass_until_the_hotkey() {
         let mut s = state();
-        assert_eq!(down(&mut s, A), Decision::PASS);
-        assert_eq!(down(&mut s, SPACE), Decision::PASS);
+        assert_eq!(down(&mut s, A), Decision::Pass);
+        assert_eq!(down(&mut s, SPACE), Decision::Pass);
         assert!(!s.is_grabbed());
     }
 
@@ -359,9 +340,7 @@ mod tests {
         down(&mut s, CTRL);
         down(&mut s, ALT);
         let d = down(&mut s, SPACE);
-        assert!(d.swallow);
-        assert!(matches!(d.report, Some(HookEvent::Hotkey { .. })));
-        assert!(!d.disguise_release);
+        assert!(is_hotkey(d));
         assert!(s.is_grabbed());
     }
 
@@ -372,11 +351,11 @@ mod tests {
         down(&mut s, ALT);
         down(&mut s, SPACE);
         // Space went down while being swallowed: its key-up is swallowed too.
-        assert!(up(&mut s, SPACE).swallow);
+        assert_eq!(up(&mut s, SPACE), Decision::Swallow(None));
         // Ctrl and Alt went down before the grab and reached the app. Ctrl's
         // release passes; Alt's is disguised, which still releases it.
-        assert_eq!(up(&mut s, ALT), Decision::DISGUISE);
-        assert_eq!(up(&mut s, CTRL), Decision::PASS);
+        assert_eq!(up(&mut s, ALT), Decision::DisguiseRelease);
+        assert_eq!(up(&mut s, CTRL), Decision::Pass);
     }
 
     #[test]
@@ -386,10 +365,10 @@ mod tests {
         down(&mut s, ALT);
         down(&mut s, SPACE);
         s.grabbed.store(false, Ordering::Release); // e.g. Esc came first
-        assert_eq!(up(&mut s, ALT), Decision::DISGUISE);
+        assert_eq!(up(&mut s, ALT), Decision::DisguiseRelease);
         // A later, unrelated Alt tap is the user's own business.
-        assert_eq!(down(&mut s, ALT), Decision::PASS);
-        assert_eq!(up(&mut s, ALT), Decision::PASS);
+        assert_eq!(down(&mut s, ALT), Decision::Pass);
+        assert_eq!(up(&mut s, ALT), Decision::Pass);
     }
 
     #[test]
@@ -398,7 +377,7 @@ mod tests {
         down(&mut s, CTRL);
         down(&mut s, ALT_GR);
         down(&mut s, SPACE);
-        assert_eq!(up(&mut s, ALT_GR), Decision::DISGUISE);
+        assert_eq!(up(&mut s, ALT_GR), Decision::DisguiseRelease);
     }
 
     #[test]
@@ -410,8 +389,8 @@ mod tests {
         down(&mut s, CTRL);
         down(&mut s, ALT);
         down(&mut s, SPACE);
-        assert_eq!(up(&mut s, ALT), Decision::SWALLOW);
-        assert_eq!(up(&mut s, CTRL), Decision::SWALLOW);
+        assert_eq!(up(&mut s, ALT), Decision::Swallow(None));
+        assert_eq!(up(&mut s, CTRL), Decision::Swallow(None));
     }
 
     #[test]
@@ -419,7 +398,7 @@ mod tests {
         let mut s = state();
         down(&mut s, CTRL); // the fake left Ctrl Windows sends with AltGr
         down(&mut s, ALT_GR);
-        assert!(down(&mut s, SPACE).swallow);
+        assert!(is_hotkey(down(&mut s, SPACE)));
         assert!(s.is_grabbed());
     }
 
@@ -429,7 +408,7 @@ mod tests {
         down(&mut s, CTRL);
         down(&mut s, ALT);
         down(&mut s, SHIFT);
-        assert_eq!(down(&mut s, SPACE), Decision::PASS);
+        assert_eq!(down(&mut s, SPACE), Decision::Pass);
         assert!(!s.is_grabbed());
     }
 
@@ -438,9 +417,8 @@ mod tests {
         let mut s = state();
         hotkey(&mut s);
         let d = down(&mut s, A);
-        assert!(d.swallow);
         assert_eq!(reported_key(d), Some((PhysicalKey::KeyA, Modifiers::NONE)));
-        assert!(up(&mut s, A).swallow);
+        assert_eq!(up(&mut s, A), Decision::Swallow(None));
     }
 
     #[test]
@@ -448,8 +426,7 @@ mod tests {
         let mut s = state();
         hotkey(&mut s);
         let d = down(&mut s, SHIFT);
-        assert!(d.swallow);
-        assert_eq!(d.report, None);
+        assert_eq!(d, Decision::Swallow(None));
         let shifted = Modifiers {
             shift: true,
             ..Modifiers::NONE
@@ -458,7 +435,7 @@ mod tests {
             reported_key(down(&mut s, A)),
             Some((PhysicalKey::KeyA, shifted))
         );
-        assert!(up(&mut s, SHIFT).swallow);
+        assert_eq!(up(&mut s, SHIFT), Decision::Swallow(None));
     }
 
     #[test]
@@ -482,11 +459,11 @@ mod tests {
         down(&mut s, S);
         s.grabbed.store(false, Ordering::Release); // the engine clicked
         // Auto-repeat while still held, then the key-up: none reach the app.
-        assert!(down(&mut s, S).swallow);
-        assert!(down(&mut s, S).swallow);
-        assert!(up(&mut s, S).swallow);
+        assert_eq!(down(&mut s, S), Decision::Swallow(None));
+        assert_eq!(down(&mut s, S), Decision::Swallow(None));
+        assert_eq!(up(&mut s, S), Decision::Swallow(None));
         // Afterwards S is an ordinary key again.
-        assert_eq!(down(&mut s, S), Decision::PASS);
+        assert_eq!(down(&mut s, S), Decision::Pass);
     }
 
     const MINUTE: Duration = Duration::from_secs(60);
@@ -495,13 +472,13 @@ mod tests {
     fn a_lost_key_up_does_not_swallow_the_next_press() {
         let mut s = state();
         hotkey(&mut s);
-        assert!(down(&mut s, S).swallow);
+        assert!(reported_key(down(&mut s, S)).is_some());
         s.grabbed.store(false, Ordering::Release); // the engine clicked
         // S went up on the lock screen, say. The next press is the app's,
         // repeats and key-up too.
-        assert_eq!(key_at(&mut s, S, true, MINUTE), Decision::PASS);
-        assert_eq!(key_at(&mut s, S, true, MINUTE), Decision::PASS);
-        assert_eq!(key_at(&mut s, S, false, MINUTE), Decision::PASS);
+        assert_eq!(key_at(&mut s, S, true, MINUTE), Decision::Pass);
+        assert_eq!(key_at(&mut s, S, true, MINUTE), Decision::Pass);
+        assert_eq!(key_at(&mut s, S, false, MINUTE), Decision::Pass);
     }
 
     #[test]
@@ -516,21 +493,21 @@ mod tests {
         // 1 s to the first repeat, and the hook got it 1 s late.
         let late = Duration::from_secs(2);
         let d = key_at(&mut held_past_the_grab(), S, true, late);
-        assert_eq!(d, Decision::SWALLOW);
+        assert_eq!(d, Decision::Swallow(None));
         let after = Duration::from_millis(3001);
         let d = key_at(&mut held_past_the_grab(), S, true, after);
-        assert_eq!(d, Decision::PASS);
+        assert_eq!(d, Decision::Pass);
     }
 
     #[test]
     fn a_lost_key_up_does_not_swallow_the_next_hotkey() {
         let mut s = caps_state();
-        assert!(down(&mut s, CAPS).report.is_some());
+        assert!(is_hotkey(down(&mut s, CAPS)));
         s.grabbed.store(false, Ordering::Release);
         let d = key_at(&mut s, CAPS, true, MINUTE);
-        assert!(d.swallow && matches!(d.report, Some(HookEvent::Hotkey { .. })));
+        assert!(is_hotkey(d));
         assert!(s.is_grabbed());
-        assert_eq!(key_at(&mut s, CAPS, false, MINUTE), Decision::SWALLOW);
+        assert_eq!(key_at(&mut s, CAPS, false, MINUTE), Decision::Swallow(None));
     }
 
     #[test]
@@ -538,10 +515,10 @@ mod tests {
         let mut s = caps_state();
         down(&mut s, CAPS);
         up(&mut s, CAPS);
-        assert!(down(&mut s, S).report.is_some());
+        assert!(reported_key(down(&mut s, S)).is_some());
         let d = key_at(&mut s, S, true, MINUTE);
         assert_eq!(reported_key(d), Some((PhysicalKey::KeyS, Modifiers::NONE)));
-        assert_eq!(key_at(&mut s, S, false, MINUTE), Decision::SWALLOW);
+        assert_eq!(key_at(&mut s, S, false, MINUTE), Decision::Swallow(None));
     }
 
     #[test]
@@ -554,10 +531,10 @@ mod tests {
         // is measured from the one before, not from the press.
         for n in 0..50 {
             let after = Duration::from_millis(1000 + 400 * n);
-            assert_eq!(key_at(&mut s, S, true, after), Decision::SWALLOW);
+            assert_eq!(key_at(&mut s, S, true, after), Decision::Swallow(None));
         }
-        assert_eq!(key_at(&mut s, S, false, MINUTE), Decision::SWALLOW);
-        assert_eq!(key_at(&mut s, S, true, MINUTE), Decision::PASS);
+        assert_eq!(key_at(&mut s, S, false, MINUTE), Decision::Swallow(None));
+        assert_eq!(key_at(&mut s, S, true, MINUTE), Decision::Pass);
     }
 
     #[test]
@@ -569,9 +546,9 @@ mod tests {
         s.grabbed.store(false, Ordering::Release);
         // The hook got this one 1 s late. The next press is measured from it.
         let late = Duration::from_secs(11);
-        assert_eq!(key_at(&mut s, S, true, late), Decision::SWALLOW);
+        assert_eq!(key_at(&mut s, S, true, late), Decision::Swallow(None));
         let after = late + Duration::from_millis(12_001);
-        assert_eq!(key_at(&mut s, S, true, after), Decision::PASS);
+        assert_eq!(key_at(&mut s, S, true, after), Decision::Pass);
         // Faster than usual changes nothing.
         s.set_slowest_repeat(Duration::ZERO);
         assert_eq!(s.repeats_within, REPEATS_WITHIN);
@@ -585,8 +562,8 @@ mod tests {
         hotkey(&mut s);
         down(&mut s, S);
         s.grabbed.store(false, Ordering::Release);
-        assert_eq!(down(&mut s, A), Decision::PASS);
-        assert_eq!(key_at(&mut s, S, false, MINUTE), Decision::SWALLOW);
+        assert_eq!(down(&mut s, A), Decision::Pass);
+        assert_eq!(key_at(&mut s, S, false, MINUTE), Decision::Swallow(None));
     }
 
     #[test]
@@ -596,10 +573,10 @@ mod tests {
         up(&mut s, CAPS);
         down(&mut s, SHIFT); // Shift + a label, and Shift goes up unseen
         s.grabbed.store(false, Ordering::Release);
-        assert_eq!(key_at(&mut s, SHIFT, true, MINUTE), Decision::PASS);
-        assert_eq!(key_at(&mut s, SHIFT, false, MINUTE), Decision::PASS);
+        assert_eq!(key_at(&mut s, SHIFT, true, MINUTE), Decision::Pass);
+        assert_eq!(key_at(&mut s, SHIFT, false, MINUTE), Decision::Pass);
         let d = key_at(&mut s, CAPS, true, MINUTE);
-        assert!(d.swallow && matches!(d.report, Some(HookEvent::Hotkey { .. })));
+        assert!(is_hotkey(d));
     }
 
     #[test]
@@ -613,9 +590,12 @@ mod tests {
         down(&mut s, S);
         up(&mut s, S);
         s.grabbed.store(false, Ordering::Release);
-        assert_eq!(key_at(&mut s, CAPS, true, MINUTE), Decision::PASS);
-        assert_eq!(key_at(&mut s, CAPS, false, MINUTE), Decision::PASS);
-        assert_eq!(key_at(&mut s, SHIFT, false, MINUTE), Decision::SWALLOW);
+        assert_eq!(key_at(&mut s, CAPS, true, MINUTE), Decision::Pass);
+        assert_eq!(key_at(&mut s, CAPS, false, MINUTE), Decision::Pass);
+        assert_eq!(
+            key_at(&mut s, SHIFT, false, MINUTE),
+            Decision::Swallow(None)
+        );
     }
 
     #[test]
@@ -630,7 +610,7 @@ mod tests {
         up(&mut s, SPACE);
         s.grabbed.store(false, Ordering::Release);
         let d = key_at(&mut s, SPACE, true, MINUTE);
-        assert!(d.swallow && matches!(d.report, Some(HookEvent::Hotkey { .. })));
+        assert!(is_hotkey(d));
     }
 
     #[test]
@@ -659,10 +639,9 @@ mod tests {
     fn repeats_while_grabbed_are_reported_once() {
         let mut s = state();
         hotkey(&mut s);
-        assert!(down(&mut s, A).report.is_some());
+        assert!(reported_key(down(&mut s, A)).is_some());
         let repeat = down(&mut s, A);
-        assert!(repeat.swallow);
-        assert_eq!(repeat.report, None);
+        assert_eq!(repeat, Decision::Swallow(None));
     }
 
     #[test]
@@ -682,7 +661,7 @@ mod tests {
         down(&mut s, CTRL);
         down(&mut s, ALT);
         let d = down(&mut s, SPACE);
-        assert!(matches!(d.report, Some(HookEvent::Hotkey { .. })));
+        assert!(is_hotkey(d));
     }
 
     const CAPS: u32 = 0x3A;
@@ -691,11 +670,10 @@ mod tests {
     fn caps_lock_alone_grabs_and_is_swallowed_both_ways() {
         let mut s = GrabState::new(Hotkey::CAPS_LOCK, Arc::new(AtomicBool::new(false)));
         let d = down(&mut s, CAPS);
-        assert!(d.swallow && matches!(d.report, Some(HookEvent::Hotkey { .. })));
-        assert!(!d.disguise_release);
+        assert!(is_hotkey(d));
         // Swallowing the key-down keeps caps lock from toggling; the
         // key-up is swallowed too.
-        assert_eq!(up(&mut s, CAPS), Decision::SWALLOW);
+        assert_eq!(up(&mut s, CAPS), Decision::Swallow(None));
         assert!(s.is_grabbed());
     }
 
@@ -703,8 +681,8 @@ mod tests {
     fn shift_caps_lock_still_toggles_caps_lock() {
         let mut s = GrabState::new(Hotkey::CAPS_LOCK, Arc::new(AtomicBool::new(false)));
         down(&mut s, SHIFT);
-        assert_eq!(down(&mut s, CAPS), Decision::PASS);
-        assert_eq!(up(&mut s, CAPS), Decision::PASS);
+        assert_eq!(down(&mut s, CAPS), Decision::Pass);
+        assert_eq!(up(&mut s, CAPS), Decision::Pass);
         assert!(!s.is_grabbed());
     }
 
@@ -713,10 +691,7 @@ mod tests {
         let mut s = GrabState::new(Hotkey::CAPS_LOCK, Arc::new(AtomicBool::new(false)));
         down(&mut s, CAPS);
         up(&mut s, CAPS);
-        assert!(matches!(
-            down(&mut s, CAPS).report,
-            Some(HookEvent::Hotkey { .. })
-        ));
+        assert!(is_hotkey(down(&mut s, CAPS)));
     }
 
     fn caps_state() -> GrabState {
@@ -730,12 +705,12 @@ mod tests {
         down(&mut s, LEFT_WIN);
         down(&mut s, 0x26);
         let d = down_with(&mut s, CAPS, &[]);
-        assert!(d.swallow && matches!(d.report, Some(HookEvent::Hotkey { .. })));
+        assert!(is_hotkey(d));
         // The Windows key isn't disguised later, as it isn't the hotkey's.
         up(&mut s, CAPS);
         s.grabbed.store(false, Ordering::Release);
-        assert_eq!(down(&mut s, LEFT_WIN), Decision::PASS);
-        assert_eq!(up(&mut s, LEFT_WIN), Decision::PASS);
+        assert_eq!(down(&mut s, LEFT_WIN), Decision::Pass);
+        assert_eq!(up(&mut s, LEFT_WIN), Decision::Pass);
     }
 
     #[test]
@@ -745,10 +720,10 @@ mod tests {
         down(&mut s, LEFT_WIN);
         down(&mut s, SHIFT);
         let shift = [ModifierKey::LeftShift];
-        assert_eq!(down_with(&mut s, CAPS, &shift), Decision::PASS);
+        assert_eq!(down_with(&mut s, CAPS, &shift), Decision::Pass);
         up(&mut s, CAPS);
         up(&mut s, SHIFT);
-        assert!(down_with(&mut s, CAPS, &[]).swallow);
+        assert!(is_hotkey(down_with(&mut s, CAPS, &[])));
     }
 
     #[test]
@@ -757,7 +732,7 @@ mod tests {
         let mut s = state();
         down(&mut s, CTRL);
         down(&mut s, ALT);
-        assert_eq!(down_with(&mut s, SPACE, &[]), Decision::PASS);
+        assert_eq!(down_with(&mut s, SPACE, &[]), Decision::Pass);
         assert!(!s.is_grabbed());
     }
 
@@ -807,8 +782,8 @@ mod tests {
         };
         let mut s = GrabState::new(hotkey, Arc::new(AtomicBool::new(false)));
         down(&mut s, CTRL);
-        assert!(down(&mut s, 0x27).swallow);
-        assert_eq!(up(&mut s, CTRL), Decision::PASS);
+        assert!(is_hotkey(down(&mut s, 0x27)));
+        assert_eq!(up(&mut s, CTRL), Decision::Pass);
     }
 
     #[test]
@@ -824,6 +799,6 @@ mod tests {
         down(&mut s, LEFT_WIN);
         down(&mut s, SPACE);
         up(&mut s, SPACE);
-        assert_eq!(up(&mut s, LEFT_WIN), Decision::DISGUISE);
+        assert_eq!(up(&mut s, LEFT_WIN), Decision::DisguiseRelease);
     }
 }

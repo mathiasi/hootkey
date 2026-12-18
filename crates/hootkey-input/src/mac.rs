@@ -83,7 +83,7 @@ use objc2_core_graphics::{
     CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
 };
 
-use crate::grab::{GrabState, RawKey};
+use crate::grab::{Decision, GrabState, RawKey};
 use crate::machid::{self, CapsRemap};
 use crate::mackeys::{self, KeyboardKind, KindTable};
 use crate::macremap;
@@ -1067,7 +1067,7 @@ impl TapContext {
             down
         });
         drop(grab);
-        if let Some(event) = decision.report {
+        if let Decision::Swallow(Some(event)) = decision {
             // A closed channel means nobody listens any more; the key is
             // still ours.
             let _ = self.events.send(event);
@@ -1082,9 +1082,12 @@ impl TapContext {
                 self.status.counts.hotkey(age, state_up);
             }
         }
-        // `grab.rs` wants the hotkey's own ⌘ or ⌥ release disguised, as
-        // Windows needs; the Mac lets it through.
-        let swallow = decision.swallow && !decision.disguise_release;
+        let swallow = match decision {
+            Decision::Swallow(_) => true,
+            // `grab.rs` wants the hotkey's own ⌘ or ⌥ release disguised, as
+            // Windows needs; the Mac lets it through.
+            Decision::Pass | Decision::DisguiseRelease => false,
+        };
         if remapped_caps {
             let repeat =
                 CGEvent::integer_value_field(Some(e), CGEventField::KeyboardEventAutorepeat) != 0;
