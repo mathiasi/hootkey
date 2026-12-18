@@ -564,3 +564,4 @@ Answered on 2026-11-25 by approving the plan as drafted. Two are left for later.
    - **Left until M2 ends.**
    - **Put to you again on 2026-12-09, as M2 ends.** There is a Mac now. M3's plan was approved on 2026-11-27, and its Part A, M1's hints on the Mac, was built and measured by 2026-12-03. Its Part B, vision on the Mac, was approved on 2026-12-04, with step 8 and Spike L done (D-050). Part B's next steps wait for M2's sign-off, so that what they reuse stops changing (M3.md). M4 has only notes on prior art ([plans/M4-prior-art.md](plans/M4-prior-art.md)). So the choice is M3's Part B or M4 next.
    - **Answer, 2026-12-09:** both, on different machines. M3's Part B goes on in parallel on your Mac, with a session there. On this Windows machine, M4 (webcam) comes next.
+   - **Since then, 2026-12-18:** the Mac app shows vision's hints, and Part B has its measuring left, step 13 ([plans/M3.md](plans/M3.md)).
