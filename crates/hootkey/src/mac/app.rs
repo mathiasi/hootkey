@@ -45,8 +45,8 @@ use dispatch2::{DispatchQueue, DispatchTime};
 use hootkey_a11y::mac::{
     Composed, Config as A11yConfig, MacA11y, WalkReport, exe_of, front_exe, seconds_since_input,
 };
-use hootkey_capture::Refusal;
 use hootkey_capture::mac::{self as capture, MacCapture};
+use hootkey_capture::{Capture, Refusal};
 use hootkey_core::{GlobalPoint, Monitor, MonitorId, Timestamp};
 use hootkey_engine::power::{PowerInputs, VisionMode};
 use hootkey_engine::vision::{Options as VisionOptions, Vision};
@@ -289,8 +289,10 @@ fn start_vision(engine: &MacEngine, a11y: &Arc<MacA11y>) -> Result<Vision, Strin
     let (on_worker_start, raise_worker) = qos::vision_worker();
     let options = VisionOptions {
         capture_scale: Some(1.0),
-        // As the power policy says, right after.
+        // As the power policy says, right after. Until then nothing is
+        // captured, since vision may be paused.
         background: false,
+        capture: Capture::Parked,
         on_worker_start: Some(on_worker_start),
         raise_worker: Some(raise_worker),
         ..VisionOptions::default()
@@ -395,15 +397,15 @@ impl App {
         self.settings.vision != VisionMode::Off && !self.vision_paused
     }
 
-    /// Looks at whether macOS lets Hootkey record the screen, and at whether
-    /// someone stopped vision's streams since the last look.
-    fn look_at_recording(&mut self) {
+    /// Pauses vision if someone stopped its streams from macOS's recording
+    /// indicator since the last look.
+    fn follow_indicator(&mut self) {
         let refused = self
             .running
             .as_ref()
             .and_then(|r| r.vision.as_ref())
             .and_then(Vision::take_refused);
-        // One refused for want of the permission is in the answer below.
+        // One refused for want of the permission is in `capture::allowed`.
         if refused == Some(Refusal::Stopped) && !self.vision_paused {
             tracing::info!(
                 "vision was stopped from macOS's recording indicator, and stays paused until the menu switches it on"
@@ -411,6 +413,12 @@ impl App {
             self.vision_paused = true;
             self.show_vision();
         }
+    }
+
+    /// Looks at whether macOS lets Hootkey record the screen, and at whether
+    /// someone stopped vision.
+    fn look_at_recording(&mut self) {
+        self.follow_indicator();
         let (on, now) = (capture::allowed(), Instant::now());
         if on != self.recording.on() {
             tracing::info!(on, "Screen Recording");
@@ -636,6 +644,9 @@ impl App {
         }
         self.settle_clicks(true);
         self.watched.set(None);
+        // The next vision knows nothing of a stop that only this one's
+        // streams tell.
+        self.follow_indicator();
         let r = self.running.take()?;
         self.pending = None;
         // The panels and the tap go with the engine.
@@ -1137,7 +1148,12 @@ impl App {
                 }
             }
             Command::ToggleVision => {
-                self.vision_paused = !self.vision_paused;
+                // The other way from what the menu showed. A stop from the
+                // recording indicator that wasn't looked at yet came before
+                // the click, so the click counts.
+                let paused = !self.vision_paused;
+                self.follow_indicator();
+                self.vision_paused = paused;
                 tracing::info!(
                     paused = self.vision_paused,
                     "vision switched from the menu bar"

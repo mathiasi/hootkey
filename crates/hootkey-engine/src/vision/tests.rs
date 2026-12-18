@@ -571,6 +571,29 @@ fn with_the_loop_off_frames_are_kept_but_nothing_is_read() {
 }
 
 #[test]
+fn started_parked_nothing_is_captured_until_the_plan_opens_it() {
+    let options = Options {
+        params: params(),
+        capture: Capture::Parked,
+        ..Options::default()
+    };
+    let rig = Rig::start(vec![monitor(1), monitor(2)], MockA11y::new(), options);
+    let all = |c| vec![(MonitorId(1), c), (MonitorId(2), c)];
+    assert_eq!(rig.vision.capture(), all(Capture::Parked));
+    rig.first_image(1);
+    rig.first_image(2);
+    calm();
+    assert_eq!(rig.vision.take_stats().frames, 0);
+
+    rig.vision.apply(&PowerPlan {
+        background: true,
+        hotkey: true,
+        capture: all(Capture::Open),
+    });
+    assert!(rig.all_found(1) && rig.all_found(2));
+}
+
+#[test]
 fn a_closed_monitor_is_left_alone_until_its_first_image() {
     let mut rig = Rig::new(&[1, 2], true, MockA11y::new());
     rig.first_image(1);
@@ -1634,6 +1657,7 @@ fn an_answer_nobody_takes_ends_the_raise() {
 #[test]
 fn a_newer_hotkey_keeps_the_worker_raised_until_its_own_answer() {
     let rig = slow_reads();
+    *lock(&rig.log.per_area) = Duration::ZERO;
     let raises = rig.detector.raises.clone();
     let h = rig.vision.handle();
     let held = rig.log.hold();
@@ -1673,7 +1697,6 @@ fn vision_going_off_during_a_hotkey_ends_the_raise() {
 #[test]
 fn no_raise_outlives_the_worker() {
     let rig = slow_reads();
-    *lock(&rig.log.per_area) = Duration::ZERO;
     let raises = rig.detector.raises.clone();
     let h = rig.vision.handle();
     let held = rig.log.hold();
