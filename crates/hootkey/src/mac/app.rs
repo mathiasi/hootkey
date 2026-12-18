@@ -3,8 +3,10 @@
 //! Accessibility window and, once Accessibility is on, the engine with its
 //! four backends: the event tap ([`MacKeyboard`]), the accessibility worker
 //! ([`MacA11y`]), one overlay panel per display ([`MacOverlay`]) and clicks
-//! ([`MacInjector`]). Vision is Part B's, so the engine has none. Also one
-//! Hootkey at a time, its config, logs, invoke lines and run record,
+//! ([`MacInjector`]). Beside it runs vision's loop, unless the config says
+//! `vision = "off"`: a capture stream per display ([`MacCapture`]) and one
+//! worker, switched as the power policy says ([`App::apply_power`]). Also
+//! one Hootkey at a time, its config, logs, invoke lines and run record,
 //! `--measure`, the watchdog, and a normal quit from the menu, `hootkey
 //! quit` or Ctrl+C.
 //!
@@ -18,6 +20,11 @@
 //! reload or a display change, since a new one walks every window again
 //! and wakes Chrome's trees. Pausing, losing Accessibility and quitting end
 //! it, on a thread of its own: it takes up to the messaging timeout.
+//!
+//! Vision needs Screen Recording, which is looked at once a second. Without
+//! it the streams stay stopped and the hints are accessibility's alone. macOS
+//! went on giving a running app its old answer after a switch (M3 step 12),
+//! so a change may only be seen at the next start.
 
 use std::cell::RefCell;
 use std::path::Path;
@@ -29,8 +36,13 @@ use std::thread::{self, JoinHandle, Thread};
 use std::time::Duration;
 
 use dispatch2::{DispatchQueue, DispatchTime};
-use hootkey_a11y::mac::{Composed, Config as A11yConfig, MacA11y, WalkReport, exe_of, front_exe};
+use hootkey_a11y::mac::{
+    Composed, Config as A11yConfig, MacA11y, WalkReport, exe_of, front_exe, seconds_since_input,
+};
+use hootkey_capture::mac::{MacCapture, allowed as screen_recording};
 use hootkey_core::{GlobalPoint, Monitor, Timestamp};
+use hootkey_engine::power::{PowerInputs, VisionMode};
+use hootkey_engine::vision::{Options as VisionOptions, Vision};
 use hootkey_engine::{Action, Engine, InvokeStats, Outcome, Parts};
 use hootkey_gaze::NoGaze;
 use hootkey_input::mac::{
@@ -40,6 +52,7 @@ use hootkey_input::mac::{
 use hootkey_input::{HookEvent, InputError, KeyboardGrab, KeyboardLayout, macremap};
 use hootkey_overlay::mac::{MacOverlay, monitors};
 use hootkey_overlay::{Presented, label_texts};
+use hootkey_vision::ClassicDetector;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventModifierFlags, NSEventType,
@@ -56,12 +69,12 @@ use super::measure::{self, Measure};
 use super::menu::{Command, MenuBar, State};
 use super::walks::{WalkStats, what_name};
 use super::watched::{self, Slot, Watching};
-use super::{signals, timer};
+use super::{qos, signals, timer};
 use crate::config::{self, Settings};
 use crate::exits::{self, RunFile};
 use crate::invokes::{Composing, Ended, Invoke, Lines, MarkerSeen, Target, action_name};
 use crate::paths::Paths;
-use crate::{instance, logging};
+use crate::{instance, logging, vision};
 
 type MacEngine = Engine<Arc<MacA11y>, MacInjector, MacOverlay, MacKeyboard, NoGaze, MacLayout>;
 
@@ -115,10 +128,12 @@ fn settle() {
 }
 
 /// While the hints can work: the engine, which owns the tap and the panels,
-/// the provider, and with `--measure` the marker's watch.
+/// the provider, vision, and with `--measure` the marker's watch.
 struct Running {
     engine: MacEngine,
     a11y: Arc<MacA11y>,
+    /// `None` with `vision = "off"`, or if it couldn't start.
+    vision: Option<Vision>,
     /// The tap's grab, to tell when something other than the engine ended
     /// it: the watchdog, or Accessibility going.
     grab: GrabRelease,
@@ -157,6 +172,8 @@ struct App {
     /// Another app or Space coming to the front ends the hints (D-064).
     _front: front::Watch,
     state: State,
+    /// Whether Hootkey may record the screen, as of the last second.
+    screen_recording: bool,
     ticks: u64,
     run_file: Option<RunFile>,
     /// Why the app is quitting, for the log and the run file.
@@ -188,7 +205,7 @@ struct App {
     /// unparks.
     watched: Slot,
     watchdog: Option<Thread>,
-    /// Providers being ended.
+    /// Providers and visions being ended.
     stopping: Vec<JoinHandle<()>>,
     /// Puts Caps Lock back if Hootkey ends without doing so (D-072).
     /// Started with the first remap, and again if it ended.
@@ -228,6 +245,37 @@ fn target(a11y: &MacA11y, monitors: &[Monitor], at: GlobalPoint) -> Target {
         target_class: what.map(|w| what_name(w).into()),
         ..Target::default()
     }
+}
+
+/// How long since the last input. If macOS gives no number, none.
+fn input_idle() -> Duration {
+    Duration::try_from_secs_f64(seconds_since_input()).unwrap_or_default()
+}
+
+/// Capture of every display at its points (D-050), with vision's loop.
+/// After `Engine::new`, whose panels are on screen: macOS lists an app only
+/// while it has a window there, and only then can capture leave it out.
+fn start_vision(engine: &MacEngine, a11y: &Arc<MacA11y>) -> Result<Vision, String> {
+    let monitors = engine.monitors();
+    let (on_worker_start, raise_worker) = qos::vision_worker();
+    let options = VisionOptions {
+        capture_scale: Some(1.0),
+        // As the power policy says, right after.
+        background: false,
+        on_worker_start: Some(on_worker_start),
+        raise_worker: Some(raise_worker),
+        ..VisionOptions::default()
+    };
+    Vision::start(
+        &MacCapture::new(monitors.to_vec()),
+        monitors,
+        a11y.clone(),
+        Box::new(ClassicDetector::new(Default::default())),
+        options,
+        // `--measure` has streams of its own.
+        |_| None,
+    )
+    .map_err(|e| e.to_string())
 }
 
 impl App {
@@ -307,6 +355,7 @@ impl App {
         match built {
             Ok(r) => {
                 self.running = Some(r);
+                self.apply_power(false);
                 self.set_state(State {
                     failed: false,
                     ..self.state
@@ -405,7 +454,7 @@ impl App {
             gaze: NoGaze,
             layout,
         };
-        let engine = Engine::new(self.settings.engine.clone(), monitors, parts)
+        let mut engine = Engine::new(self.settings.engine.clone(), monitors, parts)
             .map_err(|e| e.to_string())?;
         for m in engine.monitors() {
             tracing::info!(
@@ -429,9 +478,23 @@ impl App {
                 );
             })
             .ok();
+        // Hints work without vision: if it can't start, that is only logged.
+        let mode = self.settings.vision;
+        let vision = (mode != VisionMode::Off)
+            .then(|| start_vision(&engine, &a11y))
+            .and_then(|started| {
+                started
+                    .inspect(|_| tracing::info!(?mode, "vision started"))
+                    .inspect_err(|e| tracing::warn!("vision couldn't start: {e}"))
+                    .ok()
+            });
+        if let Some(v) = &vision {
+            engine.set_vision(Arc::new(v.handle()));
+        }
         Ok(Running {
             engine,
             a11y,
+            vision,
             grab,
             measure,
             _clicks: clicks,
@@ -456,7 +519,38 @@ impl App {
         // The panels and the tap go with the engine.
         drop(r.engine);
         drop(r.measure);
+        // Its capture threads take up to a second to end. Its loop holds the
+        // provider until then, so one being ended lasts that long too.
+        if let Some(v) = r.vision {
+            self.end_aside("hootkey-vision-stop", v);
+        }
         Some(r.a11y)
+    }
+
+    /// Switches capture, the background loop and vision at the hotkey as the
+    /// power policy says ([`hootkey_engine::power`]). `invoking`: the hotkey
+    /// was just pressed.
+    fn apply_power(&self, invoking: bool) {
+        let Some(r) = &self.running else {
+            return;
+        };
+        let Some(v) = &r.vision else {
+            return;
+        };
+        let inputs = PowerInputs {
+            mode: self.settings.vision,
+            // Low Power Mode and full-screen apps aren't watched yet (M3
+            // step 12).
+            battery_saver: false,
+            fullscreen: None,
+            capture_allowed: self.screen_recording,
+            // `--measure` has streams of its own, so capture parks as it
+            // does without it.
+            measuring: false,
+            input_idle: input_idle(),
+            invoking: invoking || r.engine.is_showing(),
+        };
+        vision::apply_power(v, &inputs);
     }
 
     /// Stops the hints and ends the provider.
@@ -475,17 +569,22 @@ impl App {
     /// Ends a provider on a thread of its own: its worker may be in the
     /// middle of a message to an app, for up to the messaging timeout.
     fn retire(&mut self, a11y: Arc<MacA11y>) {
+        self.end_aside("hootkey-a11y-stop", a11y);
+    }
+
+    /// Drops `what` on a thread of its own, named `name`.
+    fn end_aside(&mut self, name: &str, what: impl Send + 'static) {
         self.stopping.retain(|h| !h.is_finished());
         let spawned = thread::Builder::new()
-            .name("hootkey-a11y-stop".into())
-            .spawn(move || drop(a11y));
-        // If it couldn't spawn, the provider was ended here instead.
+            .name(name.into())
+            .spawn(move || drop(what));
+        // If it couldn't spawn, it was dropped here instead.
         if let Ok(h) = spawned {
             self.stopping.push(h);
         }
     }
 
-    /// Waits for the providers being ended.
+    /// Waits for the providers and visions being ended.
     fn join_stopping(&mut self) {
         for h in self.stopping.drain(..) {
             let _ = h.join();
@@ -500,6 +599,12 @@ impl App {
     }
 
     fn hook_event(&mut self, e: HookEvent) {
+        // Capture opens before the invoke where it was parked. Its first
+        // image comes after this invoke's deadline, so it is the next one
+        // that has it.
+        if matches!(e, HookEvent::Hotkey { .. }) {
+            self.apply_power(true);
+        }
         let Some(r) = self.running.as_mut() else {
             return;
         };
@@ -694,7 +799,12 @@ impl App {
                 occluded: None,
                 unwalked: c.unwalked,
             }),
-            vision: false,
+            // Not while it has nothing to say: without Screen Recording.
+            vision: self
+                .running
+                .as_ref()
+                .and_then(|r| r.vision.as_ref())
+                .is_some_and(Vision::hotkey),
         };
         let record = p.invoke.record(ended, &presented, &seen);
         tracing::info!(
@@ -703,6 +813,8 @@ impl App {
             menus = c.map(|c| c.menus),
             menus_walked = c.map(|c| c.menus_walked),
             thumbnails = c.map(|c| c.thumbnails).filter(|&n| n > 0),
+            vision_hints = record.vision_hints,
+            vision_dropped_hints = record.vision_dropped_hints,
             t1_ms = record.t1_ms.map(|t| format!("{t:.1}")),
             t2_ms = record.t2_ms.map(|t| format!("{t:.1}")),
             outcome,
@@ -767,9 +879,10 @@ impl App {
         self.restart();
     }
 
-    /// Once a second: Accessibility and secure input, as M3.md says, a grab
-    /// that something else ended, the tap switched off by macOS, and once a
-    /// minute the walks, the tap's numbers and the run record.
+    /// Once a second: Accessibility, Screen Recording and secure input, as
+    /// M3.md says, a grab that something else ended, the tap switched off by
+    /// macOS, vision's power, and once a minute the walks, the tap's and
+    /// vision's numbers and the run record.
     fn tick(&mut self) {
         let mut now = State {
             trusted: accessibility_trusted(),
@@ -787,6 +900,11 @@ impl App {
         if now.secure_input != self.state.secure_input {
             tracing::info!(on = now.secure_input, "secure input");
         }
+        let recording = screen_recording();
+        if recording != self.screen_recording {
+            tracing::info!(on = recording, "Screen Recording");
+            self.screen_recording = recording;
+        }
         let lost = self
             .running
             .as_ref()
@@ -803,17 +921,24 @@ impl App {
             // Switched on: the hints start without a restart.
             self.start(None);
         }
+        self.apply_power(false);
         self.ticks += 1;
         if self.ticks.is_multiple_of(60) {
             self.minute();
         }
     }
 
-    /// Once a minute: the walk summary, the tap's numbers, and that this
-    /// run is still alive.
+    /// Once a minute: the walk summary, the tap's and vision's numbers, and
+    /// that this run is still alive.
     fn minute(&mut self) {
         self.log_walks();
         self.log_tap();
+        if let Some(r) = &self.running
+            && let Some(v) = &r.vision
+        {
+            let gaps = r.a11y.take_gap_stats();
+            vision::log_minute(v, gaps.composed, gaps.time);
+        }
         if let Some(run) = &mut self.run_file
             && let Err(e) = run.alive(exits::unix_ms())
         {
@@ -924,7 +1049,10 @@ fn on_screens_changed() {
 fn on_front_changed(front: Front) {
     let at = Timestamp::now();
     DispatchQueue::main().exec_async(move || {
-        with_app(|app| app.front_changed(front, at));
+        with_app(|app| {
+            app.front_changed(front, at);
+            app.apply_power(false);
+        });
     });
 }
 
@@ -1026,6 +1154,8 @@ pub fn run(measure: bool) -> ExitCode {
         showing: false,
     };
     tracing::info!(on = state.trusted, "Accessibility");
+    let screen_recording = screen_recording();
+    tracing::info!(on = screen_recording, "Screen Recording");
     let watched = Slot::default();
     let watchdog = watched::start(paths.exits(), watched.clone(), || {
         with_app(App::released);
@@ -1046,6 +1176,7 @@ pub fn run(measure: bool) -> ExitCode {
         _displays: Watch::new(mtm, on_screens_changed),
         _front: front::Watch::new(mtm, on_front_changed),
         state,
+        screen_recording,
         ticks: 0,
         run_file,
         quit_why: "",

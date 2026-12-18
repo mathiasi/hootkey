@@ -42,10 +42,7 @@ mod logging;
 mod mac;
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 mod paths;
-#[cfg_attr(
-    not(windows),
-    allow(dead_code, reason = "vision comes to the Mac in M3 Part B")
-)]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 mod vision;
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 mod walks;

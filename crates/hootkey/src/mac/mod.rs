@@ -11,6 +11,7 @@ pub mod guard;
 mod hint_dump;
 mod measure;
 mod menu;
+mod qos;
 pub mod signals;
 mod timer;
 mod walks;
