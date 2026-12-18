@@ -9,7 +9,7 @@
 //! | The Mac is hot | off | open |
 //! | `vision = "on-demand"` | off | open |
 //! | `vision = "off"`, or the tray's switch | off, and none at the hotkey | parked everywhere |
-//! | A full-screen app in front for [`FULLSCREEN_AFTER`] | as above | closed there, device kept; open from the hotkey until the hints go |
+//! | A full-screen app in front for [`FULLSCREEN_AFTER`], and no input for [`FULLSCREEN_IDLE`] | as above | closed there, device kept; open from the hotkey until the hints go |
 //! | No input for [`IDLE`] | as above | parked everywhere; open from the hotkey until the hints go |
 //! | `--measure` | as above | open everywhere, for t2 |
 //! | Locked, or the displays asleep, where the app says so | off | parked everywhere, whatever else holds |
@@ -43,6 +43,13 @@ pub const IDLE: Duration = Duration::from_secs(60);
 /// its monitor, so that a moment of the shell's own full-screen windows,
 /// such as Alt-Tab's, doesn't close it and leave every tile dirty.
 pub const FULLSCREEN_AFTER: Duration = Duration::from_secs(2);
+
+/// Capture closes under a full-screen app only after this long with no input
+/// (D-zykja). Closed, it has nothing for the next hotkey to read, and a
+/// full-screen remote desktop or canvas app is where vision is needed most;
+/// with no input, as when a video plays, no hotkey is likely. The next input
+/// opens it again. The 10 s are a choice, not measured.
+pub const FULLSCREEN_IDLE: Duration = Duration::from_secs(10);
 
 /// `vision` in the config.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -110,6 +117,7 @@ pub fn plan(inputs: &PowerInputs, monitors: &[MonitorId]) -> PowerPlan {
             let fullscreen = inputs
                 .fullscreen
                 .is_some_and(|(m, held)| m == id && held >= FULLSCREEN_AFTER);
+            let unused = fullscreen && inputs.input_idle >= FULLSCREEN_IDLE;
             let idle = inputs.input_idle >= IDLE && !inputs.invoking;
             let c = if !inputs.capture_allowed || inputs.away {
                 Capture::Parked
@@ -117,7 +125,7 @@ pub fn plan(inputs: &PowerInputs, monitors: &[MonitorId]) -> PowerPlan {
                 Capture::Open
             } else if inputs.mode == VisionMode::Off || idle {
                 Capture::Parked
-            } else if fullscreen && !inputs.invoking {
+            } else if unused && !inputs.invoking {
                 Capture::Closed
             } else {
                 Capture::Open
@@ -208,15 +216,16 @@ mod tests {
     }
 
     #[test]
-    fn a_full_screen_app_closes_its_monitor_after_a_while() {
+    fn a_full_screen_app_without_input_closes_its_monitor_after_a_while() {
         let moment = PowerInputs {
             fullscreen: Some((A, Duration::from_millis(500))),
+            input_idle: FULLSCREEN_IDLE,
             ..normal()
         };
         assert_eq!(capture(&plan(&moment, &busy()), A), Capture::Open);
         let held = PowerInputs {
             fullscreen: Some((A, FULLSCREEN_AFTER)),
-            ..normal()
+            ..moment
         };
         let p = plan(&held, &busy());
         assert_eq!(capture(&p, A), Capture::Closed);
@@ -228,6 +237,33 @@ mod tests {
             ..held
         };
         assert_eq!(capture(&plan(&invoking, &busy()), A), Capture::Open);
+    }
+
+    /// Closed, capture has no image in time for the hotkey, so whoever works
+    /// in a full-screen app keeps it open (D-zykja).
+    #[test]
+    fn a_full_screen_app_in_use_keeps_capture_open() {
+        let used = |input_idle| PowerInputs {
+            fullscreen: Some((A, Duration::from_secs(600))),
+            input_idle,
+            ..normal()
+        };
+        let almost = used(FULLSCREEN_IDLE - Duration::from_millis(1));
+        let p = plan(&almost, &busy());
+        assert!(p.background && p.hotkey);
+        assert!(p.capture.iter().all(|&(_, c)| c == Capture::Open));
+        let p = plan(&used(FULLSCREEN_IDLE), &busy());
+        assert_eq!(capture(&p, A), Capture::Closed);
+        // Any input opens it again.
+        let p = plan(&used(Duration::ZERO), &busy());
+        assert_eq!(capture(&p, A), Capture::Open);
+        // Without a full-screen app, 10 s without input change nothing.
+        let windowed = PowerInputs {
+            input_idle: FULLSCREEN_IDLE,
+            ..normal()
+        };
+        let p = plan(&windowed, &busy());
+        assert!(p.capture.iter().all(|&(_, c)| c == Capture::Open));
     }
 
     #[test]
@@ -297,6 +333,7 @@ mod tests {
             // Parked wins over closed.
             PowerInputs {
                 fullscreen: Some((A, FULLSCREEN_AFTER)),
+                input_idle: FULLSCREEN_IDLE,
                 ..refused
             },
         ];
@@ -350,6 +387,7 @@ mod tests {
             },
             PowerInputs {
                 fullscreen: Some((A, FULLSCREEN_AFTER)),
+                input_idle: FULLSCREEN_IDLE,
                 ..away
             },
         ];
