@@ -48,15 +48,7 @@ use objc2_screen_capture_kit::{
     SCStreamFrameInfoDisplayTime, SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType,
 };
 
-/// The marker appeared on `monitor` in the colour of shows with this
-/// parity, in the frame put on screen `at`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MarkerSeen {
-    pub monitor: MonitorId,
-    /// `show % 2` of the show that painted it (see [`hootkey_overlay::Presented::show`]).
-    pub parity: u64,
-    pub at: Timestamp,
-}
+use crate::invokes::MarkerSeen;
 
 /// Whether Hootkey may record the screen.
 pub fn allowed() -> bool {

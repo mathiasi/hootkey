@@ -20,6 +20,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::paths::Paths;
+
+/// Where else to look for how a run ended.
+#[cfg(not(target_os = "macos"))]
+const ELSEWHERE: &str = "the Application event log";
+#[cfg(target_os = "macos")]
+const ELSEWHERE: &str = "~/Library/Logs/DiagnosticReports";
+
 pub fn unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -105,6 +113,27 @@ impl RunFile {
         let tmp = self.path.with_extension("json.tmp");
         fs::write(&tmp, text)?;
         fs::rename(&tmp, &self.path)
+    }
+}
+
+/// Starts this run's record, and logs it if the run before never ended.
+pub fn begin_run(paths: &Paths) -> Option<RunFile> {
+    match RunFile::begin(&paths.run(), std::process::id(), unix_ms()) {
+        Ok((run, previous)) => {
+            if let Some(p) = previous {
+                tracing::warn!(
+                    pid = p.pid,
+                    started = %utc(p.started_unix_ms),
+                    last_alive = %utc(p.alive_unix_ms),
+                    "the previous run ended without saying why; look in exits.jsonl and {ELSEWHERE}"
+                );
+            }
+            Some(run)
+        }
+        Err(e) => {
+            tracing::warn!("can't write run.json: {e}");
+            None
+        }
     }
 }
 

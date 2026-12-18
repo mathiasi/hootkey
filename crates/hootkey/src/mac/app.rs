@@ -20,19 +20,17 @@
 //! it, on a thread of its own: it takes up to the messaging timeout.
 
 use std::cell::RefCell;
-use std::fs::{File, OpenOptions};
-use std::io::Write as _;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::{self, JoinHandle, Thread};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use dispatch2::{DispatchQueue, DispatchTime};
 use hootkey_a11y::mac::{Composed, Config as A11yConfig, MacA11y, WalkReport, exe_of, front_exe};
-use hootkey_core::{GlobalPoint, Monitor, Source, Timestamp};
+use hootkey_core::{GlobalPoint, Monitor, Timestamp};
 use hootkey_engine::{Action, Engine, InvokeStats, Outcome, Parts};
 use hootkey_gaze::NoGaze;
 use hootkey_input::mac::{
@@ -41,16 +39,12 @@ use hootkey_input::mac::{
 };
 use hootkey_input::{HookEvent, InputError, KeyboardGrab, KeyboardLayout, macremap};
 use hootkey_overlay::mac::{MacOverlay, monitors};
-use hootkey_overlay::{LabelFont, Presented, Style, label_texts};
+use hootkey_overlay::{Presented, label_texts};
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventModifierFlags, NSEventType,
 };
 use objc2_foundation::NSPoint;
-use tracing_appender::non_blocking::WorkerGuard;
-use tracing_appender::rolling::{RollingFileAppender, Rotation};
-use tracing_subscriber::filter::{LevelFilter, Targets};
-use tracing_subscriber::prelude::*;
 
 use super::access::AccessWindow;
 use super::clicks::{self, Checks};
@@ -58,16 +52,16 @@ use super::displays::{self, SETTLE, Settle, Watch};
 use super::front::{self, Front};
 use super::guard::{self, Guard};
 use super::hint_dump;
-use super::measure::{self, MarkerSeen, Measure};
+use super::measure::{self, Measure};
 use super::menu::{Command, MenuBar, State};
 use super::walks::{WalkStats, what_name};
 use super::watched::{self, Slot, Watching};
 use super::{signals, timer};
-use crate::config::{self, HintFont, HintStyle, Settings};
+use crate::config::{self, Settings};
 use crate::exits::{self, RunFile};
-use crate::instance;
-use crate::invokes::{InvokeRecord, RefreshRecord, Target, UnavailableRecord};
+use crate::invokes::{Composing, Ended, Invoke, Lines, MarkerSeen, Target, action_name};
 use crate::paths::Paths;
+use crate::{instance, logging};
 
 type MacEngine = Engine<Arc<MacA11y>, MacInjector, MacOverlay, MacKeyboard, NoGaze, MacLayout>;
 
@@ -137,30 +131,16 @@ struct Running {
 
 /// An invoke whose hints are up, until a click or cancel ends it.
 struct Pending {
-    stats: InvokeStats,
+    invoke: Invoke,
     composed: Option<Arc<Composed>>,
-    exe: String,
-    unix_ms: u64,
-    keys: u32,
-    /// Where the hint acted on came from.
-    source: Option<Source>,
 }
 
 impl Pending {
     /// For the invoke `stats` describes, from what is in front `now`.
     fn new(stats: InvokeStats, composed: Option<Arc<Composed>>, now: Timestamp) -> Self {
-        let ago = now.duration_since(stats.at);
-        let unix_ms = SystemTime::now()
-            .checked_sub(ago)
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0));
         Self {
-            stats,
+            invoke: Invoke::new(stats, now, front_exe),
             composed,
-            exe: front_exe().unwrap_or_else(|| "?".into()),
-            unix_ms,
-            keys: 0,
-            source: None,
         }
     }
 }
@@ -202,7 +182,7 @@ struct App {
     save_hints: bool,
     /// A save is under way; a hotkey during it saves nothing.
     saving: Arc<AtomicBool>,
-    invokes: Option<File>,
+    invokes: Lines,
     walk_stats: WalkStats,
     /// What the watchdog checks, and its thread, which the tap's waker
     /// unparks.
@@ -233,19 +213,6 @@ fn log_leftovers(done: Vec<Result<String, String>>) -> bool {
         }
     }
     left
-}
-
-fn action_name(a: Action) -> &'static str {
-    match a {
-        Action::Click => "click",
-        Action::RightClick => "right_click",
-        Action::DoubleClick => "double_click",
-        Action::Move => "move",
-    }
-}
-
-fn ms_between(a: Timestamp, b: Timestamp) -> f64 {
-    b.duration_since(a).as_secs_f64() * 1000.0
 }
 
 /// The window an action went to, for its log line: its app, and whether it
@@ -417,7 +384,7 @@ impl App {
             .collect();
         let mut overlay = MacOverlay::new(
             self.mtm,
-            style(&self.settings.style),
+            (&self.settings.style).into(),
             Some(self.presented_tx.clone()),
         );
         overlay.set_warm_up(label_texts(&glyphs, LABEL_LEN_WARMED));
@@ -548,10 +515,10 @@ impl App {
                         let invoke = hint_dump::Invoke {
                             hints: r.engine.hints_up(),
                             monitors: r.engine.monitors().to_vec(),
-                            exe: p.exe.clone(),
+                            exe: p.invoke.exe.clone(),
                             front: p.composed.as_ref().and_then(|c| c.front),
                             hotkey: stats.at,
-                            unix_ms: p.unix_ms,
+                            unix_ms: p.invoke.unix_ms,
                         };
                         hint_dump::start(&self.saving, r.a11y.clone(), invoke, &self.paths.logs);
                     }
@@ -560,7 +527,7 @@ impl App {
             }
             Ok(Outcome::Narrowed { .. } | Outcome::NoMatch) => {
                 if let Some(p) = &mut self.pending {
-                    p.keys += 1;
+                    p.invoke.keys += 1;
                 }
             }
             Ok(Outcome::Clicked { at, action, source }) => {
@@ -569,8 +536,8 @@ impl App {
                     clicks::describe(&mut target, &e, r.engine.monitors(), at);
                 }
                 if let Some(p) = &mut self.pending {
-                    p.keys += 1;
-                    p.source = Some(source);
+                    p.invoke.keys += 1;
+                    p.invoke.source = Some(source);
                 }
                 let check = (action != Action::Move).then_some((before, at));
                 self.finish_invoke(action_name(action), now, target, check);
@@ -582,7 +549,7 @@ impl App {
                     clicks::describe(&mut target, &e, r.engine.monitors(), at);
                 }
                 if let Some(p) = &mut self.pending {
-                    p.keys += 1;
+                    p.invoke.keys += 1;
                 }
                 self.finish_invoke("stale", now, target, None);
             }
@@ -635,7 +602,10 @@ impl App {
         let Some(r) = &mut self.running else {
             return;
         };
-        let after = self.pending.as_ref().is_some_and(|p| p.stats.started > at);
+        let after = self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.invoke.stats.started > at);
         if !r.engine.is_showing() || after {
             return;
         }
@@ -694,10 +664,9 @@ impl App {
         );
     }
 
-    /// Logs the invoke and appends its line to `invokes.jsonl`. The same as
-    /// Windows' (`win/mod.rs`), less vision, until the two can share it. A
-    /// click's line, `check` being when it was sent after and where, waits
-    /// for what reached the apps.
+    /// Logs the invoke and appends its line to `invokes.jsonl`. A click's
+    /// line, `check` being when it was sent after and where, waits for what
+    /// reached the apps.
     fn finish_invoke(
         &mut self,
         outcome: &str,
@@ -714,55 +683,20 @@ impl App {
         let Some(p) = self.pending.take() else {
             return;
         };
-        let s = p.stats;
-        let frame = s.first_frame(&presented);
-        let t1 = frame.map(|x| x.at);
-        // On screen: the first frame with this show's marker colour.
-        let t2 = frame.and_then(|f| {
-            seen.iter()
-                .filter(|m| m.monitor == s.target && m.parity == f.show % 2 && m.at >= s.at)
-                .map(|m| m.at)
-                .min()
-        });
         let c = p.composed.as_deref();
-        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
-        let record = InvokeRecord {
-            unix_ms: p.unix_ms,
-            exe: p.exe,
-            monitor: Some(s.target.0),
-            hints: s.hints,
-            complete: s.complete(),
-            a11y_unavailable: UnavailableRecord::of(s.unavailable),
-            snapshot_age_ms: ms_between(s.oldest_snapshot, s.at),
-            queue_ms: ms_between(s.at, s.started),
-            snapshot_ms: ms_between(s.started, s.snapshots),
-            vision_ms: None,
-            labels_ms: ms_between(s.vision, s.labelled),
-            show_ms: ms_between(s.labelled, s.shown),
-            mark_ms: Some(ms_between(s.shown, s.marked)),
-            t1_ms: t1.map(|t| ms_between(s.at, t)),
-            t2_ms: t2.map(|t| ms_between(s.at, t)),
-            list_ms: c.map(|c| ms(c.list_time)),
-            compose_ms: c.map(|c| ms(c.compose_time)),
-            occluded: None,
-            unwalked: c.map(|c| c.unwalked),
-            vision_hints: None,
-            vision_boxes: None,
-            vision_dropped: None,
-            vision_dropped_hints: None,
-            refresh: RefreshRecord::default(),
-            source: p.source.map(|x| {
-                match x {
-                    Source::Accessibility => "a11y",
-                    Source::Vision => "vision",
-                }
-                .into()
-            }),
-            outcome: outcome.into(),
-            keys: p.keys,
-            total_ms: ms_between(s.at, end),
+        let ended = Ended {
+            outcome,
+            at: end,
             target,
+            composing: c.map(|c| Composing {
+                list: c.list_time,
+                compose: c.compose_time,
+                occluded: None,
+                unwalked: c.unwalked,
+            }),
+            vision: false,
         };
+        let record = p.invoke.record(ended, &presented, &seen);
         tracing::info!(
             exe = %record.exe,
             hints = record.hints,
@@ -782,7 +716,7 @@ impl App {
                     DispatchTime::NOW.time(i64::try_from(wait.as_nanos()).unwrap_or(i64::MAX));
                 let _ = DispatchQueue::main().after(when, settle);
             }
-            None => self.write_invoke(&record),
+            None => self.invokes.write(&record.to_line()),
         }
     }
 
@@ -801,25 +735,7 @@ impl App {
                     "click seen"
                 );
             }
-            self.write_invoke(&record);
-        }
-    }
-
-    fn write_invoke(&mut self, record: &InvokeRecord) {
-        if self.invokes.is_none() {
-            match OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(self.paths.invokes())
-            {
-                Ok(f) => self.invokes = Some(f),
-                Err(e) => tracing::warn!("can't open invokes.jsonl: {e}"),
-            }
-        }
-        if let Some(f) = &mut self.invokes
-            && writeln!(f, "{}", record.to_line()).is_err()
-        {
-            self.invokes = None;
+            self.invokes.write(&record.to_line());
         }
     }
 
@@ -1012,29 +928,6 @@ fn on_front_changed(front: Front) {
     });
 }
 
-/// The same as Windows' (`win/mod.rs`), until the two can share it after
-/// M2 ends.
-fn style(s: &HintStyle) -> Style {
-    Style {
-        font: match s.font {
-            HintFont::Nunito => LabelFont::Nunito,
-            HintFont::System => LabelFont::System,
-        },
-        font_size: s.font_size,
-        pad_x: s.pad_x,
-        pad_y: s.pad_y,
-        radius: s.radius,
-        border_width: s.border_width,
-        fill: s.fill,
-        border: s.border,
-        ink: s.ink,
-        typed_ink: s.typed_ink,
-        keyline: s.keyline,
-        keyline_width: s.keyline_width,
-        shadow: s.shadow,
-    }
-}
-
 /// Ends `NSApplication::run`. `stop` takes effect after the next event, and
 /// a block on the main queue isn't one, so this posts one.
 fn stop_run_loop(mtm: MainThreadMarker) {
@@ -1077,58 +970,6 @@ fn open(path: &Path, is_file: bool) {
     }
 }
 
-/// The same as Windows' (`win/mod.rs`), until the two can share it after
-/// M2 ends.
-fn init_logging(dir: &Path, filter: &str) -> (Option<WorkerGuard>, Option<String>) {
-    let (targets, note) = match filter.parse::<Targets>() {
-        Ok(t) => (t, None),
-        Err(e) => (
-            Targets::new().with_default(LevelFilter::INFO),
-            Some(format!("log: {e}; using \"info\"")),
-        ),
-    };
-    let targets = config::with_notes(targets);
-    let appender = RollingFileAppender::builder()
-        .rotation(Rotation::DAILY)
-        .filename_prefix("hootkey")
-        .filename_suffix("log")
-        .max_log_files(14)
-        .build(dir);
-    let Ok(appender) = appender else {
-        return (None, note);
-    };
-    let (writer, guard) = tracing_appender::non_blocking(appender);
-    let layer = tracing_subscriber::fmt::layer()
-        .with_writer(writer)
-        .with_ansi(false);
-    let _ = tracing_subscriber::registry()
-        .with(layer)
-        .with(targets)
-        .try_init();
-    (Some(guard), note)
-}
-
-/// Starts this run's record, and logs it if the run before never ended.
-fn begin_run(paths: &Paths) -> Option<RunFile> {
-    match RunFile::begin(&paths.run(), std::process::id(), exits::unix_ms()) {
-        Ok((run, previous)) => {
-            if let Some(p) = previous {
-                tracing::warn!(
-                    pid = p.pid,
-                    started = %exits::utc(p.started_unix_ms),
-                    last_alive = %exits::utc(p.alive_unix_ms),
-                    "the previous run ended without saying why; look in exits.jsonl and ~/Library/Logs/DiagnosticReports"
-                );
-            }
-            Some(run)
-        }
-        Err(e) => {
-            tracing::warn!("can't write run.json: {e}");
-            None
-        }
-    }
-}
-
 pub fn run(measure: bool) -> ExitCode {
     let Some(mtm) = MainThreadMarker::new() else {
         return ExitCode::FAILURE;
@@ -1138,7 +979,7 @@ pub fn run(measure: bool) -> ExitCode {
     };
     let _ = std::fs::create_dir_all(&paths.logs);
     let (settings, notes) = config::load(&paths.config);
-    let (log_guard, log_note) = init_logging(&paths.logs, &settings.log);
+    let (log_guard, log_note) = logging::init(&paths.logs, &settings.log);
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "Hootkey starting");
     let notes: Vec<String> = notes.into_iter().chain(log_note).collect();
     config::log_notes(&notes);
@@ -1157,7 +998,7 @@ pub fn run(measure: bool) -> ExitCode {
     };
     // Only for the one instance that runs: these files are its record.
     exits::install_panic_hook(paths.exits());
-    let run_file = begin_run(&paths);
+    let run_file = exits::begin_run(&paths);
     // Before anything maps Caps Lock: remaps that runs, and their guards,
     // ended without putting back.
     // Only with the instance lock: without it, a running Hootkey's remap
@@ -1194,6 +1035,7 @@ pub fn run(measure: bool) -> ExitCode {
     let (walks_tx, walks_rx) = channel();
     let (seen_tx, seen_rx) = channel();
     let (clicks_tx, clicks_rx) = channel();
+    let invokes = Lines::new(paths.invokes());
     let app = App {
         mtm,
         paths,
@@ -1223,7 +1065,7 @@ pub fn run(measure: bool) -> ExitCode {
         pending: None,
         save_hints: false,
         saving: Arc::default(),
-        invokes: None,
+        invokes,
         walk_stats: WalkStats::default(),
         watched,
         watchdog,

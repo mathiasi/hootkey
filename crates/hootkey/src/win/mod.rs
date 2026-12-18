@@ -23,43 +23,37 @@ mod walks;
 mod watched;
 
 use std::cell::{Cell, RefCell};
-use std::fs::{File, OpenOptions};
-use std::io::Write;
-use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::{self, JoinHandle, Thread};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use hootkey_a11y::win::{
     Composed, Config as A11yConfig, WalkReport, WinA11y, foreground_exe, foreground_window,
     window_at,
 };
-use hootkey_capture::Capture;
 use hootkey_capture::win::{ReadDevice, WinCapture};
-use hootkey_core::{GlobalPoint, Monitor, MonitorId, Source, Timestamp};
-use hootkey_engine::power::{self, PowerInputs, VisionMode};
+use hootkey_core::{GlobalPoint, Monitor, MonitorId, Timestamp};
+use hootkey_engine::power::{PowerInputs, VisionMode};
 use hootkey_engine::vision::{Options as VisionOptions, Vision};
-use hootkey_engine::{Action, Engine, InvokeStats, Outcome, Parts};
+use hootkey_engine::{Engine, InvokeStats, Outcome, Parts};
 use hootkey_gaze::{Check, Gaze, GazeReader};
 use hootkey_input::win::{WinInjector, WinKeyboard, WinLayout};
 use hootkey_input::{HookEvent, KeyboardGrab, KeyboardLayout};
-use hootkey_overlay::win::{Style, WinOverlay, fullscreen_monitor, monitors};
-use hootkey_overlay::{LabelFont, Presented, label_texts};
+use hootkey_overlay::win::{WinOverlay, fullscreen_monitor, monitors};
+use hootkey_overlay::{Presented, label_texts};
 use hootkey_vision::ClassicDetector;
-use tracing_appender::non_blocking::WorkerGuard;
-use tracing_appender::rolling::{RollingFileAppender, Rotation};
-use tracing_subscriber::filter::{LevelFilter, Targets};
-use tracing_subscriber::prelude::*;
 
-use crate::config::{self, HintFont, HintStyle, Settings};
+use crate::config::{self, Settings};
 use crate::exits::{self, RunFile};
-use crate::invokes::{ChoiceRecord, InvokeRecord, RefreshRecord, Target, UnavailableRecord};
+use crate::invokes::{
+    ChoiceRecord, Composing, Ended, Invoke, Lines, MarkerSeen, Target, action_name,
+};
 use crate::paths::Paths;
+use crate::{logging, vision};
 use calibrate::Calibrate;
-use measure::{MarkerSeen, marker_tap};
+use measure::marker_tap;
 pub use sys::attach_console;
 use sys::{AppWindow, Message};
 use tray::{Command, Tray};
@@ -146,16 +140,11 @@ struct Running {
 
 /// An invoke whose hints are up, until a click or cancel ends it.
 struct Pending {
-    stats: InvokeStats,
+    invoke: Invoke,
     composed: Option<Arc<Composed>>,
-    exe: String,
     /// The top-level window in front at the hotkey. Another one coming to
     /// the front ends the hints (D-064).
     front: Option<i64>,
-    unix_ms: u64,
-    keys: u32,
-    /// Where the hint acted on came from.
-    source: Option<Source>,
 }
 
 impl Pending {
@@ -166,19 +155,10 @@ impl Pending {
         front: Option<i64>,
         now: Timestamp,
     ) -> Self {
-        let ago = now.duration_since(stats.at);
-        let unix_ms = SystemTime::now()
-            .checked_sub(ago)
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0));
         Self {
-            stats,
+            invoke: Invoke::new(stats, now, foreground_exe),
             composed,
-            exe: foreground_exe().unwrap_or_else(|| "?".into()),
             front,
-            unix_ms,
-            keys: 0,
-            source: None,
         }
     }
 }
@@ -217,7 +197,7 @@ struct App {
     /// in words. Apart from `problem`, which a start clears.
     config_problem: Option<String>,
     pending: Option<Pending>,
-    invokes: Option<File>,
+    invokes: Lines,
     walk_stats: WalkStats,
     run_file: Option<RunFile>,
     /// Why the app is quitting, for the log and the run file.
@@ -244,27 +224,6 @@ struct App {
     watchdog: Option<Thread>,
 }
 
-fn style(s: &HintStyle) -> Style {
-    Style {
-        font: match s.font {
-            HintFont::Nunito => LabelFont::Nunito,
-            HintFont::System => LabelFont::System,
-        },
-        font_size: s.font_size,
-        pad_x: s.pad_x,
-        pad_y: s.pad_y,
-        radius: s.radius,
-        border_width: s.border_width,
-        fill: s.fill,
-        border: s.border,
-        ink: s.ink,
-        typed_ink: s.typed_ink,
-        keyline: s.keyline,
-        keyline_width: s.keyline_width,
-        shadow: s.shadow,
-    }
-}
-
 /// The window an action went to, for its log line.
 fn target(monitors: &[Monitor], at: GlobalPoint) -> Target {
     let monitor = monitors.iter().find(|m| m.to_local(at).is_some());
@@ -277,19 +236,6 @@ fn target(monitors: &[Monitor], at: GlobalPoint) -> Target {
         target_class: class,
         ..Target::default()
     }
-}
-
-fn action_name(a: Action) -> &'static str {
-    match a {
-        Action::Click => "click",
-        Action::RightClick => "right_click",
-        Action::DoubleClick => "double_click",
-        Action::Move => "move",
-    }
-}
-
-fn ms_between(a: Timestamp, b: Timestamp) -> f64 {
-    b.duration_since(a).as_secs_f64() * 1000.0
 }
 
 /// Capture of every monitor, reading on the overlay's devices, with
@@ -330,23 +276,6 @@ fn start_vision(
         },
     )
     .map_err(|e| e.to_string())
-}
-
-fn capture_name(c: Capture) -> &'static str {
-    match c {
-        Capture::Open => "open",
-        Capture::Closed => "closed",
-        Capture::Parked => "parked",
-    }
-}
-
-/// `5:open 6:parked`: each monitor's capture, for the log.
-fn capture_summary(capture: &[(MonitorId, Capture)]) -> String {
-    capture
-        .iter()
-        .map(|(m, c)| format!("{}:{}", m.0, capture_name(*c)))
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 impl App {
@@ -522,8 +451,10 @@ impl App {
                     .unwrap_or('?')
             })
             .collect();
-        let mut overlay =
-            WinOverlay::new(style(&self.settings.style), Some(self.presented_tx.clone()));
+        let mut overlay = WinOverlay::new(
+            (&self.settings.style).into(),
+            Some(self.presented_tx.clone()),
+        );
         overlay.set_warm_up(label_texts(&glyphs, LABEL_LEN_WARMED));
         overlay.set_marker(self.measure);
         let vision_wanted = self.measure || self.settings.vision != VisionMode::Off;
@@ -631,13 +562,12 @@ impl App {
             return;
         };
         let now = Timestamp::now();
-        let mode = if self.vision_paused {
-            VisionMode::Off
-        } else {
-            self.settings.vision
-        };
         let inputs = PowerInputs {
-            mode,
+            mode: if self.vision_paused {
+                VisionMode::Off
+            } else {
+                self.settings.vision
+            },
             battery_saver: BATTERY_SAVER.load(Ordering::Relaxed),
             measuring: self.measure,
             input_idle: sys::input_idle(),
@@ -646,25 +576,7 @@ impl App {
                 .map(|(m, since)| (m, now.duration_since(since))),
             invoking: invoking || r.engine.is_showing(),
         };
-        let monitors: Vec<MonitorId> = vision.monitors().collect();
-        let plan = power::plan(&inputs, &monitors);
-        let (capture, background) = (vision.capture(), vision.background());
-        if plan.capture == capture
-            && plan.background == background
-            && plan.hotkey == vision.hotkey()
-        {
-            return;
-        }
-        vision.apply(&plan);
-        tracing::info!(
-            capture = %capture_summary(&plan.capture),
-            background = plan.background,
-            hotkey = plan.hotkey,
-            ?mode,
-            battery_saver = inputs.battery_saver,
-            input_idle_s = inputs.input_idle.as_secs(),
-            "vision's power changed"
-        );
+        vision::apply_power(vision, &inputs);
     }
 
     fn hook_event(&mut self, e: HookEvent) {
@@ -698,14 +610,14 @@ impl App {
             }
             Ok(Outcome::Narrowed { .. } | Outcome::NoMatch) => {
                 if let Some(p) = &mut self.pending {
-                    p.keys += 1;
+                    p.invoke.keys += 1;
                 }
             }
             Ok(Outcome::Clicked { at, action, source }) => {
                 let target = target(r.engine.monitors(), at);
                 if let Some(p) = &mut self.pending {
-                    p.keys += 1;
-                    p.source = Some(source);
+                    p.invoke.keys += 1;
+                    p.invoke.source = Some(source);
                 }
                 self.finish_invoke(action_name(action), now, target);
             }
@@ -713,7 +625,7 @@ impl App {
                 // Where the click would have gone, and what is there now.
                 let target = target(r.engine.monitors(), at);
                 if let Some(p) = &mut self.pending {
-                    p.keys += 1;
+                    p.invoke.keys += 1;
                 }
                 self.finish_invoke("stale", now, target);
             }
@@ -744,85 +656,26 @@ impl App {
         let Some(p) = self.pending.take() else {
             return;
         };
-        let s = p.stats;
-        let frame = s.first_frame(&presented);
-        let t1 = frame.map(|x| x.at);
-        // On screen: the first frame with this show's marker colour.
-        let t2 = frame.and_then(|f| {
-            seen.iter()
-                .filter(|m| m.monitor == s.target && m.parity == f.show % 2 && m.at >= s.at)
-                .map(|m| m.at)
-                .min()
+        let choice = p.invoke.stats.choice;
+        let composing = p.composed.as_deref().map(|c| Composing {
+            list: c.list_time,
+            compose: c.compose_time,
+            occluded: Some(c.occluded),
+            unwalked: c.unwalked,
         });
-        let c = p.composed.as_deref();
-        let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
-        let refresh = s
-            .refresh
-            .map_or_else(RefreshRecord::default, |r| RefreshRecord {
-                tiles_wanted: Some(r.wanted),
-                wanted_blind: Some(r.why.blind),
-                wanted_ours: Some(r.why.ours),
-                wanted_hot: Some(r.why.hot),
-                wanted_unsettled: Some(r.why.unsettled),
-                wanted_waiting: Some(r.why.waiting),
-                wanted_due: Some(r.why.due),
-                reads: Some(r.reads),
-                tiles_read: Some(r.read),
-                tiles_reading: Some(r.reading),
-                tiles_hashed: Some(r.hashed),
-                tiles_searched: Some(r.searched),
-                tiles_late: Some(r.late),
-                refresh_start_ms: Some(ms(r.started)),
-                read_ms: Some(ms(r.read_time)),
-                hash_ms: Some(ms(r.hash_time)),
-                search_ms: Some(ms(r.search_time)),
-                refresh_end_ms: Some(ms(r.ended)),
-            });
-        // Without vision running, nothing of it is logged.
-        let vision_on = self.running.as_ref().is_some_and(|r| r.vision.is_some());
-        let record = InvokeRecord {
-            unix_ms: p.unix_ms,
-            exe: p.exe,
-            monitor: Some(s.target.0),
-            hints: s.hints,
-            complete: s.complete(),
-            a11y_unavailable: UnavailableRecord::of(s.unavailable),
-            snapshot_age_ms: ms_between(s.oldest_snapshot, s.at),
-            queue_ms: ms_between(s.at, s.started),
-            snapshot_ms: ms_between(s.started, s.snapshots),
-            vision_ms: vision_on.then(|| ms_between(s.snapshots, s.vision)),
-            labels_ms: ms_between(s.vision, s.labelled),
-            show_ms: ms_between(s.labelled, s.shown),
-            mark_ms: Some(ms_between(s.shown, s.marked)),
-            t1_ms: t1.map(|t| ms_between(s.at, t)),
-            t2_ms: t2.map(|t| ms_between(s.at, t)),
-            list_ms: c.map(|c| c.list_time.as_secs_f64() * 1000.0),
-            compose_ms: c.map(|c| c.compose_time.as_secs_f64() * 1000.0),
-            occluded: c.map(|c| c.occluded),
-            unwalked: c.map(|c| c.unwalked),
-            vision_hints: vision_on.then_some(s.vision_hints),
-            vision_boxes: vision_on.then_some(s.vision_boxes),
-            vision_dropped: vision_on.then_some(s.vision_dropped),
-            vision_dropped_hints: vision_on.then_some(s.vision_dropped_hints),
-            refresh,
-            source: p.source.map(|x| {
-                match x {
-                    Source::Accessibility => "a11y",
-                    Source::Vision => "vision",
-                }
-                .into()
-            }),
-            outcome: outcome.into(),
-            keys: p.keys,
-            total_ms: ms_between(s.at, end),
+        let ended = Ended {
+            outcome,
+            at: end,
             target,
+            composing,
+            vision: self.running.as_ref().is_some_and(|r| r.vision.is_some()),
         };
-        let choice = ChoiceRecord::new(&s.choice);
+        let record = p.invoke.record(ended, &presented, &seen);
         tracing::info!(
             exe = %record.exe,
             hints = record.hints,
             monitor = record.monitor,
-            by = s.choice.by.name(),
+            by = choice.by.name(),
             vision_hints = record.vision_hints,
             vision_dropped_hints = record.vision_dropped_hints,
             t1_ms = record.t1_ms.map(|t| format!("{t:.1}")),
@@ -830,21 +683,8 @@ impl App {
             outcome,
             "invoke"
         );
-        if self.invokes.is_none() {
-            match OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(self.paths.invokes())
-            {
-                Ok(f) => self.invokes = Some(f),
-                Err(e) => tracing::warn!("can't open invokes.jsonl: {e}"),
-            }
-        }
-        if let Some(f) = &mut self.invokes
-            && writeln!(f, "{}", record.to_line_with(&choice)).is_err()
-        {
-            self.invokes = None;
-        }
+        self.invokes
+            .write(&record.to_line_with(&ChoiceRecord::new(&choice)));
     }
 
     /// Suspends the overlay on a monitor where a full-screen app is in
@@ -1036,24 +876,7 @@ impl App {
         let Some(v) = r.vision.as_ref() else {
             return;
         };
-        let s = v.take_stats();
-        tracing::info!(
-            frames = s.frames,
-            wakes = s.wakes,
-            passes = s.passes,
-            reads = s.reads,
-            tiles_read = s.tiles_read,
-            searched = s.searched,
-            read_errors = s.read_errors,
-            read_ms = u64::try_from(s.read_time.as_millis()).unwrap_or(u64::MAX),
-            tile_ms = u64::try_from(s.tile_time.as_millis()).unwrap_or(u64::MAX),
-            repeating = v.repeating(),
-            gaps_composed = g.composed,
-            gaps_ms = u64::try_from(g.time.as_millis()).unwrap_or(u64::MAX),
-            background = v.background(),
-            capture = %capture_summary(&v.capture()),
-            "vision in the last minute"
-        );
+        vision::log_minute(v, g.composed, g.time);
     }
 
     /// Once a minute: the walk summary, and that this run is still alive.
@@ -1199,35 +1022,6 @@ fn on_foreground() {
     with_app(App::foreground_changed);
 }
 
-fn init_logging(dir: &Path, filter: &str) -> (Option<WorkerGuard>, Option<String>) {
-    let (targets, note) = match filter.parse::<Targets>() {
-        Ok(t) => (t, None),
-        Err(e) => (
-            Targets::new().with_default(LevelFilter::INFO),
-            Some(format!("log: {e}; using \"info\"")),
-        ),
-    };
-    let targets = config::with_notes(targets);
-    let appender = RollingFileAppender::builder()
-        .rotation(Rotation::DAILY)
-        .filename_prefix("hootkey")
-        .filename_suffix("log")
-        .max_log_files(14)
-        .build(dir);
-    let Ok(appender) = appender else {
-        return (None, note);
-    };
-    let (writer, guard) = tracing_appender::non_blocking(appender);
-    let layer = tracing_subscriber::fmt::layer()
-        .with_writer(writer)
-        .with_ansi(false);
-    let _ = tracing_subscriber::registry()
-        .with(layer)
-        .with(targets)
-        .try_init();
-    (Some(guard), note)
-}
-
 /// Asks a running Hootkey to quit, as its tray menu would. `Ok(false)` if
 /// none is running.
 pub fn quit_running() -> Result<bool, String> {
@@ -1263,27 +1057,6 @@ fn stall() {
     tracing::info!("the main thread goes on after `hootkey stall`");
 }
 
-/// Starts this run's record, and logs it if the run before never ended.
-fn begin_run(paths: &Paths) -> Option<RunFile> {
-    match RunFile::begin(&paths.run(), std::process::id(), exits::unix_ms()) {
-        Ok((run, previous)) => {
-            if let Some(p) = previous {
-                tracing::warn!(
-                    pid = p.pid,
-                    started = %exits::utc(p.started_unix_ms),
-                    last_alive = %exits::utc(p.alive_unix_ms),
-                    "the previous run ended without saying why; look in exits.jsonl and the Application event log"
-                );
-            }
-            Some(run)
-        }
-        Err(e) => {
-            tracing::warn!("can't write run.json: {e}");
-            None
-        }
-    }
-}
-
 /// Ends the record of a run that failed before the app got going.
 fn end_run(run_file: Option<RunFile>, why: &str) {
     if let Some(mut run) = run_file {
@@ -1297,7 +1070,7 @@ pub fn run(measure: bool) -> ExitCode {
     };
     let _ = std::fs::create_dir_all(&paths.logs);
     let (settings, notes) = config::load(&paths.config);
-    let (_log, log_note) = init_logging(&paths.logs, &settings.log);
+    let (_log, log_note) = logging::init(&paths.logs, &settings.log);
     let token = sys::token();
     let (integrity, ui_access) = match &token {
         Ok(t) => (t.integrity_name(), t.ui_access),
@@ -1327,7 +1100,7 @@ pub fn run(measure: bool) -> ExitCode {
     // Only for the one instance that runs: these files are its record.
     let exits_path = paths.exits();
     exits::install_panic_hook(exits_path.clone());
-    let run_file = begin_run(&paths);
+    let run_file = exits::begin_run(&paths);
     let window = match AppWindow::create() {
         Ok(w) => w,
         Err(e) => {
@@ -1363,6 +1136,7 @@ pub fn run(measure: bool) -> ExitCode {
     let watchdog = watched::start(exits_path, watched.clone(), window);
     #[cfg(feature = "stall")]
     tracing::warn!("built with the stall feature: `hootkey stall` holds the main thread");
+    let invokes = Lines::new(paths.invokes());
     let mut app = App {
         window,
         paths,
@@ -1388,7 +1162,7 @@ pub fn run(measure: bool) -> ExitCode {
         problem: None,
         config_problem,
         pending: None,
-        invokes: None,
+        invokes,
         walk_stats: WalkStats::default(),
         run_file,
         quit_why: "",

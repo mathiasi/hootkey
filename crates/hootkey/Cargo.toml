@@ -15,9 +15,11 @@ publish.workspace = true
 stall = []
 
 [dependencies]
+hootkey-capture.workspace = true
 hootkey-core.workspace = true
 hootkey-engine.workspace = true
 hootkey-input.workspace = true
+hootkey-overlay.workspace = true
 # The tray's and the menu bar's images (D-055).
 png.workspace = true
 serde.workspace = true
@@ -35,7 +37,6 @@ block2.workspace = true
 dispatch2.workspace = true
 hootkey-a11y.workspace = true
 hootkey-gaze.workspace = true
-hootkey-overlay.workspace = true
 objc2.workspace = true
 objc2-app-kit = { workspace = true, features = [
     "NSApplication",
@@ -96,9 +97,7 @@ tray-icon.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 hootkey-a11y.workspace = true
-hootkey-capture.workspace = true
 hootkey-gaze.workspace = true
-hootkey-overlay.workspace = true
 hootkey-vision.workspace = true
 known-folders.workspace = true
 tracing-appender.workspace = true
