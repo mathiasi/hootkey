@@ -51,7 +51,7 @@ use crate::invokes::{
     ChoiceRecord, Composing, Ended, Invoke, Lines, MarkerSeen, Target, action_name,
 };
 use crate::paths::Paths;
-use crate::{logging, vision};
+use crate::{displays, logging, vision};
 use calibrate::Calibrate;
 use measure::marker_tap;
 pub use sys::attach_console;
@@ -852,17 +852,15 @@ impl App {
     }
 
     /// Docking, undocking, resolution and scale changes, and light or dark
-    /// mode: the tray icon follows the taskbar.
+    /// mode: the tray icon follows the taskbar. Hints that couldn't start
+    /// are tried again too ([`displays::starts_again`]).
     fn display_changed(&mut self) {
         self.tray.redraw();
         let Ok(now) = monitors() else {
             return;
         };
-        let same = self
-            .running
-            .as_ref()
-            .is_some_and(|r| r.engine.monitors() == now.as_slice());
-        if same || self.paused || self.locked {
+        let drawn_on = self.running.as_ref().map(|r| r.engine.monitors());
+        if !displays::starts_again(drawn_on, &now, !self.paused && !self.locked) {
             return;
         }
         tracing::info!(

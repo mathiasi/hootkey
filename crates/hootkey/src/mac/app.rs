@@ -68,7 +68,7 @@ use objc2_foundation::NSPoint;
 
 use super::access::{AccessWindow, Answer};
 use super::clicks::{self, Checks};
-use super::displays::{self, SETTLE, Settle, Watch};
+use super::displays::{SETTLE, Settle, Watch};
 use super::front::{self, Front};
 use super::guard::{self, Guard};
 use super::hint_dump;
@@ -80,6 +80,7 @@ use super::walks::{WalkStats, what_name};
 use super::watched::{self, Slot, Watching};
 use super::{qos, signals, timer};
 use crate::config::{self, Settings};
+use crate::displays::starts_again;
 use crate::exits::{self, RunFile};
 use crate::invokes::{Composing, Ended, Invoke, Lines, MarkerSeen, Target, action_name};
 use crate::paths::Paths;
@@ -1039,14 +1040,17 @@ impl App {
     }
 
     /// Docking, undocking, resolution and scale changes. The hints start
-    /// again with the new displays; the provider is kept.
+    /// again with the new displays; the provider is kept. Hints that
+    /// couldn't start are tried again too, as on Windows, unless they are
+    /// paused or Accessibility is off ([`crate::displays::starts_again`]).
     fn displays_changed(&mut self) {
-        let Some(r) = &self.running else {
-            return;
-        };
         let now = monitors(self.mtm);
-        if !displays::differ(r.engine.monitors(), &now) {
-            tracing::info!("the screens changed, but the displays are the same");
+        let drawn_on = self.running.as_ref().map(|r| r.engine.monitors());
+        let allowed = !self.state.paused && self.state.trusted;
+        if !starts_again(drawn_on, &now, allowed) {
+            if drawn_on.is_some() {
+                tracing::info!("the screens changed, but the displays are the same");
+            }
             return;
         }
         tracing::info!(displays = now.len(), "the displays changed; starting again");

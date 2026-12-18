@@ -22,6 +22,8 @@
 // lines; Linux has none yet.
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 mod config;
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+mod displays;
 #[cfg(any(target_os = "macos", test))]
 mod dump;
 #[cfg_attr(not(windows), allow(dead_code))]

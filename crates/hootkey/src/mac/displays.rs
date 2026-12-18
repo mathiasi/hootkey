@@ -2,7 +2,8 @@
 //! Display changes: docking, undocking, resolution and scale. macOS posts
 //! `NSApplicationDidChangeScreenParametersNotification` for each, several
 //! in a row when docking, so the app acts [`SETTLE`] after the last one, as
-//! on Windows and in Spike J (M3.md, Overlay).
+//! on Windows and in Spike J (M3.md, Overlay). What it does then is
+//! `crate::displays`.
 
 #![allow(
     unsafe_code,
@@ -11,7 +12,6 @@
 
 use std::time::Duration;
 
-use hootkey_core::Monitor;
 use objc2::rc::Retained;
 use objc2::runtime::NSObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -38,12 +38,6 @@ impl Settle {
     pub fn is_latest(&self, n: u64) -> bool {
         n == self.latest
     }
-}
-
-/// Whether the panels need making again: the displays aren't the same as
-/// before. A burst can end where it began, as when a display wakes.
-pub fn differ(before: &[Monitor], now: &[Monitor]) -> bool {
-    before != now
 }
 
 struct Ivars {
@@ -110,8 +104,6 @@ impl Drop for Watch {
 
 #[cfg(test)]
 mod tests {
-    use hootkey_core::{GlobalPoint, MonitorId};
-
     use super::*;
 
     #[test]
@@ -126,29 +118,5 @@ mod tests {
         let fourth = settle.change();
         assert!(!settle.is_latest(third), "a later change wins");
         assert!(settle.is_latest(fourth));
-    }
-
-    fn display(id: u32, width: u32, x: f64) -> Monitor {
-        Monitor {
-            id: MonitorId(id),
-            name: String::new(),
-            size_px: (width, 1600),
-            scale: 2.0,
-            origin: GlobalPoint::new(x, 0.0),
-            px_per_global: 2.0,
-            primary: id == 1,
-        }
-    }
-
-    #[test]
-    fn only_different_displays_need_new_panels() {
-        let two = [display(1, 2560, 0.0), display(2, 6016, 1280.0)];
-        assert!(!differ(&two, &two.clone()), "the same two");
-        assert!(differ(&two, &two[..1]), "one unplugged");
-        assert!(differ(&two[..1], &two), "one plugged in");
-        let moved = [display(1, 2560, 0.0), display(2, 6016, -3008.0)];
-        assert!(differ(&two, &moved), "arranged differently");
-        let scaled = [display(1, 2560, 0.0), display(2, 5120, 1280.0)];
-        assert!(differ(&two, &scaled), "another resolution");
     }
 }
