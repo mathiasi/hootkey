@@ -24,7 +24,7 @@ fn ms(v: u64) -> Timestamp {
 /// 1280 × 800 at 100%: 6 × 4 tiles of 256 px, the first column's at x 0,
 /// 224, 448, 672, 896 and 1024, the rows' at y 0, 224, 448 and 544.
 fn cache() -> TileCache {
-    TileCache::new(&monitor(1280, 800, 1.0), Params::default(), ms(0)).unwrap()
+    TileCache::new(&monitor(1280, 800, 1.0), 1.0, Params::default(), ms(0)).unwrap()
 }
 
 /// Without the backoff for repeating tiles, for tests that read the same
@@ -264,7 +264,7 @@ fn a_tile_that_changes_in_few_of_many_frames_is_not_hot() {
 #[test]
 fn pixels_seen_before_cost_no_detection() {
     // A caret, on and off: two hashes, each detected once.
-    let mut c = TileCache::new(&monitor(1280, 800, 1.0), no_backoff(), ms(0)).unwrap();
+    let mut c = TileCache::new(&monitor(1280, 800, 1.0), 1.0, no_backoff(), ms(0)).unwrap();
     clean(&mut c, 0);
     let first = id_at(&c, 0, 0);
     let mut detected = 0;
@@ -384,7 +384,7 @@ fn on_demand_is_nearest_the_cursor_first() {
 #[test]
 fn at_150_percent_physical_rects_map_to_logical_tiles() {
     // 1920 × 1200 at 150% is 1280 × 800 logical, the same grid.
-    let mut c = TileCache::new(&monitor(1920, 1200, 1.5), no_backoff(), ms(0)).unwrap();
+    let mut c = TileCache::new(&monitor(1920, 1200, 1.5), 1.5, no_backoff(), ms(0)).unwrap();
     assert_eq!(c.len(), 24);
     clean(&mut c, 0);
     // Physical 336 is logical 224, where the second column starts.
@@ -401,7 +401,7 @@ fn at_150_percent_physical_rects_map_to_logical_tiles() {
 fn a_tiles_area_covers_its_pixels_and_stays_on_the_monitor() {
     // The laptop panel: 2560 × 1600 at 150% is 1707 × 1067 logical, a
     // little more than the physical pixels.
-    let c = TileCache::new(&monitor(2560, 1600, 1.5), Params::default(), ms(0)).unwrap();
+    let c = TileCache::new(&monitor(2560, 1600, 1.5), 1.5, Params::default(), ms(0)).unwrap();
     let screen = Rect::new(0, 0, 2560, 1600);
     for id in c.ids() {
         let (b, a) = (c.bounds(id), c.area_px(id));
@@ -410,6 +410,89 @@ fn a_tiles_area_covers_its_pixels_and_stays_on_the_monitor() {
         assert!(f64::from(a.y) <= f64::from(b.y) * 1.5);
         let right = f64::from(b.x + b.w as i32) * 1.5;
         assert!(f64::from(a.x + a.w as i32) >= right.min(2560.0));
+    }
+}
+
+/// A Mac's display: 2560 × 1600 pixels at 200%, captured at its points, so
+/// its images are 1280 × 800 (D-050). The same tiles as [`cache`].
+fn at_points() -> TileCache {
+    TileCache::new(&monitor(2560, 1600, 2.0), 1.0, Params::default(), ms(0)).unwrap()
+}
+
+#[test]
+fn at_points_frames_and_reads_are_in_the_images_pixels() {
+    let mut c = at_points();
+    assert_eq!(c.image_size(), (1280, 800));
+    assert_eq!((c.scale(), c.capture_scale()), (2.0, 1.0));
+    for id in c.ids() {
+        assert_eq!(c.area_px(id), c.bounds(id));
+    }
+    clean(&mut c, 0);
+    // In the bottom right tile alone.
+    let last = id_at(&c, 1024, 544);
+    c.frame(ms(2000), &[Rect::new(1200, 720, 10, 10)]);
+    assert_eq!(c.due(ms(2150)), vec![last]);
+    clean(&mut c, 3000);
+    c.frame_under_hints(ms(5000), &[Rect::new(1200, 720, 10, 10)]);
+    assert_eq!(c.due(ms(6000)), vec![last]);
+}
+
+#[test]
+fn at_points_a_frame_of_the_whole_image_is_one_of_the_whole_screen() {
+    let mut c = at_points();
+    clean(&mut c, 0);
+    // Such as the first image after capture opened again: what is still
+    // there isn't a repeat.
+    for n in 1..=3 {
+        c.frame(ms(n * 2000), &[Rect::new(0, 0, 1280, 800)]);
+        clean(&mut c, n * 2000 + 500);
+    }
+    assert_eq!(c.repeating(), 0);
+}
+
+#[test]
+fn at_points_gaps_and_the_cursor_are_in_the_monitors_pixels() {
+    let mut c = at_points();
+    // Logical (600, 360), in this tile alone.
+    let ids = c.on_demand(Point::new(1200, 720));
+    assert_eq!(c.bounds(ids[0]), Rect::new(448, 224, 256, 256));
+    c.watch(&[Rect::new(1200, 720, 20, 20)]);
+    assert_eq!(c.due(ms(0)), ids[..1]);
+}
+
+#[test]
+fn at_points_a_tiles_pixels_are_the_images() {
+    let c = at_points();
+    let id = id_at(&c, 224, 224);
+    let a = c.area_px(id);
+    let px: Vec<u8> = (0..a.w * a.h * 4).map(|k| (k % 251) as u8).collect();
+    let src = TileImage {
+        bgra: &px,
+        stride: a.w as usize * 4,
+        width: a.w,
+        height: a.h,
+    };
+    let mut got = Vec::new();
+    c.tile_pixels(id, &src, Point::new(a.x, a.y), &mut got);
+    assert_eq!(got, px);
+}
+
+#[test]
+fn an_image_is_as_large_as_capture_makes_it() {
+    let size = |w, h, scale, capture| {
+        TileCache::new(&monitor(w, h, scale), capture, Params::default(), ms(0))
+            .unwrap()
+            .image_size()
+    };
+    // The monitor's own pixels are never rounded: the laptop panel is 1707 ×
+    // 1067 logical, which 1.5 doesn't bring back to 2560 × 1600.
+    assert_eq!(size(2560, 1600, 1.5, 1.5), (2560, 1600));
+    assert_eq!(size(6016, 3384, 2.0, 1.0), (3008, 1692));
+    assert_eq!(size(1920, 1080, 1.0, 1.0), (1920, 1080));
+    // Scales that can't be count as 1, as a monitor's always did.
+    for bad in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        assert_eq!(size(800, 600, bad, bad), (800, 600), "{bad}");
+        assert_eq!(size(800, 600, 2.0, bad), (400, 300), "{bad}");
     }
 }
 
@@ -430,7 +513,7 @@ fn a_tiles_pixels_from_its_area_are_those_of_the_whole_image() {
             width: w,
             height: h,
         };
-        let c = TileCache::new(&monitor(w, h, scale), Params::default(), ms(0)).unwrap();
+        let c = TileCache::new(&monitor(w, h, scale), scale, Params::default(), ms(0)).unwrap();
         let (mut want, mut got) = (Vec::new(), Vec::new());
         for id in c.ids() {
             pixels::downscale(&whole, scale, c.bounds(id), &mut want);
@@ -532,7 +615,9 @@ fn pass(c: &mut TileCache, screen: &[u8], w: u32, now: u64, detector: &mut Count
                 height: b.h,
             };
             let mut found = Vec::new();
-            detector.detect(&tile, c.scale(), &mut found).unwrap();
+            detector
+                .detect(&tile, c.capture_scale(), &mut found)
+                .unwrap();
             c.store(id, r, hash, found);
         }
     }

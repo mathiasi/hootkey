@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Opening, closing and parking a stream from another thread.
+//! Opening, closing and parking a stream from another thread, and hearing
+//! from it that it ended by itself.
 
 #![forbid(unsafe_code)]
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+
+use hootkey_core::Timestamp;
 
 /// What a stream should do, as its [`Switch`] says.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -38,6 +41,8 @@ struct Inner {
 struct State {
     capture: Capture,
     stopped: bool,
+    /// When the stream last ended by itself, until that is taken.
+    lost: Option<Timestamp>,
 }
 
 impl Switch {
@@ -81,6 +86,20 @@ impl Switch {
 
     pub fn is_stopped(&self) -> bool {
         self.state().stopped
+    }
+
+    /// The stream has ended by itself, or couldn't start, though the switch
+    /// is open: from `at` on it sees nothing, until its next frame.
+    pub fn report_lost(&self, at: Timestamp) {
+        let mut s = self.state();
+        s.lost = s.lost.max(Some(at));
+    }
+
+    /// When the stream last ended by itself, if that is news: it is given
+    /// once. The stream's own calls can't tell in time, since they go on
+    /// waiting for the next frame.
+    pub fn take_lost(&self) -> Option<Timestamp> {
+        self.state().lost.take()
     }
 
     /// Waits up to `timeout` for the switch to be open. True if it is.
@@ -181,6 +200,21 @@ mod tests {
         assert!(s.wait_change(Capture::Parked, Duration::from_secs(5)));
         assert!(start.elapsed() < Duration::from_secs(5));
         t.join().unwrap();
+    }
+
+    #[test]
+    fn a_stream_that_ended_is_news_once_and_the_last_time_counts() {
+        let (stream, engine) = {
+            let s = Switch::new();
+            (s.clone(), s)
+        };
+        assert_eq!(engine.take_lost(), None);
+        stream.report_lost(Timestamp(5));
+        stream.report_lost(Timestamp(9));
+        stream.report_lost(Timestamp(7));
+        assert!(engine.is_open(), "the switch stays as it was set");
+        assert_eq!(engine.take_lost(), Some(Timestamp(9)));
+        assert_eq!(engine.take_lost(), None);
     }
 
     #[test]
