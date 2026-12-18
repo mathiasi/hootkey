@@ -51,6 +51,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use hootkey_core::whole_file::{self, Flush};
 use objc2_core_foundation::{
     CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType,
 };
@@ -398,19 +399,14 @@ fn read_saved(path: &Path) -> Result<Option<Vec<u8>>, String> {
 }
 
 /// Saves where Caps Lock went before, to disk and synced, before anything
-/// changes. Written to a temporary file first, so the file is whole or
-/// absent.
+/// changes. The file is whole or absent.
 fn save(path: &Path, before: Option<i64>) -> Result<(), String> {
-    let temp = path.with_extension("tmp");
     let at = |p: &Path, e: io::Error| format!("{}: {e}", p.display());
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|e| at(dir, e))?;
     }
-    let mut file = fs::File::create(&temp).map_err(|e| at(&temp, e))?;
-    file.write_all(save_form(before).as_bytes())
-        .and_then(|()| file.sync_all())
-        .map_err(|e| at(&temp, e))?;
-    fs::rename(&temp, path).map_err(|e| at(path, e))
+    whole_file::write(path, save_form(before).as_bytes(), Flush::BeforeRename)
+        .map_err(|e| at(path, e))
 }
 
 fn remove(path: &Path) -> Result<(), String> {
@@ -777,17 +773,11 @@ impl RemapLock {
         }
     }
 
-    /// Names `owner` as the run that installs F18 next. Written to a
-    /// temporary file and synced, then renamed over the record, so the
+    /// Names `owner` as the run that installs F18 next, synced to disk. The
     /// record is always a whole name, the old one or the new.
     pub fn set_owner(&self, owner: &str) -> Result<(), String> {
-        let temp = self.record.with_extension("tmp");
-        let at = |p: &Path, e: io::Error| format!("{}: {e}", p.display());
-        let mut file = fs::File::create(&temp).map_err(|e| at(&temp, e))?;
-        file.write_all(owner.as_bytes())
-            .and_then(|()| file.sync_all())
-            .map_err(|e| at(&temp, e))?;
-        fs::rename(&temp, &self.record).map_err(|e| at(&self.record, e))
+        whole_file::write(&self.record, owner.as_bytes(), Flush::BeforeRename)
+            .map_err(|e| format!("{}: {e}", self.record.display()))
     }
 }
 
@@ -1078,6 +1068,7 @@ mod tests {
             "caps-lock-remap-.json",
             "caps-lock-remap-x1.json",
             "caps-lock-remap-3.json.tmp",
+            "caps-lock-remap-4.json.4-0.part",
             "caps-remap.lock",
             "caps-remap.owner",
         ] {

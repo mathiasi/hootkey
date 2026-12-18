@@ -18,6 +18,7 @@ use std::panic::PanicHookInfo;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use hootkey_core::whole_file::{self, Flush};
 use serde::{Deserialize, Serialize};
 
 use crate::paths::Paths;
@@ -107,12 +108,10 @@ impl RunFile {
         self.write()
     }
 
-    /// Through a temporary file, so being killed never leaves half a file.
+    /// Whole or not at all, so being killed never leaves half a file.
     fn write(&self) -> io::Result<()> {
         let text = serde_json::to_string(&self.state).map_err(io::Error::other)?;
-        let tmp = self.path.with_extension("json.tmp");
-        fs::write(&tmp, text)?;
-        fs::rename(&tmp, &self.path)
+        whole_file::write(&self.path, text.as_bytes(), Flush::Later)
     }
 }
 
