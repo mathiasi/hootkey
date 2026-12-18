@@ -26,4 +26,4 @@ Fixes go into `main` and the next release. Older releases don't get them, so upd
 ## Known, and not vulnerabilities
 
 - The Windows build isn't code-signed, and the macOS build isn't notarised. The [README](README.md#installing) says what that means when you install.
-- On macOS, Hootkey asks for Accessibility. On Windows, the released build runs with your own rights, without administrator rights or `uiAccess`. The signed `uiAccess` build in [D-048](docs/decisions/2026-12-03-D-048.md) is one you make and install yourself.
+- On macOS, Hootkey asks for Accessibility and, as optional, for Screen Recording. On Windows, the released build runs with your own rights, without administrator rights or `uiAccess`. The signed `uiAccess` build in [D-048](docs/decisions/2026-12-03-D-048.md) is one you make and install yourself.

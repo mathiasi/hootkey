@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The Mac app (M3 step 6): AppKit's run loop with the menu bar item and the
-//! Accessibility window and, once Accessibility is on, the engine with its
-//! four backends: the event tap ([`MacKeyboard`]), the accessibility worker
-//! ([`MacA11y`]), one overlay panel per display ([`MacOverlay`]) and clicks
-//! ([`MacInjector`]). Beside it runs vision's loop, unless the config says
-//! `vision = "off"`: a capture stream per display ([`MacCapture`]) and one
-//! worker, switched as the power policy says ([`App::apply_power`]). Also
+//! window that asks for permissions and, once Accessibility is on, the engine
+//! with its four backends: the event tap ([`MacKeyboard`]), the accessibility
+//! worker ([`MacA11y`]), one overlay panel per display ([`MacOverlay`]) and
+//! clicks ([`MacInjector`]). Beside it runs vision's loop, unless the config
+//! says `vision = "off"`: a capture stream per display ([`MacCapture`]) and
+//! one worker, switched as the power policy says ([`App::apply_power`]). Also
 //! one Hootkey at a time, its config, logs, invoke lines and run record,
 //! `--measure`, the watchdog, and a normal quit from the menu, `hootkey
 //! quit` or Ctrl+C.
@@ -21,10 +21,11 @@
 //! and wakes Chrome's trees. Pausing, losing Accessibility and quitting end
 //! it, on a thread of its own: it takes up to the messaging timeout.
 //!
-//! Vision needs Screen Recording, which is looked at once a second. Without
-//! it the streams stay stopped and the hints are accessibility's alone. macOS
-//! went on giving a running app its old answer after a switch (M3 step 12),
-//! so a change may only be seen at the next start.
+//! Vision needs Screen Recording, which is asked for once and looked at once
+//! a second ([`recording`]). Without it the streams stay stopped, the hints
+//! are accessibility's alone, and the menu says so. A stop from macOS's
+//! recording indicator counts as "Pause vision": vision stays off until the
+//! menu switches it on again, or Hootkey restarts.
 //!
 //! What else switches vision (M3.md, the power table): Low Power Mode, heat,
 //! a lock and the displays' sleep come as notifications ([`power`]),
@@ -44,7 +45,8 @@ use dispatch2::{DispatchQueue, DispatchTime};
 use hootkey_a11y::mac::{
     Composed, Config as A11yConfig, MacA11y, WalkReport, exe_of, front_exe, seconds_since_input,
 };
-use hootkey_capture::mac::{MacCapture, allowed as screen_recording};
+use hootkey_capture::Refusal;
+use hootkey_capture::mac::{self as capture, MacCapture};
 use hootkey_core::{GlobalPoint, Monitor, MonitorId, Timestamp};
 use hootkey_engine::power::{PowerInputs, VisionMode};
 use hootkey_engine::vision::{Options as VisionOptions, Vision};
@@ -64,15 +66,16 @@ use objc2_app_kit::{
 };
 use objc2_foundation::NSPoint;
 
-use super::access::AccessWindow;
+use super::access::{AccessWindow, Answer};
 use super::clicks::{self, Checks};
 use super::displays::{self, SETTLE, Settle, Watch};
 use super::front::{self, Front};
 use super::guard::{self, Guard};
 use super::hint_dump;
-use super::measure::{self, Measure};
+use super::measure::Measure;
 use super::menu::{Command, MenuBar, State};
 use super::power::{self, Change, Power};
+use super::recording::{self, Asks, Recording};
 use super::walks::{WalkStats, what_name};
 use super::watched::{self, Slot, Watching};
 use super::{qos, signals, timer};
@@ -175,17 +178,19 @@ struct App {
     /// Made once the run loop runs, as tray-icon asks.
     menu: Option<MenuBar>,
     access: AccessWindow,
+    /// What the window asks for now: nothing while it's away.
+    asks: Asks,
     settle: Settle,
     _displays: Watch,
     /// Another app or Space coming to the front ends the hints (D-064).
     _front: front::Watch,
     _power: power::Watch,
     power: Power,
-    /// The menu's "Pause vision".
+    /// The menu's "Pause vision", or a stop from macOS's recording indicator.
     vision_paused: bool,
     state: State,
     /// Whether Hootkey may record the screen, as of the last second.
-    screen_recording: bool,
+    recording: Recording,
     /// When the tap last sent something: the hotkey, a key or a click while
     /// the hints were up.
     used: Option<Timestamp>,
@@ -298,8 +303,9 @@ fn start_vision(engine: &MacEngine, a11y: &Arc<MacA11y>) -> Result<Vision, Strin
 }
 
 impl App {
-    /// Once the run loop runs: the menu bar item, the Accessibility window
-    /// if it is needed, and the hints if they can start.
+    /// Once the run loop runs: the menu bar item, the window that asks for
+    /// permissions if there is something to ask, and the hints if they can
+    /// start.
     fn launch(&mut self) {
         let commands = |c: Command| {
             // Out of AppKit's menu handling first.
@@ -316,10 +322,102 @@ impl App {
             }
         }
         self.show_vision();
-        if !self.state.trusted {
-            self.access.show(self.mtm);
-        }
+        self.follow_recording();
+        let asks = Asks::at_launch(
+            self.state.trusted,
+            self.recording.on(),
+            recording::asked(&self.paths.recording_asked()),
+            self.settings.vision != VisionMode::Off,
+        );
+        self.ask_for(asks);
         self.start(None);
+    }
+
+    /// Shows the window for `asks`, unless there is nothing to ask.
+    fn ask_for(&mut self, asks: Asks) {
+        self.asks = asks;
+        if asks.any() {
+            self.access.show(asks, self.mtm);
+        }
+    }
+
+    /// What the user did with the window. Either way, Screen Recording isn't
+    /// asked for again if it was in it.
+    fn answered(&mut self, answer: Answer) {
+        tracing::info!(?answer, asks = ?self.asks, "the permissions window");
+        if self.asks.recording
+            && let Err(e) = recording::note_asked(&self.paths.recording_asked())
+        {
+            tracing::warn!("can't remember that Screen Recording was asked for: {e}");
+        }
+        match answer {
+            Answer::Recording => {
+                self.recording = self.recording.wanted();
+                self.follow_recording();
+                self.apply_power(false);
+            }
+            Answer::Closed => self.asks = Asks::default(),
+        }
+    }
+
+    /// Takes out of the window what is on by now, and the window with the
+    /// last of it.
+    fn follow_window(&mut self) {
+        let left = self.asks.left(self.state.trusted, self.recording.on());
+        if left == self.asks {
+            return;
+        }
+        self.asks = left;
+        if left.any() {
+            self.access.update(left, self.mtm);
+        } else {
+            self.access.hide();
+        }
+    }
+
+    /// The menu's line for Screen Recording: while vision is wanted and
+    /// lacks it.
+    fn follow_recording(&mut self) {
+        let wanted = self.settings.vision != VisionMode::Off && !self.vision_paused;
+        let needs_recording = wanted && !self.recording.on();
+        if needs_recording != self.state.needs_recording {
+            self.set_state(State {
+                needs_recording,
+                ..self.state
+            });
+        }
+    }
+
+    /// Looks at whether macOS lets Hootkey record the screen, and at what
+    /// the user's side did to vision's streams since the last look.
+    fn look_at_recording(&mut self) {
+        let mut now = self.recording.told(capture::allowed());
+        let refused = self
+            .running
+            .as_ref()
+            .and_then(|r| r.vision.as_ref())
+            .and_then(Vision::take_refused);
+        match refused {
+            // News only if macOS had said yes before: without that, a new
+            // stream is refused at its start, and the yes may be newer.
+            Some(Refusal::NotAllowed) if self.recording.on() && now.on() => {
+                tracing::info!("macOS says yes to Screen Recording, but refused a stream");
+                now = now.refused();
+            }
+            Some(Refusal::Stopped) if !self.vision_paused => {
+                tracing::info!(
+                    "vision was stopped from macOS's recording indicator, and stays paused until the menu switches it on"
+                );
+                self.vision_paused = true;
+                self.show_vision();
+            }
+            _ => {}
+        }
+        if now.on() != self.recording.on() {
+            tracing::info!(on = now.on(), "Screen Recording");
+        }
+        self.recording = now;
+        self.follow_recording();
     }
 
     fn a11y_config(&self) -> A11yConfig {
@@ -571,7 +669,7 @@ impl App {
             fullscreen: r
                 .fullscreen
                 .map(|(m, since)| (m, now.duration_since(since))),
-            capture_allowed: self.screen_recording,
+            capture_allowed: self.recording.on(),
             // `--measure` has streams of its own, so capture parks as it
             // does without it.
             measuring: false,
@@ -960,17 +1058,9 @@ impl App {
             tracing::info!(on = now.trusted, "Accessibility");
             // A start that failed is tried again.
             now.failed = false;
-            if now.trusted {
-                self.access.hide();
-            }
         }
         if now.secure_input != self.state.secure_input {
             tracing::info!(on = now.secure_input, "secure input");
-        }
-        let recording = screen_recording();
-        if recording != self.screen_recording {
-            tracing::info!(on = recording, "Screen Recording");
-            self.screen_recording = recording;
         }
         let lost = self
             .running
@@ -988,6 +1078,8 @@ impl App {
             // Switched on: the hints start without a restart.
             self.start(None);
         }
+        self.look_at_recording();
+        self.follow_window();
         self.check_fullscreen();
         self.apply_power(false);
         self.ticks += 1;
@@ -1052,6 +1144,7 @@ impl App {
                     paused = self.vision_paused,
                     "vision switched from the menu bar"
                 );
+                self.follow_recording();
                 self.apply_power(false);
                 self.show_vision();
             }
@@ -1066,6 +1159,7 @@ impl App {
                 self.settings = settings;
                 tracing::info!("config reloaded");
                 self.show_vision();
+                self.follow_recording();
                 self.set_state(State {
                     failed: false,
                     bad_config,
@@ -1082,7 +1176,14 @@ impl App {
                 }
             }
             Command::Quit => self.quit("quit from the menu bar"),
-            Command::ShowAccess => self.access.show(self.mtm),
+            Command::ShowAccess => self.ask_for(Asks {
+                accessibility: true,
+                ..self.asks
+            }),
+            Command::ShowRecording => self.ask_for(Asks {
+                recording: true,
+                ..self.asks
+            }),
         }
     }
 
@@ -1133,6 +1234,14 @@ fn on_front_changed(front: Front) {
             app.front_changed(front, at);
             app.apply_power(false);
         });
+    });
+}
+
+/// From the window that asks for permissions, inside AppKit's event handling:
+/// on to the app once that is done.
+fn on_answered(answer: Answer) {
+    DispatchQueue::main().exec_async(move || {
+        with_app(|app| app.answered(answer));
     });
 }
 
@@ -1233,9 +1342,9 @@ pub fn run(measure: bool) -> ExitCode {
     if instance_held {
         log_leftovers(guard::restore_leftovers(&paths, false));
     }
-    if measure && !measure::allowed() {
+    if measure && !capture::allowed() {
         // Lists Hootkey under Screen Recording, switched off.
-        measure::ask();
+        capture::ask();
         tracing::warn!(
             "--measure needs Screen Recording: switch Hootkey on under Privacy & Security, Screen Recording, and start it again"
         );
@@ -1250,10 +1359,11 @@ pub fn run(measure: bool) -> ExitCode {
         failed: false,
         bad_config,
         showing: false,
+        needs_recording: false,
     };
     tracing::info!(on = state.trusted, "Accessibility");
-    let screen_recording = screen_recording();
-    tracing::info!(on = screen_recording, "Screen Recording");
+    let recording = Recording::new(capture::allowed());
+    tracing::info!(on = recording.on(), "Screen Recording");
     // Watched first, so no change is missed in between.
     let power_watch = power::Watch::new(on_power_changed);
     let power = power::now();
@@ -1273,7 +1383,8 @@ pub fn run(measure: bool) -> ExitCode {
         paths,
         settings,
         menu: None,
-        access: AccessWindow::new(mtm),
+        access: AccessWindow::new(mtm, on_answered),
+        asks: Asks::default(),
         settle: Settle::default(),
         _displays: Watch::new(mtm, on_screens_changed),
         _front: front::Watch::new(mtm, on_front_changed),
@@ -1281,7 +1392,7 @@ pub fn run(measure: bool) -> ExitCode {
         power,
         vision_paused: false,
         state,
-        screen_recording,
+        recording,
         used: None,
         ticks: 0,
         run_file,
