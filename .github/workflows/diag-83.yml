@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Temporary, for PR 130: where the overlay's tests crash on this runner.
+name: diag-83
+on:
+  push:
+    branches: [claude/overlay-reset-83-05d22e]
+permissions:
+  contents: read
+jobs:
+  crash:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - run: cargo test -p hootkey-overlay --all-features --locked --no-run
+      - name: Repeat, and print each crash's stacks
+        shell: pwsh
+        run: |
+          $dumps = "$env:RUNNER_TEMP\dumps"; mkdir $dumps | Out-Null
+          $key = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps'
+          New-Item $key -Force | Out-Null
+          Set-ItemProperty $key DumpFolder $dumps
+          Set-ItemProperty $key DumpType 2 -Type DWord
+          Set-ItemProperty $key DumpCount 8 -Type DWord
+          'd3d10warp','d3d11on12','D3D12Core','d3d11','d2d1','dcomp','dxgi' | % { "$_ $((Get-Item C:\Windows\System32\$_.dll).VersionInfo.FileVersionRaw)" }
+          $exe = (Get-ChildItem target\debug\deps\hootkey_overlay-*.exe | Select-Object -First 1).FullName
+          $tests = & $exe --list 2>$null | Select-String '^win::tests::.*: test$' | % { $_.Line -replace ': test$' } |
+            Where-Object { $_ -match 'lost|loss|device|without_a_gpu' }
+          function Repeat([string]$what, [string[]]$a, [int]$n) {
+            $r = 1..$n | ForEach-Object -ThrottleLimit 4 -Parallel {
+              $o = & $using:exe @using:a 2>&1 | Out-String
+              [pscustomobject]@{ Code = $LASTEXITCODE; Out = $o }
+            }
+            $bad = @($r | Where-Object Code -ne 0)
+            '{0}: {1} of {2} failed {3}' -f $what, $bad.Count, $n, (($bad | Group-Object Code | % { "$($_.Name) x$($_.Count)" }) -join ', ')
+            $bad | Select-Object -First 2 | % { ($_.Out -split "`n" | Where-Object { $_ -match 'win::tests|panicked|assert' } | Select-Object -Last 10) -join "`n" }
+          }
+          Repeat 'every test' @('--test-threads', '4') 200
+          foreach ($t in $tests) { Repeat $t @($t, '--exact') 100 }
+          Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='Application Error'} -ErrorAction SilentlyContinue |
+            Select-Object -First 10 | % { ($_.Message -split "`n" | Select-Object -First 8) -join ' | ' }
+          $cdb = 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe'
+          "cdb: $(Test-Path $cdb)"
+          if (Test-Path $cdb) {
+            $sym = "srv*$env:RUNNER_TEMP\sym*https://msdl.microsoft.com/download/symbols;$PWD\target\debug\deps"
+            Get-ChildItem $dumps -Filter *.dmp | Select-Object -First 4 | % {
+              "##### $($_.Name)"
+              & $cdb -z $_.FullName -y $sym -c '.ecxr; r; kn 40; !analyze -v; ~*kn 25; q' 2>&1 | Select-Object -Last 320
+            }
+          }
+          exit 0
