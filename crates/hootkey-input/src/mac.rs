@@ -51,9 +51,11 @@
 //!
 //! With secure input on (a password field has the keyboard), macOS shows a
 //! tap almost no keys, so the hotkey can't work; [`secure_input`] says when.
-//! A remapped Caps Lock would do nothing there either. So the same thread
-//! checks four times a second, and puts the mapping back until secure input
-//! goes off. It also puts the mapping back when Accessibility goes.
+//! A remapped Caps Lock would do nothing there either. So while Caps Lock is
+//! remapped, the same thread checks four times a second, or once a second
+//! after a minute without input (D-un76w), and puts the mapping back until
+//! secure input goes off. It also puts the mapping back when Accessibility
+//! goes.
 
 #![allow(
     unsafe_code,
@@ -76,7 +78,8 @@ use objc2_application_services::{
     AXIsProcessTrusted, AXIsProcessTrustedWithOptions, kAXTrustedCheckOptionPrompt,
 };
 use objc2_core_foundation::{
-    CFBoolean, CFDictionary, CFMachPort, CFRetained, CFRunLoop, CFString, kCFRunLoopDefaultMode,
+    CFBoolean, CFDictionary, CFMachPort, CFRetained, CFRunLoop, CFRunLoopSource,
+    CFRunLoopSourceContext, CFString, kCFRunLoopDefaultMode,
 };
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventMask, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
@@ -171,6 +174,18 @@ pub fn secure_input() -> bool {
     unsafe { IsSecureEventInputEnabled() != 0 }
 }
 
+/// The time since the last input of any kind; none if the system's answer
+/// makes no sense, so that the Mac counts as in use.
+fn input_idle() -> Duration {
+    /// `kCGAnyInputEventType`.
+    const ANY_INPUT: u32 = !0;
+    let seconds = CGEventSource::seconds_since_last_event_type(
+        CGEventSourceStateID::CombinedSessionState,
+        CGEventType(ANY_INPUT),
+    );
+    Duration::try_from_secs_f64(seconds).unwrap_or_default()
+}
+
 /// The Mac key codes the system counts as down, of the ones a keyboard has.
 /// For checking that nothing is left stuck.
 pub fn keys_down() -> Vec<u16> {
@@ -235,7 +250,6 @@ struct Status {
     reenabled_unix_ms: AtomicU64,
     /// The keyboard type of the newest key event, or -1 before the first.
     keyboard_type: AtomicI64,
-    stop: AtomicBool,
     counts: Counts,
 }
 
@@ -246,7 +260,6 @@ impl Status {
             reenabled: AtomicU64::new(0),
             reenabled_unix_ms: AtomicU64::new(0),
             keyboard_type: AtomicI64::new(-1),
-            stop: AtomicBool::new(false),
             counts: Counts::default(),
         }
     }
@@ -392,13 +405,75 @@ fn unix_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0))
 }
 
-/// The tap thread's run loop, so another thread can stop it.
+/// Runs a tap thread's run loop until another thread stops it, whenever that
+/// is. `CFRunLoopStop` alone does nothing to a run loop that isn't running
+/// yet, so a thread stopped just before would have to look now and then. A
+/// signalled source stays signalled until its run loop handles it, so this
+/// one sleeps until there is an event or a stop.
 #[derive(Clone)]
-struct RunLoopRef(CFRetained<CFRunLoop>);
+struct StopSignal {
+    stopped: Arc<AtomicBool>,
+    run_loop: CFRetained<CFRunLoop>,
+    source: CFRetained<CFRunLoopSource>,
+}
 
-// SAFETY: other threads only call `CFRunLoopStop` through it, which Core
-// Foundation allows from any thread.
-unsafe impl Send for RunLoopRef {}
+// SAFETY: other threads only call `CFRunLoopSourceSignal` and
+// `CFRunLoopWakeUp` through it, which Core Foundation allows from any thread,
+// as it does retain and release.
+unsafe impl Send for StopSignal {}
+
+impl StopSignal {
+    /// For the calling thread's run loop.
+    fn new() -> Option<Self> {
+        let run_loop = CFRunLoop::current()?;
+        let mut context = CFRunLoopSourceContext {
+            version: 0,
+            info: ptr::null_mut(),
+            retain: None,
+            release: None,
+            copyDescription: None,
+            equal: None,
+            hash: None,
+            schedule: None,
+            cancel: None,
+            perform: Some(on_stop),
+        };
+        // SAFETY: a valid version 0 context, which the call copies.
+        let source = unsafe { CFRunLoopSource::new(None, 0, &raw mut context) }?;
+        // SAFETY: a constant of Core Foundation's.
+        run_loop.add_source(Some(&source), unsafe { kCFRunLoopDefaultMode });
+        Some(Self {
+            stopped: Arc::default(),
+            run_loop,
+            source,
+        })
+    }
+
+    /// Ends [`Self::run`], also if it hasn't begun yet. From any thread.
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.source.signal();
+        self.run_loop.wake_up();
+    }
+
+    /// Runs the run loop until [`Self::stop`]. On the thread that made this.
+    fn run(&self) {
+        // SAFETY: a constant of Core Foundation's.
+        let mode = unsafe { kCFRunLoopDefaultMode };
+        while !self.stopped.load(Ordering::Acquire) {
+            // So long that Core Foundation sets no timer for it.
+            CFRunLoop::run_in_mode(mode, 1e9, false);
+        }
+        self.source.invalidate();
+    }
+}
+
+/// The stop source's callback, on the run loop's thread.
+unsafe extern "C-unwind" fn on_stop(_: *mut c_void) {
+    if let Some(run_loop) = CFRunLoop::current() {
+        run_loop.stop();
+    }
+}
 
 type Waker = Arc<dyn Fn() + Send + Sync>;
 
@@ -448,7 +523,7 @@ pub struct MacKeyboard {
     events: Option<Sender<HookEvent>>,
     kinds: Arc<KindTable>,
     status: Arc<Status>,
-    thread: Option<(RunLoopRef, JoinHandle<()>)>,
+    thread: Option<(StopSignal, JoinHandle<()>)>,
     /// The Accessibility check's thread, which ends when its sender goes.
     trust: Option<(Sender<()>, JoinHandle<()>)>,
     /// Where a remap saves the original mapping, for the app's guard to put
@@ -683,9 +758,8 @@ impl KeyboardGrab for MacKeyboard {
             drop(quit);
             let _ = handle.join();
         }
-        if let Some((run_loop, handle)) = self.thread.take() {
-            self.status.stop.store(true, Ordering::Release);
-            run_loop.0.stop();
+        if let Some((tap, handle)) = self.thread.take() {
+            tap.stop();
             let _ = handle.join();
         }
         self.end_remap();
@@ -704,7 +778,6 @@ impl MacKeyboard {
             Some(link) => (Some(link.toggle), link.mapped, link.lifts),
             None => (None, Arc::default(), Arc::default()),
         };
-        self.status.stop.store(false, Ordering::Release);
         self.events = Some(events.clone());
         let grab = GrabState::new(hotkey, self.grabbed.clone());
         let waker = self.waker.clone();
@@ -734,15 +807,15 @@ impl MacKeyboard {
             })
             .map_err(|e| InputError::Os(format!("spawning the tap thread: {e}")))?;
         match ready_rx.recv() {
-            Ok(Ok(run_loop)) => {
-                self.thread = Some((run_loop.clone(), spawned));
+            Ok(Ok(tap)) => {
+                self.thread = Some((tap.clone(), spawned));
                 let (quit, quitting) = channel();
                 let status = self.status.clone();
                 let grabbed = self.grabbed.clone();
                 let remap = self.remap.clone();
                 let trust = thread::Builder::new()
                     .name("hootkey-keys-trust".into())
-                    .spawn(move || watch(&status, &grabbed, &run_loop, &remap, &quitting));
+                    .spawn(move || watch(&status, &grabbed, &tap, &remap, &quitting));
                 match trust {
                     Ok(handle) => {
                         self.trust = Some((quit, handle));
@@ -774,29 +847,67 @@ impl Drop for MacKeyboard {
     }
 }
 
-/// How often secure input is checked while Caps Lock is F18.
-const WATCH_EVERY: Duration = Duration::from_millis(250);
-/// Accessibility is checked at every fourth look: once a second.
-const TRUST_EVERY: u32 = 4;
+/// How often the watch looks for secure input while Caps Lock is F18 and the
+/// Mac is in use.
+const SECURE_EVERY: Duration = Duration::from_millis(250);
+/// After this long with no input, the Mac isn't in use (D-un76w): the same
+/// time as `power::IDLE`, after which capture parks.
+const IDLE: Duration = Duration::from_secs(60);
+/// How often the watch checks Accessibility.
+const TRUST_EVERY: Duration = Duration::from_secs(1);
+
+/// When the watch looks, and at which looks it checks Accessibility.
+#[derive(Default)]
+struct Looks {
+    since_trust: Duration,
+}
+
+impl Looks {
+    /// How long until the next look, given the time since the last input.
+    /// Each look wakes the processor. So without a remapped Caps Lock to
+    /// follow secure input for, or with nobody there to press it, there is
+    /// one only when Accessibility is due.
+    fn every(remapped: bool, input_idle: Duration) -> Duration {
+        if remapped && input_idle < IDLE {
+            SECURE_EVERY
+        } else {
+            TRUST_EVERY
+        }
+    }
+
+    /// Counts a look made after `waited`. True if it checks Accessibility.
+    fn trust_due(&mut self, waited: Duration) -> bool {
+        self.since_trust += waited;
+        let due = self.since_trust >= TRUST_EVERY;
+        if due {
+            self.since_trust = Duration::ZERO;
+        }
+        due
+    }
+}
 
 /// The Accessibility check's thread, until `quit` goes.
 /// - Once a second it checks Accessibility. When Hootkey is no longer
 ///   allowed, the grab ends, the tap's thread is stopped, which removes the
 ///   tap, and Caps Lock is put back.
 /// - Four times a second, while Caps Lock is F18, it puts Caps Lock back
-///   while secure input is on, and maps it again after.
+///   while secure input is on, and maps it again after. After a minute
+///   without input, it looks once a second.
 fn watch(
     status: &Status,
     grabbed: &AtomicBool,
-    tap: &RunLoopRef,
+    tap: &StopSignal,
     remap: &Mutex<Option<CapsRemap>>,
     quit: &Receiver<()>,
 ) {
-    let mut looks = 0u32;
+    let mut looks = Looks::default();
     let mut failed = None;
-    while let Err(RecvTimeoutError::Timeout) = quit.recv_timeout(WATCH_EVERY) {
-        looks = looks.wrapping_add(1);
-        if looks.is_multiple_of(TRUST_EVERY) {
+    loop {
+        let wait = Looks::every(lock(remap).is_some(), input_idle());
+        let Err(RecvTimeoutError::Timeout) = quit.recv_timeout(wait) else {
+            return;
+        };
+        if looks.trust_due(wait) {
             let start = Instant::now();
             let trusted = accessibility_trusted();
             status
@@ -806,8 +917,7 @@ fn watch(
             if !trusted {
                 grabbed.store(false, Ordering::Release);
                 status.set(TapState::LostAccess);
-                status.stop.store(true, Ordering::Release);
-                tap.0.stop();
+                tap.stop();
                 if let Some(remap) = lock(remap).take() {
                     put_back(remap);
                 }
@@ -893,7 +1003,7 @@ fn switch_caps_lock(requests: &Receiver<u64>, remap: &Mutex<Option<CapsRemap>>) 
 
 /// The tap's thread: makes the tap, runs it until it is stopped, then
 /// removes it.
-fn run_tap(ctx: &TapContext, ready: &Sender<Result<RunLoopRef, InputError>>) {
+fn run_tap(ctx: &TapContext, ready: &Sender<Result<StopSignal, InputError>>) {
     let mask: CGEventMask = (1 << CGEventType::KeyDown.0)
         | (1 << CGEventType::KeyUp.0)
         | (1 << CGEventType::FlagsChanged.0);
@@ -914,9 +1024,10 @@ fn run_tap(ctx: &TapContext, ready: &Sender<Result<RunLoopRef, InputError>>) {
         let _ = ready.send(Err(InputError::NotAllowed));
         return;
     };
-    let (Some(source), Some(run_loop)) = (
+    let (Some(source), Some(run_loop), Some(stop)) = (
         CFMachPort::new_run_loop_source(None, Some(&port), 0),
         CFRunLoop::current(),
+        StopSignal::new(),
     ) else {
         port.invalidate();
         let _ = ready.send(Err(InputError::Os("no run loop for the tap".into())));
@@ -928,10 +1039,8 @@ fn run_tap(ctx: &TapContext, ready: &Sender<Result<RunLoopRef, InputError>>) {
     let _ = ctx.port.set(port.clone());
     CGEvent::tap_enable(&port, true);
     ctx.status.set(TapState::Running);
-    if ready.send(Ok(RunLoopRef(run_loop.clone()))).is_ok() {
-        while !ctx.status.stop.load(Ordering::Acquire) {
-            CFRunLoop::run_in_mode(mode, 1.0, false);
-        }
+    if ready.send(Ok(stop.clone())).is_ok() {
+        stop.run();
     }
     CGEvent::tap_enable(&port, false);
     run_loop.remove_source(Some(&source), mode);
@@ -1381,8 +1490,7 @@ pub struct ClickSeen {
 /// a [`MouseReport`] while the keyboard is grabbed (D-064); the rest pass
 /// unread. It never holds an event up, and it sees no mouse moves.
 pub struct ClickWatch {
-    stop: Arc<AtomicBool>,
-    thread: Option<(RunLoopRef, JoinHandle<()>)>,
+    thread: Option<(StopSignal, JoinHandle<()>)>,
 }
 
 impl std::fmt::Debug for ClickWatch {
@@ -1408,8 +1516,6 @@ impl ClickWatch {
         if !accessibility_trusted() {
             return Err(InputError::NotAllowed);
         }
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopping = stop.clone();
         let (ready_tx, ready_rx) = channel();
         let spawned = thread::Builder::new()
             .name("hootkey-clicks".into())
@@ -1420,13 +1526,12 @@ impl ClickWatch {
                     me: i64::from(std::process::id()),
                     port: OnceCell::new(),
                 };
-                run_watch(&ctx, &ready_tx, &stopping);
+                run_watch(&ctx, &ready_tx);
             })
             .map_err(|e| InputError::Os(format!("spawning the click watch: {e}")))?;
         match ready_rx.recv() {
-            Ok(Ok(run_loop)) => Ok(Self {
-                stop,
-                thread: Some((run_loop, spawned)),
+            Ok(Ok(stop)) => Ok(Self {
+                thread: Some((stop, spawned)),
             }),
             Ok(Err(e)) => {
                 let _ = spawned.join();
@@ -1442,19 +1547,14 @@ impl ClickWatch {
 
 impl Drop for ClickWatch {
     fn drop(&mut self) {
-        if let Some((run_loop, handle)) = self.thread.take() {
-            self.stop.store(true, Ordering::Release);
-            run_loop.0.stop();
+        if let Some((stop, handle)) = self.thread.take() {
+            stop.stop();
             let _ = handle.join();
         }
     }
 }
 
-fn run_watch(
-    ctx: &WatchContext,
-    ready: &Sender<Result<RunLoopRef, InputError>>,
-    stop: &AtomicBool,
-) {
+fn run_watch(ctx: &WatchContext, ready: &Sender<Result<StopSignal, InputError>>) {
     let mask: CGEventMask = [
         CGEventType::LeftMouseDown,
         CGEventType::LeftMouseUp,
@@ -1483,9 +1583,10 @@ fn run_watch(
         let _ = ready.send(Err(InputError::NotAllowed));
         return;
     };
-    let (Some(source), Some(run_loop)) = (
+    let (Some(source), Some(run_loop), Some(stop)) = (
         CFMachPort::new_run_loop_source(None, Some(&port), 0),
         CFRunLoop::current(),
+        StopSignal::new(),
     ) else {
         port.invalidate();
         let _ = ready.send(Err(InputError::Os(
@@ -1498,10 +1599,8 @@ fn run_watch(
     run_loop.add_source(Some(&source), mode);
     let _ = ctx.port.set(port.clone());
     CGEvent::tap_enable(&port, true);
-    if ready.send(Ok(RunLoopRef(run_loop.clone()))).is_ok() {
-        while !stop.load(Ordering::Acquire) {
-            CFRunLoop::run_in_mode(mode, 1.0, false);
-        }
+    if ready.send(Ok(stop.clone())).is_ok() {
+        stop.run();
     }
     CGEvent::tap_enable(&port, false);
     run_loop.remove_source(Some(&source), mode);
@@ -1584,6 +1683,93 @@ fn scroll_moves(deltas: [i64; 4]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs `body` with a stop signal on a thread of its own, and gives the
+    /// signal and what `body` returns, once it does.
+    fn on_a_run_loop<T: Send + 'static>(
+        body: impl FnOnce(&StopSignal) -> T + Send + 'static,
+    ) -> (StopSignal, Receiver<T>) {
+        let (ready, made) = channel();
+        let (done, returned) = channel();
+        thread::spawn(move || {
+            let stop = StopSignal::new().unwrap();
+            ready.send(stop.clone()).unwrap();
+            let _ = done.send(body(&stop));
+        });
+        (made.recv().unwrap(), returned)
+    }
+
+    const SOON: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn a_stop_just_before_the_run_loop_runs_is_not_lost() {
+        // As if it came right after `run` saw that there was none yet.
+        let (_, returned) = on_a_run_loop(|stop| {
+            stop.stop();
+            let start = Instant::now();
+            // SAFETY: a constant of Core Foundation's.
+            CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, 4.0, false);
+            start.elapsed()
+        });
+        let ran = returned.recv_timeout(SOON).unwrap();
+        assert!(ran < Duration::from_secs(2), "ran on for {ran:?}");
+    }
+
+    #[test]
+    fn a_stop_ends_a_run_loop_that_sleeps() {
+        let (stop, returned) = on_a_run_loop(StopSignal::run);
+        assert!(
+            returned.recv_timeout(Duration::from_millis(1500)).is_err(),
+            "it stopped by itself"
+        );
+        stop.stop();
+        assert!(returned.recv_timeout(SOON).is_ok());
+        // As when Accessibility goes and then the app quits.
+        stop.stop();
+    }
+
+    #[test]
+    fn a_stop_ends_the_run_loop_whenever_it_comes() {
+        for i in 0..400 {
+            let (stop, returned) = on_a_run_loop(StopSignal::run);
+            // From before the run loop runs to a little after it began.
+            let until = Instant::now() + Duration::from_micros(i / 4);
+            while Instant::now() < until {
+                std::hint::spin_loop();
+            }
+            stop.stop();
+            assert!(returned.recv_timeout(SOON).is_ok(), "round {i} ran on");
+        }
+    }
+
+    const IN_USE: Duration = Duration::from_millis(59_999);
+
+    #[test]
+    fn the_watch_looks_four_times_a_second_only_for_a_remapped_caps_lock_in_use() {
+        let (quick, slow) = (Duration::from_millis(250), Duration::from_secs(1));
+        assert_eq!(Looks::every(true, Duration::ZERO), quick);
+        assert_eq!(Looks::every(true, IN_USE), quick);
+        assert_eq!(Looks::every(true, Duration::from_secs(60)), slow);
+        assert_eq!(Looks::every(false, Duration::ZERO), slow);
+        assert_eq!(Looks::every(false, Duration::from_secs(60)), slow);
+    }
+
+    #[test]
+    fn the_watch_checks_accessibility_once_a_second_at_either_pace() {
+        let mut l = Looks::default();
+        let mut due = |remapped, idle, looks: usize| -> Vec<bool> {
+            (0..looks)
+                .map(|_| l.trust_due(Looks::every(remapped, idle)))
+                .collect()
+        };
+        let second = [false, false, false, true];
+        assert_eq!(due(true, IN_USE, 8), [second, second].concat());
+        assert_eq!(due(true, IDLE, 3), [true; 3]);
+        // Going idle in the middle of a second doesn't put the check off.
+        assert_eq!(due(true, IN_USE, 2), [false; 2]);
+        assert_eq!(due(true, IDLE, 2), [true; 2]);
+        assert_eq!(due(false, IN_USE, 3), [true; 3]);
+    }
 
     #[test]
     fn only_a_scroll_that_moves_counts() {
