@@ -57,6 +57,8 @@ pub struct State {
     /// A config value couldn't be used, and its default is; the log says
     /// which.
     pub bad_config: bool,
+    /// Accessibility's worker or vision's panicked, and isn't restarted yet.
+    pub worker_panicked: bool,
     /// Hints are up.
     pub showing: bool,
     /// Vision is wanted, and Screen Recording is off. Only the menu says so.
@@ -75,7 +77,7 @@ impl State {
     /// What the owl shows: a dot when the user has something to do, closed
     /// eyes when the hotkey can't work, filled in while hints are up.
     pub fn look(self) -> Look {
-        if !self.trusted || self.failed || self.bad_config {
+        if !self.trusted || self.failed || self.worker_panicked || self.bad_config {
             Look::Attention
         } else if self.paused || self.secure_input {
             Look::Off
@@ -91,6 +93,8 @@ impl State {
             "Hootkey: Accessibility is off"
         } else if self.failed {
             "Hootkey: the hints couldn't start; the log says why"
+        } else if self.worker_panicked {
+            "Hootkey: part of it stopped working; \"Reload config\" starts it again"
         } else if self.bad_config {
             "Hootkey: a value in config.toml is wrong; the log says which"
         } else if self.secure_input {
@@ -298,6 +302,7 @@ mod tests {
             secure_input: false,
             failed: false,
             bad_config: false,
+            worker_panicked: false,
             showing: false,
             needs_recording: false,
         };
@@ -356,9 +361,27 @@ mod tests {
             "Hootkey: a value in config.toml is wrong; the log says which"
         );
 
+        let worker_panicked = State {
+            worker_panicked: true,
+            ..bad_config
+        };
+        assert_eq!(worker_panicked.look(), Look::Attention);
+        assert_eq!(
+            worker_panicked.tooltip(),
+            "Hootkey: part of it stopped working; \"Reload config\" starts it again"
+        );
+        assert_eq!(
+            State {
+                worker_panicked: true,
+                ..fine
+            }
+            .look(),
+            Look::Attention
+        );
+
         let failed = State {
             failed: true,
-            ..bad_config
+            ..worker_panicked
         };
         assert_eq!(failed.look(), Look::Attention);
         assert_eq!(

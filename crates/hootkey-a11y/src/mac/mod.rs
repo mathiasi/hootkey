@@ -800,6 +800,15 @@ impl MacA11y {
         Some((monitor, desk::exe_of(pid).to_string()))
     }
 
+    /// Whether the worker's thread has ended, which before this is dropped
+    /// only a panic does. Snapshots are composed from its last walks from
+    /// then on, so what changed since is missing or out of place, and while
+    /// the window it was walking is in front, each waits for its deadline.
+    /// Only another provider walks again.
+    pub fn worker_panicked(&self) -> bool {
+        self.worker.as_ref().is_some_and(JoinHandle::is_finished)
+    }
+
     /// The background compositions since the last call, for the log.
     pub fn take_gap_stats(&self) -> GapStats {
         std::mem::take(&mut *lock(&self.gap_stats))

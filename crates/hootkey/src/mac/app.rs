@@ -83,6 +83,7 @@ use crate::config::{self, Settings};
 use crate::exits::{self, RunFile};
 use crate::invokes::{Composing, Ended, Invoke, Lines, MarkerSeen, Target, action_name};
 use crate::paths::Paths;
+use crate::workers::{Next, Restarts};
 use crate::{instance, logging, vision};
 
 type MacEngine = Engine<Arc<MacA11y>, MacInjector, MacOverlay, MacKeyboard, NoGaze, MacLayout>;
@@ -153,6 +154,9 @@ struct Running {
     tap_off_logged: u64,
     /// The display a full-screen app is in front on, since when.
     fullscreen: Option<(MonitorId, Timestamp)>,
+    /// A worker panicked too soon after the last restart for it, so the menu
+    /// bar says so ([`App::check_workers`]).
+    worker_panicked: bool,
 }
 
 /// An invoke whose hints are up, until a click or cancel ends it.
@@ -239,6 +243,8 @@ struct App {
     /// may be running, whose remap a leftover scan could take for an ended
     /// run's, so neither the scan nor a remap is done.
     instance_held: bool,
+    /// Restarts for a worker that panicked.
+    restarts: Restarts,
 }
 
 /// Logs what was done with each remap of Caps Lock left over. Says whether
@@ -629,6 +635,7 @@ impl App {
             _clicks: clicks,
             tap_off_logged: 0,
             fullscreen: None,
+            worker_panicked: false,
         })
     }
 
@@ -737,9 +744,13 @@ impl App {
         }
     }
 
-    /// Starts the hints again, with the same provider.
+    /// Starts the hints again, with the same provider unless its worker
+    /// panicked.
     fn restart(&mut self) {
-        let kept = self.stop();
+        let mut kept = self.stop();
+        if let Some(dead) = kept.take_if(|a11y| a11y.worker_panicked()) {
+            self.retire(dead);
+        }
         self.start(kept);
     }
 
@@ -1061,6 +1072,7 @@ impl App {
         let mut now = State {
             trusted: accessibility_trusted(),
             secure_input: secure_input(),
+            worker_panicked: self.running.as_ref().is_some_and(|r| r.worker_panicked),
             ..self.state
         };
         if now.trusted != self.state.trusted {
@@ -1097,9 +1109,48 @@ impl App {
         }
     }
 
+    /// Restarts the hints if accessibility's worker or vision's panicked, or
+    /// has the menu bar say so ([`crate::workers`]).
+    fn check_workers(&mut self) {
+        let Some(r) = &mut self.running else {
+            return;
+        };
+        let accessibility = r.a11y.worker_panicked();
+        let vision = r.vision.as_ref().is_some_and(Vision::worker_panicked);
+        if !accessibility && !vision {
+            return;
+        }
+        // A restart would take them down, and the rest of a label would go to
+        // the app in front. The next minute does it.
+        if r.engine.is_showing() {
+            return;
+        }
+        match self.restarts.panicked(Instant::now()) {
+            Next::Restart => {
+                tracing::error!(
+                    accessibility,
+                    vision,
+                    "a worker panicked, as exits.jsonl says; restarting the hints"
+                );
+                self.restart();
+            }
+            Next::Show => {
+                if !r.worker_panicked {
+                    tracing::error!(
+                        accessibility,
+                        vision,
+                        "a worker panicked again soon after a restart, so the next one waits"
+                    );
+                }
+                // The next tick shows it.
+                r.worker_panicked = true;
+            }
+        }
+    }
+
     /// Once a minute: the walk summary, the tap's and vision's numbers, that
-    /// this run is still alive, and the power signals read again, in case a
-    /// notification was missed.
+    /// this run is still alive, whether the workers are, and the power signals
+    /// read again, in case a notification was missed.
     fn minute(&mut self) {
         self.set_power(power::now());
         self.log_walks();
@@ -1115,6 +1166,7 @@ impl App {
         {
             tracing::warn!("can't update run.json: {e}");
         }
+        self.check_workers();
     }
 
     fn log_walks(&mut self) {
@@ -1372,6 +1424,7 @@ pub fn run(measure: bool) -> ExitCode {
         secure_input: secure_input(),
         failed: false,
         bad_config,
+        worker_panicked: false,
         showing: false,
         needs_recording: false,
     };
@@ -1434,6 +1487,7 @@ pub fn run(measure: bool) -> ExitCode {
         stopping: Vec::new(),
         caps_guard: None,
         instance_held,
+        restarts: Restarts::default(),
     };
     APP.with(|a| *a.borrow_mut() = Some(app));
 

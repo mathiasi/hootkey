@@ -260,9 +260,11 @@ impl Drop for Raise {
 }
 
 /// Finds one element per tile, counts its searches, and keeps the scale it
-/// was last given, and whether the worker was raised at each search.
+/// was last given, and whether the worker was raised at each search. Panics
+/// instead once `panics` is set.
 #[derive(Clone, Default)]
 struct Counting {
+    panics: Arc<AtomicBool>,
     searches: Arc<AtomicUsize>,
     scale: Arc<Mutex<Option<f32>>>,
     raises: Raises,
@@ -281,6 +283,7 @@ impl Detector for Counting {
         out: &mut Vec<Detection>,
     ) -> Result<(), DetectError> {
         tile.check()?;
+        assert!(!self.panics.load(Ordering::Relaxed), "the test's panic");
         self.searches.fetch_add(1, Ordering::Relaxed);
         *lock(&self.scale) = Some(scale);
         lock(&self.raised).push(self.raises.lasts());
@@ -1722,4 +1725,38 @@ fn no_raise_outlives_the_worker() {
     ask(&h, Duration::ZERO);
     h.snapshot(MonitorId(1), None);
     assert_eq!(raises.counts(), (1, 1));
+}
+
+#[test]
+fn after_the_worker_panicked_the_hotkey_gets_what_was_found_before_without_a_wait() {
+    let mut rig = Rig::new(&[1], false, MockA11y::new());
+    let raises = rig.detector.raises.clone();
+    let h = rig.vision.handle();
+    let mut frames = 0;
+    rig.first_image(1);
+    rig.frames(&mut frames, 1);
+    let before = rig.hotkey();
+    assert_eq!(before.boxes.len(), 24);
+    assert!(!rig.vision.worker_panicked());
+
+    // In the middle of the hotkey's answer, then before the next one. Either
+    // would wait for `LONG`.
+    rig.detector.panics.store(true, Ordering::Relaxed);
+    rig.change(1, SCREEN, 90);
+    rig.frames(&mut frames, 2);
+    let start = Instant::now();
+    for _ in 0..2 {
+        ask(&h, LONG);
+        let after = h.snapshot(MonitorId(1), None);
+        assert_eq!(after.boxes, before.boxes);
+        let r = after.refresh.unwrap();
+        assert_eq!((r.wanted, r.late), (24, 24), "{r:?}");
+        assert!(until(|| rig.vision.worker_panicked()));
+    }
+    assert!(
+        start.elapsed() < LONG / 2,
+        "waited for a worker that's gone"
+    );
+    // The second didn't raise it.
+    assert_eq!(raises.counts(), (2, 2));
 }

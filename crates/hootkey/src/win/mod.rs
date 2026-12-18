@@ -28,6 +28,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::{self, JoinHandle, Thread};
+use std::time::Instant;
 
 use hootkey_a11y::win::{
     Composed, Config as A11yConfig, WalkReport, WinA11y, foreground_exe, foreground_window,
@@ -51,6 +52,7 @@ use crate::invokes::{
     ChoiceRecord, Composing, Ended, Invoke, Lines, MarkerSeen, Target, action_name,
 };
 use crate::paths::Paths;
+use crate::workers::{Next, Restarts};
 use crate::{logging, vision};
 use calibrate::Calibrate;
 use measure::marker_tap;
@@ -78,6 +80,8 @@ const TIMER_NOTE: usize = 6;
 /// A while after calibration's note went up: was it drawn?
 const TIMER_NOTE_DRAWN: usize = 7;
 const LABEL_LEN_WARMED: usize = 3;
+/// For the tray, while a worker that panicked isn't restarted yet.
+const WORKER_PANICKED: &str = "part of it stopped working; \"Reload config\" starts it again";
 /// Pixels are read on the overlay's device for each monitor (D-034, D-036),
 /// not on a device of their own.
 const READ_ON_OVERLAY: bool = true;
@@ -136,6 +140,9 @@ struct Running {
     /// The monitor a full-screen app is in front on, since when. Its
     /// overlay is suspended (D-011).
     fullscreen: Option<(MonitorId, Timestamp)>,
+    /// A worker panicked too soon after the last restart for it, so the tray
+    /// says so ([`App::check_workers`]).
+    worker_panicked: bool,
 }
 
 /// An invoke whose hints are up, until a click or cancel ends it.
@@ -222,6 +229,8 @@ struct App {
     watched: watched::Slot,
     /// The watchdog's thread, for the hook's waker to wake at a grab.
     watchdog: Option<Thread>,
+    /// Restarts for a worker that panicked.
+    restarts: Restarts,
 }
 
 /// The window an action went to, for its log line.
@@ -329,9 +338,11 @@ impl App {
     fn show_state(&self) {
         let on = self.settings.gaze;
         let ask = gaze::calibration_ask(on, self.gaze_check.as_ref());
+        let stopped = self.running.as_ref().is_some_and(|r| r.worker_panicked);
         let problem = self
             .problem
             .as_deref()
+            .or(stopped.then_some(WORKER_PANICKED))
             .or(self.config_problem.as_deref())
             .or(self.gaze_unsaved.as_deref())
             .or(self.gaze_problem.as_deref())
@@ -510,6 +521,7 @@ impl App {
             a11y,
             vision,
             fullscreen: None,
+            worker_panicked: false,
         })
     }
 
@@ -883,7 +895,48 @@ impl App {
         vision::log_minute(v, g.composed, g.time);
     }
 
-    /// Once a minute: the walk summary, and that this run is still alive.
+    /// Restarts the hints if accessibility's worker or vision's panicked, or
+    /// has the tray say so ([`crate::workers`]).
+    fn check_workers(&mut self) {
+        let Some(r) = &mut self.running else {
+            return;
+        };
+        let accessibility = r.a11y.worker_panicked();
+        let vision = r.vision.as_ref().is_some_and(Vision::worker_panicked);
+        if !accessibility && !vision {
+            return;
+        }
+        // A restart would take them down, and the rest of a label would go to
+        // the app in front. The next minute does it.
+        if r.engine.is_showing() || self.calibrate.is_some() {
+            return;
+        }
+        match self.restarts.panicked(Instant::now()) {
+            Next::Restart => {
+                tracing::error!(
+                    accessibility,
+                    vision,
+                    "a worker panicked, as exits.jsonl says; restarting hints"
+                );
+                self.stop();
+                self.start();
+            }
+            Next::Show => {
+                if !r.worker_panicked {
+                    tracing::error!(
+                        accessibility,
+                        vision,
+                        "a worker panicked again soon after a restart, so the next one waits"
+                    );
+                }
+                r.worker_panicked = true;
+                self.show_state();
+            }
+        }
+    }
+
+    /// Once a minute: the walk summary, that this run is still alive, and
+    /// whether the workers are.
     fn minute(&mut self) {
         self.log_walks();
         self.log_vision();
@@ -893,6 +946,7 @@ impl App {
         {
             tracing::warn!("can't update run.json: {e}");
         }
+        self.check_workers();
     }
 
     fn record_end(&mut self, why: &str) {
@@ -1180,6 +1234,7 @@ pub fn run(measure: bool) -> ExitCode {
         checks: 0,
         watched,
         watchdog,
+        restarts: Restarts::default(),
     };
     // Before the first start, so Hootkey never starts on a locked session.
     app.watch_session();
