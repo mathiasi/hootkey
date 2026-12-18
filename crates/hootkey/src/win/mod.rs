@@ -956,6 +956,14 @@ fn on_message(window: AppWindow, message: Message) {
         Message::Beat => watched::answer(),
         #[cfg(feature = "stall")]
         Message::Stall => stall(),
+        #[cfg(feature = "device-loss")]
+        Message::LoseDevice => {
+            with_app(|app| {
+                if let Some(r) = &app.running {
+                    r.engine.parts().overlay.lose_devices();
+                }
+            });
+        }
         Message::Timer(TIMER_TICK) => {
             with_app(App::tick);
         }
@@ -1064,6 +1072,17 @@ fn stall() {
     tracing::info!("the main thread goes on after `hootkey stall`");
 }
 
+/// Asks a running Hootkey to lose its overlays' GPU devices, as a GPU reset
+/// would: each is to come back with the next hints, or once another app comes
+/// to the front (#83). `Ok(false)` if none is running.
+#[cfg(feature = "device-loss")]
+pub fn lose_device_running() -> Result<bool, String> {
+    match AppWindow::find() {
+        Some(window) => window.lose_device().map(|()| true),
+        None => Ok(false),
+    }
+}
+
 /// Ends the record of a run that failed before the app got going.
 fn end_run(run_file: Option<RunFile>, why: &str) {
     if let Some(mut run) = run_file {
@@ -1143,6 +1162,10 @@ pub fn run(measure: bool) -> ExitCode {
     let watchdog = watched::start(exits_path, watched.clone(), window);
     #[cfg(feature = "stall")]
     tracing::warn!("built with the stall feature: `hootkey stall` holds the main thread");
+    #[cfg(feature = "device-loss")]
+    tracing::warn!(
+        "built with the device-loss feature: `hootkey lose-device` loses the overlays' devices"
+    );
     let invokes = Lines::new(paths.invokes());
     let mut app = App {
         window,

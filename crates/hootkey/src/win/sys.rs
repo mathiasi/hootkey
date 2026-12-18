@@ -65,6 +65,9 @@ const WM_APP_BEAT: u32 = WM_APP + 3;
 /// Sent by `hootkey stall`, with the `stall` feature.
 #[cfg(feature = "stall")]
 const WM_APP_STALL: u32 = WM_APP + 4;
+/// Sent by `hootkey lose-device`, with the `device-loss` feature.
+#[cfg(feature = "device-loss")]
+const WM_APP_LOSE_DEVICE: u32 = WM_APP + 5;
 const CLASS: PCWSTR = w!("HootkeyApp");
 
 /// What the app window is told. [`super::on_message`] handles it.
@@ -79,6 +82,10 @@ pub enum Message {
     /// From `hootkey stall`, with the `stall` feature: hold the main thread.
     #[cfg(feature = "stall")]
     Stall,
+    /// From `hootkey lose-device`, with the `device-loss` feature: lose the
+    /// overlays' GPU devices.
+    #[cfg(feature = "device-loss")]
+    LoseDevice,
     Timer(usize),
     /// The displays or their scale changed.
     Displays,
@@ -141,6 +148,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_APP_BEAT => Message::Beat,
         #[cfg(feature = "stall")]
         WM_APP_STALL => Message::Stall,
+        #[cfg(feature = "device-loss")]
+        WM_APP_LOSE_DEVICE => Message::LoseDevice,
         WM_TIMER => Message::Timer(wparam.0),
         WM_DISPLAYCHANGE | WM_DPICHANGED => Message::Displays,
         WM_ENDSESSION => Message::EndSession(wparam.0 != 0),
@@ -261,10 +270,19 @@ impl AppWindow {
         self.post(WM_APP_STALL)
     }
 
+    /// Posts a [`Message::LoseDevice`], as [`AppWindow::quit`] posts its
+    /// message.
+    #[cfg(feature = "device-loss")]
+    pub fn lose_device(self) -> Result<(), String> {
+        self.post(WM_APP_LOSE_DEVICE)
+    }
+
     /// Lets `hootkey quit` through from a lower integrity level (UIPI), for
     /// a Hootkey that runs above medium: with `uiAccess` (D-048), or as
-    /// administrator. With the `stall` feature, `hootkey stall` too.
+    /// administrator. The test features' messages too, in a build with them.
     pub fn let_quit_through(self) -> Result<(), String> {
+        #[cfg(feature = "device-loss")]
+        let_through(self.0, WM_APP_LOSE_DEVICE)?;
         #[cfg(feature = "stall")]
         let_through(self.0, WM_APP_STALL)?;
         let_through(self.0, WM_APP_QUIT)
