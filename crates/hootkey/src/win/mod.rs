@@ -513,9 +513,18 @@ impl App {
         })
     }
 
+    /// Stops the hints, ending an invoke that is up.
     fn stop(&mut self) {
         // It draws on the overlays and grabs through the hook, which go now.
         self.cancel_calibration("hints stopped");
+        // Hints up go with the engine. Their invoke ends as a cancel, as on
+        // the Mac, while the engine is there to take them down.
+        if let Some(r) = &mut self.running
+            && r.engine.is_showing()
+        {
+            r.engine.cancel();
+            self.finish_invoke("cancel", Timestamp::now(), Target::default());
+        }
         // Before them: its handles reach their threads.
         self.watched.set(None);
         if let Some(mut r) = self.running.take() {
