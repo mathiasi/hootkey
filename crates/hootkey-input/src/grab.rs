@@ -26,15 +26,30 @@
 //!   that isn't is forgotten; it would otherwise block the hotkey until it
 //!   is pressed and released again. Swallowed modifiers are kept, because
 //!   the OS never saw those go down.
+//! - A swallowed key's key-up can get lost the same way: to the lock screen,
+//!   a UAC prompt, an administrator's window in front, or a hook Windows
+//!   skipped for being slow. The OS can't say whether the key is still down,
+//!   as it never saw it go down. But a held key repeats, so a key-down that
+//!   comes later than a repeat could ([`REPEATS_WITHIN`]) is a new press. A
+//!   swallowed modifier that has been quiet that long no longer counts for
+//!   the hotkey once the grab has ended.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use hootkey_core::{Modifiers, Timestamp};
 
 use crate::scancode::{self, ModifierKey};
 use crate::{HookEvent, Hotkey, KeyEvent};
+
+/// The longest a held key's next repeat can take, with room to spare.
+/// Windows' keyboard settings go up to about 1 s before the first repeat and
+/// 0.4 s between the rest, and a hook gets an event at most 1 s late before
+/// Windows skips it. Filter Keys can be slower: see
+/// [`GrabState::set_slowest_repeat`].
+const REPEATS_WITHIN: Duration = Duration::from_secs(3);
 
 /// One key event as the hook sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,8 +96,11 @@ pub struct GrabState {
     grabbed: Arc<AtomicBool>,
     /// Modifier keys that are down, left and right apart.
     modifiers_down: HashSet<ModifierKey>,
-    /// Keys whose key-down was swallowed and whose key-up hasn't come yet.
-    held: HashSet<u32>,
+    /// Keys whose key-down was swallowed and whose key-up hasn't come yet,
+    /// each with when its last key-down came.
+    held: HashMap<u32, Timestamp>,
+    /// How long after a key's last key-down the next can be its repeat.
+    repeats_within: Duration,
     /// Alt and Windows keys that were down when the hotkey fired, whose
     /// release still needs disguising.
     disguise: HashSet<ModifierKey>,
@@ -94,13 +112,28 @@ impl GrabState {
             hotkey,
             grabbed,
             modifiers_down: HashSet::new(),
-            held: HashSet::new(),
+            held: HashMap::new(),
+            repeats_within: REPEATS_WITHIN,
             disguise: HashSet::new(),
         }
     }
 
     pub fn is_grabbed(&self) -> bool {
         self.grabbed.load(Ordering::Acquire)
+    }
+
+    /// For a keyboard set to repeat slower than usual, as Filter Keys can:
+    /// `slowest` is the longest time between two key-downs of a held key.
+    pub fn set_slowest_repeat(&mut self, slowest: Duration) {
+        // The same room to spare as `REPEATS_WITHIN` leaves.
+        let within = slowest.saturating_add(Duration::from_secs(2));
+        self.repeats_within = within.max(REPEATS_WITHIN);
+    }
+
+    /// Whether a key-down at `now` can be the repeat of a key that last went
+    /// down at `last`.
+    fn may_repeat(&self, last: Timestamp, now: Timestamp) -> bool {
+        now.duration_since(last) <= self.repeats_within
     }
 
     /// Every modifier that is down.
@@ -110,7 +143,7 @@ impl GrabState {
 
     /// Modifiers that are down and were pressed during the grab.
     fn grab_modifiers(&self) -> Modifiers {
-        self.modifiers_where(|m| self.held.contains(&scancode_of(m)))
+        self.modifiers_where(|m| self.held.contains_key(&scancode_of(m)))
     }
 
     fn modifiers_where(&self, keep: impl Fn(ModifierKey) -> bool) -> Modifiers {
@@ -128,11 +161,18 @@ impl GrabState {
         }
     }
 
-    /// Forgets modifiers that went up where the hook didn't see it.
-    fn forget_released(&mut self, is_down: impl Fn(ModifierKey) -> bool) {
-        let held = &self.held;
-        self.modifiers_down
-            .retain(|&m| held.contains(&scancode_of(m)) || is_down(m));
+    /// Forgets modifiers that went up where the hook didn't see it. A
+    /// swallowed one stays in `held`, so its key-up is still swallowed if it
+    /// was down all along.
+    fn forget_released(&mut self, now: Timestamp, is_down: impl Fn(ModifierKey) -> bool) {
+        let mut modifiers = std::mem::take(&mut self.modifiers_down);
+        modifiers.retain(|&m| {
+            self.held
+                .get(&scancode_of(m))
+                .is_some_and(|&last| self.is_grabbed() || self.may_repeat(last, now))
+                || is_down(m)
+        });
+        self.modifiers_down = modifiers;
     }
 
     /// `is_down` asks the OS whether a modifier is down. It is called only
@@ -149,12 +189,16 @@ impl GrabState {
         }
 
         // A key we swallowed the key-down of: swallow its repeats and key-up,
-        // grabbed or not.
-        if self.held.contains(&k.scan) {
+        // grabbed or not. Too late for a repeat, it's a new press, and its
+        // key-up was lost.
+        if let Some(last) = self.held.remove(&k.scan) {
             if !k.down {
-                self.held.remove(&k.scan);
+                return Decision::SWALLOW;
             }
-            return Decision::SWALLOW;
+            if self.may_repeat(last, k.at) {
+                self.held.insert(k.scan, k.at);
+                return Decision::SWALLOW;
+            }
         }
 
         // The release of an Alt or Windows key that was part of the hotkey.
@@ -168,17 +212,17 @@ impl GrabState {
         let key = scancode::to_physical(k.scan);
         let hotkey_key = k.down && modifier.is_none() && key == self.hotkey.key;
         if hotkey_key {
-            self.forget_released(is_down);
+            self.forget_released(k.at, is_down);
         }
         if hotkey_key && self.all_modifiers() == self.hotkey.modifiers {
             self.grabbed.store(true, Ordering::Release);
-            self.held.insert(k.scan);
+            self.held.insert(k.scan, k.at);
             // Only keys whose key-down reached the app need their release disguised.
             let disguise: Vec<ModifierKey> = self
                 .modifiers_down
                 .iter()
                 .copied()
-                .filter(|&m| is_alt_or_meta(m) && !self.held.contains(&scancode_of(m)))
+                .filter(|&m| is_alt_or_meta(m) && !self.held.contains_key(&scancode_of(m)))
                 .collect();
             self.disguise.extend(disguise);
             return Decision {
@@ -195,7 +239,7 @@ impl GrabState {
             // Its key-down happened before the grab and reached the app.
             return Decision::PASS;
         }
-        self.held.insert(k.scan);
+        self.held.insert(k.scan, k.at);
         if modifier.is_some() {
             return Decision::SWALLOW;
         }
@@ -280,6 +324,13 @@ mod tests {
 
     fn up(s: &mut GrabState, scan: u32) -> Decision {
         s.on_key(key(scan, false), |_| true)
+    }
+
+    /// A key event that long after the others, which are all at 0, while the
+    /// OS has no modifier down.
+    fn key_at(s: &mut GrabState, scan: u32, down: bool, after: Duration) -> Decision {
+        let at = Timestamp(0).saturating_add(after);
+        s.on_key(RawKey { scan, down, at }, |_| false)
     }
 
     fn reported_key(d: Decision) -> Option<(PhysicalKey, Modifiers)> {
@@ -442,6 +493,121 @@ mod tests {
         assert!(up(&mut s, S).swallow);
         // Afterwards S is an ordinary key again.
         assert_eq!(down(&mut s, S), Decision::PASS);
+    }
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn a_lost_key_up_does_not_swallow_the_next_press() {
+        let mut s = state();
+        hotkey(&mut s);
+        assert!(down(&mut s, S).swallow);
+        s.grabbed.store(false, Ordering::Release); // the engine clicked
+        // S went up on the lock screen, say. The next press is the app's,
+        // repeats and key-up too.
+        assert_eq!(key_at(&mut s, S, true, MINUTE), Decision::PASS);
+        assert_eq!(key_at(&mut s, S, true, MINUTE), Decision::PASS);
+        assert_eq!(key_at(&mut s, S, false, MINUTE), Decision::PASS);
+    }
+
+    #[test]
+    fn a_lost_key_up_does_not_swallow_the_next_hotkey() {
+        let mut s = caps_state();
+        assert!(down(&mut s, CAPS).report.is_some());
+        s.grabbed.store(false, Ordering::Release);
+        let d = key_at(&mut s, CAPS, true, MINUTE);
+        assert!(d.swallow && matches!(d.report, Some(HookEvent::Hotkey { .. })));
+        assert!(s.is_grabbed());
+        assert_eq!(key_at(&mut s, CAPS, false, MINUTE), Decision::SWALLOW);
+    }
+
+    #[test]
+    fn a_lost_key_up_does_not_hide_the_next_press_from_the_next_grab() {
+        let mut s = caps_state();
+        down(&mut s, CAPS);
+        up(&mut s, CAPS);
+        assert!(down(&mut s, S).report.is_some());
+        let d = key_at(&mut s, S, true, MINUTE);
+        assert_eq!(reported_key(d), Some((PhysicalKey::KeyS, Modifiers::NONE)));
+        assert_eq!(key_at(&mut s, S, false, MINUTE), Decision::SWALLOW);
+    }
+
+    #[test]
+    fn a_key_held_past_the_grab_stays_swallowed_at_windows_slowest_repeat() {
+        let mut s = state();
+        hotkey(&mut s);
+        down(&mut s, S);
+        s.grabbed.store(false, Ordering::Release);
+        // 1 s to the first repeat, then 0.4 s between them, for 21 s: each
+        // is measured from the one before, not from the press.
+        for n in 0..50 {
+            let after = Duration::from_millis(1000 + 400 * n);
+            assert_eq!(key_at(&mut s, S, true, after), Decision::SWALLOW);
+        }
+        assert_eq!(key_at(&mut s, S, false, MINUTE), Decision::SWALLOW);
+        assert_eq!(key_at(&mut s, S, true, MINUTE), Decision::PASS);
+    }
+
+    #[test]
+    fn a_slower_repeat_set_by_filter_keys_stays_swallowed() {
+        let mut s = state();
+        s.set_slowest_repeat(Duration::from_secs(10));
+        hotkey(&mut s);
+        down(&mut s, S);
+        s.grabbed.store(false, Ordering::Release);
+        let repeat = Duration::from_secs(10);
+        assert_eq!(key_at(&mut s, S, true, repeat), Decision::SWALLOW);
+        assert_eq!(key_at(&mut s, S, true, MINUTE), Decision::PASS);
+        // Faster than usual changes nothing.
+        s.set_slowest_repeat(Duration::ZERO);
+        assert_eq!(s.repeats_within, REPEATS_WITHIN);
+    }
+
+    #[test]
+    fn a_swallowed_key_held_quietly_still_has_its_key_up_swallowed() {
+        // Another key pressed after it ends its repeats, so it can be quiet
+        // for long and still be down.
+        let mut s = state();
+        hotkey(&mut s);
+        down(&mut s, S);
+        s.grabbed.store(false, Ordering::Release);
+        assert_eq!(down(&mut s, A), Decision::PASS);
+        assert_eq!(key_at(&mut s, S, false, MINUTE), Decision::SWALLOW);
+    }
+
+    #[test]
+    fn a_swallowed_modifiers_lost_key_up_does_not_block_the_hotkey() {
+        let mut s = caps_state();
+        down(&mut s, CAPS);
+        up(&mut s, CAPS);
+        down(&mut s, SHIFT); // Shift + a label, and Shift goes up unseen
+        s.grabbed.store(false, Ordering::Release);
+        let d = key_at(&mut s, CAPS, true, MINUTE);
+        assert!(d.swallow && matches!(d.report, Some(HookEvent::Hotkey { .. })));
+        // If it was down all along, the app still doesn't see it go up.
+        assert_eq!(key_at(&mut s, SHIFT, false, MINUTE), Decision::SWALLOW);
+    }
+
+    #[test]
+    fn a_modifier_held_long_during_the_grab_still_counts() {
+        // Modifiers don't repeat on the Mac, nor on Windows once another key
+        // is down, so being quiet doesn't mean up while the hints are there.
+        let mut s = caps_state();
+        down(&mut s, CAPS);
+        up(&mut s, CAPS);
+        down(&mut s, SHIFT);
+        let shifted = Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        };
+        assert_eq!(
+            reported_key(key_at(&mut s, CAPS, true, MINUTE)),
+            Some((PhysicalKey::CapsLock, shifted))
+        );
+        assert_eq!(
+            reported_key(key_at(&mut s, A, true, MINUTE)),
+            Some((PhysicalKey::KeyA, shifted))
+        );
     }
 
     #[test]
