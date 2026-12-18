@@ -15,15 +15,16 @@
 //! pixels of a row of buttons can take them for one wide element, and
 //! joined, that would make the whole row one box (D-052).
 
-use hootkey_core::{Point, Rect};
+use hootkey_core::Rect;
+use hootkey_core::space::{Logical, Tile};
 use hootkey_vision::Detection;
 
 /// One tile's detections, in the tile's own pixels.
 #[derive(Clone, Copy, Debug)]
 pub struct TileDetections<'a> {
-    /// The tile, in the monitor's logical pixels.
-    pub tile: Rect,
-    pub detections: &'a [Detection],
+    /// The tile, on its monitor.
+    pub tile: Rect<Logical>,
+    pub detections: &'a [Detection<Tile>],
 }
 
 /// A tile's detection that went into a joined one.
@@ -40,7 +41,7 @@ pub(crate) struct Piece {
 
 #[derive(Clone, Copy, Debug)]
 struct Item {
-    b: Rect,
+    b: Rect<Logical>,
     tile: usize,
     /// Its place in the tile's detections.
     index: usize,
@@ -58,17 +59,17 @@ const TOP: u8 = 2;
 const RIGHT: u8 = 4;
 const BOTTOM: u8 = 8;
 
-fn right(r: &Rect) -> i64 {
+fn right(r: &Rect<Logical>) -> i64 {
     i64::from(r.x) + i64::from(r.w)
 }
 
-fn bottom(r: &Rect) -> i64 {
+fn bottom(r: &Rect<Logical>) -> i64 {
     i64::from(r.y) + i64::from(r.h)
 }
 
 /// The sides on which `b` reaches an edge of `tile` that isn't the
 /// monitor's.
-fn cuts(b: &Rect, tile: &Rect, screen: &Rect) -> u8 {
+fn cuts(b: &Rect<Logical>, tile: &Rect<Logical>, screen: &Rect<Logical>) -> u8 {
     let mut c = 0;
     if tile.x > screen.x && b.x <= tile.x {
         c |= LEFT;
@@ -85,14 +86,14 @@ fn cuts(b: &Rect, tile: &Rect, screen: &Rect) -> u8 {
     c
 }
 
-fn inside(b: &Rect, outer: &Rect) -> bool {
+fn inside(b: &Rect<Logical>, outer: &Rect<Logical>) -> bool {
     b.x >= outer.x && b.y >= outer.y && right(b) <= right(outer) && bottom(b) <= bottom(outer)
 }
 
-fn union(a: &Rect, b: &Rect) -> Rect {
+fn union(a: &Rect<Logical>, b: &Rect<Logical>) -> Rect<Logical> {
     let (x, y) = (a.x.min(b.x), a.y.min(b.y));
     let (r, bt) = (right(a).max(right(b)), bottom(a).max(bottom(b)));
-    Rect::new(
+    Rect::at(
         x,
         y,
         u32::try_from(r - i64::from(x)).unwrap_or(u32::MAX),
@@ -128,7 +129,7 @@ fn find(parent: &mut [usize], mut i: usize) -> usize {
 /// Every tile's detections joined into one list in the monitor's logical
 /// pixels, sorted top to bottom, then left to right. `monitor` is the
 /// monitor's logical size, whose edges aren't cuts.
-pub fn join(monitor: (u32, u32), tiles: &[TileDetections<'_>]) -> Vec<Detection> {
+pub fn join(monitor: (u32, u32), tiles: &[TileDetections<'_>]) -> Vec<Detection<Logical>> {
     join_pieces(monitor, tiles, |_, _| true).0
 }
 
@@ -139,23 +140,19 @@ pub(crate) fn join_pieces(
     monitor: (u32, u32),
     tiles: &[TileDetections<'_>],
     keep: impl Fn(usize, usize) -> bool,
-) -> (Vec<Detection>, Vec<Piece>) {
+) -> (Vec<Detection<Logical>>, Vec<Piece>) {
     let mut items: Vec<Item> = Vec::new();
-    let mut dets: Vec<Detection> = Vec::new();
+    let mut dets: Vec<Detection<Logical>> = Vec::new();
     // For each piece cut by its tile, the other tiles that saw it whole and
     // cut it on fewer sides.
     let mut better: Vec<Vec<usize>> = Vec::new();
-    let screen = Rect::new(0, 0, monitor.0, monitor.1);
+    let screen = Rect::at(0, 0, monitor.0, monitor.1);
     for (t, td) in tiles.iter().enumerate() {
         let tile = td.tile;
         let kept = td.detections.iter().enumerate();
         for (index, d) in kept.filter(|&(k, _)| keep(t, k)) {
-            let b = Rect::new(
-                tile.x + d.bounds.x,
-                tile.y + d.bounds.y,
-                d.bounds.w,
-                d.bounds.h,
-            );
+            let d = d.on_monitor(&tile);
+            let b = d.bounds;
             let own = cuts(&b, &tile, &screen);
             let mut shared = false;
             let mut seen_better = Vec::new();
@@ -185,11 +182,7 @@ pub(crate) fn join_pieces(
                 shared,
             });
             better.push(seen_better);
-            dets.push(Detection {
-                bounds: b,
-                click_point: Point::new(tile.x + d.click_point.x, tile.y + d.click_point.y),
-                ..*d
-            });
+            dets.push(d);
         }
     }
 
@@ -198,7 +191,7 @@ pub(crate) fn join_pieces(
     const CELL: i64 = 64;
     let cols = ((i64::from(monitor.0) + CELL - 1) / CELL).max(1);
     let rows = ((i64::from(monitor.1) + CELL - 1) / CELL).max(1);
-    let cells_of = |b: &Rect| {
+    let cells_of = |b: &Rect<Logical>| {
         let col = |v: i64| v.div_euclid(CELL).clamp(0, cols - 1);
         let row = |v: i64| v.div_euclid(CELL).clamp(0, rows - 1);
         let (x0, x1) = (col(i64::from(b.x)), col(right(b) - 1));
@@ -249,7 +242,7 @@ pub(crate) fn join_pieces(
         }
     }
 
-    let mut out: Vec<Detection> = Vec::new();
+    let mut out: Vec<Detection<Logical>> = Vec::new();
     let mut members: Vec<u32> = Vec::new();
     let mut largest: Vec<u64> = Vec::new();
     let mut slot: Vec<Option<usize>> = vec![None; items.len()];
@@ -307,12 +300,13 @@ pub(crate) fn join_pieces(
 
 #[cfg(test)]
 mod tests {
+    use hootkey_core::Point;
     use hootkey_vision::DetectionKind;
 
     use super::*;
 
-    fn det(x: i32, y: i32, w: u32, h: u32) -> Detection {
-        let bounds = Rect::new(x, y, w, h);
+    fn det(x: i32, y: i32, w: u32, h: u32) -> Detection<Tile> {
+        let bounds = Rect::at(x, y, w, h);
         Detection {
             bounds,
             click_point: bounds.center(),
@@ -321,8 +315,8 @@ mod tests {
         }
     }
 
-    const A: Rect = Rect::new(0, 0, 256, 256);
-    const B: Rect = Rect::new(224, 0, 256, 256);
+    const A: Rect<Logical> = Rect::at(0, 0, 256, 256);
+    const B: Rect<Logical> = Rect::at(224, 0, 256, 256);
     const MONITOR: (u32, u32) = (480, 256);
 
     #[test]
@@ -344,7 +338,7 @@ mod tests {
             ],
         );
         assert_eq!(got.len(), 1);
-        assert_eq!(got[0].bounds, Rect::new(230, 10, 20, 10));
+        assert_eq!(got[0].bounds, Rect::at(230, 10, 20, 10));
     }
 
     #[test]
@@ -366,8 +360,8 @@ mod tests {
             ],
         );
         assert_eq!(got.len(), 1);
-        assert_eq!(got[0].bounds, Rect::new(200, 40, 100, 24));
-        assert_eq!(got[0].click_point, Point::new(250, 52));
+        assert_eq!(got[0].bounds, Rect::at(200, 40, 100, 24));
+        assert_eq!(got[0].click_point, Point::at(250, 52));
     }
 
     #[test]
@@ -406,10 +400,10 @@ mod tests {
     }
 
     // A tile under A, for seams across y.
-    const C: Rect = Rect::new(0, 224, 256, 256);
+    const C: Rect<Logical> = Rect::at(0, 224, 256, 256);
     const TALL: (u32, u32) = (256, 480);
 
-    fn with_confidence(mut d: Detection, c: f32) -> Detection {
+    fn with_confidence(mut d: Detection<Tile>, c: f32) -> Detection<Tile> {
         d.confidence = c;
         d
     }
@@ -434,10 +428,10 @@ mod tests {
                 },
             ],
         );
-        let bounds: Vec<Rect> = got.iter().map(|d| d.bounds).collect();
+        let bounds: Vec<Rect<Logical>> = got.iter().map(|d| d.bounds).collect();
         assert_eq!(
             bounds,
-            vec![Rect::new(20, 210, 80, 30), Rect::new(110, 210, 80, 30)]
+            vec![Rect::at(20, 210, 80, 30), Rect::at(110, 210, 80, 30)]
         );
     }
 
@@ -458,7 +452,7 @@ mod tests {
             ],
         );
         assert_eq!(got.len(), 1);
-        assert_eq!(got[0].bounds, Rect::new(20, 224, 170, 16));
+        assert_eq!(got[0].bounds, Rect::at(20, 224, 170, 16));
     }
 
     #[test]
@@ -481,7 +475,7 @@ mod tests {
             ],
         );
         assert_eq!(got.len(), 1);
-        assert_eq!(got[0].bounds, Rect::new(20, 224, 80, 32));
+        assert_eq!(got[0].bounds, Rect::at(20, 224, 80, 32));
     }
 
     #[test]
@@ -510,8 +504,8 @@ mod tests {
             ],
         );
         assert_eq!(got.len(), 2);
-        assert_eq!(got[0].bounds, Rect::new(224, 220, 37, 30));
-        assert_eq!(got[1].bounds, Rect::new(200, 230, 24, 12));
+        assert_eq!(got[0].bounds, Rect::at(224, 220, 37, 30));
+        assert_eq!(got[1].bounds, Rect::at(200, 230, 24, 12));
         assert!((got[1].confidence - 0.6).abs() < f32::EPSILON);
     }
 
@@ -525,6 +519,6 @@ mod tests {
                 detections: &a,
             }],
         );
-        assert_eq!(got[0].bounds, Rect::new(0, 0, 30, 10));
+        assert_eq!(got[0].bounds, Rect::at(0, 0, 30, 10));
     }
 }

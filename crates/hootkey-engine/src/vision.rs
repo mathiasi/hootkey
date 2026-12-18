@@ -54,8 +54,8 @@ use hootkey_capture::{
     Capture, CaptureError, CaptureThread, Frame, MonitorStream, PixelBuffer, PixelReader, Refusal,
     ScreenCapture, Switch, WAIT,
 };
-use hootkey_core::merge::VisionBox;
-use hootkey_core::{Monitor, MonitorId, Point, Rect, Timestamp, WindowStack};
+use hootkey_core::space::{Image, Logical, Tile};
+use hootkey_core::{Monitor, MonitorId, Point, Rect, Scale, Timestamp, WindowStack};
 use hootkey_tilecache::{Lookup, Read, TileCache, TileError, TileId, pixels};
 use hootkey_vision::{
     Detection, DetectionKind, Detector, Refresh, TileImage, VisionProvider, VisionSnapshot,
@@ -228,10 +228,9 @@ pub type RaiseWorker = Box<dyn Fn() -> Raised + Send>;
 /// How [`Vision::start`] starts.
 pub struct Options {
     pub params: Params,
-    /// The images' pixels per logical pixel. `None` if they are the
-    /// monitor's own pixels, as on Windows; 1 on the Mac, whose images are
-    /// at its points (D-050).
-    pub capture_scale: Option<f32>,
+    /// The images' scale. `None` if they are of the monitor's own pixels, as
+    /// on Windows; 1 on the Mac, whose images are at its points (D-050).
+    pub capture_scale: Option<Scale<Image>>,
     /// Whether the background loop runs at first; [`Vision::apply`]
     /// changes it.
     pub background: bool,
@@ -369,8 +368,7 @@ impl MonitorState {
 
 struct Watched {
     id: MonitorId,
-    /// The whole monitor, in its physical pixels: what is watched while
-    /// accessibility has no gaps.
+    /// The whole monitor: what is watched while accessibility has no gaps.
     screen: Rect,
     /// The size of its images, in their own pixels, which what is read is
     /// in.
@@ -633,7 +631,7 @@ impl Shared {
         let (stay, gone, s) = {
             let mut state = self.monitors[i].state();
             let state = &mut *state;
-            let s = f64::from(state.cache.scale());
+            let s = state.cache.scale();
             if refresh.is_some()
                 && let Some(now) = now
             {
@@ -644,17 +642,17 @@ impl Shared {
                     // What was read from a window that isn't there now.
                     state.read_from[id.index()]
                         .as_ref()
-                        .is_some_and(|then| !then.same_at(now, physical(d, s).click_point))
+                        .is_some_and(|then| !then.same_at(now, d.click_point.to_pixels(s)))
                 }),
                 None => (state.cache.joined(), Vec::new()),
             };
             (stay, gone, s)
         };
-        let boxes = |found: &[Detection]| {
+        let boxes = |found: &[Detection<Logical>]| {
             found
                 .iter()
                 .filter(|d| d.kind == DetectionKind::Element)
-                .map(|d| physical(d, s))
+                .map(|d| d.to_box(s))
                 .collect()
         };
         VisionSnapshot {
@@ -662,24 +660,6 @@ impl Shared {
             dropped: boxes(&gone),
             refresh,
         }
-    }
-}
-
-/// A detection in the monitor's logical pixels, as a box in its physical
-/// ones: every physical pixel its logical ones cover.
-fn physical(d: &Detection, s: f64) -> VisionBox {
-    let b = d.bounds;
-    let x0 = (f64::from(b.x) * s).floor();
-    let y0 = (f64::from(b.y) * s).floor();
-    let x1 = ((f64::from(b.x) + f64::from(b.w)) * s).ceil();
-    let y1 = ((f64::from(b.y) + f64::from(b.h)) * s).ceil();
-    VisionBox {
-        bounds: Rect::new(x0 as i32, y0 as i32, (x1 - x0) as u32, (y1 - y0) as u32),
-        click_point: Point::new(
-            (f64::from(d.click_point.x) * s).round() as i32,
-            (f64::from(d.click_point.y) * s).round() as i32,
-        ),
-        confidence: d.confidence,
     }
 }
 
@@ -756,7 +736,8 @@ impl Vision {
         for m in monitors {
             let stream = capture.open(m.id)?;
             readers.push(stream.reader()?);
-            let capture_scale = options.capture_scale.unwrap_or(m.scale);
+            let own = || Scale::new(m.scale);
+            let capture_scale = options.capture_scale.unwrap_or_else(own);
             let cache = TileCache::new(m, capture_scale, options.params.cache, now)?;
             // Before its thread starts.
             let switch = stream.switch();
@@ -961,7 +942,7 @@ struct Worker {
     buf: PixelBuffer,
     /// One tile's logical pixels.
     px: Vec<u8>,
-    found: Vec<Detection>,
+    found: Vec<Detection<Tile>>,
 }
 
 fn earliest(a: Option<Timestamp>, b: Option<Timestamp>) -> Option<Timestamp> {
@@ -1123,7 +1104,7 @@ impl Worker {
         i: usize,
         now: Timestamp,
         next: &mut Option<Timestamp>,
-    ) -> Option<(Vec<TileId>, Vec<Rect>)> {
+    ) -> Option<(Vec<TileId>, Vec<Rect<Image>>)> {
         let w = &self.shared.monitors[i];
         let mut s = w.state();
         if let Err(later) = self.readable(i, &mut s, now) {
@@ -1191,7 +1172,7 @@ impl Worker {
         &mut self,
         i: usize,
         due: &[TileId],
-        areas: &[Rect],
+        areas: &[Rect<Image>],
         now: Timestamp,
         from: Option<&Arc<WindowStack>>,
     ) -> Result<(), CaptureError> {
@@ -1235,7 +1216,7 @@ impl Worker {
         &mut self,
         i: usize,
         id: TileId,
-        area: &Rect,
+        area: &Rect<Image>,
         read: Read,
         from: Option<&Arc<WindowStack>>,
     ) -> Option<TileWork> {
@@ -1254,7 +1235,7 @@ impl Worker {
             width: src.area.w,
             height: src.area.h,
         };
-        let origin = Point::new(src.area.x, src.area.y);
+        let origin = Point::at(src.area.x, src.area.y);
         pixels::downscale_from(&image, origin, scale, bounds, &mut self.px);
         let hash = pixels::hash(&self.px);
         let cached = {
@@ -1303,7 +1284,7 @@ impl Worker {
 
     /// A read of `areas` on monitor `i` took `took`. One that copied the
     /// whole image doesn't count: its time doesn't follow the tiles in it.
-    fn timed(&mut self, i: usize, areas: &[Rect], took: Duration) {
+    fn timed(&mut self, i: usize, areas: &[Rect<Image>], took: Duration) {
         if !whole_image_pays(areas, self.shared.monitors[i].image) {
             self.learned[i].read(self.buf.len(), took);
         }
@@ -1311,7 +1292,7 @@ impl Worker {
 
     /// How many of `areas`, monitor `i`'s next tiles to read at the
     /// hotkey, the next read takes ([`chunk`]).
-    fn chunk(&self, i: usize, areas: &[Rect], deadline: Timestamp, first: bool) -> usize {
+    fn chunk(&self, i: usize, areas: &[Rect<Image>], deadline: Timestamp, first: bool) -> usize {
         let left = deadline
             .duration_since(Timestamp::now())
             .saturating_sub(self.shared.params.read_margin);
@@ -1353,7 +1334,7 @@ impl Worker {
         let started = now.duration_since(ask.at);
         let (areas, hold, lost) = {
             let s = self.shared.monitors[i].state();
-            let areas: Vec<Rect> = ids.iter().map(|&id| s.cache.area_px(id)).collect();
+            let areas: Vec<Rect<Image>> = ids.iter().map(|&id| s.cache.area_px(id)).collect();
             (areas, s.hold, s.cache.lost_at())
         };
         let go_on = self.progress(ask.n, |a| {
@@ -1471,7 +1452,7 @@ fn chunk(
     learned: &Learned,
     left: Duration,
     first: bool,
-    areas: &[Rect],
+    areas: &[Rect<Image>],
     image: (u32, u32),
 ) -> usize {
     let n = if first {

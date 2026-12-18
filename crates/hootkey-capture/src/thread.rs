@@ -129,7 +129,7 @@ mod tests {
     #[test]
     fn every_frame_reaches_the_sink_on_the_thread() {
         let frames = (0..3)
-            .map(|i| MockFrame::dirty(vec![Rect::new(i, 0, 1, 1)]))
+            .map(|i| MockFrame::dirty(vec![Rect::at(i, 0, 1, 1)]))
             .collect();
         let capture = MockCapture::new(vec![monitor()]).with_frames(MonitorId(3), frames);
         let stream = capture.open(MonitorId(3)).unwrap();
@@ -141,14 +141,14 @@ mod tests {
         .unwrap();
         let got: Vec<_> = rx.iter().take(3).collect();
         drop(t);
-        assert_eq!(got[2].1, vec![Rect::new(2, 0, 1, 1)]);
+        assert_eq!(got[2].1, vec![Rect::at(2, 0, 1, 1)]);
         assert!(got.iter().all(|g| g.0 == MonitorId(3)));
         assert_eq!(got[0].2.as_deref(), Some("hootkey-capture-3"));
     }
 
     #[test]
     fn a_closed_thread_opens_again_at_once() {
-        let frames = vec![MockFrame::dirty(vec![Rect::new(0, 0, 1, 1)])];
+        let frames = vec![MockFrame::dirty(vec![Rect::at(0, 0, 1, 1)])];
         let capture = MockCapture::new(vec![monitor()]).with_frames(MonitorId(3), frames);
         let stream = capture.open(MonitorId(3)).unwrap();
         stream.switch().set(crate::Capture::Parked);

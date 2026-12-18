@@ -2,7 +2,8 @@
 //! A tile's pixels: downscaled from the monitor's physical pixels to
 //! logical ones, and hashed.
 
-use hootkey_core::{Point, Rect};
+use hootkey_core::space::{Image, Logical};
+use hootkey_core::{Point, Rect, Scale};
 use hootkey_vision::TileImage;
 
 /// The xxh3 hash of a tile's pixels, at logical resolution.
@@ -306,23 +307,22 @@ impl ColWeights {
     }
 }
 
-/// Copies the logical rectangle `area` of a physical image `src` into
+/// Copies the logical rectangle `area` of a monitor's image `src` into
 /// `out` as BGRA, `area.w × area.h` pixels without padding, averaging the
-/// physical pixels each logical one covers. `scale` is physical pixels per
-/// logical one, at least 1. Parts of `area` past the image repeat its edge.
-pub fn downscale(src: &TileImage<'_>, scale: f32, area: Rect, out: &mut Vec<u8>) {
-    downscale_from(src, Point::new(0, 0), scale, area, out);
+/// image's pixels that each logical one covers. Parts of `area` past the
+/// image repeat its edge.
+pub fn downscale(src: &TileImage<'_>, scale: Scale<Image>, area: Rect<Logical>, out: &mut Vec<u8>) {
+    downscale_from(src, Point::at(0, 0), scale, area, out);
 }
 
 /// As [`downscale`], from part of a monitor's image, such as a tile's
 /// [`TileCache::area_px`](crate::TileCache::area_px): `src`'s top-left pixel
-/// is `origin` in the image's pixels, and `area` is in the monitor's logical
-/// pixels. `scale` is the image's, which on the Mac isn't the monitor's.
+/// is `origin` in the image.
 pub fn downscale_from(
     src: &TileImage<'_>,
-    origin: Point,
-    scale: f32,
-    area: Rect,
+    origin: Point<Image>,
+    scale: Scale<Image>,
+    area: Rect<Logical>,
     out: &mut Vec<u8>,
 ) {
     let (sw, sh) = (src.width as usize, src.height as usize);
@@ -334,7 +334,8 @@ pub fn downscale_from(
     }
     let x0 = area.x.max(0) as u32;
     let y0 = area.y.max(0) as u32;
-    if (scale - 1.0).abs() < 1e-6 {
+    let s = scale.get();
+    if (s - 1.0).abs() < 1e-6 {
         out.clear();
         out.reserve(ow * oh * 4);
         let x0 = (i64::from(area.x) - i64::from(origin.x)).clamp(0, sw as i64 - 1) as usize;
@@ -350,7 +351,6 @@ pub fn downscale_from(
         }
         return;
     }
-    let s = f64::from(scale.max(1.0));
     let cols = taps(x0, area.w, s, f64::from(origin.x), sw);
     let rows = taps(y0, area.h, s, f64::from(origin.y), sh);
     // The source columns the output needs.
@@ -420,7 +420,12 @@ mod tests {
     fn at_100_percent_it_copies() {
         let px = image(8, 4, |x, y| (x * 10 + y) as u8);
         let mut out = Vec::new();
-        downscale(&view(&px, 8, 4), 1.0, Rect::new(2, 1, 3, 2), &mut out);
+        downscale(
+            &view(&px, 8, 4),
+            Scale::new(1.0),
+            Rect::at(2, 1, 3, 2),
+            &mut out,
+        );
         assert_eq!(grey(&out), vec![21, 31, 41, 22, 32, 42]);
     }
 
@@ -428,7 +433,12 @@ mod tests {
     fn at_200_percent_it_averages_blocks_of_four() {
         let px = image(4, 2, |x, _| if x < 2 { 0 } else { 200 });
         let mut out = Vec::new();
-        downscale(&view(&px, 4, 2), 2.0, Rect::new(0, 0, 2, 1), &mut out);
+        downscale(
+            &view(&px, 4, 2),
+            Scale::new(2.0),
+            Rect::at(0, 0, 2, 1),
+            &mut out,
+        );
         assert_eq!(grey(&out), vec![0, 200]);
     }
 
@@ -436,7 +446,12 @@ mod tests {
     fn at_150_percent_a_flat_area_stays_flat_and_alpha_stays_opaque() {
         let px = image(30, 30, |_, _| 77);
         let mut out = Vec::new();
-        downscale(&view(&px, 30, 30), 1.5, Rect::new(0, 0, 20, 20), &mut out);
+        downscale(
+            &view(&px, 30, 30),
+            Scale::new(1.5),
+            Rect::at(0, 0, 20, 20),
+            &mut out,
+        );
         assert!(
             out.as_chunks::<4>()
                 .0
@@ -451,7 +466,12 @@ mod tests {
         // the other half of 90 and 180.
         let px = image(3, 3, |x, _| (x * 90) as u8);
         let mut out = Vec::new();
-        downscale(&view(&px, 3, 3), 1.5, Rect::new(0, 0, 2, 2), &mut out);
+        downscale(
+            &view(&px, 3, 3),
+            Scale::new(1.5),
+            Rect::at(0, 0, 2, 2),
+            &mut out,
+        );
         assert_eq!(grey(&out), vec![30, 150, 30, 150]);
     }
 
@@ -461,12 +481,17 @@ mod tests {
         // the 3 physical pixels.
         let px = image(3, 3, |x, _| (x * 50) as u8);
         let mut out = Vec::new();
-        downscale(&view(&px, 3, 3), 1.5, Rect::new(1, 0, 2, 1), &mut out);
+        downscale(
+            &view(&px, 3, 3),
+            Scale::new(1.5),
+            Rect::at(1, 0, 2, 1),
+            &mut out,
+        );
         assert_eq!(grey(&out), vec![83, 100]);
     }
 
-    /// The physical pixels `r` of a `w`-wide image.
-    fn crop(px: &[u8], w: usize, r: Rect) -> Vec<u8> {
+    /// The pixels `r` of a `w`-wide image.
+    fn crop(px: &[u8], w: usize, r: Rect<Image>) -> Vec<u8> {
         let (x, y) = (r.x as usize, r.y as usize);
         (y..y + r.h as usize)
             .flat_map(|row| px[(row * w + x) * 4..(row * w + x + r.w as usize) * 4].to_vec())
@@ -477,21 +502,22 @@ mod tests {
     fn a_part_of_the_image_downscales_as_the_whole_does() {
         let (w, h) = (60, 50);
         let px = image(w, h, |x, y| ((x * 7 + y * 13) % 251) as u8);
-        let area = Rect::new(13, 9, 10, 12);
+        let area = Rect::at(13, 9, 10, 12);
         // At 150%, logical 13..23 is physical 19.5..34.5, so the part read
         // starts half a physical pixel before it.
         for (scale, part) in [
-            (1.0, Rect::new(13, 9, 10, 12)),
-            (1.5, Rect::new(19, 13, 16, 19)),
+            (1.0, Rect::at(13, 9, 10, 12)),
+            (1.5, Rect::at(19, 13, 16, 19)),
         ] {
             let mut want = Vec::new();
-            downscale(&view(&px, w, h), scale, area, &mut want);
+            let s = Scale::new(scale);
+            downscale(&view(&px, w, h), s, area, &mut want);
             let bytes = crop(&px, w, part);
             let mut got = Vec::new();
             downscale_from(
                 &view(&bytes, part.w as usize, part.h as usize),
-                Point::new(part.x, part.y),
-                scale,
+                Point::at(part.x, part.y),
+                s,
                 area,
                 &mut got,
             );
@@ -503,7 +529,8 @@ mod tests {
     /// sums must give, byte for byte.
     mod before {
         use super::super::ONE;
-        use hootkey_core::{Point, Rect};
+        use hootkey_core::space::{Image, Logical};
+        use hootkey_core::{Point, Rect, Scale};
         use hootkey_vision::TileImage;
 
         struct Taps {
@@ -544,15 +571,15 @@ mod tests {
         /// The scaled part of `downscale_from`, for a valid image.
         pub fn downscale_from(
             src: &TileImage<'_>,
-            origin: Point,
-            scale: f32,
-            area: Rect,
+            origin: Point<Image>,
+            scale: Scale<Image>,
+            area: Rect<Logical>,
         ) -> Vec<u8> {
             let (sw, sh) = (src.width as usize, src.height as usize);
             let (ow, oh) = (area.w as usize, area.h as usize);
             let x0 = area.x.max(0) as u32;
             let y0 = area.y.max(0) as u32;
-            let s = f64::from(scale.max(1.0));
+            let s = scale.get();
             let cols = taps(x0, area.w, s, f64::from(origin.x), sw);
             let rows = taps(y0, area.h, s, f64::from(origin.y), sh);
             let cx0 = cols.iter().map(|t| t.first).min().unwrap_or(0);
@@ -625,17 +652,18 @@ mod tests {
             let lw = (w as f32 / scale) as i32;
             let lh = (h as f32 / scale) as i32;
             for area in [
-                Rect::new(0, 0, lw as u32, lh as u32),
-                Rect::new(1, 2, 7, 5),
-                Rect::new(3, 1, 1, 1),
+                Rect::at(0, 0, lw as u32, lh as u32),
+                Rect::at(1, 2, 7, 5),
+                Rect::at(3, 1, 1, 1),
                 // Past the image's right and bottom edges.
-                Rect::new(lw - 2, lh - 3, 6, 7),
+                Rect::at(lw - 2, lh - 3, 6, 7),
             ] {
-                for origin in [Point::new(0, 0), Point::new(-3, 2), Point::new(5, -1)] {
+                for origin in [Point::at(0, 0), Point::at(-3, 2), Point::at(5, -1)] {
                     for (i, px) in images.iter().enumerate() {
                         let src = view(px, w, h);
-                        let want = before::downscale_from(&src, origin, scale, area);
-                        downscale_from(&src, origin, scale, area, &mut out);
+                        let s = Scale::new(scale);
+                        let want = before::downscale_from(&src, origin, s, area);
+                        downscale_from(&src, origin, s, area, &mut out);
                         assert_eq!(out, want, "image {i} at {scale}, {area:?} from {origin:?}");
                         cases += 1;
                     }
@@ -776,9 +804,9 @@ mod tests {
         let px = image(30, 30, |x, y| ((x * 31 + y * 17) % 256) as u8);
         let src = view(&px, 30, 30);
         let mut out = vec![7; 4 * 20 * 20];
-        downscale(&src, 1.5, Rect::new(2, 3, 9, 8), &mut out);
+        downscale(&src, Scale::new(1.5), Rect::at(2, 3, 9, 8), &mut out);
         let mut fresh = Vec::new();
-        downscale(&src, 1.5, Rect::new(2, 3, 9, 8), &mut fresh);
+        downscale(&src, Scale::new(1.5), Rect::at(2, 3, 9, 8), &mut fresh);
         assert_eq!(out, fresh);
     }
 

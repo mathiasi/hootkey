@@ -21,10 +21,15 @@ fn ms(v: u64) -> Timestamp {
     Timestamp(v * 1_000_000)
 }
 
+/// A cache of `m`, whose images have `capture` pixels per logical one.
+fn with_scale(m: &Monitor, capture: f32, params: Params) -> TileCache {
+    TileCache::new(m, Scale::new(capture), params, ms(0)).unwrap()
+}
+
 /// 1280 × 800 at 100%: 6 × 4 tiles of 256 px, the first column's at x 0,
 /// 224, 448, 672, 896 and 1024, the rows' at y 0, 224, 448 and 544.
 fn cache() -> TileCache {
-    TileCache::new(&monitor(1280, 800, 1.0), 1.0, Params::default(), ms(0)).unwrap()
+    with_scale(&monitor(1280, 800, 1.0), 1.0, Params::default())
 }
 
 /// Without the backoff for repeating tiles, for tests that read the same
@@ -67,8 +72,8 @@ fn clean(c: &mut TileCache, at: u64) {
     }
 }
 
-fn det(x: i32, y: i32, w: u32, h: u32) -> Detection {
-    let bounds = Rect::new(x, y, w, h);
+fn det(x: i32, y: i32, w: u32, h: u32) -> Detection<space::Tile> {
+    let bounds = Rect::at(x, y, w, h);
     Detection {
         bounds,
         click_point: bounds.center(),
@@ -77,7 +82,7 @@ fn det(x: i32, y: i32, w: u32, h: u32) -> Detection {
     }
 }
 
-const CARET: Rect = Rect::new(10, 10, 3, 29);
+const CARET: Rect<Image> = Rect::at(10, 10, 3, 29);
 
 #[test]
 fn a_new_cache_has_every_tile_dirty_and_due() {
@@ -129,7 +134,7 @@ fn a_dirty_rect_dirties_the_tiles_under_it_until_they_settle() {
     assert_eq!(c.next_due(), Some(ms(2150)));
 
     // In the overlap, both tiles.
-    c.frame(ms(2200), &[Rect::new(230, 10, 4, 4)]);
+    c.frame(ms(2200), &[Rect::at(230, 10, 4, 4)]);
     assert_eq!(c.due(ms(2350)).len(), 2);
 }
 
@@ -164,7 +169,13 @@ fn a_tile_is_read_in_the_background_at_most_once_a_second() {
 
 /// Frames at 60 a second from `start` for `n` frames, each dirtying
 /// `every` and, on every `third`-th frame, `some`. Returns the last time.
-fn frames_60(c: &mut TileCache, start: u64, n: u64, every: Rect, some: Option<Rect>) -> u64 {
+fn frames_60(
+    c: &mut TileCache,
+    start: u64,
+    n: u64,
+    every: Rect<Image>,
+    some: Option<Rect<Image>>,
+) -> u64 {
     let mut t = start;
     for k in 0..n {
         t = start + k * 1000 / 60;
@@ -249,7 +260,7 @@ fn a_tile_that_changes_in_few_of_many_frames_is_not_hot() {
     // every third frame, 20 times a second.
     let mut c = cache();
     clean(&mut c, 0);
-    let video = Rect::new(600, 300, 40, 40);
+    let video = Rect::at(600, 300, 40, 40);
     let last = frames_60(&mut c, 2000, 60, video, Some(CARET));
     assert!(matches!(
         c.state(id_at(&c, 448, 224), ms(last)),
@@ -264,7 +275,7 @@ fn a_tile_that_changes_in_few_of_many_frames_is_not_hot() {
 #[test]
 fn pixels_seen_before_cost_no_detection() {
     // A caret, on and off: two hashes, each detected once.
-    let mut c = TileCache::new(&monitor(1280, 800, 1.0), 1.0, no_backoff(), ms(0)).unwrap();
+    let mut c = with_scale(&monitor(1280, 800, 1.0), 1.0, no_backoff());
     clean(&mut c, 0);
     let first = id_at(&c, 0, 0);
     let mut detected = 0;
@@ -357,12 +368,12 @@ fn a_frame_that_comes_after_a_read_of_its_image_changes_nothing() {
 #[test]
 fn only_watched_tiles_are_due_or_read_on_demand() {
     let mut c = cache();
-    c.watch(&[CARET]);
+    c.watch(&[Rect::new(10, 10, 3, 29)]);
     let first = id_at(&c, 0, 0);
     assert_eq!(c.due(ms(0)), vec![first]);
     assert_eq!(c.on_demand(Point::new(1000, 700)), vec![first]);
     clean(&mut c, 0);
-    c.frame(ms(2000), &[Rect::new(1200, 700, 10, 10)]);
+    c.frame(ms(2000), &[Rect::at(1200, 700, 10, 10)]);
     assert_eq!(c.next_due(), None);
     c.watch(&[Rect::new(0, 0, 1280, 800)]);
     assert_eq!(c.next_due(), Some(ms(2150)));
@@ -373,7 +384,7 @@ fn on_demand_is_nearest_the_cursor_first() {
     let c = cache();
     let ids = c.on_demand(Point::new(1270, 790));
     assert_eq!(ids.len(), 24);
-    assert_eq!(c.bounds(ids[0]), Rect::new(1024, 544, 256, 256));
+    assert_eq!(c.bounds(ids[0]), Rect::at(1024, 544, 256, 256));
     let d: Vec<f64> = ids
         .iter()
         .map(|&id| distance(&c.bounds(id), 1270.0, 790.0))
@@ -384,25 +395,25 @@ fn on_demand_is_nearest_the_cursor_first() {
 #[test]
 fn at_150_percent_physical_rects_map_to_logical_tiles() {
     // 1920 × 1200 at 150% is 1280 × 800 logical, the same grid.
-    let mut c = TileCache::new(&monitor(1920, 1200, 1.5), 1.5, no_backoff(), ms(0)).unwrap();
+    let mut c = with_scale(&monitor(1920, 1200, 1.5), 1.5, no_backoff());
     assert_eq!(c.len(), 24);
     clean(&mut c, 0);
     // Physical 336 is logical 224, where the second column starts.
-    c.frame(ms(2000), &[Rect::new(336, 0, 1, 1)]);
+    c.frame(ms(2000), &[Rect::at(336, 0, 1, 1)]);
     assert_eq!(c.due(ms(2150)).len(), 2);
     clean(&mut c, 3000);
     // Physical 335 is in logical 223, the first column's alone.
-    c.frame(ms(4000), &[Rect::new(335, 0, 1, 1)]);
+    c.frame(ms(4000), &[Rect::at(335, 0, 1, 1)]);
     assert_eq!(c.due(ms(4150)), vec![id_at(&c, 0, 0)]);
-    assert_eq!(c.area_px(id_at(&c, 224, 0)), Rect::new(336, 0, 384, 384));
+    assert_eq!(c.area_px(id_at(&c, 224, 0)), Rect::at(336, 0, 384, 384));
 }
 
 #[test]
 fn a_tiles_area_covers_its_pixels_and_stays_on_the_monitor() {
     // The laptop panel: 2560 × 1600 at 150% is 1707 × 1067 logical, a
     // little more than the physical pixels.
-    let c = TileCache::new(&monitor(2560, 1600, 1.5), 1.5, Params::default(), ms(0)).unwrap();
-    let screen = Rect::new(0, 0, 2560, 1600);
+    let c = with_scale(&monitor(2560, 1600, 1.5), 1.5, Params::default());
+    let screen = Rect::at(0, 0, 2560, 1600);
     for id in c.ids() {
         let (b, a) = (c.bounds(id), c.area_px(id));
         assert_eq!(screen.intersection(&a), Some(a));
@@ -416,24 +427,24 @@ fn a_tiles_area_covers_its_pixels_and_stays_on_the_monitor() {
 /// A Mac's display: 2560 × 1600 pixels at 200%, captured at its points, so
 /// its images are 1280 × 800 (D-050). The same tiles as [`cache`].
 fn at_points() -> TileCache {
-    TileCache::new(&monitor(2560, 1600, 2.0), 1.0, Params::default(), ms(0)).unwrap()
+    with_scale(&monitor(2560, 1600, 2.0), 1.0, Params::default())
 }
 
 #[test]
 fn at_points_frames_and_reads_are_in_the_images_pixels() {
     let mut c = at_points();
     assert_eq!(c.image_size(), (1280, 800));
-    assert_eq!((c.scale(), c.capture_scale()), (2.0, 1.0));
+    assert_eq!((c.scale().get(), c.capture_scale().get()), (2.0, 1.0));
     for id in c.ids() {
-        assert_eq!(c.area_px(id), c.bounds(id));
+        assert_eq!(c.area_px(id), c.bounds(id).to_pixels(Scale::new(1.0)));
     }
     clean(&mut c, 0);
     // In the bottom right tile alone.
     let last = id_at(&c, 1024, 544);
-    c.frame(ms(2000), &[Rect::new(1200, 720, 10, 10)]);
+    c.frame(ms(2000), &[Rect::at(1200, 720, 10, 10)]);
     assert_eq!(c.due(ms(2150)), vec![last]);
     clean(&mut c, 3000);
-    c.frame_under_hints(ms(5000), &[Rect::new(1200, 720, 10, 10)]);
+    c.frame_under_hints(ms(5000), &[Rect::at(1200, 720, 10, 10)]);
     assert_eq!(c.due(ms(6000)), vec![last]);
 }
 
@@ -444,7 +455,7 @@ fn at_points_a_frame_of_the_whole_image_is_one_of_the_whole_screen() {
     // Such as the first image after capture opened again: what is still
     // there isn't a repeat.
     for n in 1..=3 {
-        c.frame(ms(n * 2000), &[Rect::new(0, 0, 1280, 800)]);
+        c.frame(ms(n * 2000), &[Rect::at(0, 0, 1280, 800)]);
         clean(&mut c, n * 2000 + 500);
     }
     assert_eq!(c.repeating(), 0);
@@ -455,7 +466,7 @@ fn at_points_gaps_and_the_cursor_are_in_the_monitors_pixels() {
     let mut c = at_points();
     // Logical (600, 360), in this tile alone.
     let ids = c.on_demand(Point::new(1200, 720));
-    assert_eq!(c.bounds(ids[0]), Rect::new(448, 224, 256, 256));
+    assert_eq!(c.bounds(ids[0]), Rect::at(448, 224, 256, 256));
     c.watch(&[Rect::new(1200, 720, 20, 20)]);
     assert_eq!(c.due(ms(0)), ids[..1]);
 }
@@ -473,16 +484,14 @@ fn at_points_a_tiles_pixels_are_the_images() {
         height: a.h,
     };
     let mut got = Vec::new();
-    c.tile_pixels(id, &src, Point::new(a.x, a.y), &mut got);
+    c.tile_pixels(id, &src, Point::at(a.x, a.y), &mut got);
     assert_eq!(got, px);
 }
 
 #[test]
 fn an_image_is_as_large_as_capture_makes_it() {
     let size = |w, h, scale, capture| {
-        TileCache::new(&monitor(w, h, scale), capture, Params::default(), ms(0))
-            .unwrap()
-            .image_size()
+        with_scale(&monitor(w, h, scale), capture, Params::default()).image_size()
     };
     // The monitor's own pixels are never rounded: the laptop panel is 1707 ×
     // 1067 logical, which 1.5 doesn't bring back to 2560 × 1600.
@@ -513,10 +522,10 @@ fn a_tiles_pixels_from_its_area_are_those_of_the_whole_image() {
             width: w,
             height: h,
         };
-        let c = TileCache::new(&monitor(w, h, scale), scale, Params::default(), ms(0)).unwrap();
+        let c = with_scale(&monitor(w, h, scale), scale, Params::default());
         let (mut want, mut got) = (Vec::new(), Vec::new());
         for id in c.ids() {
-            pixels::downscale(&whole, scale, c.bounds(id), &mut want);
+            pixels::downscale(&whole, Scale::new(scale), c.bounds(id), &mut want);
             let a = c.area_px(id);
             let part: Vec<u8> = (a.y..a.y + a.h as i32)
                 .flat_map(|y| {
@@ -530,7 +539,7 @@ fn a_tiles_pixels_from_its_area_are_those_of_the_whole_image() {
                 width: a.w,
                 height: a.h,
             };
-            c.tile_pixels(id, &part, Point::new(a.x, a.y), &mut got);
+            c.tile_pixels(id, &part, Point::at(a.x, a.y), &mut got);
             assert_eq!(got, want, "tile {} at {scale}", id.index());
         }
     }
@@ -546,7 +555,7 @@ fn a_monitors_list_is_its_tiles_results_joined_at_the_seams() {
     c.store(b, read(1000), 2, vec![det(0, 40, 76, 24)]);
     let joined = c.joined();
     assert_eq!(joined.len(), 1);
-    assert_eq!(joined[0].bounds, Rect::new(200, 40, 100, 24));
+    assert_eq!(joined[0].bounds, Rect::at(200, 40, 100, 24));
     // Joined again only when a result changes.
     assert!(Arc::ptr_eq(&joined, &c.joined()));
     c.lookup(a, read(2000), 1);
@@ -554,7 +563,7 @@ fn a_monitors_list_is_its_tiles_results_joined_at_the_seams() {
     c.store(a, read(3000), 3, Vec::new());
     let after = c.joined();
     assert!(!Arc::ptr_eq(&joined, &after));
-    assert_eq!(after[0].bounds, Rect::new(224, 40, 76, 24));
+    assert_eq!(after[0].bounds, Rect::at(224, 40, 76, 24));
     // Back to the first pixels: their result, without detecting.
     assert_eq!(c.lookup(a, read(4000), 1), Lookup::Cached);
     assert_eq!(c.joined().len(), 1);
@@ -574,8 +583,8 @@ impl Detector for Counting {
     fn detect(
         &mut self,
         tile: &TileImage<'_>,
-        _scale: f32,
-        out: &mut Vec<Detection>,
+        _scale: Scale<Image>,
+        out: &mut Vec<Detection<space::Tile>>,
     ) -> Result<(), DetectError> {
         tile.check()?;
         self.calls += 1;
@@ -604,7 +613,7 @@ fn pass(c: &mut TileCache, screen: &[u8], w: u32, now: u64, detector: &mut Count
             width: a.w,
             height: a.h,
         };
-        c.tile_pixels(id, &src, Point::new(a.x, a.y), &mut px);
+        c.tile_pixels(id, &src, Point::at(a.x, a.y), &mut px);
         let hash = pixels::hash(&px);
         if c.lookup(id, r, hash) == Lookup::New {
             let b = c.bounds(id);
@@ -739,7 +748,7 @@ fn opening_capture_again_does_not_make_still_tiles_repeat() {
     // The first image after each opening is all dirty, and finds the same
     // pixels.
     for k in 1..=5u64 {
-        c.frame(ms(k * 10_000), &[Rect::new(0, 0, 1280, 800)]);
+        c.frame(ms(k * 10_000), &[Rect::at(0, 0, 1280, 800)]);
         assert_eq!(c.lookup(still, read(k * 10_000 + 200), 0), Lookup::Cached);
     }
     assert_eq!(c.repeating(), 0);
@@ -881,7 +890,7 @@ fn why_counts_each_wanted_tile_once_by_its_first_reason() {
     let a = id_at(&c, 0, 0);
     let b = id_at(&c, 448, 224);
     let far = id_at(&c, 1024, 544);
-    let video = Rect::new(600, 300, 40, 40);
+    let video = Rect::at(600, 300, 40, 40);
     let last = frames_60(&mut c, 2000, 60, video, None);
     c.frame(ms(last + 10), &[CARET]);
     let now = ms(last + 20);
@@ -897,7 +906,7 @@ fn why_counts_each_wanted_tile_once_by_its_first_reason() {
     assert_eq!(c.why(&[far], now), Wanted::default());
     // Settled, and last read over a second ago: due.
     assert_eq!(c.why(&[a], ms(last + 200)).due, 1);
-    c.frame_under_hints(ms(last + 300), &[Rect::new(1100, 600, 10, 10)]);
+    c.frame_under_hints(ms(last + 300), &[Rect::at(1100, 600, 10, 10)]);
     assert_eq!(c.why(&[far], ms(last + 310)).ours, 1);
     c.lost(ms(last + 400));
     let w = c.why(&[a, b, far], ms(last + 500));
@@ -929,7 +938,7 @@ fn what_is_gone_is_left_out_of_dirty_tiles_only() {
     assert_eq!((stay.len(), gone.len()), (48, 0));
 
     // The second tile (x 224) is dirty, and what is left of x 300 is gone.
-    c.frame(ms(2000), &[Rect::new(400, 100, 4, 4)]);
+    c.frame(ms(2000), &[Rect::at(400, 100, 4, 4)]);
     let second = id_at(&c, 224, 0);
     let mut asked = Vec::new();
     let (stay, gone) = c.joined_without(|id, d| {
@@ -937,8 +946,8 @@ fn what_is_gone_is_left_out_of_dirty_tiles_only() {
         d.bounds.x < 300
     });
     // In the monitor's pixels.
-    let first = Rect::new(264, 40, 20, 20);
-    let other = Rect::new(374, 40, 20, 20);
+    let first = Rect::at(264, 40, 20, 20);
+    let other = Rect::at(374, 40, 20, 20);
     assert_eq!(
         asked,
         [
@@ -971,7 +980,7 @@ fn a_box_found_twice_at_a_seam_stays_while_one_tile_still_sees_it() {
     let (stay, gone) = c.joined_without(|_, _| true);
     assert_eq!((stay.len(), gone.len()), (1, 0));
     // Once the second did too, nobody sees it any more: one box less.
-    c.frame(ms(2001), &[Rect::new(400, 100, 4, 4)]);
+    c.frame(ms(2001), &[Rect::at(400, 100, 4, 4)]);
     let (stay, gone) = c.joined_without(|_, _| true);
     assert_eq!((stay.len(), gone.len()), (0, 1));
 }
@@ -985,7 +994,7 @@ fn cut_in_two(c: &mut TileCache) {
     }
     let joined = c.joined();
     assert_eq!(joined.len(), 1);
-    assert_eq!(joined[0].click_point, Point::new(250, 52));
+    assert_eq!(joined[0].click_point, Point::at(250, 52));
 }
 
 #[test]
@@ -993,13 +1002,13 @@ fn a_box_joined_at_a_seam_is_asked_where_it_would_be_clicked() {
     let mut c = cache();
     cut_in_two(&mut c);
     // In both tiles.
-    c.frame(ms(2000), &[Rect::new(230, 100, 4, 4)]);
+    c.frame(ms(2000), &[Rect::at(230, 100, 4, 4)]);
     // Over the middle of the button, and of neither part.
-    let menu = Rect::new(248, 0, 4, 150);
+    let menu = Rect::at(248, 0, 4, 150);
     let (stay, gone) = c.joined_without(|_, d| menu.contains(d.click_point));
     assert_eq!(stay.len(), 0);
-    let gone: Vec<Rect> = gone.iter().map(|d| d.bounds).collect();
-    assert_eq!(gone, [Rect::new(200, 40, 100, 24)]);
+    let gone: Vec<Rect<Logical>> = gone.iter().map(|d| d.bounds).collect();
+    assert_eq!(gone, [Rect::at(200, 40, 100, 24)]);
 }
 
 #[test]
@@ -1012,15 +1021,15 @@ fn the_part_of_a_joined_box_that_a_clean_tile_saw_stays() {
     let mut asked = Vec::new();
     let (stay, gone) = c.joined_without(|id, d| {
         asked.push((id, d.click_point));
-        d.click_point == Point::new(250, 52)
+        d.click_point == Point::at(250, 52)
     });
-    let stay: Vec<Rect> = stay.iter().map(|d| d.bounds).collect();
-    assert_eq!(stay, [Rect::new(224, 40, 76, 24)]);
+    let stay: Vec<Rect<Logical>> = stay.iter().map(|d| d.bounds).collect();
+    assert_eq!(stay, [Rect::at(224, 40, 76, 24)]);
     assert_eq!(gone.len(), 0);
     // The clean tile's part is never asked about.
     assert_eq!(
         asked,
-        [(first, Point::new(228, 52)), (first, Point::new(250, 52))]
+        [(first, Point::at(228, 52)), (first, Point::at(250, 52))]
     );
 }
 

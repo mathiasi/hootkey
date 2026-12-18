@@ -354,7 +354,7 @@ fn check(monitors: &[Monitor]) -> Result<(), String> {
         println!("display {}: {}×{} points", d.id.0, d.size.0, d.size.1);
     }
     let main = displays.first_mut().ok_or("no display")?;
-    let ours = Rect::new(PAGE_AT.0, PAGE_AT.1, 200, 200);
+    let ours = Rect::at(PAGE_AT.0, PAGE_AT.1, 200, 200);
     let mut out = PixelBuffer::default();
     let read = main.reader.read(&[ours], &mut out);
     read.map_err(|e| e.to_string())?;
@@ -370,7 +370,7 @@ fn check(monitors: &[Monitor]) -> Result<(), String> {
         match (near(p, MAGENTA), near(p, GREY)) {
             (true, _) => own += 1,
             (_, true) => scene += 1,
-            _ => other.push(Rect::new(i as i32 % 200, i as i32 / 200, 1, 1)),
+            _ => other.push(Rect::at(i as i32 % 200, i as i32 / 200, 1, 1)),
         }
     }
     println!("under our own window, pixels that show it: {own}, the scene behind it: {scene}");
@@ -410,7 +410,7 @@ fn reads(monitors: &[Monitor], scene: &Scene, n: usize) -> Result<(), String> {
     );
     for d in &mut displays {
         let mut out = PixelBuffer::default();
-        let all = [Rect::new(0, 0, d.size.0, d.size.1)];
+        let all = [Rect::at(0, 0, d.size.0, d.size.1)];
         // The buffer's own growth isn't counted.
         d.reader.read(&all, &mut out).map_err(|e| e.to_string())?;
         let mut took: [Vec<f64>; 3] = Default::default();
@@ -420,7 +420,7 @@ fn reads(monitors: &[Monitor], scene: &Scene, n: usize) -> Result<(), String> {
             order.swap(i, random.below(i as u32 + 1) as usize);
         }
         for size in order {
-            let at = Point::new(random.below(d.size.0) as i32, random.below(d.size.1) as i32);
+            let at = Point::at(random.below(d.size.0) as i32, random.below(d.size.1) as i32);
             let areas = match size {
                 0 => nearest_tiles(d.size, at, 1)?,
                 1 => nearest_tiles(d.size, at, 16)?,
@@ -514,7 +514,7 @@ fn pages(monitors: &[Monitor], renders: &Path, out: &Path) -> Result<(), String>
         let _scene = Showing::start(&Scene::Page(png))?;
         let (mut displays, _came) = opened(&monitors[..1])?;
         let display = displays.first_mut().ok_or("no display")?;
-        let area = Rect::new(PAGE_AT.0, PAGE_AT.1, raw.width, raw.height);
+        let area = Rect::at(PAGE_AT.0, PAGE_AT.1, raw.width, raw.height);
         let mut read = PixelBuffer::default();
         let done = display.reader.read(&[area], &mut read);
         done.map_err(|e| e.to_string())?;

@@ -29,6 +29,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::core::{Error, Interface, Result};
 
+use hootkey_core::space::Image;
 use hootkey_core::{Point, Rect};
 
 use crate::rects::Move;
@@ -298,7 +299,7 @@ pub fn release_sync(keyed: &IDXGIKeyedMutex, key: u64) {
     let _ = unsafe { keyed.ReleaseSync(key) };
 }
 
-fn as_box(r: &Rect) -> D3D11_BOX {
+fn as_box(r: &Rect<Image>) -> D3D11_BOX {
     D3D11_BOX {
         left: r.x as u32,
         top: r.y as u32,
@@ -322,7 +323,7 @@ pub fn copy_area(
     ctx: &ID3D11DeviceContext,
     to: &ID3D11Texture2D,
     from: &ID3D11Texture2D,
-    area: &Rect,
+    area: &Rect<Image>,
 ) {
     let (x, y) = (area.x as u32, area.y as u32);
     // SAFETY: textures of ctx's device, of one size and format; the box lies
@@ -381,16 +382,21 @@ pub struct Metadata {
     dirty: Vec<RECT>,
 }
 
-fn rect(r: &RECT) -> Rect {
+fn rect(r: &RECT) -> Rect<Image> {
     let w = u32::try_from(i64::from(r.right) - i64::from(r.left)).unwrap_or(0);
     let h = u32::try_from(i64::from(r.bottom) - i64::from(r.top)).unwrap_or(0);
-    Rect::new(r.left, r.top, w, h)
+    Rect::at(r.left, r.top, w, h)
 }
 
 impl Metadata {
     /// The held frame's move and dirty rects, as reported. False if they
     /// couldn't be read.
-    pub fn read(&mut self, held: &Held<'_>, moves: &mut Vec<Move>, dirty: &mut Vec<Rect>) -> bool {
+    pub fn read(
+        &mut self,
+        held: &Held<'_>,
+        moves: &mut Vec<Move>,
+        dirty: &mut Vec<Rect<Image>>,
+    ) -> bool {
         moves.clear();
         dirty.clear();
         let total = held.info.TotalMetadataBufferSize as usize;
@@ -410,7 +416,7 @@ impl Metadata {
         }
         let n = (used as usize / size_of::<DXGI_OUTDUPL_MOVE_RECT>()).min(cap);
         moves.extend(self.moves[..n].iter().map(|m| Move {
-            from: Point::new(m.SourcePoint.x, m.SourcePoint.y),
+            from: Point::at(m.SourcePoint.x, m.SourcePoint.y),
             to: rect(&m.DestinationRect),
         }));
 
@@ -481,7 +487,7 @@ pub fn try_map<'a>(
 impl Mapped<'_> {
     /// Copies `area`'s rows into `out`, packed. False, copying nothing, if
     /// the area isn't inside the texture or `out` has the wrong size.
-    pub fn copy_rows(&self, area: &Rect, out: &mut [u8]) -> bool {
+    pub fn copy_rows(&self, area: &Rect<Image>, out: &mut [u8]) -> bool {
         let row = area.w as usize * 4;
         let inside = area.x >= 0
             && area.y >= 0
