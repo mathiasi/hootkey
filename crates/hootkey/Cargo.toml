@@ -131,9 +131,13 @@ windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-# The invoke log's tests build gaze's reads on every OS.
+# The invoke log's and the invoke lifecycle's tests build gaze's reads, and
+# the engine on mocks, on every OS.
 [dev-dependencies]
+hootkey-a11y = { workspace = true, features = ["mock"] }
 hootkey-gaze.workspace = true
+hootkey-input = { workspace = true, features = ["mock"] }
+hootkey-overlay = { workspace = true, features = ["mock"] }
 
 # The `drive` example, M3 step 7's run driver: accessibility, the window
 # list and injected keys.

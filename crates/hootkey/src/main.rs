@@ -38,6 +38,8 @@ mod icons;
 mod instance;
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 mod invokes;
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+mod lifecycle;
 #[cfg(any(windows, target_os = "macos"))]
 mod logging;
 #[cfg(target_os = "macos")]
