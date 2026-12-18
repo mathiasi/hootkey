@@ -11,6 +11,7 @@
 //! | A full-screen app in front for [`FULLSCREEN_AFTER`] | as above | closed there, device kept; open from the hotkey until the hints go |
 //! | No input for [`IDLE`] | as above | parked everywhere; open from the hotkey until the hints go |
 //! | `--measure` | as above | open everywhere, for t2 |
+//! | The system doesn't let the app record the screen | off, and none at the hotkey | parked everywhere, whatever else holds |
 //!
 //! Capture opened at the hotkey has no new image for 20–70 ms (step 7's
 //! outcome in PLAN.md), so that hotkey has no vision where it was closed or
@@ -56,6 +57,9 @@ pub struct PowerInputs {
     /// The config's, or `Off` while the tray's switch is off.
     pub mode: VisionMode,
     pub battery_saver: bool,
+    /// Whether the system lets the app record the screen: Screen Recording
+    /// on the Mac. Always true on Windows, which has no such permission.
+    pub capture_allowed: bool,
     /// `hootkey --measure`, which reads its marker from capture.
     pub measuring: bool,
     /// Since the last key or mouse input.
@@ -76,8 +80,13 @@ pub struct PowerPlan {
 }
 
 /// The plan for `monitors`.
+///
+/// While capture isn't allowed it is parked, not left open to fail: on the
+/// Mac a stream that was refused tries again only when its switch opens, so
+/// the plan has to open it once it is allowed.
 pub fn plan(inputs: &PowerInputs, monitors: &[MonitorId]) -> PowerPlan {
-    let background = inputs.mode == VisionMode::On && !inputs.battery_saver;
+    let hotkey = inputs.capture_allowed && inputs.mode != VisionMode::Off;
+    let background = hotkey && inputs.mode == VisionMode::On && !inputs.battery_saver;
     let capture = monitors
         .iter()
         .map(|&id| {
@@ -85,7 +94,9 @@ pub fn plan(inputs: &PowerInputs, monitors: &[MonitorId]) -> PowerPlan {
                 .fullscreen
                 .is_some_and(|(m, held)| m == id && held >= FULLSCREEN_AFTER);
             let idle = inputs.input_idle >= IDLE && !inputs.invoking;
-            let c = if inputs.measuring {
+            let c = if !inputs.capture_allowed {
+                Capture::Parked
+            } else if inputs.measuring {
                 Capture::Open
             } else if inputs.mode == VisionMode::Off || idle {
                 Capture::Parked
@@ -99,7 +110,7 @@ pub fn plan(inputs: &PowerInputs, monitors: &[MonitorId]) -> PowerPlan {
         .collect();
     PowerPlan {
         background,
-        hotkey: inputs.mode != VisionMode::Off,
+        hotkey,
         capture,
     }
 }
@@ -115,6 +126,7 @@ mod tests {
         PowerInputs {
             mode: VisionMode::On,
             battery_saver: false,
+            capture_allowed: true,
             measuring: false,
             input_idle: Duration::from_secs(1),
             fullscreen: None,
@@ -237,6 +249,61 @@ mod tests {
         };
         let p = plan(&off, &busy());
         assert!(p.capture.iter().all(|&(_, c)| c == Capture::Parked));
+    }
+
+    #[test]
+    fn without_the_permission_nothing_runs_whatever_else_holds() {
+        let refused = PowerInputs {
+            capture_allowed: false,
+            ..normal()
+        };
+        let cases = [
+            refused,
+            PowerInputs {
+                mode: VisionMode::OnDemand,
+                ..refused
+            },
+            PowerInputs {
+                invoking: true,
+                ..refused
+            },
+            PowerInputs {
+                measuring: true,
+                ..refused
+            },
+            // Parked wins over closed.
+            PowerInputs {
+                fullscreen: Some((A, FULLSCREEN_AFTER)),
+                ..refused
+            },
+        ];
+        for inputs in cases {
+            let p = plan(&inputs, &busy());
+            assert!(!p.background && !p.hotkey, "{inputs:?}");
+            let parked = [(A, Capture::Parked), (B, Capture::Parked)];
+            assert_eq!(p.capture, parked, "{inputs:?}");
+        }
+    }
+
+    /// A refused stream tries again only when its switch opens, so the plan
+    /// has to go from parked to open, at once with input and otherwise at
+    /// the next one.
+    #[test]
+    fn when_the_permission_comes_back_capture_opens_again() {
+        let after = |allowed, input_idle| {
+            let inputs = PowerInputs {
+                capture_allowed: allowed,
+                input_idle,
+                ..normal()
+            };
+            plan(&inputs, &busy())
+        };
+        let in_use = Duration::from_secs(1);
+        assert_eq!(capture(&after(false, in_use), A), Capture::Parked);
+        let back = after(true, in_use);
+        assert!(back.background && back.hotkey);
+        assert!(back.capture.iter().all(|&(_, c)| c == Capture::Open));
+        assert_eq!(capture(&after(true, IDLE), A), Capture::Parked);
     }
 
     #[test]

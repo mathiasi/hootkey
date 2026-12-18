@@ -569,6 +569,7 @@ impl App {
                 self.settings.vision
             },
             battery_saver: BATTERY_SAVER.load(Ordering::Relaxed),
+            capture_allowed: true,
             measuring: self.measure,
             input_idle: sys::input_idle(),
             fullscreen: r
