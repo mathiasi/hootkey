@@ -159,14 +159,19 @@ struct Running {
 struct Pending {
     invoke: Invoke,
     composed: Option<Arc<Composed>>,
+    /// Whether vision ran at its hotkey. It may go on or off before the
+    /// hints do.
+    vision: bool,
 }
 
 impl Pending {
-    /// For the invoke `stats` describes, from what is in front `now`.
-    fn new(stats: InvokeStats, composed: Option<Arc<Composed>>, now: Timestamp) -> Self {
+    /// For the invoke `stats` describes, just handled by `r`, from what is
+    /// in front `now`.
+    fn new(stats: InvokeStats, r: &Running, now: Timestamp) -> Self {
         Self {
             invoke: Invoke::new(stats, now, front_exe),
-            composed,
+            composed: r.a11y.last_composed(),
+            vision: r.vision.as_ref().is_some_and(Vision::hotkey),
         }
     }
 }
@@ -778,7 +783,7 @@ impl App {
         match result {
             Ok(Outcome::Shown { .. }) => {
                 if let Some(stats) = r.engine.last_invoke() {
-                    let p = Pending::new(stats, r.a11y.last_composed(), now);
+                    let p = Pending::new(stats, r, now);
                     if self.save_hints {
                         let invoke = hint_dump::Invoke {
                             hints: r.engine.hints_up(),
@@ -828,7 +833,7 @@ impl App {
                 // A line too, so it says why when accessibility had nothing
                 // (D-077).
                 if let Some(stats) = r.engine.last_invoke() {
-                    self.pending = Some(Pending::new(stats, r.a11y.last_composed(), now));
+                    self.pending = Some(Pending::new(stats, r, now));
                 }
                 self.finish_invoke("nothing", now, Target::default(), None);
             }
@@ -962,12 +967,7 @@ impl App {
                 occluded: None,
                 unwalked: c.unwalked,
             }),
-            // Not while it has nothing to say: without Screen Recording.
-            vision: self
-                .running
-                .as_ref()
-                .and_then(|r| r.vision.as_ref())
-                .is_some_and(Vision::hotkey),
+            vision: p.vision,
         };
         let record = p.invoke.record(ended, &presented, &seen);
         tracing::info!(
