@@ -340,6 +340,9 @@ pub struct Canvas {
     lock: ID2D1Multithread,
     /// Whether others may use the device too.
     shared: bool,
+    /// For tests: answers as a canvas does whose device was removed.
+    #[cfg(test)]
+    pretend_lost: bool,
     _composition: Composition,
     _one_thread: OneThread,
 }
@@ -393,6 +396,8 @@ impl Canvas {
             device,
             lock,
             shared,
+            #[cfg(test)]
+            pretend_lost: false,
             _composition: composition,
             _one_thread: PhantomData,
         })
@@ -408,6 +413,10 @@ impl Canvas {
 
     /// Why the device was lost, if it was. Takes no drawing to know.
     pub fn lost(&self) -> Option<HRESULT> {
+        #[cfg(test)]
+        if self.pretend_lost {
+            return Some(DXGI_ERROR_DEVICE_REMOVED);
+        }
         // SAFETY: plain query on a live device.
         let reason = unsafe { self.device.GetDeviceRemovedReason() };
         reason.err().map(|e| e.code())
@@ -423,6 +432,13 @@ impl Canvas {
 
     /// Draws one frame, on nothing, and presents it without waiting.
     pub fn frame(&self, draw: impl FnOnce(&Frame<'_>)) -> Result<(), GpuError> {
+        #[cfg(test)]
+        if self.pretend_lost {
+            return Err(GpuError {
+                call: "EndDraw",
+                code: D2DERR_RECREATE_TARGET,
+            });
+        }
         // SAFETY: our own context, whose target was set when it was made.
         unsafe { self.dc.BeginDraw() };
         // SAFETY: between BeginDraw and EndDraw; the colour outlives it.
@@ -440,11 +456,32 @@ impl Canvas {
     }
 }
 
+#[cfg(test)]
+impl Canvas {
+    /// [`Canvas::new`], which then answers with the codes seen from a
+    /// removed device, on Intel, NVIDIA and the software renderer alike.
+    pub fn new_pretending_lost(
+        window: &Window,
+        adapter: &IDXGIAdapter1,
+        size: (u32, u32),
+        shared: bool,
+    ) -> Result<Self, GpuError> {
+        let mut canvas = Self::new(window, adapter, size, shared)?;
+        canvas.pretend_lost = true;
+        Ok(canvas)
+    }
+}
+
 /// A device that can be lost alone, as a GPU reset loses every one on that
 /// GPU: Direct3D 11 on a Direct3D 12 device, which its own program may
-/// remove. Nothing outside that device notices. For tests, and for `hootkey
-/// lose-device` in a build with the `device-loss` feature.
-#[cfg(any(test, feature = "device-loss"))]
+/// remove. Nothing outside that device notices. For `hootkey lose-device`, in
+/// a build with the `device-loss` feature.
+///
+/// Not for tests that CI runs: Windows' `d3d11on12.dll` sometimes crashes
+/// when such a device is let go, about once in 100 runs of the tests on
+/// Windows Server 2025 (`ResidencySet::Close`, from the device's
+/// destructor). They use [`Canvas::new_pretending_lost`].
+#[cfg(feature = "device-loss")]
 mod loss {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
     use windows::Win32::Graphics::Direct3D11on12::D3D11On12CreateDevice;

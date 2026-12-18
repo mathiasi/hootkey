@@ -1341,15 +1341,8 @@ mod tests {
         Renderer::new(&monitor, &gpu::software(), software, options).unwrap()
     }
 
-    /// Direct3D 12 has one device per adapter in a program, so the tests that
-    /// remove it take turns. Keep it until the test ends.
-    fn alone() -> std::sync::MutexGuard<'static, ()> {
-        static TURN: Mutex<()> = Mutex::new(());
-        TURN.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     fn lose(r: &mut Renderer) {
-        r.rebuild(Canvas::new_then_lost).unwrap();
+        r.rebuild(Canvas::new_pretending_lost).unwrap();
         assert!(r.lost().is_some());
     }
 
@@ -1372,19 +1365,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lost_device_fails_a_frame_as_a_gpu_reset_does() {
-        let _turn = alone();
-        let mut r = renderer();
-        assert_eq!((r.present_empty(), r.lost()), (Ok(()), None));
-        lose(&mut r);
-        let e = r.present_empty().unwrap_err();
-        assert!(e.is_lost(), "{e:?}");
-        assert_eq!(e.call, "EndDraw");
-    }
-
-    #[test]
     fn the_next_show_after_a_loss_is_drawn_on_a_new_device_that_readers_get() {
-        let _turn = alone();
         let mut r = renderer();
         let readers = r.shared.clone().unwrap();
         assert_eq!(show(&mut r), Some(true));
@@ -1400,7 +1381,6 @@ mod tests {
 
     #[test]
     fn a_dot_and_a_note_are_drawn_after_a_loss() {
-        let _turn = alone();
         let mut r = renderer();
         let mut target = |at, n| {
             lose(&mut r);
@@ -1415,7 +1395,6 @@ mod tests {
 
     #[test]
     fn a_dot_that_went_with_its_device_no_longer_counts_as_drawn() {
-        let _turn = alone();
         let mut r = renderer();
         let dot = |text: &str| Command::Target(Some(Point::new(50, 20)), text.into(), 1);
         apply(&mut r, dot("Look here"));
@@ -1428,7 +1407,6 @@ mod tests {
 
     #[test]
     fn a_device_lost_between_invokes_is_made_again_when_an_app_comes_to_the_front() {
-        let _turn = alone();
         let mut r = renderer();
         let first = r.shared.as_ref().unwrap().get().device;
         apply(&mut r, Command::Raise);
@@ -1440,7 +1418,6 @@ mod tests {
 
     #[test]
     fn without_a_gpu_a_show_is_sent_as_not_drawn_and_the_next_one_tries_again() {
-        let _turn = alone();
         let mut r = renderer();
         assert_eq!(show(&mut r), Some(true));
         assert!(r.shown);
@@ -1459,7 +1436,6 @@ mod tests {
 
     #[test]
     fn a_device_lost_again_at_once_waits_for_its_turn() {
-        let _turn = alone();
         let mut r = renderer();
         lose(&mut r);
         // As if one had just been made, however slowly this test runs.
