@@ -62,12 +62,37 @@ fn params() -> Params {
     }
 }
 
-/// What the fake reader was asked to read, read by read; and how long it
-/// takes per area.
+/// What the fake reader was asked to read, read by read; how long it takes
+/// per area; and whether reads are held.
 #[derive(Clone, Default)]
 struct Reads {
     areas: Arc<Mutex<Vec<Vec<Rect>>>>,
     per_area: Arc<Mutex<Duration>>,
+    held: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Reads {
+    /// Keeps the worker in its next read, which is in `areas` by then, until
+    /// this is dropped. Drop it before the [`Vision`], which waits for the
+    /// worker.
+    fn hold(&self) -> Held {
+        *lock(&self.held.0) = true;
+        Held(self.held.clone())
+    }
+
+    fn wait_while_held(&self) {
+        let (held, let_go) = &*self.held;
+        drop(let_go.wait_while(lock(held), |h| *h).unwrap());
+    }
+}
+
+struct Held(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        *lock(&self.0.0) = false;
+        self.0.1.notify_all();
+    }
 }
 
 /// What a stream does next.
@@ -177,6 +202,7 @@ impl PixelReader for FakeReader {
     fn read(&mut self, areas: &[Rect], out: &mut PixelBuffer) -> Result<Timestamp, CaptureError> {
         out.clear();
         lock(&self.log.areas).push(areas.to_vec());
+        self.log.wait_while_held();
         let per_area = *lock(&self.log.per_area);
         if !per_area.is_zero() {
             thread::sleep(per_area * u32::try_from(areas.len()).unwrap());
@@ -392,6 +418,13 @@ impl Rig {
         self.detector.searches.load(Ordering::Relaxed)
     }
 
+    /// Waits until every tile of monitor `id` has its result, which comes
+    /// after its search is counted.
+    fn all_found(&self, id: u32) -> bool {
+        let h = self.vision.handle();
+        until(|| h.snapshot(MonitorId(id), None).boxes.len() == 24)
+    }
+
     /// Waits until the capture threads handed over `n` frames in all.
     fn frames(&self, seen: &mut u64, n: u64) {
         assert!(until(|| {
@@ -535,6 +568,29 @@ fn with_the_loop_off_frames_are_kept_but_nothing_is_read() {
     });
     assert!(rig.vision.background());
     assert!(until(|| rig.searches() == 24));
+}
+
+#[test]
+fn started_parked_nothing_is_captured_until_the_plan_opens_it() {
+    let options = Options {
+        params: params(),
+        capture: Capture::Parked,
+        ..Options::default()
+    };
+    let rig = Rig::start(vec![monitor(1), monitor(2)], MockA11y::new(), options);
+    let all = |c| vec![(MonitorId(1), c), (MonitorId(2), c)];
+    assert_eq!(rig.vision.capture(), all(Capture::Parked));
+    rig.first_image(1);
+    rig.first_image(2);
+    calm();
+    assert_eq!(rig.vision.take_stats().frames, 0);
+
+    rig.vision.apply(&PowerPlan {
+        background: true,
+        hotkey: true,
+        capture: all(Capture::Open),
+    });
+    assert!(rig.all_found(1) && rig.all_found(2));
 }
 
 #[test]
@@ -748,9 +804,9 @@ fn with_vision_off_the_hotkey_reads_nothing() {
 fn after_capture_closed_its_tiles_give_nothing_until_read_again() {
     let rig = Rig::new(&[1], true, MockA11y::new());
     rig.first_image(1);
-    assert!(until(|| rig.searches() == 24));
+    assert!(rig.all_found(1));
+    assert_eq!(rig.searches(), 24);
     let snapshot = || rig.vision.handle().snapshot(MonitorId(1), None);
-    assert_eq!(snapshot().boxes.len(), 24);
 
     let plan = |c| PowerPlan {
         background: true,
@@ -775,9 +831,9 @@ fn after_capture_closed_its_tiles_give_nothing_until_read_again() {
 fn after_a_stream_ended_by_itself_its_tiles_give_nothing_until_read_again() {
     let rig = Rig::new(&[1], true, MockA11y::new());
     rig.first_image(1);
-    assert!(until(|| rig.searches() == 24));
+    assert!(rig.all_found(1));
+    assert_eq!(rig.searches(), 24);
     let snapshot = || rig.vision.handle().snapshot(MonitorId(1), None);
-    assert_eq!(snapshot().boxes.len(), 24);
 
     rig.end(1);
     assert!(until(|| snapshot().boxes.is_empty()));
@@ -793,6 +849,28 @@ fn after_a_stream_ended_by_itself_its_tiles_give_nothing_until_read_again() {
     rig.first_image(1);
     assert!(until(|| snapshot().boxes.len() == 24));
     assert_eq!(rig.searches(), 24);
+}
+
+#[test]
+fn a_refusal_is_told_once_for_all_monitors_and_a_stop_counts_most() {
+    use Refusal::{NotAllowed, Stopped};
+    let rig = Rig::new(&[1, 2, 3], false, MockA11y::new());
+    assert_eq!(rig.vision.take_refused(), None);
+    for (refusals, told) in [
+        ([None, Some(NotAllowed), None], NotAllowed),
+        // As macOS ends every stream at once.
+        ([Some(Stopped); 3], Stopped),
+        ([Some(Stopped), None, Some(NotAllowed)], Stopped),
+        ([Some(NotAllowed), Some(Stopped), None], Stopped),
+    ] {
+        for (w, refusal) in rig.vision.shared.monitors.iter().zip(refusals) {
+            if let Some(r) = refusal {
+                w.switch.report_refused(r);
+            }
+        }
+        assert_eq!(rig.vision.take_refused(), Some(told), "{refusals:?}");
+        assert_eq!(rig.vision.take_refused(), None, "{refusals:?}");
+    }
 }
 
 #[test]
@@ -1254,7 +1332,7 @@ fn the_background_lists_the_windows_for_each_monitor_it_reads() {
     calm();
     // Both monitors are due, so one pass reads both. Another window opens on
     // the second while it is at the first.
-    *lock(&rig.log.per_area) = Duration::from_millis(20);
+    let held = rig.log.hold();
     let plan = |background| PowerPlan {
         background,
         hotkey: true,
@@ -1264,6 +1342,7 @@ fn the_background_lists_the_windows_for_each_monitor_it_reads() {
     assert!(until(|| lock(&rig.log.areas).len() == 1));
     rig.a11y
         .set_windows(MonitorId(2), stack(&[window(2, SCREEN), window(1, SCREEN)]));
+    drop(held);
     assert!(until(|| rig.searches() == 48));
     assert_eq!(lock(&rig.log.areas).len(), 2);
     rig.vision.apply(&plan(false));
@@ -1529,7 +1608,7 @@ fn the_worker_is_raised_for_the_hotkey_and_not_for_the_background() {
     let mut rig = Rig::new(&[1], true, MockA11y::new());
     let raises = rig.detector.raises.clone();
     rig.first_image(1);
-    assert!(until(|| rig.searches() == 24));
+    assert!(rig.all_found(1));
     assert_eq!(raises.counts(), (0, 0));
     rig.vision.apply(&PowerPlan {
         background: false,
@@ -1578,16 +1657,17 @@ fn an_answer_nobody_takes_ends_the_raise() {
 #[test]
 fn a_newer_hotkey_keeps_the_worker_raised_until_its_own_answer() {
     let rig = slow_reads();
-    *lock(&rig.log.per_area) = Duration::from_millis(40);
+    *lock(&rig.log.per_area) = Duration::ZERO;
     let raises = rig.detector.raises.clone();
     let h = rig.vision.handle();
+    let held = rig.log.hold();
     ask(&h, LONG);
     assert!(until(|| !lock(&rig.log.areas).is_empty()));
     // The worker is at the first one's read, and gives up on it after that.
-    *lock(&rig.log.per_area) = Duration::ZERO;
     ask(&h, LONG);
     // Never lowered in between.
     assert_eq!(lock(&raises.0)[..], [true, true, false]);
+    drop(held);
     let r = h.snapshot(MonitorId(1), None).refresh.unwrap();
     assert_eq!(r.late, 0, "{r:?}");
     assert_eq!(*lock(&rig.detector.raised), [true; 24]);
@@ -1617,16 +1697,25 @@ fn vision_going_off_during_a_hotkey_ends_the_raise() {
 #[test]
 fn no_raise_outlives_the_worker() {
     let rig = slow_reads();
-    *lock(&rig.log.per_area) = Duration::from_millis(40);
     let raises = rig.detector.raises.clone();
     let h = rig.vision.handle();
+    let held = rig.log.hold();
     ask(&h, LONG);
     assert!(until(|| !lock(&rig.log.areas).is_empty()));
     assert!(raises.lasts());
     // The worker is in the middle of a read, and is still there when the
     // raise ends: what it searches after that isn't raised.
     let raised = rig.detector.raised.clone();
+    let let_go = thread::spawn({
+        let raises = raises.clone();
+        move || {
+            let ended = until(|| !raises.lasts());
+            drop(held);
+            ended
+        }
+    });
     drop(rig.vision);
+    assert!(let_go.join().unwrap(), "raised until the worker was gone");
     assert_eq!(raises.counts(), (1, 1));
     assert!(!lock(&raised).contains(&true));
     // The engine may still hold the handle. The thread is gone.

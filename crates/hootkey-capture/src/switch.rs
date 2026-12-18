@@ -26,6 +26,21 @@ pub enum Capture {
     Parked,
 }
 
+/// Why the user's side keeps a stream from capturing. It then stays off
+/// until its switch next opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Refusal {
+    /// The system's permission isn't there.
+    NotAllowed,
+    /// Someone stopped it with the system's own control: the Mac's recording
+    /// indicator in the menu bar.
+    Stopped,
+}
+
+/// How often a [`Switch`] had been opened when a refusal was told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Openings(u64);
+
 /// Whether a stream should capture, shared between its capture thread and
 /// whoever decides. Stopped, a stream ends its waits for good.
 #[derive(Clone, Debug, Default)]
@@ -41,8 +56,12 @@ struct Inner {
 struct State {
     capture: Capture,
     stopped: bool,
+    /// How often it went from closed or parked to open.
+    openings: u64,
     /// When the stream last ended by itself, until that is taken.
     lost: Option<Timestamp>,
+    /// Why the user's side last ended it, until that is taken.
+    refused: Option<Refusal>,
 }
 
 impl Switch {
@@ -56,7 +75,12 @@ impl Switch {
     }
 
     pub fn set(&self, capture: Capture) {
-        self.state().capture = capture;
+        let mut s = self.state();
+        if capture == Capture::Open && s.capture != Capture::Open {
+            s.openings += 1;
+        }
+        s.capture = capture;
+        drop(s);
         self.0.changed.notify_all();
     }
 
@@ -102,6 +126,21 @@ impl Switch {
         self.state().lost.take()
     }
 
+    /// The user's side ended the stream, or kept it from starting. Told
+    /// beside [`Switch::report_lost`]. What it gives tells
+    /// [`Switch::wait_reopened`] which openings came after.
+    pub fn report_refused(&self, why: Refusal) -> Openings {
+        let mut s = self.state();
+        s.refused = Some(why);
+        Openings(s.openings)
+    }
+
+    /// Why the user's side last ended the stream, if that is news: it is
+    /// given once.
+    pub fn take_refused(&self) -> Option<Refusal> {
+        self.state().refused.take()
+    }
+
     /// Waits up to `timeout` for the switch to be open. True if it is.
     pub fn wait_open(&self, timeout: Duration) -> bool {
         let s = self.state();
@@ -123,6 +162,21 @@ impl Switch {
             .wait_timeout_while(s, timeout, |s| s.capture == from && !s.stopped)
             .unwrap_or_else(PoisonError::into_inner);
         s.capture != from || s.stopped
+    }
+
+    /// Waits up to `timeout` for the switch to be open and to have been
+    /// opened since `told`. True if it is. One that was closed and opened
+    /// again before this looked counts too, as
+    /// [`wait_change`](Self::wait_change) can't see.
+    pub fn wait_reopened(&self, told: Openings, timeout: Duration) -> bool {
+        let reopened = |s: &State| s.capture == Capture::Open && s.openings != told.0;
+        let s = self.state();
+        let (s, _) = self
+            .0
+            .changed
+            .wait_timeout_while(s, timeout, |s| !reopened(s) && !s.stopped)
+            .unwrap_or_else(PoisonError::into_inner);
+        reopened(&s) && !s.stopped
     }
 
     /// Sleeps for `d`, or until stopped.
@@ -218,6 +272,49 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_is_news_once_and_leaves_the_switch_as_it_was() {
+        let s = Switch::new();
+        assert_eq!(s.take_refused(), None);
+        s.report_refused(Refusal::Stopped);
+        assert!(s.is_open());
+        assert_eq!(s.take_refused(), Some(Refusal::Stopped));
+        assert_eq!(s.take_refused(), None);
+    }
+
+    #[test]
+    fn a_reopening_counts_though_nobody_saw_it_closed() {
+        let s = Switch::new();
+        let reopen = |s: &Switch| {
+            s.set(Capture::Parked);
+            s.set_open(true);
+        };
+        // Before the refusal was told.
+        reopen(&s);
+        let told = s.report_refused(Refusal::Stopped);
+        // Open already, so it isn't opened.
+        s.set_open(true);
+        assert!(!s.wait_reopened(told, Duration::from_millis(5)));
+        s.set(Capture::Parked);
+        assert!(!s.wait_reopened(told, Duration::from_millis(5)));
+        s.set_open(true);
+        assert!(s.wait_reopened(told, Duration::ZERO));
+        // Opened since, but closed now.
+        s.set(Capture::Closed);
+        assert!(!s.wait_reopened(told, Duration::from_millis(5)));
+
+        let told = s.report_refused(Refusal::Stopped);
+        let other = s.clone();
+        let t = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            reopen(&other);
+        });
+        let start = Instant::now();
+        assert!(s.wait_reopened(told, Duration::from_secs(5)));
+        assert!(start.elapsed() < Duration::from_secs(5));
+        t.join().unwrap();
+    }
+
+    #[test]
     fn stopping_ends_waits_and_pauses() {
         let s = Switch::new();
         s.set_open(false);
@@ -228,6 +325,8 @@ mod tests {
         });
         let start = Instant::now();
         assert!(!s.wait_open(Duration::from_secs(5)));
+        let told = s.report_refused(Refusal::Stopped);
+        assert!(!s.wait_reopened(told, Duration::from_secs(5)));
         s.pause(Duration::from_secs(5));
         assert!(start.elapsed() < Duration::from_secs(5));
         assert!(s.is_stopped());

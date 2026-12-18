@@ -50,6 +50,13 @@ impl Paths {
         self.config.with_file_name("gaze.json")
     }
 
+    /// There once Hootkey has asked for Screen Recording on the Mac, so that
+    /// it asks only once. Beside the config file.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn recording_asked(&self) -> PathBuf {
+        self.config.with_file_name("screen-recording-asked")
+    }
+
     /// Locked while a Hootkey runs, and holds its process ID. Beside the
     /// config file. Only Unix uses it; Windows has a named mutex.
     #[cfg(any(unix, test))]
@@ -159,6 +166,10 @@ mod tests {
         assert_eq!(
             paths.exits(),
             Path::new("/Users/someone/Library/Logs/Hootkey/exits.jsonl")
+        );
+        assert_eq!(
+            paths.recording_asked(),
+            Path::new("/Users/someone/Library/Application Support/Hootkey/screen-recording-asked")
         );
         assert_eq!(
             paths.gaze(),

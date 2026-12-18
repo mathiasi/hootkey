@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The menu bar item: Windows' tray menu, with a line at the top while
-//! Accessibility is off. tray-icon draws it as an `NSStatusItem`; it needs
-//! only AppKit's run loop to be running (M3 step 6).
+//! The menu bar item: Windows' tray menu, with a line at the top for each
+//! permission that is off: Accessibility, and Screen Recording while vision
+//! is wanted. The second is optional, so the owl says nothing of it.
+//! tray-icon draws the item as an `NSStatusItem`; it needs only AppKit's run
+//! loop to be running (M3 step 6).
 //!
 //! Secure input has no line, only the closed eyes and the tooltip: opening
 //! the menu takes the keyboard from the password field, which ends secure
@@ -14,7 +16,7 @@
 
 use std::sync::Arc;
 
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::icons::{self, Look};
@@ -35,10 +37,14 @@ pub enum Command {
     Quit,
     /// The Accessibility line was clicked.
     ShowAccess,
+    /// The Screen Recording line was clicked.
+    ShowRecording,
 }
 
 /// The line at the top of the menu while Accessibility is off.
 pub const ACCESS_LINE: &str = "Accessibility is off. Switch it on…";
+/// And the one while vision lacks Screen Recording.
+pub const RECORDING_LINE: &str = "Vision needs Screen Recording. Switch it on…";
 
 /// What the menu bar item shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,9 +59,19 @@ pub struct State {
     pub bad_config: bool,
     /// Hints are up.
     pub showing: bool,
+    /// Vision is wanted, and Screen Recording is off. Only the menu says so.
+    pub needs_recording: bool,
 }
 
 impl State {
+    /// The lines at the top of the menu.
+    fn lines(self) -> Lines {
+        Lines {
+            access: !self.trusted,
+            recording: self.needs_recording,
+        }
+    }
+
     /// What the owl shows: a dot when the user has something to do, closed
     /// eyes when the hotkey can't work, filled in while hints are up.
     pub fn look(self) -> Look {
@@ -87,6 +103,19 @@ impl State {
     }
 }
 
+/// The lines at the top of the menu, above a separator, if any.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Lines {
+    access: bool,
+    recording: bool,
+}
+
+impl Lines {
+    fn any(self) -> bool {
+        self.access || self.recording
+    }
+}
+
 pub struct MenuBar {
     icon: TrayIcon,
     menu: Menu,
@@ -94,16 +123,17 @@ pub struct MenuBar {
     vision: CheckMenuItem,
     save: CheckMenuItem,
     access: MenuItem,
+    recording: MenuItem,
     separator: PredefinedMenuItem,
-    /// Whether the Accessibility line is in the menu now.
-    access_shown: bool,
+    /// The lines in the menu now.
+    lines: Lines,
     look: Look,
 }
 
 impl std::fmt::Debug for MenuBar {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MenuBar")
-            .field("access_shown", &self.access_shown)
+            .field("lines", &self.lines)
             .field("look", &self.look)
             .finish_non_exhaustive()
     }
@@ -129,6 +159,7 @@ impl MenuBar {
         let save = CheckMenuItem::new("Save hints at each hotkey", true, false, None);
         let quit = MenuItem::new("Quit Hootkey", true, None);
         let access = MenuItem::new(ACCESS_LINE, true, None);
+        let recording = MenuItem::new(RECORDING_LINE, true, None);
         let menu = Menu::new();
         menu.append_items(&[
             &pause,
@@ -152,6 +183,7 @@ impl MenuBar {
             (save.id().clone(), Command::SaveHints),
             (quit.id().clone(), Command::Quit),
             (access.id().clone(), Command::ShowAccess),
+            (recording.id().clone(), Command::ShowRecording),
         ];
         MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
             if let Some((_, c)) = ids.iter().find(|(id, _)| *id == e.id) {
@@ -174,8 +206,9 @@ impl MenuBar {
             vision,
             save,
             access,
+            recording,
             separator: PredefinedMenuItem::separator(),
-            access_shown: false,
+            lines: Lines::default(),
             look: state.look(),
         };
         bar.show(state);
@@ -194,10 +227,10 @@ impl MenuBar {
                 Err(e) => tracing::warn!("the menu bar icon: {e}"),
             }
         }
-        if state.trusted == self.access_shown
-            && let Err(e) = self.show_access_line(!state.trusted)
+        if state.lines() != self.lines
+            && let Err(e) = self.show_lines(state.lines())
         {
-            tracing::warn!("the menu's Accessibility line: {e}");
+            tracing::warn!("the lines at the top of the menu: {e}");
         }
     }
 
@@ -214,17 +247,29 @@ impl MenuBar {
         self.save.set_checked(on);
     }
 
-    /// Puts the Accessibility line and a separator at the top, or takes
-    /// them out.
-    fn show_access_line(&mut self, show: bool) -> Result<(), String> {
-        if show {
-            self.menu.insert(&self.access, 0).map_err(err)?;
-            self.menu.insert(&self.separator, 1).map_err(err)?;
-        } else {
-            self.menu.remove(&self.separator).map_err(err)?;
-            self.menu.remove(&self.access).map_err(err)?;
+    /// Takes the lines that are there out, and puts `lines` at the top with
+    /// a separator under them.
+    fn show_lines(&mut self, lines: Lines) -> Result<(), String> {
+        let items = |l: Lines| -> Vec<&dyn IsMenuItem> {
+            let mut items: Vec<&dyn IsMenuItem> = Vec::new();
+            if l.access {
+                items.push(&self.access);
+            }
+            if l.recording {
+                items.push(&self.recording);
+            }
+            if l.any() {
+                items.push(&self.separator);
+            }
+            items
+        };
+        for item in items(self.lines) {
+            self.menu.remove(item).map_err(err)?;
         }
-        self.access_shown = show;
+        for (i, item) in items(lines).into_iter().enumerate() {
+            self.menu.insert(item, i).map_err(err)?;
+        }
+        self.lines = lines;
         Ok(())
     }
 }
@@ -254,9 +299,19 @@ mod tests {
             failed: false,
             bad_config: false,
             showing: false,
+            needs_recording: false,
         };
         assert_eq!(fine.look(), Look::On);
         assert_eq!(fine.tooltip(), "Hootkey");
+        assert!(!fine.lines().any());
+
+        let no_vision = State {
+            needs_recording: true,
+            ..fine
+        };
+        assert_eq!(no_vision.look(), Look::On, "it's optional, so no dot");
+        assert_eq!(no_vision.tooltip(), "Hootkey");
+        assert!(no_vision.lines().recording && !no_vision.lines().access);
 
         let showing = State {
             showing: true,
@@ -325,5 +380,6 @@ mod tests {
         };
         assert_eq!(off.look(), Look::Attention);
         assert_eq!(off.tooltip(), "Hootkey: Accessibility is off");
+        assert!(off.lines().access && !off.lines().recording);
     }
 }

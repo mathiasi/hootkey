@@ -20,7 +20,8 @@
 //!   and a new one is made as [`Retry`] says. One the user refuses, with the
 //!   system's permission or its own way to stop it, stays off until the
 //!   switch next opens. Either way the switch is told
-//!   ([`Switch::report_lost`]), as it still says open.
+//!   ([`Switch::report_lost`]), as it still says open, and for a refusal
+//!   which of the two it was ([`Switch::report_refused`]).
 
 #![forbid(unsafe_code)]
 
@@ -31,7 +32,8 @@ use hootkey_core::{MonitorId, Rect, Timestamp};
 
 use crate::rects::{around, clip};
 use crate::{
-    Capture, CaptureError, Frame, MonitorStream, PixelBuffer, PixelReader, Retry, Switch, WAIT,
+    Capture, CaptureError, Frame, MonitorStream, Openings, PixelBuffer, PixelReader, Refusal,
+    Retry, Switch, WAIT,
 };
 
 /// A started stream that sends no image for this long is let go. Spike L's
@@ -110,7 +112,7 @@ pub(crate) struct Run(pub u64);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum End {
     /// The user doesn't allow it, or stopped it with the system's own control.
-    Refused(String),
+    Refused(Refusal, String),
     Failed(String),
 }
 
@@ -319,8 +321,8 @@ enum Stage {
         since: Instant,
     },
     Running,
-    /// The user refused it: off until the switch next opens.
-    Refused,
+    /// The user refused it: off until the switch opens after that was told.
+    Refused(Openings),
 }
 
 /// One monitor's stream from a [`Source`], with the newest image held.
@@ -395,7 +397,7 @@ impl<S: Source> HeldStream<S> {
     /// A try to open failed: the stage until the next.
     fn not_opened(&self, mut retry: Retry, end: End) -> Stage {
         let why = match end {
-            End::Refused(why) => return self.refused(&why),
+            End::Refused(refusal, why) => return self.refused(refusal, &why),
             End::Failed(why) => why,
         };
         if retry.tries() == 0 {
@@ -408,12 +410,13 @@ impl<S: Source> HeldStream<S> {
         Stage::Off(Some(retry))
     }
 
-    fn refused(&self, why: &str) -> Stage {
+    fn refused(&self, refusal: Refusal, why: &str) -> Stage {
         tracing::info!(
             monitor = self.monitor.0,
-            "capture isn't allowed, and stays off until it's next opened: {why}"
+            ?refusal,
+            "capture was refused, and stays off until it's next opened: {why}"
         );
-        Stage::Refused
+        Stage::Refused(self.switch.report_refused(refusal))
     }
 
     /// The stream stopped by itself, or never sent an image.
@@ -422,7 +425,7 @@ impl<S: Source> HeldStream<S> {
         self.source.forget();
         self.stage = match (end, self.stage) {
             (end, Stage::Opening { retry, .. }) => self.not_opened(retry, end),
-            (End::Refused(why), _) => self.refused(&why),
+            (End::Refused(refusal, why), _) => self.refused(refusal, &why),
             (End::Failed(why), _) => {
                 tracing::info!(
                     monitor = self.monitor.0,
@@ -479,10 +482,11 @@ impl<S: Source> MonitorStream for HeldStream<S> {
                 continue;
             }
             match self.stage {
-                Stage::Refused => {
-                    if !self.switch.wait_change(Capture::Open, left) {
+                Stage::Refused(told) => {
+                    if !self.switch.wait_reopened(told, left) {
                         return Ok(None);
                     }
+                    self.close();
                     continue;
                 }
                 Stage::Off(retry) => {
@@ -879,20 +883,54 @@ mod tests {
 
     #[test]
     fn a_refused_stream_stays_off_until_the_switch_opens_again() {
-        let refused = || End::Refused("no".into());
         let stopped = Setup::running();
-        stopped.inbox.end(stopped.stream.run, refused());
+        stopped
+            .inbox
+            .end(stopped.stream.run, refused(Refusal::Stopped));
         let not_allowed = Setup::new();
-        not_allowed.source.fail([refused()]);
-        for mut s in [stopped, not_allowed] {
+        not_allowed.source.fail([refused(Refusal::NotAllowed)]);
+        for (mut s, why) in [
+            (stopped, Refusal::Stopped),
+            (not_allowed, Refusal::NotAllowed),
+        ] {
             assert_eq!(s.next(Duration::from_millis(50)), None);
             assert_eq!(s.source.starts(), 1);
+            let switch = s.stream.switch();
+            assert_eq!(switch.take_refused(), Some(why));
+            assert_eq!(switch.take_refused(), None);
             s.stream.switch().set(Capture::Parked);
             assert_eq!(s.next(NOW), None);
             s.stream.switch().set_open(true);
             assert_eq!(s.next(NOW), None);
             assert_eq!(s.source.starts(), 2);
         }
+    }
+
+    /// The app may pause vision and switch it on again before the stream's
+    /// thread looks.
+    #[test]
+    fn a_refused_stream_starts_though_it_never_saw_its_switch_closed() {
+        let mut s = Setup::running();
+        let switch = s.stream.switch();
+        let reopen = || {
+            switch.set(Capture::Parked);
+            switch.set_open(true);
+        };
+        // Before the refusal was told, this isn't an answer to it.
+        reopen();
+        s.inbox.end(s.stream.run, refused(Refusal::Stopped));
+        assert_eq!(s.next(Duration::from_millis(50)), None);
+        assert_eq!(s.source.starts(), 1);
+        assert_eq!(switch.take_refused(), Some(Refusal::Stopped));
+        reopen();
+        assert_eq!(s.next(NOW), None);
+        assert_eq!(s.source.starts(), 2);
+        s.send(0, 9, None);
+        assert_eq!(s.next(SOON), Some((9, whole())));
+        // Refused again, the same opening doesn't count twice.
+        s.inbox.end(s.stream.run, refused(Refusal::Stopped));
+        assert_eq!(s.next(Duration::from_millis(50)), None);
+        assert_eq!(s.source.starts(), 2);
     }
 
     #[test]
@@ -904,16 +942,31 @@ mod tests {
         assert!(s.stream.switch().take_lost().is_some());
     }
 
-    const ENDS: [fn(String) -> End; 2] = [End::Refused, End::Failed];
+    fn refused(refusal: Refusal) -> End {
+        End::Refused(refusal, "no".into())
+    }
+
+    /// One of each kind.
+    fn ends() -> [End; 2] {
+        [refused(Refusal::Stopped), End::Failed("gone".into())]
+    }
+
+    #[test]
+    fn a_failure_is_no_refusal() {
+        let mut s = Setup::running();
+        s.inbox.end(s.stream.run, End::Failed("gone".into()));
+        assert_eq!(s.next(NOW), None);
+        assert_eq!(s.stream.switch().take_refused(), None);
+    }
 
     #[test]
     fn a_stream_that_ends_by_itself_tells_its_switch() {
-        for end in ENDS {
+        for end in ends() {
             let mut s = Setup::running();
             let switch = s.stream.switch();
             assert_eq!(switch.take_lost(), None);
             let before = Timestamp::now();
-            s.inbox.end(s.stream.run, end("gone".into()));
+            s.inbox.end(s.stream.run, end);
             assert_eq!(s.next(NOW), None);
             let lost = switch.take_lost().unwrap();
             assert!((before..=Timestamp::now()).contains(&lost));
@@ -926,14 +979,14 @@ mod tests {
 
     #[test]
     fn an_end_is_never_before_the_last_image() {
-        for end in ENDS {
+        for end in ends() {
             let mut s = Setup::running();
             // The Mac says when a frame will be on screen, so its time may
             // still be to come.
             let shown = Timestamp::now().saturating_add(Duration::from_secs(60));
             s.send(0, shown.0, None);
             assert!(s.next(SOON).is_some());
-            s.inbox.end(s.stream.run, end("gone".into()));
+            s.inbox.end(s.stream.run, end);
             assert_eq!(s.next(NOW), None);
             assert_eq!(s.stream.switch().take_lost(), Some(shown));
         }
@@ -941,9 +994,9 @@ mod tests {
 
     #[test]
     fn a_stream_that_cannot_start_tells_its_switch() {
-        for end in ENDS {
+        for end in ends() {
             let mut s = Setup::new();
-            s.source.fail([end("no".into())]);
+            s.source.fail([end]);
             assert_eq!(s.next(NOW), None);
             assert!(s.stream.switch().take_lost().is_some());
         }

@@ -51,7 +51,7 @@ use std::time::{Duration, Instant};
 use hootkey_a11y::AccessibilityProvider;
 use hootkey_capture::rects::whole_image_pays;
 use hootkey_capture::{
-    Capture, CaptureError, CaptureThread, Frame, MonitorStream, PixelBuffer, PixelReader,
+    Capture, CaptureError, CaptureThread, Frame, MonitorStream, PixelBuffer, PixelReader, Refusal,
     ScreenCapture, Switch, WAIT,
 };
 use hootkey_core::merge::VisionBox;
@@ -235,6 +235,9 @@ pub struct Options {
     /// Whether the background loop runs at first; [`Vision::apply`]
     /// changes it.
     pub background: bool,
+    /// What each monitor's capture does at first; [`Vision::apply`] changes
+    /// it. Parked, nothing is captured until then.
+    pub capture: Capture,
     /// Runs first on the worker thread, to lower its priority.
     pub on_worker_start: Option<Box<dyn FnOnce() + Send>>,
     /// Raises it again for the hotkey: called on the hotkey's own thread,
@@ -251,6 +254,7 @@ impl Default for Options {
             params: Params::default(),
             capture_scale: None,
             background: true,
+            capture: Capture::Open,
             on_worker_start: None,
             raise_worker: None,
         }
@@ -263,6 +267,7 @@ impl std::fmt::Debug for Options {
             .field("params", &self.params)
             .field("capture_scale", &self.capture_scale)
             .field("background", &self.background)
+            .field("capture", &self.capture)
             .finish_non_exhaustive()
     }
 }
@@ -753,11 +758,14 @@ impl Vision {
             readers.push(stream.reader()?);
             let capture_scale = options.capture_scale.unwrap_or(m.scale);
             let cache = TileCache::new(m, capture_scale, options.params.cache, now)?;
+            // Before its thread starts.
+            let switch = stream.switch();
+            switch.set(options.capture);
             watched.push(Watched {
                 id: m.id,
                 screen: m.bounds(),
                 image: cache.image_size(),
-                switch: stream.switch(),
+                switch,
                 state: Mutex::new(MonitorState {
                     read_from: vec![None; cache.len()],
                     press: Press::default(),
@@ -888,6 +896,18 @@ impl Vision {
             // What came while it was off may be due now.
             self.shared.wake_by(Timestamp::now());
         }
+    }
+
+    /// Whether the user's side ended a stream since the last call, or kept
+    /// it from starting. A stop counts more than a missing permission: it was
+    /// aimed at what runs now.
+    pub fn take_refused(&self) -> Option<Refusal> {
+        let taken = self.shared.monitors.iter().map(|w| w.switch.take_refused());
+        // All of them, since each is told only once.
+        taken.fold(None, |sum, r| match (sum, r) {
+            (Some(Refusal::Stopped), _) | (_, None) => sum,
+            (_, r) => r,
+        })
     }
 
     /// What the loop did since the last call.

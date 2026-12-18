@@ -33,9 +33,7 @@ use objc2::{AnyThread, DefinedClass, define_class, msg_send};
 use objc2_core_foundation::{
     CFArray, CFDictionary, CFNumber, CFString, CFType, CGPoint, CGRect, CGSize,
 };
-use objc2_core_graphics::{
-    CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess, kCGColorSpaceSRGB,
-};
+use objc2_core_graphics::kCGColorSpaceSRGB;
 use objc2_core_media::{CMSampleBuffer, CMTime, CMTimeFlags};
 use objc2_core_video::{
     CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight,
@@ -49,17 +47,6 @@ use objc2_screen_capture_kit::{
 };
 
 use crate::invokes::MarkerSeen;
-
-/// Whether Hootkey may record the screen.
-pub fn allowed() -> bool {
-    CGPreflightScreenCaptureAccess()
-}
-
-/// Asks for Screen Recording: macOS lists Hootkey under it, switched off,
-/// and may show its own alert. True if it is allowed already.
-pub fn ask() -> bool {
-    CGRequestScreenCaptureAccess()
-}
 
 /// Each channel fully on or off, with room for the display's colour
 /// profile, as Spike J read it: 0–85 is off and 170–255 on.
