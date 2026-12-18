@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use crate::pipeline::Times;
 use crate::score::Score;
 
-/// The JSON's version, so the gate can tell a base it can't read.
+/// The JSON's version. The gate skips a base whose report has another, and
+/// fails on one it can't read or that lacks a gated time. So a change that
+/// renames a gated stage, or a field the gate reads, raises this.
 pub const VERSION: u32 = 1;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

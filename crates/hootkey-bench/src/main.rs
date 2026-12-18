@@ -16,6 +16,7 @@ const USAGE: &str = "usage:
       --rule makes the gaps with another known rule, to compare: a-leaf, b-any, c-text or
       d-named, Hootkey's.
   hootkey-bench gate --base BIN [--head BIN] [--fixtures DIR] [--turns N] [--tolerance X]
+      Each turn runs both benches, and they take turns to go first, so an odd N is rounded up.
   hootkey-bench collect [--label NAME] [--delay-s N] [--timeout-ms N] [--walks N] [--corpus DIR]
                         [--wake BUNDLE_ID]...
       Windows and the Mac. Saves screenshots of every monitor into the git-ignored corpus.
@@ -136,7 +137,7 @@ fn gate_cmd(mut args: Args) -> Result<ExitCode, String> {
     let mut base = None;
     let mut head = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut fixtures = run::fixtures_dir();
-    let (mut turns, mut tolerance) = (5, 0.2);
+    let (mut turns, mut tolerance) = (6, 0.2);
     while let Some((name, v)) = args.next_pair()? {
         match name.as_str() {
             "--base" => base = Some(PathBuf::from(v)),

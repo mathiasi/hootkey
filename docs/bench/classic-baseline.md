@@ -41,6 +41,8 @@ Status, 2026-12-01: M2's step 3 is built and measured, looked at by eye in Bambu
 
 From the plan: **recall** is the share of accessibility's targets with a detection's click point inside, and **extras** are detections whose click point is in no element. A target is an element M1 hints, smaller than a quarter of its window, at least half of it showing, and at least 6 logical px each way. An element is a target, or anything rule C counts as known. The threshold for showing a hint is 0.5.
 
+**Since 2026-12-18,** each detection after the first on the same element is an extra too. The numbers here are from before that. On the same detections, the 8 fixtures' 3 extras became 75, and the 3 among their hints in gaps became 43. Recall didn't change.
+
 Inside a gap, accessibility has no truth: rule C makes a gap of everything it knows nothing about. So the corpus gets two numbers per app:
 - **Recall as if blind:** the detector over whole windows, scored against what accessibility does report there. It says how much of an app's drawn controls these rules find, not what they find in its gaps.
 - **Hints in gaps:** what the merge keeps under rule C, the hints vision would add. Every one of them is an extra by the definition above, right or wrong, so only a look tells which are right.
