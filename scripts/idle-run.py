@@ -17,10 +17,11 @@ after a burst of more than 100 accessibility notices a minute, read from
 the worker's line in Hootkey's log. So coming back early spoils only those.
 
 With vision on, a slice counts only if capture was parked all through it, by
-vision's lines in the same log. Capture parks after 60 s without input,
-which is why it settles for longer than that first. If capture is open
-though there was no input for that long, the result says so: that is a fault
-in Hootkey, not in the run.
+vision's lines in the same log since this Hootkey started. Capture parks
+after 60 s without input, which is why it settles for longer than that first.
+If capture is open though there was no input for that long, the result says
+so: that is a fault in Hootkey, not in the run. Only the last input is known,
+so in a slice with some, the time before it isn't checked for that.
 
 The share of a core comes from the process's cycle counter
 (`proc_pid_rusage`), at a busy thread's pace, as `live quiet` counts it.
@@ -49,6 +50,7 @@ LIBPROC = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
 LIBC = ctypes.CDLL(None)
 
 RUSAGE_INFO_V4 = 4
+PROC_PIDTBSDINFO = 3
 PROC_PIDTHREADINFO = 5
 PROC_PIDLISTTHREADS = 6
 
@@ -82,6 +84,17 @@ class ThreadInfo(ctypes.Structure):
         ("priority", ctypes.c_int32),
         ("maxpriority", ctypes.c_int32),
         ("name", ctypes.c_char * 64),
+    ]
+
+
+class BsdInfo(ctypes.Structure):
+    """`struct proc_bsdinfo` (<sys/proc_info.h>), whose end is when the
+    process started."""
+
+    _fields_ = [
+        ("before", ctypes.c_uint8 * 120),
+        ("start_s", ctypes.c_uint64),
+        ("start_us", ctypes.c_uint64),
     ]
 
 
@@ -122,6 +135,15 @@ def threads(pid):
             name = t.name.decode(errors="replace") or "-"
             out[ids[i]] = (name, (t.user + t.system) / 1e9)
     return out
+
+
+def started_at(pid):
+    """When the process started, as `time.time` counts."""
+    info = BsdInfo()
+    size = ctypes.sizeof(info)
+    if LIBPROC.proc_pidinfo(pid, PROC_PIDTBSDINFO, ctypes.c_uint64(0), ctypes.byref(info), size) != size:
+        return None
+    return info.start_s + info.start_us / 1e6
 
 
 def pid_path(pid):
@@ -245,13 +267,14 @@ def worker_minutes(log_dir, start, end):
     return out
 
 
-def capture_states(log_dir, end):
-    """What vision's lines up to end say of capture: (time, whether it was
-    parked on every display). Each holds until the next."""
+def capture_states(log_dir, start, end):
+    """What vision's lines from start, when this Hootkey started, up to end
+    say of capture: (time, whether it was parked on every display). Each holds
+    until the next. An earlier Hootkey's say nothing of this one."""
     out = []
     for m in log_lines(log_dir, VISION):
         t = log_time(m)
-        if t <= end:
+        if start <= t <= end:
             states = [d.split(":")[1] for d in m.group(3).split()]
             out.append((t, all(s == "parked" for s in states)))
     return sorted(out)
@@ -291,7 +314,8 @@ def main():
     args = ap.parse_args()
 
     pid = one(args.name)
-    if rusage(pid) is None:
+    started = started_at(pid)
+    if rusage(pid) is None or started is None:
         sys.exit(f"can't read {args.name}'s usage (pid {pid})")
     also = {}
     for name in filter(None, args.also.split(",")):
@@ -347,11 +371,11 @@ def main():
     last = prev
     seconds = last["t"] - first["t"]
     minutes = worker_minutes(args.log_dir, first["t"], last["t"])
-    states = capture_states(args.log_dir, last["t"])
+    states = capture_states(args.log_dir, started, last["t"])
     for s in slices:
         s["burst"] = burst_in(minutes, s["a"], s["b"])
         s["open"] = not_parked(states, s["a"], s["b"])
-        # From here on it should have been parked.
+        # From here on it should have been parked, going by the last input.
         due = max(s["a"], s["b"] - s["idle_s"] + PARKS_AFTER + PARKS_SLACK)
         s["late"] = due < s["b"] and not_parked(states, due, s["b"])
         s["still"] = not (s["input"] or s["locked"] or s["burst"] or s["open"])
@@ -420,6 +444,11 @@ def main():
             f"Capture was parked all through {parked} of {len(slices)} slices, "
             f"and always once there had been no input for {PARKS_AFTER + PARKS_SLACK} s."
         )
+        unchecked = [i for i, s in enumerate(slices, 1) if s["input"]]
+        if unchecked:
+            lines[-1] += (
+                f" Not checked: slice {', '.join(map(str, unchecked))} before the last input in it."
+            )
     if not minutes:
         lines.append("No worker lines in the log for the run, so bursts weren't checked.")
 
