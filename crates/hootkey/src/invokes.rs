@@ -8,16 +8,141 @@
 //! names the monitors accessibility had nothing for, and why.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hootkey_core::{MonitorId, Source, Timestamp};
-use hootkey_engine::{Action, Choice, InvokeStats, UnavailableMonitors};
+use hootkey_engine::{Action, Choice, ChosenBy, InvokeStats, UnavailableMonitors};
 use hootkey_overlay::Presented;
 use serde::{Deserialize, Serialize};
+
+/// How an invoke ended. The log keeps every version's lines, so a name once
+/// written stays as it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ending {
+    Click,
+    RightClick,
+    DoubleClick,
+    Move,
+    Cancel,
+    Error,
+    /// The keyboard was released with hints up.
+    Released,
+    /// The user's mouse took the hints down (D-064).
+    Mouse,
+    /// Another app came to the front (D-064)...
+    App,
+    /// ...or another Space did, on the Mac.
+    Space,
+    /// A label typed, but its window had changed, so nothing was clicked
+    /// (D-064).
+    Stale,
+    /// No hints to show (D-077).
+    Nothing,
+    /// One this version doesn't know, from another version's line. Only
+    /// read, never written.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl Ending {
+    /// What was done at a hint; None if nothing was, or nothing known.
+    fn action(self) -> Option<Action> {
+        match self {
+            Self::Click => Some(Action::Click),
+            Self::RightClick => Some(Action::RightClick),
+            Self::DoubleClick => Some(Action::DoubleClick),
+            Self::Move => Some(Action::Move),
+            Self::Cancel
+            | Self::Error
+            | Self::Released
+            | Self::Mouse
+            | Self::App
+            | Self::Space
+            | Self::Stale
+            | Self::Nothing
+            | Self::Unknown => None,
+        }
+    }
+}
+
+impl From<Action> for Ending {
+    fn from(a: Action) -> Self {
+        match a {
+            Action::Click => Self::Click,
+            Action::RightClick => Self::RightClick,
+            Action::DoubleClick => Self::DoubleClick,
+            Action::Move => Self::Move,
+        }
+    }
+}
+
+/// Its name in the line, for `hootkey.log`.
+impl fmt::Display for Ending {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.serialize(f)
+    }
+}
+
+/// Where the hint acted on came from. Its names stay, as [`Ending`]'s do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HintSource {
+    A11y,
+    Vision,
+    /// As [`Ending::Unknown`].
+    #[serde(other)]
+    Unknown,
+}
+
+impl From<Source> for HintSource {
+    fn from(s: Source) -> Self {
+        match s {
+            Source::Accessibility => Self::A11y,
+            Source::Vision => Self::Vision,
+        }
+    }
+}
+
+/// What chose the monitor with the shortest labels, in the order the report
+/// has them. Its names stay, as [`Ending`]'s do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Chooser {
+    Gaze,
+    Cursor,
+    Primary,
+    /// As [`Ending::Unknown`].
+    #[serde(other)]
+    Unknown,
+}
+
+impl Chooser {
+    /// In the report.
+    fn words(self) -> &'static str {
+        match self {
+            Self::Gaze => "gaze",
+            Self::Cursor => "the cursor",
+            Self::Primary => "the primary",
+            Self::Unknown => "something unknown",
+        }
+    }
+}
+
+impl From<ChosenBy> for Chooser {
+    fn from(by: ChosenBy) -> Self {
+        match by {
+            ChosenBy::Gaze => Self::Gaze,
+            ChosenBy::Cursor => Self::Cursor,
+            ChosenBy::Primary => Self::Primary,
+        }
+    }
+}
 
 /// One invoke, from the hotkey to its click or cancel. Times in ms.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -84,15 +209,10 @@ pub struct InvokeRecord {
     /// What vision's refresh of `monitor` did at the hotkey.
     #[serde(flatten)]
     pub refresh: RefreshRecord,
-    /// How it ended: click, right_click, double_click, move, cancel, error
-    /// or released; since D-064, also `mouse` (the user's mouse took the
-    /// hints down), `app` or `space` (another app or Space came to the
-    /// front), and `stale` (a label typed, but its window had changed, so
-    /// nothing was clicked); since D-077, `nothing` (no hints to show).
-    pub outcome: String,
-    /// Where the hint acted on came from: `a11y` or `vision`.
+    pub outcome: Ending,
+    /// Where the hint acted on came from.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>,
+    pub source: Option<HintSource>,
     /// Keys typed after the hotkey.
     pub keys: u32,
     /// Hotkey to the end.
@@ -236,9 +356,9 @@ pub struct RefreshRecord {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ChoiceRecord {
-    /// What chose [`InvokeRecord::monitor`]: `gaze`, `cursor` or `primary`.
+    /// What chose [`InvokeRecord::monitor`].
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub chosen_by: Option<String>,
+    pub chosen_by: Option<Chooser>,
     /// The monitor under the cursor at the hotkey, by display number.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor_monitor: Option<u32>,
@@ -279,7 +399,7 @@ impl ChoiceRecord {
     pub fn new(c: &Choice) -> Self {
         let newest = c.gaze.newest;
         Self {
-            chosen_by: Some(c.by.name().into()),
+            chosen_by: Some(c.by.into()),
             cursor_monitor: c.cursor.map(|m| m.0),
             gaze_monitor: newest.map(|e| e.monitor.0),
             gaze_order: newest.map(|e| e.order.as_slice().iter().map(|m| m.0).collect()),
@@ -350,9 +470,8 @@ pub struct Invoke {
 
 /// How an invoke ended, and what the app knows of it beside the engine.
 #[derive(Debug)]
-pub struct Ended<'a> {
-    /// As [`InvokeRecord::outcome`] lists them.
-    pub outcome: &'a str,
+pub struct Ended {
+    pub outcome: Ending,
     pub at: Timestamp,
     pub target: Target,
     pub composing: Option<Composing>,
@@ -393,7 +512,7 @@ impl Invoke {
     /// and the markers `seen`.
     pub fn record(
         self,
-        ended: Ended<'_>,
+        ended: Ended,
         presented: &[Presented],
         seen: &[MarkerSeen],
     ) -> InvokeRecord {
@@ -455,14 +574,8 @@ impl Invoke {
             vision_dropped: vision.then_some(s.vision_dropped),
             vision_dropped_hints: vision.then_some(s.vision_dropped_hints),
             refresh,
-            source: self.source.map(|x| {
-                match x {
-                    Source::Accessibility => "a11y",
-                    Source::Vision => "vision",
-                }
-                .into()
-            }),
-            outcome: ended.outcome.into(),
+            source: self.source.map(Into::into),
+            outcome: ended.outcome,
             keys: self.keys,
             total_ms: ms_between(s.at, ended.at),
             target: ended.target,
@@ -476,16 +589,6 @@ fn ms(d: Duration) -> f64 {
 
 fn ms_between(a: Timestamp, b: Timestamp) -> f64 {
     ms(b.duration_since(a))
-}
-
-/// The outcome of an invoke that ended with `a`.
-pub fn action_name(a: Action) -> &'static str {
-    match a {
-        Action::Click => "click",
-        Action::RightClick => "right_click",
-        Action::DoubleClick => "double_click",
-        Action::Move => "move",
-    }
 }
 
 /// `invokes.jsonl`, opened at the first line, and again after one that
@@ -642,14 +745,19 @@ fn push_dropped(out: &mut String, records: &[(InvokeRecord, ChoiceRecord)]) {
 fn push_sources(out: &mut String, shown: &[&InvokeRecord]) {
     // (actions, on vision's hints)
     let mut apps: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    let mut unknown = 0;
     for r in shown {
-        let Some(source) = r.source.as_deref() else {
+        let Some(source) = r.source else {
             continue;
         };
         let exe = r.target.target_exe.as_deref().unwrap_or("?");
         let a = apps.entry(exe).or_default();
         a.0 += 1;
-        a.1 += usize::from(source == "vision");
+        match source {
+            HintSource::A11y => {}
+            HintSource::Vision => a.1 += 1,
+            HintSource::Unknown => unknown += 1,
+        }
     }
     if apps.is_empty() {
         return;
@@ -668,6 +776,12 @@ fn push_sources(out: &mut String, shown: &[&InvokeRecord]) {
     for (exe, counts) in &apps {
         row(exe, *counts);
     }
+    if unknown > 0 {
+        let _ = writeln!(
+            out,
+            "  Actions on hints from a source this version doesn't know: {unknown} of {all}."
+        );
+    }
 }
 
 /// What chose the monitor with the shortest labels, why gaze didn't, and
@@ -677,26 +791,19 @@ fn push_choices(out: &mut String, lines: &[(&InvokeRecord, &ChoiceRecord)]) {
     if lines.is_empty() {
         return;
     }
-    const CHOOSERS: [(&str, &str); 3] = [
-        ("gaze", "gaze"),
-        ("cursor", "the cursor"),
-        ("primary", "the primary"),
-    ];
     let share = |k: usize, n: usize| 100.0 * k as f64 / n as f64;
     let _ = writeln!(
         out,
         "\n{:<30} {:>8} {:>8}",
         "Shortest labels chosen by", "invokes", "share"
     );
-    for (name, words) in CHOOSERS {
-        let k = lines
-            .iter()
-            .filter(|(_, c)| c.chosen_by.as_deref() == Some(name))
-            .count();
-        if k > 0 {
-            let s = share(k, lines.len());
-            let _ = writeln!(out, "  {words:<28} {k:>8} {s:>7.0}%");
-        }
+    let mut choosers: BTreeMap<Chooser, usize> = BTreeMap::new();
+    for by in lines.iter().filter_map(|(_, c)| c.chosen_by) {
+        *choosers.entry(by).or_default() += 1;
+    }
+    for (by, k) in choosers {
+        let (words, s) = (by.words(), share(k, lines.len()));
+        let _ = writeln!(out, "  {words:<28} {k:>8} {s:>7.0}%");
     }
     let mut why: BTreeMap<&str, usize> = BTreeMap::new();
     for (_, c) in lines {
@@ -735,21 +842,21 @@ fn push_choices(out: &mut String, lines: &[(&InvokeRecord, &ChoiceRecord)]) {
         }
     }
 
-    struct Acted<'a> {
+    struct Acted {
         on: u32,
         labels: Option<u32>,
         cursor: Option<u32>,
-        by: Option<&'a str>,
+        by: Option<Chooser>,
     }
     let acted: Vec<Acted> = lines
         .iter()
-        .filter(|(r, _)| ACTIONS.contains(&r.outcome.as_str()))
+        .filter(|(r, _)| r.outcome.action().is_some())
         .filter_map(|(r, c)| {
             Some(Acted {
                 on: r.target.target_monitor?,
                 labels: r.monitor,
                 cursor: c.cursor_monitor,
-                by: c.chosen_by.as_deref(),
+                by: c.chosen_by,
             })
         })
         .collect();
@@ -761,22 +868,20 @@ fn push_choices(out: &mut String, lines: &[(&InvokeRecord, &ChoiceRecord)]) {
         "\n{:<30} {:>8} {:>14} {:>14}",
         "Actions on the monitor of", "actions", "short labels", "the cursor"
     );
-    for (name, words) in [("", "all")].into_iter().chain(CHOOSERS) {
-        let rows: Vec<_> = acted
-            .iter()
-            .filter(|a| name.is_empty() || a.by == Some(name))
-            .collect();
-        let n = rows.len();
-        if n == 0 {
-            continue;
+    let mut chose: BTreeMap<Chooser, Vec<&Acted>> = BTreeMap::new();
+    for a in &acted {
+        if let Some(by) = a.by {
+            chose.entry(by).or_default().push(a);
         }
+    }
+    let all = ("all".to_owned(), acted.iter().collect());
+    let each = chose
+        .into_iter()
+        .map(|(by, rows)| (format!("{} chose", by.words()), rows));
+    for (words, rows) in std::iter::once(all).chain(each) {
+        let n = rows.len();
         let labels = rows.iter().filter(|a| a.labels == Some(a.on)).count();
         let cursor = rows.iter().filter(|a| a.cursor == Some(a.on)).count();
-        let words = if name.is_empty() {
-            words.to_owned()
-        } else {
-            format!("{words} chose")
-        };
         let _ = writeln!(
             out,
             "  {words:<28} {n:>8} {labels:>7} {:>5.0}% {cursor:>7} {:>5.0}%",
@@ -789,12 +894,12 @@ fn push_choices(out: &mut String, lines: &[(&InvokeRecord, &ChoiceRecord)]) {
 /// The actions that went to one kind of window.
 #[derive(Default)]
 struct ActedOn {
-    /// In the order of `ACTIONS`.
-    counts: [usize; 4],
+    click: usize,
+    right: usize,
+    double: usize,
+    mv: usize,
     monitors: BTreeSet<u32>,
 }
-
-const ACTIONS: [&str; 4] = ["click", "right_click", "double_click", "move"];
 
 /// The actions per window they went to, and on which monitors.
 fn push_targets(out: &mut String, shown: &[&InvokeRecord]) {
@@ -803,12 +908,17 @@ fn push_targets(out: &mut String, shown: &[&InvokeRecord]) {
         let Some(exe) = r.target.target_exe.as_deref() else {
             continue;
         };
-        let Some(action) = ACTIONS.iter().position(|a| *a == r.outcome) else {
+        let Some(action) = r.outcome.action() else {
             continue;
         };
         let class = r.target.target_class.as_deref().unwrap_or("?");
         let t = targets.entry((exe, class)).or_default();
-        t.counts[action] += 1;
+        *match action {
+            Action::Click => &mut t.click,
+            Action::RightClick => &mut t.right,
+            Action::DoubleClick => &mut t.double,
+            Action::Move => &mut t.mv,
+        } += 1;
         t.monitors.extend(r.target.target_monitor);
     }
     if targets.is_empty() {
@@ -820,12 +930,15 @@ fn push_targets(out: &mut String, shown: &[&InvokeRecord]) {
         "Acted on", "click", "right", "double", "move"
     );
     for ((exe, class), t) in &targets {
-        let [click, right, double, mv] = t.counts;
         let name = format!("{exe} {class}");
         let monitors: Vec<String> = t.monitors.iter().map(u32::to_string).collect();
         let _ = writeln!(
             out,
-            "  {name:<40} {click:>6} {right:>6} {double:>6} {mv:>6}  {}",
+            "  {name:<40} {:>6} {:>6} {:>6} {:>6}  {}",
+            t.click,
+            t.right,
+            t.double,
+            t.mv,
             monitors.join(", ")
         );
     }
@@ -883,15 +996,20 @@ pub fn report(text: &str) -> String {
 
     let mut out = String::new();
     let _ = writeln!(out, "{} invokes with hints", shown.len());
-    let nothing = records
-        .iter()
-        .filter(|(r, _)| r.outcome == "nothing")
-        .count();
+    let ended = |how| records.iter().filter(|(r, _)| r.outcome == how).count();
+    let nothing = ended(Ending::Nothing);
     if nothing > 0 {
         let _ = writeln!(out, "{nothing} presses with nothing to hint");
     }
     if skipped > 0 {
         let _ = writeln!(out, "({skipped} lines skipped: not invoke records)");
+    }
+    let unknown = ended(Ending::Unknown);
+    if unknown > 0 {
+        let _ = writeln!(
+            out,
+            "({unknown} invokes ended in a way this version doesn't know)"
+        );
     }
     push_unavailable(&mut out, &records);
     push_dropped(&mut out, &records);
@@ -1028,7 +1146,7 @@ mod tests {
             labels_ms: 0.2,
             show_ms: 0.1,
             t1_ms: Some(t1),
-            outcome: "click".into(),
+            outcome: Ending::Click,
             ..InvokeRecord::default()
         }
     }
@@ -1040,6 +1158,113 @@ mod tests {
         assert_eq!(back, r);
         assert!(!r.to_line().contains('\n'));
         assert!(!r.to_line().contains("t2_ms"), "left out until measured");
+    }
+
+    /// Each is written under its name, and read back from it.
+    fn assert_names<T>(names: &[(T, &str)])
+    where
+        T: Serialize + serde::de::DeserializeOwned + PartialEq + fmt::Debug,
+    {
+        for (value, name) in names {
+            let json = format!("\"{name}\"");
+            assert_eq!(serde_json::to_string(value).unwrap(), json);
+            assert_eq!(serde_json::from_str::<T>(&json).unwrap(), *value);
+        }
+    }
+
+    /// The names in the logs there are, which must not change.
+    #[test]
+    fn outcomes_sources_and_choosers_keep_their_names_in_the_log() {
+        let endings = [
+            (Ending::Click, "click"),
+            (Ending::RightClick, "right_click"),
+            (Ending::DoubleClick, "double_click"),
+            (Ending::Move, "move"),
+            (Ending::Cancel, "cancel"),
+            (Ending::Error, "error"),
+            (Ending::Released, "released"),
+            (Ending::Mouse, "mouse"),
+            (Ending::App, "app"),
+            (Ending::Space, "space"),
+            (Ending::Stale, "stale"),
+            (Ending::Nothing, "nothing"),
+        ];
+        assert_names(&endings);
+        for (ending, name) in endings {
+            assert_eq!(ending.to_string(), name, "in hootkey.log");
+        }
+        assert_names(&[(HintSource::A11y, "a11y"), (HintSource::Vision, "vision")]);
+        assert_names(&[
+            (Chooser::Gaze, "gaze"),
+            (Chooser::Cursor, "cursor"),
+            (Chooser::Primary, "primary"),
+        ]);
+    }
+
+    #[test]
+    fn the_engines_actions_and_choosers_keep_their_names_in_the_log() {
+        for a in [
+            Action::Click,
+            Action::RightClick,
+            Action::DoubleClick,
+            Action::Move,
+        ] {
+            assert_eq!(Ending::from(a).action(), Some(a));
+        }
+        // The engine's own name is in hootkey.log, beside the line's.
+        for by in [ChosenBy::Gaze, ChosenBy::Cursor, ChosenBy::Primary] {
+            let logged = serde_json::to_value(Chooser::from(by)).unwrap();
+            assert_eq!(logged, by.name());
+        }
+    }
+
+    #[test]
+    fn names_from_another_version_read_as_unknown_and_show_in_the_report() {
+        let line = |outcome: &str, source: &str, by: &str| {
+            format!(
+                r#"{{"exe":"a.exe","hints":3,"monitor":1,"t1_ms":4.0,"outcome":"{outcome}","source":"{source}","chosen_by":"{by}","target_exe":"b.exe","target_monitor":1}}"#
+            )
+        };
+        let newer = line("triple_click", "ocr", "voice");
+        let r: InvokeRecord = serde_json::from_str(&newer).unwrap();
+        let c: ChoiceRecord = serde_json::from_str(&newer).unwrap();
+        assert_eq!(
+            (r.outcome, r.source, c.chosen_by),
+            (
+                Ending::Unknown,
+                Some(HintSource::Unknown),
+                Some(Chooser::Unknown)
+            )
+        );
+        // Only the names are unknown: the rest of the line is read.
+        assert_eq!((r.hints, r.t1_ms), (3, Some(4.0)));
+
+        let text = report(
+            &[
+                newer,
+                line("click", "vision", "cursor"),
+                line("click", "a11y", "voice"),
+            ]
+            .join("\n"),
+        );
+        let lines: Vec<String> = text
+            .lines()
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        for want in [
+            "3 invokes with hints",
+            "(1 invokes ended in a way this version doesn't know)",
+            "b.exe ? 2 0 0 0 1",
+            "all apps 3 1 33%",
+            "Actions on hints from a source this version doesn't know: 1 of 3.",
+            "the cursor 1 33%",
+            "something unknown 2 67%",
+            "all 2 2 100% 0 0%",
+            "something unknown chose 1 1 100% 0 0%",
+        ] {
+            assert!(lines.iter().any(|l| l == want), "{want:?} not in\n{text}");
+        }
+        assert!(!text.contains("skipped"), "{text}");
     }
 
     #[test]
@@ -1069,10 +1294,10 @@ mod tests {
         assert!(text.contains("(t1) p95 is 19.0 ms, under"), "{text}");
     }
 
-    fn acted(outcome: &str, monitor: u32, target_monitor: u32, exe: &str, class: &str) -> String {
+    fn acted(outcome: Ending, monitor: u32, target_monitor: u32, exe: &str, class: &str) -> String {
         InvokeRecord {
             monitor: Some(monitor),
-            outcome: outcome.into(),
+            outcome,
             target: Target {
                 target_monitor: Some(target_monitor),
                 target_exe: Some(exe.into()),
@@ -1088,10 +1313,10 @@ mod tests {
     fn the_report_has_monitors_and_where_actions_went() {
         let chrome = ("chrome.exe", "Chrome_WidgetWin_1");
         let lines = [
-            acted("click", 5, 6, chrome.0, chrome.1),
-            acted("click", 1, 1, chrome.0, chrome.1),
-            acted("right_click", 5, 5, "explorer.exe", "CabinetWClass"),
-            acted("cancel", 5, 5, "Code.exe", "Chrome_WidgetWin_1"),
+            acted(Ending::Click, 5, 6, chrome.0, chrome.1),
+            acted(Ending::Click, 1, 1, chrome.0, chrome.1),
+            acted(Ending::RightClick, 5, 5, "explorer.exe", "CabinetWClass"),
+            acted(Ending::Cancel, 5, 5, "Code.exe", "Chrome_WidgetWin_1"),
             rec("Slack.exe", 2.0, 100).to_line(),
         ];
         let text = report(&lines.join("\n"));
@@ -1129,6 +1354,7 @@ mod tests {
         assert!(!r.to_line().contains("tiles_") && !r.to_line().contains("vision"));
         assert!(r.a11y_unavailable.is_empty());
         assert!(!text.contains("nothing to hint") && !text.contains("unavailable"));
+        assert!(!text.contains("this version doesn't know"));
     }
 
     fn blind(display: u32, why: &str) -> UnavailableRecord {
@@ -1170,23 +1396,23 @@ mod tests {
 
     #[test]
     fn the_report_counts_presses_with_nothing_and_where_accessibility_had_nothing() {
-        let line = |outcome: &str, hints: usize, why: Vec<UnavailableRecord>| {
+        let line = |outcome: Ending, hints: usize, why: Vec<UnavailableRecord>| {
             InvokeRecord {
-                outcome: outcome.into(),
+                outcome,
                 a11y_unavailable: why,
                 ..rec("claude.exe", 5.0, hints)
             }
             .to_line()
         };
         let lines = [
-            line("click", 100, vec![]),
-            line("cancel", 40, vec![blind(2, "no_window_list")]),
+            line(Ending::Click, 100, vec![]),
+            line(Ending::Cancel, 40, vec![blind(2, "no_window_list")]),
             line(
-                "nothing",
+                Ending::Nothing,
                 0,
                 vec![blind(1, "no_window_list"), blind(2, "unknown_monitor")],
             ),
-            line("nothing", 0, vec![]),
+            line(Ending::Nothing, 0, vec![]),
         ];
         let text = report(&lines.join("\n"));
         assert!(
@@ -1202,7 +1428,7 @@ mod tests {
         );
     }
 
-    fn vision_rec(exe: &str, source: &str, vision_hints: usize, late: u32) -> InvokeRecord {
+    fn vision_rec(exe: &str, source: HintSource, vision_hints: usize, late: u32) -> InvokeRecord {
         InvokeRecord {
             vision_ms: Some(4.0),
             vision_hints: Some(vision_hints),
@@ -1224,7 +1450,7 @@ mod tests {
                 refresh_end_ms: Some(7.0),
                 ..RefreshRecord::default()
             },
-            source: Some(source.into()),
+            source: Some(source),
             target: Target {
                 target_exe: Some(exe.into()),
                 ..Target::default()
@@ -1236,16 +1462,16 @@ mod tests {
     #[test]
     fn the_report_has_vision_at_the_hotkey_and_its_share_of_actions() {
         let lines = [
-            vision_rec("photoshop.exe", "vision", 30, 0),
-            vision_rec("photoshop.exe", "vision", 30, 2),
-            vision_rec("photoshop.exe", "a11y", 30, 0),
-            vision_rec("chrome.exe", "a11y", 2, 0),
+            vision_rec("photoshop.exe", HintSource::Vision, 30, 0),
+            vision_rec("photoshop.exe", HintSource::Vision, 30, 2),
+            vision_rec("photoshop.exe", HintSource::A11y, 30, 0),
+            vision_rec("chrome.exe", HintSource::A11y, 2, 0),
             // Before step 8: in neither.
             rec("chrome.exe", 3.0, 100),
         ]
         .map(|r| r.to_line());
         let back: InvokeRecord = serde_json::from_str(&lines[1]).unwrap();
-        assert_eq!(back, vision_rec("photoshop.exe", "vision", 30, 2));
+        assert_eq!(back, vision_rec("photoshop.exe", HintSource::Vision, 30, 2));
 
         let text = report(&lines.join("\n"));
         let line = |start: &str| {
@@ -1292,18 +1518,18 @@ mod tests {
         let with = |boxes, hints| InvokeRecord {
             vision_dropped: Some(boxes),
             vision_dropped_hints: Some(hints),
-            ..vision_rec("explorer.exe", "a11y", 2, 10)
+            ..vision_rec("explorer.exe", HintSource::A11y, 2, 10)
         };
         let lines = [
             with(320, 171),
             with(0, 0),
             // All where accessibility has its own: none would have been one.
             with(5, 0),
-            vision_rec("chrome.exe", "a11y", 2, 0),
+            vision_rec("chrome.exe", HintSource::A11y, 2, 0),
             // Right after a switch: nothing was left to show.
             InvokeRecord {
                 hints: 0,
-                outcome: "nothing".into(),
+                outcome: Ending::Nothing,
                 ..with(40, 30)
             },
         ]
@@ -1364,7 +1590,7 @@ mod tests {
         assert_eq!(
             c,
             ChoiceRecord {
-                chosen_by: Some("cursor".into()),
+                chosen_by: Some(Chooser::Cursor),
                 cursor_monitor: Some(5),
                 gaze_monitor: Some(1),
                 gaze_order: Some(vec![1, 6, 5]),
@@ -1430,7 +1656,7 @@ mod tests {
         Invoke::new(stats, stats.marked, || Some("Finder".into()))
     }
 
-    fn ended(outcome: &str, vision: bool) -> Ended<'_> {
+    fn ended(outcome: Ending, vision: bool) -> Ended {
         Ended {
             outcome,
             at: after(900),
@@ -1468,7 +1694,7 @@ mod tests {
                 occluded: None,
                 unwalked: 3,
             }),
-            ..ended("click", false)
+            ..ended(Ending::Click, false)
         };
         let r = i.record(ended, &[], &[]);
         assert_eq!(
@@ -1488,8 +1714,8 @@ mod tests {
                 list_ms: Some(1.5),
                 compose_ms: Some(0.5),
                 unwalked: Some(3),
-                outcome: "click".into(),
-                source: Some("a11y".into()),
+                outcome: Ending::Click,
+                source: Some(HintSource::A11y),
                 keys: 2,
                 total_ms: 900.0,
                 target,
@@ -1510,14 +1736,14 @@ mod tests {
         r.ended = Duration::from_millis(9);
         let mut i = invoke(s);
         i.source = Some(Source::Vision);
-        let r = i.record(ended("move", true), &[], &[]);
+        let r = i.record(ended(Ending::Move, true), &[], &[]);
         assert_eq!(r.vision_ms, Some(3.0));
         assert_eq!((r.vision_hints, r.vision_boxes), (Some(4), Some(9)));
         assert_eq!(
             (r.vision_dropped, r.vision_dropped_hints),
             (Some(3), Some(2))
         );
-        assert_eq!(r.source.as_deref(), Some("vision"));
+        assert_eq!(r.source, Some(HintSource::Vision));
         let f = &r.refresh;
         assert_eq!(
             (f.tiles_wanted, f.wanted_hot, f.tiles_hashed, f.tiles_late),
@@ -1545,7 +1771,7 @@ mod tests {
         };
         let presented = [frame(6, 11, 3), frame(5, 16, 7), frame(5, 12, 7)];
         let times = |markers: &[MarkerSeen]| {
-            let r = invoke(stats()).record(ended("cancel", false), &presented, markers);
+            let r = invoke(stats()).record(ended(Ending::Cancel, false), &presented, markers);
             (r.t1_ms, r.t2_ms)
         };
         // Another monitor's, and the colour of the show before, don't count.
@@ -1558,7 +1784,7 @@ mod tests {
         assert_eq!(times(&markers), (Some(12.0), Some(30.0)));
         assert_eq!(times(&markers[..2]), (Some(12.0), None));
         // Without a frame of its own, neither is known.
-        let r = invoke(stats()).record(ended("cancel", false), &presented[..1], &markers);
+        let r = invoke(stats()).record(ended(Ending::Cancel, false), &presented[..1], &markers);
         assert_eq!((r.t1_ms, r.t2_ms), (None, None));
     }
 
@@ -1603,7 +1829,7 @@ mod tests {
 
     fn gazed(confidence: f64, age_ms: f64) -> ChoiceRecord {
         ChoiceRecord {
-            chosen_by: Some("gaze".into()),
+            chosen_by: Some(Chooser::Gaze),
             cursor_monitor: Some(5),
             gaze_monitor: Some(1),
             gaze_order: Some(vec![1, 6, 5]),
@@ -1619,24 +1845,30 @@ mod tests {
     fn the_report_has_what_chose_and_where_actions_went_against_the_cursor() {
         let chrome = ("chrome.exe", "Chrome_WidgetWin_1");
         let unsure = ChoiceRecord {
-            chosen_by: Some("cursor".into()),
+            chosen_by: Some(Chooser::Cursor),
             gaze_unused: Some("unsure".into()),
             ..gazed(0.55, 250.0)
         };
         let off = ChoiceRecord {
-            chosen_by: Some("primary".into()),
+            chosen_by: Some(Chooser::Primary),
             gaze_unused: Some("off".into()),
             ..ChoiceRecord::default()
         };
         let lines = [
             // Gaze chose the left; the click went there, not to the cursor's.
-            chose(acted("click", 1, 1, chrome.0, chrome.1), gazed(0.9, 40.0)),
+            chose(
+                acted(Ending::Click, 1, 1, chrome.0, chrome.1),
+                gazed(0.9, 40.0),
+            ),
             // Gaze chose the left; the click went to the cursor's.
-            chose(acted("click", 1, 5, chrome.0, chrome.1), gazed(0.8, 60.0)),
-            chose(acted("click", 5, 5, chrome.0, chrome.1), unsure),
-            chose(acted("cancel", 6, 6, chrome.0, chrome.1), off),
+            chose(
+                acted(Ending::Click, 1, 5, chrome.0, chrome.1),
+                gazed(0.8, 60.0),
+            ),
+            chose(acted(Ending::Click, 5, 5, chrome.0, chrome.1), unsure),
+            chose(acted(Ending::Cancel, 6, 6, chrome.0, chrome.1), off),
             // From before step 7, or the Mac: in none of it.
-            acted("click", 5, 5, chrome.0, chrome.1),
+            acted(Ending::Click, 5, 5, chrome.0, chrome.1),
         ];
         let text = report(&lines.join("\n"));
         let has = |want: &str| {
