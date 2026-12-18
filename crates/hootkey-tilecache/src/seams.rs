@@ -18,7 +18,7 @@
 use hootkey_core::{Point, Rect};
 use hootkey_vision::Detection;
 
-/// One tile's detections, in the tile's own pixels.
+/// One tile's detections, in the tile's own pixels and within it.
 #[derive(Clone, Copy, Debug)]
 pub struct TileDetections<'a> {
     /// The tile, in the monitor's logical pixels.
@@ -146,8 +146,22 @@ pub(crate) fn join_pieces(
     // cut it on fewer sides.
     let mut better: Vec<Vec<usize>> = Vec::new();
     let screen = Rect::new(0, 0, monitor.0, monitor.1);
+    // The tiles that overlap the one at hand: at most eight in a grid, or a
+    // few more at its shifted last row and column. What lies in it can be in
+    // no others, and asking every tile about every detection was most of the
+    // join's time on a large monitor (#91).
+    let mut near: Vec<usize> = Vec::new();
     for (t, td) in tiles.iter().enumerate() {
         let tile = td.tile;
+        near.clear();
+        if !td.detections.is_empty() {
+            let others = tiles.iter().enumerate().filter(|&(o, _)| o != t);
+            near.extend(
+                others
+                    .filter(|(_, other)| other.tile.intersection(&tile).is_some())
+                    .map(|(o, _)| o),
+            );
+        }
         let kept = td.detections.iter().enumerate();
         for (index, d) in kept.filter(|&(k, _)| keep(t, k)) {
             let b = Rect::new(
@@ -159,10 +173,8 @@ pub(crate) fn join_pieces(
             let own = cuts(&b, &tile, &screen);
             let mut shared = false;
             let mut seen_better = Vec::new();
-            for (o, other) in tiles.iter().enumerate() {
-                if o == t {
-                    continue;
-                }
+            for &o in &near {
+                let other = &tiles[o];
                 if own != 0 && inside(&b, &other.tile) {
                     shared = true;
                     let c = cuts(&b, &other.tile, &screen);
@@ -513,6 +525,34 @@ mod tests {
         assert_eq!(got[0].bounds, Rect::new(224, 220, 37, 30));
         assert_eq!(got[1].bounds, Rect::new(200, 230, 24, 12));
         assert!((got[1].confidence - 0.6).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn boxes_over_every_seam_of_a_grid_come_back_whole() {
+        // The last row and column are shifted back, so more tiles overlap
+        // there than elsewhere.
+        let size = (1000, 700);
+        let grid = crate::TileGrid::new(size, 256, 32).unwrap();
+        let boxes: Vec<Rect> = (0..700 / 30)
+            .flat_map(|r| (0..1000 / 60).map(move |c| Rect::new(c * 60, r * 30, 40, 20)))
+            .collect();
+        let found: Vec<(Rect, Vec<Detection>)> = grid
+            .tiles()
+            .map(|t| {
+                let seen = boxes.iter().filter_map(|b| b.intersection(&t));
+                let seen = seen.map(|b| det(b.x - t.x, b.y - t.y, b.w, b.h));
+                (t, seen.collect())
+            })
+            .collect();
+        let tiles: Vec<TileDetections<'_>> = found
+            .iter()
+            .map(|(tile, detections)| TileDetections {
+                tile: *tile,
+                detections,
+            })
+            .collect();
+        let got: Vec<Rect> = join(size, &tiles).iter().map(|d| d.bounds).collect();
+        assert_eq!(got, boxes);
     }
 
     #[test]

@@ -957,6 +957,37 @@ fn what_is_gone_is_left_out_of_dirty_tiles_only() {
 }
 
 #[test]
+fn words_are_neither_joined_nor_asked_about() {
+    let mut c = cache();
+    let word = |x: i32, y: i32| Detection {
+        kind: DetectionKind::Word,
+        ..det(x, y, 20, 20)
+    };
+    // Words first and last, so an element's place in its tile isn't its
+    // place in the list.
+    let found = vec![word(40, 40), det(150, 40, 20, 20), word(150, 80)];
+    for id in c.ids() {
+        c.store(id, read(0), id.index() as u64, found.clone());
+    }
+    let joined = c.joined();
+    assert_eq!(joined.len(), 24);
+    assert!(joined.iter().all(|d| d.kind == DetectionKind::Element));
+    // A tile still has all it found.
+    assert_eq!(c.detections(id_at(&c, 0, 0)), found);
+
+    c.frame(ms(2000), &[Rect::new(100, 100, 4, 4)]);
+    let mut asked = Vec::new();
+    let (stay, gone) = c.joined_without(|_, d| {
+        asked.push(d.bounds);
+        true
+    });
+    let element = Rect::new(150, 40, 20, 20);
+    assert_eq!(asked, [element]);
+    assert_eq!(gone.iter().map(|d| d.bounds).collect::<Vec<_>>(), [element]);
+    assert_eq!(stay.len(), 23);
+}
+
+#[test]
 fn a_box_found_twice_at_a_seam_stays_while_one_tile_still_sees_it() {
     let mut c = cache();
     // In the 32 px the first two tiles share, found by both.
