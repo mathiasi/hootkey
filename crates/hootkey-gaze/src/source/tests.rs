@@ -1432,14 +1432,14 @@ fn a_read_keeps_an_estimate_too_old_to_use_and_says_why() {
     control.set_on(true);
     until("tracking", || tracking(&gaze));
     let r = gaze.read();
-    assert!(r.usable && r.estimate().is_some(), "{r:?}");
+    assert!(r.estimate().is_some(), "{r:?}");
     assert_eq!(r.why_none(), None);
     // Reads stop: the last estimate stays, too old to use.
     world.hang.store(true, Ordering::SeqCst);
     until("stale", || {
         gaze.read().why_none() == Some(crate::NoEstimate::Stale)
     });
-    assert!(gaze.read().newest.is_some());
+    assert!(gaze.read().newest.any().is_some());
     assert_eq!(gaze.current(), None);
     world.hang.store(false, Ordering::SeqCst);
 }
@@ -1462,14 +1462,14 @@ fn a_read_keeps_an_estimate_too_unsure_to_use() {
     let seen = std::cell::RefCell::new(None);
     until("an estimate while tracking", || {
         let r = gaze.read();
-        let both = r.status == GazeStatus::Tracking && r.newest.is_some();
+        let both = r.status == GazeStatus::Tracking && r.newest.any().is_some();
         *seen.borrow_mut() = Some(r);
         both
     });
     let r = seen.into_inner().unwrap();
-    assert_eq!((r.usable, r.estimate()), (false, None));
+    assert_eq!(r.estimate(), None);
     assert_eq!(r.why_none(), Some(crate::NoEstimate::Unsure));
-    assert_eq!(r.newest.map(|e| e.monitor), Some(MonitorId(6)));
+    assert_eq!(r.newest.any().map(|e| e.monitor), Some(MonitorId(6)));
     assert_eq!(gaze.current(), None);
 }
 
@@ -1533,7 +1533,7 @@ fn an_estimate_is_used_only_while_the_status_says_tracking() {
     let r = s.read();
     assert_eq!(
         (r.status, r.newest, r.estimate()),
-        (GazeStatus::NoFace, Some(e), None)
+        (GazeStatus::NoFace, crate::Newest::Refused(e), None)
     );
     assert_eq!(r.why_none(), Some(crate::NoEstimate::NoFace));
     assert_eq!(s.current(), None);

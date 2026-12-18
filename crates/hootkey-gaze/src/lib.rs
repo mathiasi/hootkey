@@ -216,21 +216,39 @@ impl NoEstimate {
     }
 }
 
-/// One read of gaze at the hotkey (M4's step 7): its state, the newest
-/// estimate, and whether that one may be used. The engine picks the
-/// monitor from it, and the invoke log keeps all of it.
+/// The newest estimate at a read, and whether it may be used.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Newest {
+    /// There is none, as while off, paused or calibrating, or with no face.
+    None,
+    /// Too old or too unsure to use, or read while not tracking: for the
+    /// log only.
+    Refused(GazeEstimate),
+    /// Fresh and sure enough, and read while tracking: it is what
+    /// [`GazeSource::current`] gives.
+    Usable(GazeEstimate),
+}
+
+impl Newest {
+    /// The estimate, even a refused one.
+    pub fn any(self) -> Option<GazeEstimate> {
+        match self {
+            Self::None => None,
+            Self::Refused(e) | Self::Usable(e) => Some(e),
+        }
+    }
+}
+
+/// One read of gaze at the hotkey (M4's step 7): its state and the newest
+/// estimate. The engine picks the monitor from it, and the invoke log keeps
+/// all of it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GazeRead {
     /// When it was read.
     pub at: Timestamp,
     pub status: GazeStatus,
-    /// The newest estimate made for today's monitors and calibration, even
-    /// one too old or too unsure to use. None while off, paused or
-    /// calibrating, and with no face.
-    pub newest: Option<GazeEstimate>,
-    /// `newest` is fresh and sure enough, and was read while tracking: it
-    /// is what [`GazeSource::current`] gives.
-    pub usable: bool,
+    /// The newest estimate made for today's monitors and calibration.
+    pub newest: Newest,
 }
 
 impl GazeRead {
@@ -239,14 +257,16 @@ impl GazeRead {
         Self {
             at,
             status: GazeStatus::Off,
-            newest: None,
-            usable: false,
+            newest: Newest::None,
         }
     }
 
     /// The estimate to use, if there is one.
     pub fn estimate(&self) -> Option<GazeEstimate> {
-        self.newest.filter(|_| self.usable)
+        match self.newest {
+            Newest::Usable(e) => Some(e),
+            Newest::None | Newest::Refused(_) => None,
+        }
     }
 
     /// Why there is no estimate to use; None if there is one. An estimate
@@ -256,7 +276,7 @@ impl GazeRead {
         if self.estimate().is_some() {
             return None;
         }
-        Some(match (self.status, self.newest) {
+        Some(match (self.status, self.newest.any()) {
             (GazeStatus::Off, _) => NoEstimate::Off,
             (GazeStatus::Paused, _) => NoEstimate::Paused,
             (GazeStatus::Starting, _) => NoEstimate::Starting,
@@ -275,7 +295,7 @@ impl GazeRead {
 
     /// How old the newest estimate was when read.
     pub fn age(&self) -> Option<Duration> {
-        self.newest.map(|e| self.at.duration_since(e.at))
+        self.newest.any().map(|e| self.at.duration_since(e.at))
     }
 }
 
@@ -292,12 +312,11 @@ pub trait GazeSource: Send + Sync {
     /// which knows no estimate it refuses.
     fn read(&self) -> GazeRead {
         let at = Timestamp::now();
-        let newest = self.current();
+        let newest = self.current().map_or(Newest::None, Newest::Usable);
         GazeRead {
             at,
             status: self.status(),
             newest,
-            usable: newest.is_some(),
         }
     }
 }
@@ -381,10 +400,7 @@ mod tests {
         assert_eq!(NoGaze.current(), None);
         assert_eq!(NoGaze.status(), GazeStatus::Off);
         let read = NoGaze.read();
-        assert_eq!(
-            (read.status, read.newest, read.usable),
-            (GazeStatus::Off, None, false)
-        );
+        assert_eq!((read.status, read.newest), (GazeStatus::Off, Newest::None));
         assert_eq!(read.why_none(), Some(NoEstimate::Off));
         let none: Option<NoGaze> = None;
         assert_eq!(none.read().why_none(), Some(NoEstimate::Off));
@@ -402,32 +418,31 @@ mod tests {
         }
     }
 
-    fn read(status: GazeStatus, newest: Option<GazeEstimate>, usable: bool) -> GazeRead {
+    fn read(status: GazeStatus, newest: Newest) -> GazeRead {
         GazeRead {
             at: Timestamp(1000 * MS),
             status,
             newest,
-            usable,
         }
     }
 
     #[test]
     fn a_read_says_why_it_has_no_estimate_to_use() {
         let sure = estimate(900, 0.9);
-        let r = read(GazeStatus::Tracking, Some(sure), true);
+        let r = read(GazeStatus::Tracking, Newest::Usable(sure));
         assert_eq!((r.estimate(), r.why_none()), (Some(sure), None));
         assert_eq!(r.age(), Some(Duration::from_millis(100)));
         // Kept for the log, but not used.
-        let r = read(GazeStatus::Tracking, Some(estimate(600, 0.9)), false);
+        let r = read(GazeStatus::Tracking, Newest::Refused(estimate(600, 0.9)));
         assert_eq!(
             (r.estimate(), r.why_none()),
             (None, Some(NoEstimate::Stale))
         );
-        let r = read(GazeStatus::Tracking, Some(estimate(950, 0.55)), false);
+        let r = read(GazeStatus::Tracking, Newest::Refused(estimate(950, 0.55)));
         assert_eq!(r.why_none(), Some(NoEstimate::Unsure));
-        assert!(r.newest.is_some());
+        assert!(r.newest.any().is_some());
         // Kept while the status says no face: the status says why.
-        let r = read(GazeStatus::NoFace, Some(sure), false);
+        let r = read(GazeStatus::NoFace, Newest::Refused(sure));
         assert_eq!(
             (r.estimate(), r.why_none()),
             (None, Some(NoEstimate::NoFace))
@@ -442,7 +457,7 @@ mod tests {
             (GazeStatus::Tracking, NoEstimate::Waiting),
         ] {
             assert_eq!(
-                read(status, None, false).why_none(),
+                read(status, Newest::None).why_none(),
                 Some(why),
                 "{status:?}"
             );
@@ -468,8 +483,8 @@ mod tests {
         let sure = estimate(900, 0.9);
         let r = Fixed(Some(sure)).read();
         assert_eq!(
-            (r.newest, r.usable, r.status),
-            (Some(sure), true, GazeStatus::Tracking)
+            (r.newest, r.status),
+            (Newest::Usable(sure), GazeStatus::Tracking)
         );
         let r = Fixed(None).read();
         assert_eq!(r.why_none(), Some(NoEstimate::Waiting));

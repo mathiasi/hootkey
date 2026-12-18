@@ -277,7 +277,7 @@ impl ChoiceRecord {
         allow(dead_code, reason = "gaze comes to the Mac in M4's Part B")
     )]
     pub fn new(c: &Choice) -> Self {
-        let newest = c.gaze.newest;
+        let newest = c.gaze.newest.any();
         Self {
             chosen_by: Some(c.by.name().into()),
             cursor_monitor: c.cursor.map(|m| m.0),
@@ -1014,7 +1014,7 @@ pub fn report(text: &str) -> String {
 mod tests {
     use hootkey_core::{MonitorId, Timestamp};
     use hootkey_engine::{ChosenBy, Unavailable, UnavailableMonitors};
-    use hootkey_gaze::{GazeEstimate, GazeRead, GazeStatus, MonitorOrder};
+    use hootkey_gaze::{GazeEstimate, GazeRead, GazeStatus, MonitorOrder, Newest};
 
     use super::*;
 
@@ -1356,8 +1356,7 @@ mod tests {
             gaze: GazeRead {
                 at,
                 status: GazeStatus::Tracking,
-                newest: Some(newest),
-                usable: false,
+                newest: Newest::Refused(newest),
             },
         };
         let c = ChoiceRecord::new(&choice);
@@ -1413,12 +1412,7 @@ mod tests {
                 order: ids(&[5]),
                 by: ChosenBy::Cursor,
                 cursor: Some(MonitorId(5)),
-                gaze: GazeRead {
-                    at: after(0),
-                    status: GazeStatus::Off,
-                    newest: None,
-                    usable: false,
-                },
+                gaze: GazeRead::off(after(0)),
             },
             composed_complete: true,
             unavailable: UnavailableMonitors::default(),
