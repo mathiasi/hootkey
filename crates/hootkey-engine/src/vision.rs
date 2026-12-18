@@ -418,6 +418,7 @@ struct Demand {
     /// Asked, and the worker hasn't started on it: with the tiles to read,
     /// nearest the cursor first.
     waiting: Option<(Ask, Vec<TileId>)>,
+    /// Gone once the engine took what there was: the worker stops.
     current: Option<Answer>,
     /// [`Options::raise_worker`], until the worker is told to stop or
     /// panicked.
@@ -426,20 +427,24 @@ struct Demand {
     ended: bool,
 }
 
+/// How far the worker got with an ask.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Progress {
+    /// It hasn't started on it.
+    Asked,
+    /// It is on it, with this many tiles in the read under way, if one is.
+    Working { reading: u32 },
+    /// It is done with it, or it ended and never will be.
+    Finished,
+}
+
 struct Answer {
     ask: Ask,
     /// `wanted` is set when asked, the rest by the worker.
     refresh: Refresh,
     /// Tiles whose new result is in.
     done: u32,
-    /// Tiles in the read under way, if one is.
-    reading: u32,
-    /// The worker started on it.
-    begun: bool,
-    /// The worker is done with it.
-    finished: bool,
-    /// The engine took what there was: the worker stops.
-    taken: bool,
+    progress: Progress,
     /// Keeps the worker's priority raised, until it's finished or taken.
     raised: Option<Raised>,
 }
@@ -573,10 +578,11 @@ impl Shared {
                     ..Refresh::default()
                 },
                 done: 0,
-                reading: 0,
-                begun: false,
-                finished: d.ended,
-                taken: false,
+                progress: if d.ended {
+                    Progress::Finished
+                } else {
+                    Progress::Asked
+                },
                 // Before the one it replaces goes, and its raise with it.
                 raised: d.raise.as_ref().map(|raise| raise()),
             });
@@ -594,10 +600,14 @@ impl Shared {
         d.waiting = None;
         if let Some(a) = &mut d.current {
             a.raised = None;
-            if !a.finished {
-                a.finished = true;
-                a.refresh.ended = Timestamp::now().duration_since(a.ask.at);
+            let ended = Timestamp::now().duration_since(a.ask.at);
+            match a.progress {
+                // It never started: not before the end.
+                Progress::Asked => (a.refresh.started, a.refresh.ended) = (ended, ended),
+                Progress::Working { .. } => a.refresh.ended = ended,
+                Progress::Finished => {}
             }
+            a.progress = Progress::Finished;
         }
     }
 
@@ -611,10 +621,11 @@ impl Shared {
     fn wait_for(&self, i: usize) -> Option<Refresh> {
         let mut d = lock(&self.demand);
         let current = d.current.as_ref();
-        let ask = current.filter(|a| a.ask.monitor == i && !a.taken)?.ask;
+        let ask = current.filter(|a| a.ask.monitor == i)?.ask;
         loop {
             let a = d.current.as_ref()?;
-            if a.ask.n != ask.n || a.finished || Timestamp::now() >= ask.deadline {
+            let finished = a.progress == Progress::Finished;
+            if a.ask.n != ask.n || finished || Timestamp::now() >= ask.deadline {
                 break;
             }
             drop(d);
@@ -625,17 +636,17 @@ impl Shared {
         if d.waiting.as_ref().is_some_and(|(w, _)| w.n == ask.n) {
             d.waiting = None;
         }
-        let a = d.current.as_mut()?;
-        a.taken = true;
-        a.raised = None;
+        let a = d.current.take()?;
         let mut r = a.refresh;
-        if !a.finished {
-            r.ended = now.duration_since(ask.at);
-            r.reading = a.reading;
-        }
-        if !a.begun {
+        let ended = now.duration_since(ask.at);
+        match a.progress {
             // It never started: not before the end.
-            r.started = r.ended;
+            Progress::Asked => (r.started, r.ended) = (ended, ended),
+            Progress::Working { reading } => {
+                r.ended = ended;
+                r.reading = reading;
+            }
+            Progress::Finished => {}
         }
         r.late = r.wanted.saturating_sub(a.done);
         Some(r)
@@ -1363,7 +1374,7 @@ impl Worker {
     fn progress(&self, n: u64, f: impl FnOnce(&mut Answer)) -> bool {
         let mut d = lock(&self.shared.demand);
         match d.current.as_mut() {
-            Some(a) if a.ask.n == n && !a.taken => {
+            Some(a) if a.ask.n == n => {
                 f(a);
                 true
             }
@@ -1375,7 +1386,7 @@ impl Worker {
     fn finish(&self, ask: &Ask) {
         let ended = Timestamp::now().duration_since(ask.at);
         self.progress(ask.n, |a| {
-            a.finished = true;
+            a.progress = Progress::Finished;
             a.raised = None;
             a.refresh.ended = ended;
         });
@@ -1396,7 +1407,7 @@ impl Worker {
             (areas, s.hold, s.cache.lost_at())
         };
         let go_on = self.progress(ask.n, |a| {
-            a.begun = true;
+            a.progress = Progress::Working { reading: 0 };
             a.refresh.started = started;
         });
         // Our own hints may still be in the image: from the show until a
@@ -1420,7 +1431,7 @@ impl Worker {
             }
             let chunk = next..next + n;
             let reading = u32::try_from(n).unwrap_or(u32::MAX);
-            if !self.progress(ask.n, |a| a.reading = reading) {
+            if !self.progress(ask.n, |a| a.progress = Progress::Working { reading }) {
                 break;
             }
             let at = Timestamp::now();
@@ -1447,7 +1458,7 @@ impl Worker {
             };
             let read_tiles = u32::try_from(self.buf.len()).unwrap_or(u32::MAX);
             let mut go_on = self.progress(ask.n, |a| {
-                a.reading = 0;
+                a.progress = Progress::Working { reading: 0 };
                 if image.is_some() {
                     a.refresh.reads += 1;
                     a.refresh.read += read_tiles;
