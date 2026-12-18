@@ -142,7 +142,8 @@ pub fn begin_run(paths: &Paths) -> Option<RunFile> {
 
 /// Held while a thread checks `exits.jsonl`'s size and renames it. Two that
 /// found it full at once would otherwise both rename it: the second would
-/// put the new file in the older one's place.
+/// put the new file in the older one's place. The Mac's Caps Lock guard, a
+/// process of its own, isn't held back, but it writes one line at most.
 static ROTATING: Mutex<()> = Mutex::new(());
 
 /// One line of `exits.jsonl`.

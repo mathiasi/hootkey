@@ -38,7 +38,7 @@ Hootkey writes its settings to `config.toml` on first start: `%APPDATA%\Hootkey\
 
 **What Hootkey writes down.** Each time you use the hotkey, Hootkey adds a line to `invokes.jsonl` in its log folder: `%LOCALAPPDATA%\Hootkey\logs` on Windows, `~/Library/Logs/Hootkey` on macOS. None of it leaves your computer.
 
-- **In a line:** when it was, the executable names of the app in front and of the one you clicked in, the monitor, how many hints there were, how it ended and how long each step took. On macOS it also has where you clicked and on what kind of element, and with the camera on, which way your head was turned. Never window titles, text or pixels. `hootkey report` sums the lines up.
+- **In a line:** when it was, the executable names of the app in front and of the one you clicked in, the monitor, how many hints there were, how it ended and how long each step took. Windows adds the kind of window you clicked in and, with the camera on, which way your head was turned. macOS adds where you clicked and on what kind of element. Never window titles, text or pixels. `hootkey report` sums the lines up.
 - **How much is kept:** at 5 MB, which is several thousand lines, the file is renamed to `invokes.1.jsonl`, replacing the one before, and a new one starts. So at most 10 MB is kept, with no limit on how old a line can be. To clear it sooner, quit Hootkey and delete both files.
 - **Beside it:** `exits.jsonl`, with a line for each crash or hang Hootkey noticed in itself, is kept the same way. Of the daily logs, `hootkey.<date>.log`, the newest 14 are kept.
 
