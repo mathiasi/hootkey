@@ -51,7 +51,7 @@ use std::time::{Duration, Instant};
 use hootkey_a11y::AccessibilityProvider;
 use hootkey_capture::rects::whole_image_pays;
 use hootkey_capture::{
-    Capture, CaptureError, CaptureThread, Frame, MonitorStream, PixelBuffer, PixelReader,
+    Capture, CaptureError, CaptureThread, Frame, MonitorStream, PixelBuffer, PixelReader, Refusal,
     ScreenCapture, Switch, WAIT,
 };
 use hootkey_core::merge::VisionBox;
@@ -888,6 +888,18 @@ impl Vision {
             // What came while it was off may be due now.
             self.shared.wake_by(Timestamp::now());
         }
+    }
+
+    /// Whether the user's side ended a stream since the last call, or kept
+    /// it from starting. A stop counts more than a missing permission: it was
+    /// aimed at what runs now.
+    pub fn take_refused(&self) -> Option<Refusal> {
+        let taken = self.shared.monitors.iter().map(|w| w.switch.take_refused());
+        // All of them, since each is told only once.
+        taken.fold(None, |sum, r| match (sum, r) {
+            (Some(Refusal::Stopped), _) | (_, None) => sum,
+            (_, r) => r,
+        })
     }
 
     /// What the loop did since the last call.

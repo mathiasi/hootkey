@@ -796,6 +796,28 @@ fn after_a_stream_ended_by_itself_its_tiles_give_nothing_until_read_again() {
 }
 
 #[test]
+fn a_refusal_is_told_once_for_all_monitors_and_a_stop_counts_most() {
+    use Refusal::{NotAllowed, Stopped};
+    let rig = Rig::new(&[1, 2, 3], false, MockA11y::new());
+    assert_eq!(rig.vision.take_refused(), None);
+    for (refusals, told) in [
+        ([None, Some(NotAllowed), None], NotAllowed),
+        // As macOS ends every stream at once.
+        ([Some(Stopped); 3], Stopped),
+        ([Some(Stopped), None, Some(NotAllowed)], Stopped),
+        ([Some(NotAllowed), Some(Stopped), None], Stopped),
+    ] {
+        for (w, refusal) in rig.vision.shared.monitors.iter().zip(refusals) {
+            if let Some(r) = refusal {
+                w.switch.report_refused(r);
+            }
+        }
+        assert_eq!(rig.vision.take_refused(), Some(told), "{refusals:?}");
+        assert_eq!(rig.vision.take_refused(), None, "{refusals:?}");
+    }
+}
+
+#[test]
 fn a_monitor_whose_stream_ended_is_left_alone_until_its_next_image() {
     let mut rig = Rig::new(&[1, 2], true, MockA11y::new());
     rig.first_image(1);

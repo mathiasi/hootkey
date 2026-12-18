@@ -32,7 +32,7 @@ pub mod win;
 
 pub use pixels::{AreaPixels, PixelBuffer};
 pub use retry::Retry;
-pub use switch::{Capture, Switch};
+pub use switch::{Capture, Refusal, Switch};
 pub use thread::CaptureThread;
 
 /// How long a capture thread waits for a frame at a time (PLAN.md, Capture):

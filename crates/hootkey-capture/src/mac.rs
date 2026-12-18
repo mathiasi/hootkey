@@ -56,7 +56,7 @@ use objc2_screen_capture_kit::{
 
 use crate::held::{End, HeldStream, Image, Inbox, Rows, Run, Source};
 use crate::rects::grown;
-use crate::{CaptureError, MonitorStream, ScreenCapture, Switch};
+use crate::{CaptureError, MonitorStream, Refusal, ScreenCapture, Switch};
 
 /// Frames a second, at most.
 const FPS: i32 = 60;
@@ -140,16 +140,13 @@ unsafe impl<T> Send for Sent<T> {}
 fn end_of(e: &NSError) -> End {
     let domain = e.domain();
     let why = format!("{} ({domain} {})", e.localizedDescription(), e.code());
-    let refused = [
-        SCStreamErrorCode::UserDeclined,
-        SCStreamErrorCode::UserStopped,
-    ];
     // SAFETY: a constant of the framework's.
     let ours = unsafe { SCStreamErrorDomain };
-    if *domain == *ours && refused.contains(&SCStreamErrorCode(e.code())) {
-        End::Refused(why)
-    } else {
-        End::Failed(why)
+    let code = (*domain == *ours).then(|| SCStreamErrorCode(e.code()));
+    match code {
+        Some(SCStreamErrorCode::UserDeclined) => End::Refused(Refusal::NotAllowed, why),
+        Some(SCStreamErrorCode::UserStopped) => End::Refused(Refusal::Stopped, why),
+        _ => End::Failed(why),
     }
 }
 
@@ -290,7 +287,10 @@ impl Source for DisplaySource {
 
     fn start(&mut self, run: Run) -> Result<(), End> {
         if !allowed() {
-            return Err(End::Refused("no Screen Recording permission".into()));
+            return Err(End::Refused(
+                Refusal::NotAllowed,
+                "no Screen Recording permission".into(),
+            ));
         }
         autoreleasepool(|_| {
             let stream = match self.stream.take() {
@@ -741,8 +741,9 @@ mod tests {
     fn the_users_answers_are_told_from_failures() {
         // SAFETY: a constant of the framework's.
         let ours = unsafe { SCStreamErrorDomain };
-        for code in [-3801, -3817] {
-            assert!(matches!(end_of(&error(ours, code)), End::Refused(_)));
+        for (code, refusal) in [(-3801, Refusal::NotAllowed), (-3817, Refusal::Stopped)] {
+            let end = end_of(&error(ours, code));
+            assert!(matches!(end, End::Refused(r, _) if r == refusal), "{end:?}");
         }
         assert!(matches!(end_of(&error(ours, -3815)), End::Failed(_)));
         let other = NSString::from_str("elsewhere");

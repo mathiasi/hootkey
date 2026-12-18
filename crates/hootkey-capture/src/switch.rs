@@ -26,6 +26,17 @@ pub enum Capture {
     Parked,
 }
 
+/// Why the user's side keeps a stream from capturing. It then stays off
+/// until its switch next opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Refusal {
+    /// The system's permission isn't there.
+    NotAllowed,
+    /// Someone stopped it with the system's own control: the Mac's recording
+    /// indicator in the menu bar.
+    Stopped,
+}
+
 /// Whether a stream should capture, shared between its capture thread and
 /// whoever decides. Stopped, a stream ends its waits for good.
 #[derive(Clone, Debug, Default)]
@@ -43,6 +54,8 @@ struct State {
     stopped: bool,
     /// When the stream last ended by itself, until that is taken.
     lost: Option<Timestamp>,
+    /// Why the user's side last ended it, until that is taken.
+    refused: Option<Refusal>,
 }
 
 impl Switch {
@@ -100,6 +113,18 @@ impl Switch {
     /// waiting for the next frame.
     pub fn take_lost(&self) -> Option<Timestamp> {
         self.state().lost.take()
+    }
+
+    /// The user's side ended the stream, or kept it from starting. Told
+    /// beside [`Switch::report_lost`].
+    pub fn report_refused(&self, why: Refusal) {
+        self.state().refused = Some(why);
+    }
+
+    /// Why the user's side last ended the stream, if that is news: it is
+    /// given once.
+    pub fn take_refused(&self) -> Option<Refusal> {
+        self.state().refused.take()
     }
 
     /// Waits up to `timeout` for the switch to be open. True if it is.
@@ -215,6 +240,16 @@ mod tests {
         assert!(engine.is_open(), "the switch stays as it was set");
         assert_eq!(engine.take_lost(), Some(Timestamp(9)));
         assert_eq!(engine.take_lost(), None);
+    }
+
+    #[test]
+    fn a_refusal_is_news_once_and_leaves_the_switch_as_it_was() {
+        let s = Switch::new();
+        assert_eq!(s.take_refused(), None);
+        s.report_refused(Refusal::Stopped);
+        assert!(s.is_open());
+        assert_eq!(s.take_refused(), Some(Refusal::Stopped));
+        assert_eq!(s.take_refused(), None);
     }
 
     #[test]
