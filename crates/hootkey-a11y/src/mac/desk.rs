@@ -221,7 +221,8 @@ pub fn process_cycles() -> Option<(u64, u64)> {
 }
 
 /// Seconds since the last input of any kind, from the hardware or posted
-/// by an app: about 2 µs of CPU.
+/// by an app: about 2 µs of CPU. Posted keys that an event tap swallowed, as
+/// Hootkey's does, weren't counted (M3 step 12).
 pub fn seconds_since_input() -> f64 {
     /// `kCGAnyInputEventType`.
     const ANY_INPUT: u32 = !0;

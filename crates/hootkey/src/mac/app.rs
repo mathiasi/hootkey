@@ -174,6 +174,9 @@ struct App {
     state: State,
     /// Whether Hootkey may record the screen, as of the last second.
     screen_recording: bool,
+    /// When the tap last sent something: the hotkey, a key or a click while
+    /// the hints were up.
+    used: Option<Timestamp>,
     ticks: u64,
     run_file: Option<RunFile>,
     /// Why the app is quitting, for the log and the run file.
@@ -247,9 +250,13 @@ fn target(a11y: &MacA11y, monitors: &[Monitor], at: GlobalPoint) -> Target {
     }
 }
 
-/// How long since the last input. If macOS gives no number, none.
-fn input_idle() -> Duration {
-    Duration::try_from_secs_f64(seconds_since_input()).unwrap_or_default()
+/// How long since the last input: macOS's `seconds`, none if that is no
+/// number, or since Hootkey was last used at `used`. macOS doesn't count the
+/// keys that Hootkey's tap swallows, so without `used` capture would park
+/// between one hotkey and the next.
+fn input_idle(seconds: f64, used: Option<Timestamp>, now: Timestamp) -> Duration {
+    let system = Duration::try_from_secs_f64(seconds).unwrap_or_default();
+    used.map_or(system, |t| system.min(now.duration_since(t)))
 }
 
 /// Capture of every display at its points (D-050), with vision's loop.
@@ -547,7 +554,7 @@ impl App {
             // `--measure` has streams of its own, so capture parks as it
             // does without it.
             measuring: false,
-            input_idle: input_idle(),
+            input_idle: input_idle(seconds_since_input(), self.used, Timestamp::now()),
             invoking: invoking || r.engine.is_showing(),
         };
         vision::apply_power(v, &inputs);
@@ -599,6 +606,8 @@ impl App {
     }
 
     fn hook_event(&mut self, e: HookEvent) {
+        // Each is the user's doing.
+        self.used = Some(Timestamp::now());
         // Capture opens before the invoke where it was parked. Its first
         // image comes after this invoke's deadline, so it is the next one
         // that has it.
@@ -1177,6 +1186,7 @@ pub fn run(measure: bool) -> ExitCode {
         _front: front::Watch::new(mtm, on_front_changed),
         state,
         screen_recording,
+        used: None,
         ticks: 0,
         run_file,
         quit_why: "",
@@ -1250,4 +1260,36 @@ pub fn run(measure: bool) -> ExitCode {
     tracing::info!(why, "Hootkey stopped");
     drop(log_guard);
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn hootkeys_own_keys_count_as_input() {
+        let used = Timestamp::default().saturating_add(MINUTE);
+        let now = used.saturating_add(Duration::from_secs(2));
+        // macOS saw nothing for over a minute, but the hotkey was pressed.
+        assert_eq!(input_idle(62.0, Some(used), now), Duration::from_secs(2));
+        // The mouse moved since.
+        assert_eq!(input_idle(0.5, Some(used), now), Duration::from_millis(500));
+    }
+
+    #[test]
+    fn a_hotkey_long_ago_keeps_nothing_awake() {
+        let used = Timestamp::default();
+        let now = used.saturating_add(MINUTE * 5);
+        assert_eq!(input_idle(90.0, Some(used), now), Duration::from_secs(90));
+        assert_eq!(input_idle(90.0, None, now), Duration::from_secs(90));
+    }
+
+    #[test]
+    fn no_number_from_macos_is_no_idle_time() {
+        let now = Timestamp::default().saturating_add(MINUTE);
+        assert_eq!(input_idle(f64::NAN, None, now), Duration::ZERO);
+        assert_eq!(input_idle(-1.0, None, now), Duration::ZERO);
+    }
 }
