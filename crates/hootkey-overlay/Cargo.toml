@@ -9,10 +9,17 @@ publish.workspace = true
 
 [features]
 mock = []
+# A test switch for a lost GPU device (#83), on Windows:
+# `WinOverlay::lose_devices`. Never in a build for use.
+device-loss = [
+    "windows/Win32_Graphics_Direct3D11on12",
+    "windows/Win32_Graphics_Direct3D12",
+]
 
 [dependencies]
 hootkey-core.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-numerics.workspace = true
@@ -87,9 +94,14 @@ objc2-quartz-core = { workspace = true, features = [
     "objc2-core-graphics",
 ] }
 
-# The `hints` example labels its hints with the real keyboard layout.
+# The `hints` example labels its hints with the real keyboard layout, and the
+# tests lose a device as the `device-loss` feature does.
 [target.'cfg(windows)'.dev-dependencies]
 hootkey-input.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Graphics_Direct3D11on12",
+    "Win32_Graphics_Direct3D12",
+] }
 
 # On the Mac it also runs an app and its run loop.
 [target.'cfg(target_os = "macos")'.dev-dependencies]

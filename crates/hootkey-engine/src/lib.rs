@@ -309,9 +309,19 @@ impl InvokeStats {
         }
         presented
             .iter()
-            .filter(|p| p.monitor == self.target && p.at >= self.labelled)
+            .filter(|p| p.drawn && p.monitor == self.target && p.at >= self.labelled)
             .min_by_key(|p| p.at)
             .copied()
+    }
+
+    /// The monitors whose overlay couldn't draw this invoke's hints, of those
+    /// that sent what became of the show in `presented`.
+    pub fn undrawn(&self, presented: &[Presented]) -> Vec<MonitorId> {
+        presented
+            .iter()
+            .filter(|p| !p.drawn && self.hints > 0 && p.at >= self.labelled)
+            .map(|p| p.monitor)
+            .collect()
     }
 }
 

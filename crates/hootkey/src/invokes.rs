@@ -63,6 +63,11 @@ pub struct InvokeRecord {
     /// Hotkey to the first hint seen on screen (t2): `--measure` only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub t2_ms: Option<f64>,
+    /// The monitors whose hints couldn't be drawn, by display number, as
+    /// after a GPU reset (#83). Left out when there are none, and by the
+    /// versions before it, which didn't know.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub undrawn: Vec<u32>,
     pub list_ms: Option<f64>,
     pub compose_ms: Option<f64>,
     pub occluded: Option<usize>,
@@ -446,6 +451,7 @@ impl Invoke {
             mark_ms: Some(ms_between(s.shown, s.marked)),
             t1_ms: t1.map(|t| ms_between(s.at, t)),
             t2_ms: t2.map(|t| ms_between(s.at, t)),
+            undrawn: s.undrawn(presented).into_iter().map(|m| m.0).collect(),
             list_ms: c.map(|c| ms(c.list)),
             compose_ms: c.map(|c| ms(c.compose)),
             occluded: c.and_then(|c| c.occluded),
@@ -889,6 +895,14 @@ pub fn report(text: &str) -> String {
         .count();
     if nothing > 0 {
         let _ = writeln!(out, "{nothing} presses with nothing to hint");
+    }
+    let undrawn = records.iter().filter(|(r, _)| !r.undrawn.is_empty());
+    let undrawn = undrawn.count();
+    if undrawn > 0 {
+        let _ = writeln!(
+            out,
+            "{undrawn} invokes with hints that couldn't be drawn on every monitor"
+        );
     }
     if skipped > 0 {
         let _ = writeln!(out, "({skipped} lines skipped: not invoke records)");
@@ -1536,6 +1550,7 @@ mod tests {
         let frame = |monitor, at, show| Presented {
             monitor: MonitorId(monitor),
             at: after(at),
+            drawn: true,
             show,
         };
         let seen = |monitor, parity, at| MarkerSeen {
@@ -1560,6 +1575,35 @@ mod tests {
         // Without a frame of its own, neither is known.
         let r = invoke(stats()).record(ended("cancel", false), &presented[..1], &markers);
         assert_eq!((r.t1_ms, r.t2_ms), (None, None));
+    }
+
+    #[test]
+    fn a_line_names_the_monitors_whose_hints_could_not_be_drawn() {
+        let frame = |monitor, drawn| Presented {
+            monitor: MonitorId(monitor),
+            at: after(12),
+            drawn,
+            show: 1,
+        };
+        let record = |presented: &[Presented]| {
+            invoke(stats()).record(ended("cancel", false), presented, &[])
+        };
+        let failed = record(&[frame(5, false), frame(6, true)]);
+        assert_eq!((failed.t1_ms, &failed.undrawn[..]), (None, &[5][..]));
+        let line = failed.to_line();
+        assert!(line.contains(r#""undrawn":[5]"#), "{line}");
+        assert_eq!(serde_json::from_str::<InvokeRecord>(&line).unwrap(), failed);
+
+        // As every line before the field: without it, and read as none.
+        let fine = record(&[frame(5, true), frame(6, true)]).to_line();
+        assert!(!fine.contains("undrawn"), "{fine}");
+        let read: InvokeRecord = serde_json::from_str(&fine).unwrap();
+        assert!(read.undrawn.is_empty());
+
+        let text = report(&[line, fine.clone()].join("\n"));
+        let words = "1 invokes with hints that couldn't be drawn";
+        assert!(text.contains(words), "{text}");
+        assert!(!report(&fine).contains("couldn't be drawn"));
     }
 
     #[test]

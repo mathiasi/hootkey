@@ -251,8 +251,11 @@ fn start_vision(
     let mut capture = WinCapture::new(monitors).map_err(|e| e.to_string())?;
     for m in monitors {
         if let Some(d) = engine.parts().overlay.device(m.id) {
-            let device = ReadDevice::drawn_with_d2d(d.device, d.lock)
-                .map_err(|e| format!("reading on the overlay's device: {e}"))?;
+            let device = ReadDevice::drawn_with_d2d(move || {
+                let d = d.get();
+                (d.device, d.lock)
+            })
+            .map_err(|e| format!("reading on the overlay's device: {e}"))?;
             capture.read_on(m.id, device);
         }
     }

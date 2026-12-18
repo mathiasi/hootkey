@@ -16,6 +16,14 @@
 //! watchdog does when the main thread stops answering (D-073): each render
 //! thread takes the hide straight from it.
 //!
+//! A GPU reset or a new driver loses the device, and every frame fails from
+//! then on. The render thread notices at its next frame, or when another app
+//! comes to the front ([`WinOverlay::raise_if_covered`]). It makes a new
+//! device with all that was on it and draws the frame again, with waits in
+//! between if that fails too ([`Rebuilds`]). Readers get the new device from
+//! [`CurrentDevice`]. A frame that couldn't be drawn is logged, by its error
+//! code alone, and its show is sent as not drawn ([`Presented::drawn`]).
+//!
 //! Calibration (M4) draws on the same windows: a dot with a caption under
 //! it, or a note at the middle of the monitor, in the labels' font and
 //! colours, made opaque, with their keyline if they have one: a style with
@@ -32,17 +40,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use hootkey_core::{GlobalPoint, Monitor, MonitorId, PhysicalKey, Point, Timestamp};
+use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT;
+use windows::Win32::Graphics::Dxgi::IDXGIAdapter1;
+use windows::core::HRESULT;
 use windows_numerics::Vector2;
 
+use crate::recovery::{Failures, Rebuilds};
 use crate::{
     Hint, OverlayError, OverlayRenderer, Presented, SHADOW_BLUR, SHADOW_OFFSET, label_origin,
 };
 pub use gpu::OverlayDevice;
-use gpu::{Brush, Canvas, Layout, Text, outputs};
+use gpu::{Brush, Canvas, GpuError, Layout, Text, outputs};
 use window::Window;
 pub use window::set_dpi_aware;
 
@@ -176,6 +189,9 @@ enum Command {
     Hide,
     Suspend(bool),
     Raise,
+    /// Lose the device, as a GPU reset would.
+    #[cfg(feature = "device-loss")]
+    LoseDevice,
 }
 
 /// Calibration's dot or note a render thread handed to the compositor,
@@ -192,12 +208,35 @@ struct Drew {
 
 type Drawn = Arc<Mutex<Option<Drew>>>;
 
+/// A monitor's [`OverlayDevice`] as it is now: after a GPU reset the overlay
+/// makes another, and one kept from before can only fail.
+#[derive(Clone, Debug)]
+pub struct CurrentDevice(Arc<Mutex<OverlayDevice>>);
+
+impl CurrentDevice {
+    fn new(d: OverlayDevice) -> Self {
+        Self(Arc::new(Mutex::new(d)))
+    }
+
+    /// Ask again for each read. Right after a loss it is still the lost one.
+    pub fn get(&self) -> OverlayDevice {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set(&self, d: OverlayDevice) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = d;
+    }
+}
+
 struct OverlayThread {
     monitor: MonitorId,
     tid: u32,
     commands: Sender<Command>,
     handle: JoinHandle<()>,
-    device: Option<OverlayDevice>,
+    device: Option<CurrentDevice>,
     drawn: Drawn,
     /// Calibration's dot (at its point) or note (None) last sent to this
     /// monitor, and its number: only a draw of that number says it was
@@ -280,7 +319,7 @@ impl std::fmt::Debug for WinOverlay {
 
 impl WinOverlay {
     /// `presented` gets one message per show, when the frame has been handed
-    /// to the compositor.
+    /// to the compositor or couldn't be drawn.
     pub fn new(style: Style, presented: Option<Sender<Presented>>) -> Self {
         Self {
             style,
@@ -324,7 +363,7 @@ impl WinOverlay {
     }
 
     /// `monitor`'s device and its lock, if the overlay is readable.
-    pub fn device(&self, monitor: MonitorId) -> Option<OverlayDevice> {
+    pub fn device(&self, monitor: MonitorId) -> Option<CurrentDevice> {
         self.thread(monitor).ok()?.device.clone()
     }
 
@@ -343,10 +382,20 @@ impl WinOverlay {
     }
 
     /// Puts each overlay that something covers back on top, ahead of the
-    /// next show. Suspended ones stay where they are.
+    /// next show. Suspended ones stay where they are. One whose device was
+    /// lost makes a new one, so that the next show needn't.
     pub fn raise_if_covered(&self) {
         for t in &self.threads {
             t.send(Command::Raise);
+        }
+    }
+
+    /// Loses every overlay's device, as a GPU reset would, and nothing
+    /// outside this program: to see them come back.
+    #[cfg(feature = "device-loss")]
+    pub fn lose_devices(&self) {
+        for t in &self.threads {
+            t.send(Command::LoseDevice);
         }
     }
 
@@ -544,7 +593,12 @@ struct Options {
 }
 
 /// The thread's id, and its device if the overlay is readable.
-type Ready = Result<(u32, Option<OverlayDevice>), OverlayError>;
+type Ready = Result<(u32, Option<CurrentDevice>), OverlayError>;
+
+/// Finds the GPU of the monitor with its top-left corner there.
+type FindAdapter = fn((i32, i32)) -> Result<IDXGIAdapter1, GpuError>;
+/// [`Canvas::new`], or one that stands in for it.
+type MakeCanvas = fn(&Window, &IDXGIAdapter1, (u32, u32), bool) -> Result<Canvas, GpuError>;
 
 /// One monitor's render thread.
 fn run(
@@ -556,7 +610,10 @@ fn run(
     presented: Option<&Sender<Presented>>,
     ready: &Sender<Ready>,
 ) {
-    let mut r = match Renderer::new(m, adapter, options) {
+    let renderer = gpu::adapter(adapter)
+        .map_err(Into::into)
+        .and_then(|a| Renderer::new(m, &a, gpu::adapter_at, options));
+    let mut r = match renderer {
         Ok(r) => r,
         Err(e) => {
             let _ = ready.send(Err(e));
@@ -566,20 +623,16 @@ fn run(
     // Prewarm while the window is still hidden: lay out and draw the warm-up
     // texts (or at least one frame), then the empty frame the always-visible
     // window shows between invokes.
-    let _ = r.warm_up(warm_up);
-    let _ = r.present_empty();
-    r.set_window_shown(true);
-    let _ = ready.send(Ok((window::thread_id(), r.canvas.shared())));
-    window::message_loop(|| r.apply(commands.try_iter(), m.id, presented));
+    r.attempt(|r| r.warm_up(warm_up));
+    r.refresh(false, presented);
+    let _ = ready.send(Ok((window::thread_id(), r.shared.clone())));
+    window::message_loop(|| r.apply(commands.try_iter(), presented));
 }
 
-struct Renderer {
-    // Dropped first, so the window is gone before what it shows.
-    window: Window,
+/// The canvas and the brushes made on it: what goes with a lost device, and
+/// is made again.
+struct Drawing {
     canvas: Canvas,
-    size: (u32, u32),
-    scale: f32,
-    style: Style,
     fill: Brush,
     border: Brush,
     ink: Brush,
@@ -588,38 +641,14 @@ struct Renderer {
     keyline: Option<Brush>,
     /// Rings of the shadow, the widest first.
     shadow: Option<[Brush; SHADOW_RINGS]>,
-    text: Text,
-    /// Calibration's text and brushes, made when they are first needed.
-    captions: Option<Text>,
-    solid: Option<Solid>,
-    hints: Vec<Hint>,
-    typed: Vec<PhysicalKey>,
-    /// Calibration's dot, if any, and its caption, or a note.
-    target: Option<(Option<Point>, String)>,
-    /// The [`Command::Target`] that set `target`.
-    request: u64,
-    /// The dot on screen and when it first was, for
-    /// [`OverlayRenderer::target_drawn`].
-    drawn: Drawn,
-    shown: bool,
-    suspended: bool,
     /// The measuring marker's even and odd brushes, when it is on.
     markers: Option<[Brush; 2]>,
-    /// Shows so far, for the marker's colour and [`Presented::show`].
-    shows: u64,
+    /// Calibration's, made when they are first needed.
+    solid: Option<Solid>,
 }
 
-impl Renderer {
-    fn new(m: &Monitor, adapter_index: u32, options: Options) -> Result<Self, OverlayError> {
-        let Options {
-            style,
-            marker,
-            readable,
-            drawn,
-        } = options;
-        let (size, scale) = (m.size_px, m.scale);
-        let window = Window::new(m)?;
-        let canvas = Canvas::new(&window, adapter_index, size, readable)?;
+impl Drawing {
+    fn new(canvas: Canvas, style: &Style, marker: bool) -> Result<Self, GpuError> {
         let marker_brush = |show: u64| {
             let [r, g, b] = marker_rgb(show).map(|c| f32::from(c) / 255.0);
             canvas.brush([r, g, b, 1.0])
@@ -648,14 +677,78 @@ impl Renderer {
             typed_ink: canvas.brush(style.typed_ink)?,
             keyline,
             shadow,
-            text: Text::new(style.font_size * scale, style.font)?,
-            window,
+            markers,
+            solid: None,
             canvas,
+        })
+    }
+}
+
+struct Renderer {
+    // Dropped first, so the window is gone before what it shows.
+    window: Window,
+    /// What draws, or why it couldn't be made again after a loss.
+    drawing: Result<Drawing, GpuError>,
+    monitor: MonitorId,
+    origin: (i32, i32),
+    size: (u32, u32),
+    scale: f32,
+    style: Style,
+    marker: bool,
+    find_adapter: FindAdapter,
+    /// The canvas's device for readers, if the overlay is readable.
+    shared: Option<CurrentDevice>,
+    rebuilds: Rebuilds,
+    failures: Failures,
+    text: Text,
+    /// Calibration's text, made when it is first needed.
+    captions: Option<Text>,
+    hints: Vec<Hint>,
+    typed: Vec<PhysicalKey>,
+    /// Calibration's dot, if any, and its caption, or a note.
+    target: Option<(Option<Point>, String)>,
+    /// The [`Command::Target`] that set `target`.
+    request: u64,
+    /// The dot on screen and when it first was, for
+    /// [`OverlayRenderer::target_drawn`].
+    drawn: Drawn,
+    shown: bool,
+    suspended: bool,
+    /// Shows so far, for the marker's colour and [`Presented::show`].
+    shows: u64,
+}
+
+impl Renderer {
+    fn new(
+        m: &Monitor,
+        adapter: &IDXGIAdapter1,
+        find_adapter: FindAdapter,
+        options: Options,
+    ) -> Result<Self, OverlayError> {
+        let Options {
+            style,
+            marker,
+            readable,
+            drawn,
+        } = options;
+        let (size, scale) = (m.size_px, m.scale);
+        let window = Window::new(m)?;
+        let canvas = Canvas::new(&window, adapter, size, readable)?;
+        Ok(Self {
+            shared: canvas.shared().map(CurrentDevice::new),
+            drawing: Ok(Drawing::new(canvas, &style, marker)?),
+            window,
+            monitor: m.id,
+            origin: (m.origin.x as i32, m.origin.y as i32),
             size,
             scale,
             style,
+            marker,
+            find_adapter,
+            rebuilds: Rebuilds::default(),
+            failures: Failures::default(),
+            text: Text::new(style.font_size * scale, style.font)?,
             captions: None,
-            solid: None,
             hints: Vec::new(),
             typed: Vec::new(),
             target: None,
@@ -663,9 +756,80 @@ impl Renderer {
             drawn,
             shown: false,
             suspended: false,
-            markers,
             shows: 0,
         })
+    }
+
+    /// Why the device was lost, if it was, or why there has been none since.
+    fn lost(&self) -> Option<HRESULT> {
+        match &self.drawing {
+            Ok(d) => d.canvas.lost(),
+            Err(e) => Some(e.code),
+        }
+    }
+
+    /// Runs `draw`, and if the device was lost, once more on a new one. False
+    /// if the frame didn't reach the compositor, which the log then says.
+    fn attempt(&mut self, draw: impl Fn(&mut Self) -> Result<(), GpuError>) -> bool {
+        let Err(mut e) = draw(self) else {
+            return true;
+        };
+        let hex = |code: HRESULT| format!("{:#010x}", code.0);
+        let (now, reason) = (Instant::now(), self.lost());
+        let mut rebuild = None;
+        if (reason.is_some() || e.is_lost()) && self.rebuilds.due(now) {
+            match self.rebuild(Canvas::new) {
+                Ok(()) => {
+                    tracing::warn!(
+                        monitor = self.monitor.0,
+                        call = e.call,
+                        code = hex(e.code),
+                        reason = reason.map(hex),
+                        ms = now.elapsed().as_millis() as u64,
+                        "the overlay's device was lost; made a new one"
+                    );
+                    match draw(self) {
+                        Ok(()) => return true,
+                        Err(again) => e = again,
+                    }
+                }
+                Err(e) => rebuild = Some(format!("{}: {}", e.call, hex(e.code))),
+            }
+        }
+        if let Some(frames) = self.failures.count(now) {
+            tracing::warn!(
+                monitor = self.monitor.0,
+                frames,
+                call = e.call,
+                code = hex(e.code),
+                reason = reason.map(hex),
+                rebuild,
+                "the overlay couldn't draw"
+            );
+        }
+        false
+    }
+
+    /// Makes the device again with `canvas`, and all that was on it. Text
+    /// lasts.
+    fn rebuild(&mut self, canvas: MakeCanvas) -> Result<(), GpuError> {
+        // The old canvas goes first, as a window takes only one, and what it
+        // showed goes with it.
+        self.drawing = Err(GpuError {
+            call: "rebuilding",
+            code: HRESULT(0),
+        });
+        let made = (self.find_adapter)(self.origin)
+            .and_then(|a| canvas(&self.window, &a, self.size, self.shared.is_some()))
+            .and_then(|c| Drawing::new(c, &self.style, self.marker));
+        if let (Ok(d), Some(shared)) = (&made, &self.shared)
+            && let Some(device) = d.canvas.shared()
+        {
+            shared.set(device);
+        }
+        let result = made.as_ref().map(|_| ()).map_err(|e| *e);
+        self.drawing = made;
+        result
     }
 
     /// Calibration's dot at `at`, or its note (None), was handed to the
@@ -701,7 +865,6 @@ impl Renderer {
     fn apply(
         &mut self,
         batch: impl Iterator<Item = Command>,
-        monitor: MonitorId,
         presented: Option<&Sender<Presented>>,
     ) {
         let (mut dirty, mut showed, mut raise) = (false, false, false);
@@ -741,11 +904,17 @@ impl Renderer {
                     raise = true;
                     continue;
                 }
+                #[cfg(feature = "device-loss")]
+                Command::LoseDevice => {
+                    let lost = self.rebuild(Canvas::new_then_lost);
+                    tracing::warn!(monitor = self.monitor.0, ?lost, "lost the device as asked");
+                    continue;
+                }
             }
             dirty = true;
         }
-        if dirty {
-            self.refresh(showed || targeted, monitor, presented);
+        if dirty || (raise && self.lost().is_some()) {
+            self.refresh(showed || targeted, presented);
         }
         if raise && !self.suspended {
             self.window.raise_if_covered();
@@ -753,9 +922,9 @@ impl Renderer {
     }
 
     /// Puts the current hints, calibration's target, or nothing, on screen.
-    fn refresh(&mut self, showed: bool, monitor: MonitorId, presented: Option<&Sender<Presented>>) {
+    fn refresh(&mut self, showed: bool, presented: Option<&Sender<Presented>>) {
         if let Some((at, text)) = self.target.clone() {
-            if self.render_target(at, &text).is_ok() {
+            if self.attempt(|r| r.render_target(at, &text)) {
                 if showed {
                     self.window.raise_if_covered();
                 }
@@ -765,19 +934,22 @@ impl Renderer {
             return;
         }
         if self.hints.is_empty() {
-            let _ = self.present_empty();
-            // Suspended windows are really hidden between invokes.
-            self.set_window_shown(!self.suspended);
+            let cleared = self.attempt(Self::present_empty);
+            // Suspended windows are really hidden between invokes. So is one
+            // that couldn't be cleared, as its last hints may still be up.
+            self.set_window_shown(cleared && !self.suspended);
             return;
         }
-        if self.render().is_ok() {
-            if showed && let Some(tx) = presented {
-                let _ = tx.send(Presented {
-                    monitor,
-                    at: Timestamp::now(),
-                    show: self.shows,
-                });
-            }
+        let drawn = self.attempt(Self::render);
+        if showed && let Some(tx) = presented {
+            let _ = tx.send(Presented {
+                monitor: self.monitor,
+                at: Timestamp::now(),
+                drawn,
+                show: self.shows,
+            });
+        }
+        if drawn {
             if showed {
                 // After the frame: a raise before it delays it more (D-023).
                 self.window.raise_if_covered();
@@ -788,7 +960,7 @@ impl Renderer {
     }
 
     /// The current hints that still match what has been typed.
-    fn render(&mut self) -> Result<(), OverlayError> {
+    fn render(&mut self) -> Result<(), GpuError> {
         let typed = self.typed.len();
         let items: Vec<(String, Point)> = self
             .hints
@@ -796,17 +968,13 @@ impl Renderer {
             .filter(|h| h.label.starts_with(&self.typed))
             .map(|h| (h.text(), h.anchor))
             .collect();
-        let marker = self
-            .markers
-            .as_ref()
-            .map(|m| m[usize::from(!self.shows.is_multiple_of(2))].clone());
-        self.draw(&items, typed, marker.as_ref())
+        self.draw(&items, typed, true)
     }
 
     /// Lays out and draws `texts` once in a grid, while the window is still
     /// hidden: the first real show then finds its layouts cached and its
     /// glyphs rasterised.
-    fn warm_up(&mut self, texts: &[String]) -> Result<(), OverlayError> {
+    fn warm_up(&mut self, texts: &[String]) -> Result<(), GpuError> {
         let cols = (self.size.0 / (40.0 * self.scale).max(1.0) as u32).max(1) as usize;
         let row_h = (24.0 * self.scale) as i32;
         let col_w = (40.0 * self.scale) as i32;
@@ -821,17 +989,24 @@ impl Renderer {
                 )
             })
             .collect();
-        self.draw(&items, 0, None)
+        self.draw(&items, 0, false)
     }
 
     /// Draws one label per item at its anchor; the first `typed` glyphs of
-    /// each get the typed ink. The marker, if given, goes on top.
+    /// each get the typed ink. The marker, if it is on and `marked`, goes on
+    /// top.
     fn draw(
         &mut self,
         items: &[(String, Point)],
         typed: usize,
-        marker: Option<&Brush>,
-    ) -> Result<(), OverlayError> {
+        marked: bool,
+    ) -> Result<(), GpuError> {
+        let d = self.drawing.as_ref().map_err(|e| *e)?;
+        let marker = d
+            .markers
+            .as_ref()
+            .filter(|_| marked)
+            .map(|m| &m[usize::from(!self.shows.is_multiple_of(2))]);
         let s = self.scale;
         let st = self.style;
         let (pad_x, pad_y, radius) = (st.pad_x * s, st.pad_y * s, st.radius * s);
@@ -841,7 +1016,7 @@ impl Renderer {
         // keyline goes round that.
         let edge = border_w.unwrap_or(0.0) / 2.0 + st.keyline_width() * s;
         let labels = &mut self.text;
-        self.canvas.frame(|frame| {
+        d.canvas.frame(|frame| {
             for (text, anchor) in items {
                 let Some(layout) = labels.layout(text) else {
                     continue;
@@ -854,7 +1029,7 @@ impl Renderer {
                     let Some(l) = labels.own_layout(text) else {
                         continue;
                     };
-                    l.ink_first(typed as u32, &self.typed_ink);
+                    l.ink_first(typed as u32, &d.typed_ink);
                     l
                 };
                 let Some((text_w, text_h)) = layout.size() else {
@@ -880,7 +1055,7 @@ impl Renderer {
                     radiusX: radius,
                     radiusY: radius,
                 };
-                if let Some(rings) = &self.shadow {
+                if let Some(rings) = &d.shadow {
                     // Three rings, each wider and fainter, give the blur's
                     // fall-off without an effect.
                     for (ring, at) in rings.iter().zip(SHADOW_RINGS_AT) {
@@ -888,20 +1063,20 @@ impl Renderer {
                         frame.fill_rounded(&r, ring);
                     }
                 }
-                if let Some(keyline) = &self.keyline {
+                if let Some(keyline) = &d.keyline {
                     // Filled under the box, so that no gap shows between it
                     // and the border at the corners.
                     frame.fill_rounded(&grown(&rounded, edge, 0.0), keyline);
                 }
-                frame.fill_rounded(&rounded, &self.fill);
+                frame.fill_rounded(&rounded, &d.fill);
                 if let Some(w) = border_w {
-                    frame.stroke_rounded(&rounded, &self.border, w);
+                    frame.stroke_rounded(&rounded, &d.border, w);
                 }
                 let text_at = Vector2 {
                     X: rect.left + pad_x,
                     Y: rect.top + pad_y,
                 };
-                frame.text(text_at, &layout, &self.ink);
+                frame.text(text_at, &layout, &d.ink);
             }
             if let Some(brush) = marker {
                 let (x, y, side) = (MARKER.0 as f32, MARKER.1 as f32, MARKER.2 as f32);
@@ -916,8 +1091,9 @@ impl Renderer {
         })
     }
 
-    fn present_empty(&mut self) -> Result<(), OverlayError> {
-        self.canvas.frame(|_| {})
+    fn present_empty(&mut self) -> Result<(), GpuError> {
+        let d = self.drawing.as_ref().map_err(|e| *e)?;
+        d.canvas.frame(|_| {})
     }
 
     /// Calibration's dot at `at`, if any, with `text` in a panel under it,
@@ -925,17 +1101,18 @@ impl Renderer {
     /// the monitor's middle. In the labels' colours, so it reads on light
     /// and dark screens alike, made opaque, with the labels' keyline round
     /// it if they have one.
-    fn render_target(&mut self, at: Option<Point>, text: &str) -> Result<(), OverlayError> {
+    fn render_target(&mut self, at: Option<Point>, text: &str) -> Result<(), GpuError> {
+        let d = self.drawing.as_mut().map_err(|e| *e)?;
         let s = self.scale;
         if self.captions.is_none() {
             self.captions = Some(Text::new(CAPTION_SIZE * s, self.style.font)?);
         }
-        if self.solid.is_none() {
+        if d.solid.is_none() {
             let opaque = |[r, g, b, _]: [f32; 4]| [r, g, b, 1.0];
-            self.solid = Some(Solid {
-                fill: self.canvas.brush(opaque(self.style.fill))?,
-                border: self.canvas.brush(opaque(self.style.border))?,
-                ink: self.canvas.brush(opaque(self.style.ink))?,
+            d.solid = Some(Solid {
+                fill: d.canvas.brush(opaque(self.style.fill))?,
+                border: d.canvas.brush(opaque(self.style.border))?,
+                ink: d.canvas.brush(opaque(self.style.ink))?,
             });
         }
         let keyline_w = self.style.keyline_width() * s;
@@ -947,9 +1124,10 @@ impl Renderer {
         // A caption that can't be laid out isn't drawn without its text: a
         // dot would be taken as drawn without the words that go with it.
         if !text.is_empty() && layout.as_ref().and_then(Layout::size).is_none() {
-            return Err(OverlayError::Os(
-                "the caption couldn't be laid out".to_owned(),
-            ));
+            return Err(GpuError {
+                call: "laying out the caption",
+                code: E_FAIL,
+            });
         }
         let pad = CAPTION_PAD * s;
         let radius = self.style.radius * s;
@@ -982,7 +1160,7 @@ impl Renderer {
                 self.size.1,
             )
         });
-        self.canvas.frame(|frame| {
+        d.canvas.frame(|frame| {
             if let Some(p) = at {
                 let circle = |r: f32| D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
@@ -994,10 +1172,10 @@ impl Renderer {
                     radiusX: r,
                     radiusY: r,
                 };
-                if let Some(keyline) = &self.keyline {
+                if let Some(keyline) = &d.keyline {
                     frame.fill_rounded(&circle(dot_r + border_w + keyline_w), keyline);
                 }
-                if let Some(solid) = &self.solid {
+                if let Some(solid) = &d.solid {
                     frame.fill_rounded(&circle(dot_r + border_w), &solid.border);
                     frame.fill_rounded(&circle(dot_r), &solid.fill);
                     frame.fill_rounded(&circle(DOT_PUPIL * s), &solid.ink);
@@ -1015,7 +1193,7 @@ impl Renderer {
                     radiusX: radius,
                     radiusY: radius,
                 };
-                if let Some(keyline) = &self.keyline {
+                if let Some(keyline) = &d.keyline {
                     let edge = border_w / 2.0 + keyline_w;
                     frame.fill_rounded(&grown(&rounded, edge, 0.0), keyline);
                 }
@@ -1023,7 +1201,7 @@ impl Renderer {
                     X: rect.left + pad,
                     Y: rect.top + pad,
                 };
-                if let Some(solid) = &self.solid {
+                if let Some(solid) = &d.solid {
                     frame.fill_rounded(&rounded, &solid.fill);
                     frame.stroke_rounded(&rounded, &solid.border, border_w);
                     frame.text(text_at, layout, &solid.ink);
@@ -1127,6 +1305,154 @@ mod tests {
         overlay.show(MonitorId(1), &[]).unwrap();
         overlay.hide_all();
         assert!(!hider.shown(), "the overlay's own hide counts too");
+    }
+
+    fn software(_: (i32, i32)) -> Result<IDXGIAdapter1, GpuError> {
+        Ok(gpu::software())
+    }
+
+    /// As while a driver is being replaced.
+    fn no_gpu(_: (i32, i32)) -> Result<IDXGIAdapter1, GpuError> {
+        Err(GpuError {
+            call: "finding the monitor's output",
+            code: windows::Win32::Graphics::Dxgi::DXGI_ERROR_NOT_FOUND,
+        })
+    }
+
+    /// A readable overlay's renderer on the software adapter. Its window is
+    /// far off every screen, so nothing of it is ever seen.
+    fn renderer() -> Renderer {
+        let monitor = Monitor {
+            id: MonitorId(1),
+            name: "test".into(),
+            size_px: (200, 100),
+            scale: 1.0,
+            origin: GlobalPoint::new(-20_000.0, -20_000.0),
+            px_per_global: 1.0,
+            primary: false,
+        };
+        let options = Options {
+            style: Style::default(),
+            marker: true,
+            readable: true,
+            drawn: Drawn::default(),
+        };
+        Renderer::new(&monitor, &gpu::software(), software, options).unwrap()
+    }
+
+    /// Direct3D 12 has one device per adapter in a program, so the tests that
+    /// remove it take turns. Keep it until the test ends.
+    fn alone() -> std::sync::MutexGuard<'static, ()> {
+        static TURN: Mutex<()> = Mutex::new(());
+        TURN.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lose(r: &mut Renderer) {
+        r.rebuild(Canvas::new_then_lost).unwrap();
+        assert!(r.lost().is_some());
+    }
+
+    /// Sends `c` as the overlay would. What became of its show, if it was one.
+    fn apply(r: &mut Renderer, c: Command) -> Option<bool> {
+        let (tx, rx) = channel();
+        r.apply([c].into_iter(), Some(&tx));
+        rx.try_iter().next().map(|p: Presented| p.drawn)
+    }
+
+    fn show(r: &mut Renderer) -> Option<bool> {
+        let label = hootkey_core::Label::new(&[PhysicalKey::KeyA]).unwrap();
+        let hint = Hint {
+            label,
+            glyphs: ['A'; hootkey_core::Label::MAX_LEN],
+            anchor: Point::new(10, 10),
+            target: hootkey_core::Rect::new(10, 10, 20, 20),
+        };
+        apply(r, Command::Show(vec![hint]))
+    }
+
+    #[test]
+    fn a_lost_device_fails_a_frame_as_a_gpu_reset_does() {
+        let _turn = alone();
+        let mut r = renderer();
+        assert_eq!((r.present_empty(), r.lost()), (Ok(()), None));
+        lose(&mut r);
+        let e = r.present_empty().unwrap_err();
+        assert!(e.is_lost(), "{e:?}");
+        assert_eq!(e.call, "EndDraw");
+    }
+
+    #[test]
+    fn the_next_show_after_a_loss_is_drawn_on_a_new_device_that_readers_get() {
+        let _turn = alone();
+        let mut r = renderer();
+        let readers = r.shared.clone().unwrap();
+        assert_eq!(show(&mut r), Some(true));
+        for _ in 0..2 {
+            lose(&mut r);
+            let lost = readers.get().device;
+            r.rebuilds = Rebuilds::default();
+            assert_eq!(show(&mut r), Some(true));
+            assert_eq!(r.lost(), None);
+            assert!(readers.get().device != lost, "readers have the lost one");
+        }
+    }
+
+    #[test]
+    fn a_dot_and_a_note_are_drawn_after_a_loss() {
+        let _turn = alone();
+        let mut r = renderer();
+        let mut target = |at, n| {
+            lose(&mut r);
+            r.rebuilds = Rebuilds::default();
+            apply(&mut r, Command::Target(at, "Look here".into(), n));
+            let drawn = *r.drawn.lock().unwrap();
+            drawn.is_some_and(|d| d.request == n)
+        };
+        assert!(target(Some(Point::new(50, 20)), 1));
+        assert!(target(None, 2));
+    }
+
+    #[test]
+    fn a_device_lost_between_invokes_is_made_again_when_an_app_comes_to_the_front() {
+        let _turn = alone();
+        let mut r = renderer();
+        let first = r.shared.as_ref().unwrap().get().device;
+        apply(&mut r, Command::Raise);
+        assert!(r.shared.as_ref().unwrap().get().device == first);
+        lose(&mut r);
+        apply(&mut r, Command::Raise);
+        assert_eq!(r.lost(), None);
+    }
+
+    #[test]
+    fn without_a_gpu_a_show_is_sent_as_not_drawn_and_the_next_one_tries_again() {
+        let _turn = alone();
+        let mut r = renderer();
+        assert_eq!(show(&mut r), Some(true));
+        assert!(r.shown);
+        lose(&mut r);
+        r.find_adapter = no_gpu;
+        assert_eq!(show(&mut r), Some(false));
+        assert_eq!(r.lost(), Some(no_gpu((0, 0)).unwrap_err().code));
+        // Nothing can clear it, so it is really hidden.
+        apply(&mut r, Command::Hide);
+        assert!(!r.shown);
+        r.find_adapter = software;
+        r.rebuilds = Rebuilds::default();
+        assert_eq!(show(&mut r), Some(true));
+        assert!(r.shown);
+    }
+
+    #[test]
+    fn a_device_lost_again_at_once_waits_for_its_turn() {
+        let _turn = alone();
+        let mut r = renderer();
+        lose(&mut r);
+        // As if one had just been made, however slowly this test runs.
+        let soon = Instant::now() + Rebuilds::HELD;
+        assert!(r.rebuilds.due(soon));
+        assert_eq!(show(&mut r), Some(false));
+        assert!(r.lost().is_some());
     }
 
     #[test]

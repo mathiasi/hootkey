@@ -2,6 +2,11 @@
 //! Drawing into an overlay window, behind safe functions: a Direct3D device
 //! on the GPU that drives the monitor, a DirectComposition flip swap chain,
 //! and Direct2D and DirectWrite on top.
+//!
+//! The device is lost when the GPU is reset or its driver changes: every
+//! frame then fails with one of the [`LOST`] codes, until a new device is
+//! made with everything on it ([`Canvas::new`]). DirectWrite's text isn't on
+//! the device, so it lasts.
 
 #![allow(
     unsafe_code,
@@ -11,7 +16,7 @@
 use std::collections::HashMap;
 use std::marker::PhantomData;
 
-use windows::Win32::Foundation::{E_POINTER, HMODULE, RECT};
+use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, E_POINTER, HMODULE, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
@@ -40,21 +45,61 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIDevice,
-    IDXGIFactory1, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
+    CreateDXGIFactory1, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+    DXGI_ERROR_DRIVER_INTERNAL_ERROR, DXGI_ERROR_NOT_FOUND, DXGI_PRESENT, DXGI_SCALING_STRETCH,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
 };
 use windows::Win32::Graphics::Gdi::HMONITOR;
-use windows::core::{Interface, PCWSTR, w};
+use windows::core::{HRESULT, Interface, PCWSTR, w};
 use windows_numerics::Vector2;
 
+use super::wide;
 use super::window::Window;
-use super::{os, wide};
 use crate::{LabelFont, OverlayError};
 
 /// Keeps a type on the thread it was made on. The Direct2D factory is
 /// single-threaded, but the `windows` crate's interfaces are `Send` and `Sync`.
 type OneThread = PhantomData<*const ()>;
+
+/// A call that failed, and its code. Small and without text, so that it can
+/// be logged as it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuError {
+    pub call: &'static str,
+    pub code: HRESULT,
+}
+
+/// The codes that say the device is gone, or that a new one is needed.
+const LOST: [HRESULT; 5] = [
+    D2DERR_RECREATE_TARGET,
+    DXGI_ERROR_DEVICE_REMOVED,
+    DXGI_ERROR_DEVICE_RESET,
+    DXGI_ERROR_DEVICE_HUNG,
+    DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+];
+
+impl GpuError {
+    /// Whether only a new device can draw again.
+    pub fn is_lost(&self) -> bool {
+        LOST.contains(&self.code)
+    }
+}
+
+impl From<GpuError> for OverlayError {
+    fn from(e: GpuError) -> Self {
+        let why = windows::core::Error::from_hresult(e.code);
+        Self::Os(format!("{}: {why}", e.call))
+    }
+}
+
+/// For `map_err`: `call` failed.
+fn failed(call: &'static str) -> impl Fn(windows::core::Error) -> GpuError {
+    move |e| GpuError {
+        call,
+        code: e.code(),
+    }
+}
 
 /// Where a monitor's output is in DXGI, to put its device on the right GPU.
 pub struct Output {
@@ -70,8 +115,8 @@ fn dxgi_factory() -> windows::core::Result<IDXGIFactory1> {
 }
 
 /// The outputs attached to the desktop.
-pub fn outputs() -> Result<Vec<Output>, OverlayError> {
-    let factory = dxgi_factory().map_err(os("CreateDXGIFactory1"))?;
+pub fn outputs() -> Result<Vec<Output>, GpuError> {
+    let factory = dxgi_factory().map_err(failed("CreateDXGIFactory1"))?;
     let mut found = Vec::new();
     let mut a = 0;
     // SAFETY: plain enumeration; it fails past the last adapter.
@@ -97,14 +142,38 @@ pub fn outputs() -> Result<Vec<Output>, OverlayError> {
     Ok(found)
 }
 
-pub fn adapter(index: u32) -> windows::core::Result<IDXGIAdapter1> {
-    let factory = dxgi_factory()?;
+pub fn adapter(index: u32) -> Result<IDXGIAdapter1, GpuError> {
+    let factory = dxgi_factory().map_err(failed("CreateDXGIFactory1"))?;
     // SAFETY: plain enumeration.
-    unsafe { factory.EnumAdapters1(index) }
+    unsafe { factory.EnumAdapters1(index) }.map_err(failed("EnumAdapters1"))
+}
+
+/// The GPU that drives the monitor whose top-left corner is at `origin`,
+/// looked up now: a new driver makes the adapters known before it stale, and
+/// can number them differently.
+pub fn adapter_at(origin: (i32, i32)) -> Result<IDXGIAdapter1, GpuError> {
+    let output = outputs()?
+        .into_iter()
+        .find(|o| (o.desktop.left, o.desktop.top) == origin)
+        .ok_or(GpuError {
+            call: "finding the monitor's output",
+            code: DXGI_ERROR_NOT_FOUND,
+        })?;
+    adapter(output.adapter_index)
+}
+
+/// Windows' software renderer, which every computer has.
+#[cfg(test)]
+pub fn software() -> IDXGIAdapter1 {
+    use windows::Win32::Graphics::Dxgi::IDXGIFactory4;
+
+    let factory: IDXGIFactory4 = dxgi_factory().unwrap().cast().unwrap();
+    // SAFETY: plain query on a live factory.
+    unsafe { factory.EnumWarpAdapter() }.unwrap()
 }
 
 /// A Direct3D device on that GPU.
-pub fn d3d_device(adapter: &IDXGIAdapter1) -> windows::core::Result<ID3D11Device> {
+fn d3d_device(adapter: &IDXGIAdapter1) -> windows::core::Result<ID3D11Device> {
     let mut device = None;
     // SAFETY: a live adapter, and an out-pointer that outlives the call.
     unsafe {
@@ -128,7 +197,7 @@ fn swap_chain(
     adapter: &IDXGIAdapter1,
     device: &ID3D11Device,
     (width, height): (u32, u32),
-) -> Result<IDXGISwapChain1, OverlayError> {
+) -> Result<IDXGISwapChain1, GpuError> {
     let desc = DXGI_SWAP_CHAIN_DESC1 {
         Width: width,
         Height: height,
@@ -146,10 +215,10 @@ fn swap_chain(
         ..Default::default()
     };
     // SAFETY: plain query on a live adapter.
-    let factory: IDXGIFactory2 = unsafe { adapter.GetParent() }.map_err(os("IDXGIFactory2"))?;
+    let factory: IDXGIFactory2 = unsafe { adapter.GetParent() }.map_err(failed("IDXGIFactory2"))?;
     // SAFETY: a device on that adapter; the description outlives the call.
     unsafe { factory.CreateSwapChainForComposition(device, &desc, None) }
-        .map_err(os("CreateSwapChainForComposition"))
+        .map_err(failed("CreateSwapChainForComposition"))
 }
 
 /// Shows a swap chain in a window, for as long as it lives.
@@ -160,25 +229,21 @@ struct Composition {
 }
 
 impl Composition {
-    fn new(
-        dxgi: &IDXGIDevice,
-        window: &Window,
-        swap: &IDXGISwapChain1,
-    ) -> Result<Self, OverlayError> {
+    fn new(dxgi: &IDXGIDevice, window: &Window, swap: &IDXGISwapChain1) -> Result<Self, GpuError> {
         // SAFETY: plain creation call on a live device.
-        let device: IDCompositionDevice =
-            unsafe { DCompositionCreateDevice(dxgi) }.map_err(os("DCompositionCreateDevice"))?;
+        let device: IDCompositionDevice = unsafe { DCompositionCreateDevice(dxgi) }
+            .map_err(failed("DCompositionCreateDevice"))?;
         // SAFETY: a live window of this thread.
         let target = unsafe { device.CreateTargetForHwnd(window.hwnd(), true) }
-            .map_err(os("CreateTargetForHwnd"))?;
+            .map_err(failed("CreateTargetForHwnd"))?;
         // SAFETY: plain creation call on a live device.
-        let visual = unsafe { device.CreateVisual() }.map_err(os("CreateVisual"))?;
+        let visual = unsafe { device.CreateVisual() }.map_err(failed("CreateVisual"))?;
         // SAFETY: live objects of one device.
-        unsafe { visual.SetContent(swap) }.map_err(os("SetContent"))?;
+        unsafe { visual.SetContent(swap) }.map_err(failed("SetContent"))?;
         // SAFETY: as above.
-        unsafe { target.SetRoot(&visual) }.map_err(os("SetRoot"))?;
+        unsafe { target.SetRoot(&visual) }.map_err(failed("SetRoot"))?;
         // SAFETY: as above.
-        unsafe { device.Commit() }.map_err(os("Commit"))?;
+        unsafe { device.Commit() }.map_err(failed("Commit"))?;
         Ok(Self {
             _device: device,
             _target: target,
@@ -192,15 +257,15 @@ fn device_context(
     factory: &ID2D1Factory1,
     dxgi: &IDXGIDevice,
     swap: &IDXGISwapChain1,
-) -> Result<ID2D1DeviceContext, OverlayError> {
+) -> Result<ID2D1DeviceContext, GpuError> {
     // SAFETY: plain creation call on a live device.
     let device: ID2D1Device =
-        unsafe { factory.CreateDevice(dxgi) }.map_err(os("CreateDeviceContext"))?;
+        unsafe { factory.CreateDevice(dxgi) }.map_err(failed("CreateDeviceContext"))?;
     // SAFETY: as above.
     let dc = unsafe { device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE) }
-        .map_err(os("CreateDeviceContext"))?;
+        .map_err(failed("CreateDeviceContext"))?;
     // SAFETY: a live swap chain, which always has a buffer 0.
-    let surface: IDXGISurface = unsafe { swap.GetBuffer(0) }.map_err(os("GetBuffer"))?;
+    let surface: IDXGISurface = unsafe { swap.GetBuffer(0) }.map_err(failed("GetBuffer"))?;
     let props = D2D1_BITMAP_PROPERTIES1 {
         pixelFormat: D2D1_PIXEL_FORMAT {
             format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -213,7 +278,7 @@ fn device_context(
     };
     // SAFETY: a surface of the same device; the properties outlive the call.
     let bitmap = unsafe { dc.CreateBitmapFromDxgiSurface(&surface, Some(&props)) }
-        .map_err(os("CreateBitmapFromDxgiSurface"))?;
+        .map_err(failed("CreateBitmapFromDxgiSurface"))?;
     // SAFETY: a target bitmap of this context.
     unsafe { dc.SetTarget(&bitmap) };
     Ok(dc)
@@ -271,31 +336,44 @@ impl Drop for Locked<'_> {
 pub struct Canvas {
     swap: IDXGISwapChain1,
     dc: ID2D1DeviceContext,
+    device: ID3D11Device,
     lock: ID2D1Multithread,
-    /// When others may use the device too.
-    shared: Option<OverlayDevice>,
+    /// Whether others may use the device too.
+    shared: bool,
     _composition: Composition,
     _one_thread: OneThread,
 }
 
 impl Canvas {
-    /// Fills the window, with the device on the given GPU. `shared` makes
-    /// Direct2D multithreaded and the device's calls locked, so that
+    /// Fills the window, with a device of its own on the given GPU. `shared`
+    /// makes Direct2D multithreaded and the device's calls locked, so that
     /// [`Canvas::shared`] can hand the device to a reader on another thread.
+    ///
+    /// A window takes one at a time: the last one must be dropped first.
     pub fn new(
         window: &Window,
-        adapter_index: u32,
+        adapter: &IDXGIAdapter1,
         size: (u32, u32),
         shared: bool,
-    ) -> Result<Self, OverlayError> {
-        let adapter = adapter(adapter_index).map_err(os("EnumAdapters1"))?;
-        let device = d3d_device(&adapter).map_err(os("D3D11CreateDevice"))?;
-        let dxgi: IDXGIDevice = device.cast().map_err(os("IDXGIDevice"))?;
+    ) -> Result<Self, GpuError> {
+        let device = d3d_device(adapter).map_err(failed("D3D11CreateDevice"))?;
+        Self::on(device, window, adapter, size, shared)
+    }
+
+    /// [`Canvas::new`] on a device already made.
+    fn on(
+        device: ID3D11Device,
+        window: &Window,
+        adapter: &IDXGIAdapter1,
+        size: (u32, u32),
+        shared: bool,
+    ) -> Result<Self, GpuError> {
+        let dxgi: IDXGIDevice = device.cast().map_err(failed("IDXGIDevice"))?;
         let kind: D2D1_FACTORY_TYPE = if shared {
             // Direct3D's own lock too, on every call of the immediate
             // context: a call that went past Direct2D's still can't run at
             // the same time as a reader's.
-            let mt: ID3D11Multithread = device.cast().map_err(os("ID3D11Multithread"))?;
+            let mt: ID3D11Multithread = device.cast().map_err(failed("ID3D11Multithread"))?;
             // SAFETY: plain call on a live interface; it returns the old setting.
             let _ = unsafe { mt.SetMultithreadProtected(true) };
             D2D1_FACTORY_TYPE_MULTI_THREADED
@@ -304,19 +382,17 @@ impl Canvas {
         };
         // SAFETY: plain creation call.
         let factory: ID2D1Factory1 =
-            unsafe { D2D1CreateFactory(kind, None) }.map_err(os("D2D1CreateFactory"))?;
-        let lock: ID2D1Multithread = factory.cast().map_err(os("ID2D1Multithread"))?;
-        let swap = swap_chain(&adapter, &device, size)?;
+            unsafe { D2D1CreateFactory(kind, None) }.map_err(failed("D2D1CreateFactory"))?;
+        let lock: ID2D1Multithread = factory.cast().map_err(failed("ID2D1Multithread"))?;
+        let swap = swap_chain(adapter, &device, size)?;
         let composition = Composition::new(&dxgi, window, &swap)?;
         let dc = device_context(&factory, &dxgi, &swap)?;
         Ok(Self {
             swap,
             dc,
-            shared: shared.then(|| OverlayDevice {
-                device,
-                lock: lock.clone(),
-            }),
+            device,
             lock,
+            shared,
             _composition: composition,
             _one_thread: PhantomData,
         })
@@ -324,33 +400,90 @@ impl Canvas {
 
     /// The device and its lock, if it was made to be shared.
     pub fn shared(&self) -> Option<OverlayDevice> {
-        self.shared.clone()
+        self.shared.then(|| OverlayDevice {
+            device: self.device.clone(),
+            lock: self.lock.clone(),
+        })
+    }
+
+    /// Why the device was lost, if it was. Takes no drawing to know.
+    pub fn lost(&self) -> Option<HRESULT> {
+        // SAFETY: plain query on a live device.
+        let reason = unsafe { self.device.GetDeviceRemovedReason() };
+        reason.err().map(|e| e.code())
     }
 
     /// A brush of the given straight (not premultiplied) RGBA.
-    pub fn brush(&self, rgba: [f32; 4]) -> Result<Brush, OverlayError> {
+    pub fn brush(&self, rgba: [f32; 4]) -> Result<Brush, GpuError> {
         // SAFETY: the colour outlives the call.
         unsafe { self.dc.CreateSolidColorBrush(&color(rgba), None) }
             .map(|b| Brush(b, PhantomData))
-            .map_err(os("CreateSolidColorBrush"))
+            .map_err(failed("CreateSolidColorBrush"))
     }
 
     /// Draws one frame, on nothing, and presents it without waiting.
-    pub fn frame(&self, draw: impl FnOnce(&Frame<'_>)) -> Result<(), OverlayError> {
+    pub fn frame(&self, draw: impl FnOnce(&Frame<'_>)) -> Result<(), GpuError> {
         // SAFETY: our own context, whose target was set when it was made.
         unsafe { self.dc.BeginDraw() };
         // SAFETY: between BeginDraw and EndDraw; the colour outlives it.
         unsafe { self.dc.Clear(Some(&color([0.0; 4]))) };
         draw(&Frame(&self.dc, PhantomData));
         // SAFETY: ends what BeginDraw began.
-        unsafe { self.dc.EndDraw(None, None) }.map_err(os("EndDraw"))?;
+        unsafe { self.dc.EndDraw(None, None) }.map_err(failed("EndDraw"))?;
         // Direct2D doesn't know about the present, so it takes the lock
         // itself when the device is shared ("Multithreaded Direct2D apps").
         let _locked = Locked::enter(&self.lock);
         // SAFETY: our own swap chain.
         unsafe { self.swap.Present(0, DXGI_PRESENT(0)) }
             .ok()
-            .map_err(os("Present"))
+            .map_err(failed("Present"))
+    }
+}
+
+/// A device that can be lost alone, as a GPU reset loses every one on that
+/// GPU: Direct3D 11 on a Direct3D 12 device, which its own program may
+/// remove. Nothing outside that device notices. For tests, and for `hootkey
+/// lose-device` in a build with the `device-loss` feature.
+#[cfg(any(test, feature = "device-loss"))]
+mod loss {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D11on12::D3D11On12CreateDevice;
+    use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device5};
+
+    use super::*;
+
+    impl Canvas {
+        /// [`Canvas::new`], on a device that is then removed: the next frame
+        /// fails as one does after a GPU reset.
+        pub fn new_then_lost(
+            window: &Window,
+            adapter: &IDXGIAdapter1,
+            size: (u32, u32),
+            shared: bool,
+        ) -> Result<Self, GpuError> {
+            let mut twelve: Option<ID3D12Device5> = None;
+            // SAFETY: a live adapter, and an out-pointer that outlives the call.
+            unsafe { D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, &mut twelve) }
+                .map_err(failed("D3D12CreateDevice"))?;
+            let twelve = twelve.ok_or(GpuError {
+                call: "D3D12CreateDevice",
+                code: E_POINTER,
+            })?;
+            let (flags, mut device) = (D3D11_CREATE_DEVICE_BGRA_SUPPORT.0, None);
+            // SAFETY: a live device, and an out-pointer that outlives the call.
+            unsafe {
+                D3D11On12CreateDevice(&twelve, flags, None, None, 0, Some(&mut device), None, None)
+            }
+            .map_err(failed("D3D11On12CreateDevice"))?;
+            let device = device.ok_or(GpuError {
+                call: "D3D11On12CreateDevice",
+                code: E_POINTER,
+            })?;
+            let canvas = Self::on(device, window, adapter, size, shared)?;
+            // SAFETY: plain call on a live device, which is ours alone.
+            unsafe { twelve.RemoveDevice() };
+            Ok(canvas)
+        }
     }
 }
 
@@ -467,20 +600,25 @@ pub struct Text {
 
 impl Text {
     /// `size` is in pixels.
-    pub fn new(size: f32, font: LabelFont) -> Result<Self, OverlayError> {
+    pub fn new(size: f32, font: LabelFont) -> Result<Self, GpuError> {
         // SAFETY: plain creation call.
         let factory: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
-            .map_err(os("DWriteCreateFactory"))?;
+            .map_err(failed("DWriteCreateFactory"))?;
         let own = match font {
             LabelFont::System => None,
             LabelFont::Nunito => Some(
-                OwnFont::new(&factory, crate::NUNITO_EXTRA_BOLD).map_err(os("loading Nunito"))?,
+                OwnFont::new(&factory, crate::NUNITO_EXTRA_BOLD)
+                    .map_err(failed("loading Nunito"))?,
             ),
         };
         let (family, collection, weight) = match &own {
             Some(f) => (
                 PCWSTR(f.family.as_ptr()),
-                Some(f.collection.cast().map_err(os("IDWriteFontCollection"))?),
+                Some(
+                    f.collection
+                        .cast()
+                        .map_err(failed("IDWriteFontCollection"))?,
+                ),
                 f.weight,
             ),
             None => (w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_BOLD),
@@ -498,7 +636,7 @@ impl Text {
                 w!("en-us"),
             )
         }
-        .map_err(os("CreateTextFormat"))?;
+        .map_err(failed("CreateTextFormat"))?;
         Ok(Self {
             factory,
             format,

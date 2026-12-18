@@ -10,6 +10,9 @@ use hootkey_core::{Label, Monitor, MonitorId, PhysicalKey, Point, Rect, Timestam
 pub mod mac;
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
+// Platform-free, so that it is tested everywhere.
+#[cfg(any(test, windows))]
+mod recovery;
 #[cfg(windows)]
 pub mod win;
 
@@ -118,12 +121,16 @@ impl Default for Style {
     }
 }
 
-/// When a show was handed to the compositor. Backends send these on a
-/// channel given to their constructor, for the latency logs.
+/// When a show was handed to the compositor, or that it couldn't be drawn.
+/// Backends send one per show on a channel given to their constructor, for
+/// the latency logs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Presented {
     pub monitor: MonitorId,
     pub at: Timestamp,
+    /// False if the hints couldn't be drawn, so none are on screen. `at` is
+    /// then when the overlay gave up.
+    pub drawn: bool,
     /// That monitor's show count, from 1. With the measuring marker on, odd
     /// and even shows paint it in different colours.
     pub show: u64,
