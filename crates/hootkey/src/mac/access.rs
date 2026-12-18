@@ -48,10 +48,10 @@ const RECORDING: Part = Part {
     why: "Some apps don't say where their buttons are. With Screen Recording, Hootkey finds them \
         by looking at the screen. The images stay in memory: they are never saved, and never \
         leave your Mac. macOS shows its recording indicator in the menu bar while Hootkey looks.",
-    how: "Switch Hootkey on under Privacy & Security, Screen & System Audio Recording, and let \
-        macOS quit and reopen it. macOS then asks a second question, whether Hootkey may “bypass the \
-        system private window picker”: choose Allow. It asks that again about once a month. \
-        Hootkey never records sound.",
+    how: "Switch Hootkey on under Privacy & Security, Screen & System Audio Recording. If macOS \
+        offers to quit and reopen it, you can choose Later. macOS then asks a second question, \
+        whether Hootkey may “bypass the system private window picker”: choose Allow. It asks that \
+        again about once a month. Hootkey never records sound.",
     pane: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
 };
 

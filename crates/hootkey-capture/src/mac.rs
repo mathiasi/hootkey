@@ -17,8 +17,11 @@
 //! - **Display sleep ends a stream** for good, so a new one is made, from
 //!   `SCShareableContent` fetched again. A lock doesn't pause it: the app
 //!   has to close it.
-//! - **Screen Recording** is needed. Nothing here makes macOS ask for it
-//!   except [`ask`]: without it, a stream stays off until it's next opened.
+//! - **Screen Recording** is needed. Without it a stream stays off until it's
+//!   next opened. In a running app, macOS's own answer stays what it was at
+//!   the app's start, so [`allowed`] goes by the newest real try: a stream's
+//!   or [`look`]'s (D-uvtkr). Nothing here makes macOS ask for it except
+//!   [`ask`], and [`look`] if it comes before that.
 
 #![allow(
     unsafe_code,
@@ -26,7 +29,7 @@
 )]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -74,9 +77,62 @@ const STOPPED: Duration = Duration::from_secs(2);
 /// A wait for macOS looks this often whether its thread should stop.
 const SLICE: Duration = Duration::from_millis(50);
 
-/// Whether this app may record the screen.
+/// What macOS said when something was really tried, since this app started.
+static TRIED: Tried = Tried(AtomicU8::new(Tried::NOTHING));
+/// A [`look`] is waiting for its answer.
+static LOOKING: AtomicBool = AtomicBool::new(false);
+
+/// The newest real answer about Screen Recording.
+struct Tried(AtomicU8);
+
+impl Tried {
+    const NOTHING: u8 = 0;
+    const YES: u8 = 1;
+    const NO: u8 = 2;
+
+    fn note(&self, yes: bool) {
+        let answer = if yes { Self::YES } else { Self::NO };
+        self.0.store(answer, Ordering::Release);
+    }
+
+    /// The newest answer, or `at_start`'s if nothing was tried.
+    fn or(&self, at_start: impl FnOnce() -> bool) -> bool {
+        match self.0.load(Ordering::Acquire) {
+            Self::YES => true,
+            Self::NO => false,
+            _ => at_start(),
+        }
+    }
+}
+
+/// Whether this app may record the screen, as far as it knows: by the newest
+/// real try, or else by what macOS said when the app started.
 pub fn allowed() -> bool {
-    CGPreflightScreenCaptureAccess()
+    TRIED.or(|| CGPreflightScreenCaptureAccess())
+}
+
+/// Asks macOS what can be captured, so that [`allowed`] knows about a change
+/// in System Settings. It doesn't wait for the answer, and does nothing while
+/// an earlier one is still to come.
+///
+/// Only for an app that macOS lists under Screen Recording, as it does after
+/// [`ask`] or a refused stream: then it answers without a question, also when
+/// the answer is no. An app that isn't listed makes it ask the user.
+pub fn look() {
+    /// Goes with the handler, whether or not that was ever called.
+    struct Waiting;
+    impl Drop for Waiting {
+        fn drop(&mut self) {
+            LOOKING.store(false, Ordering::Release);
+        }
+    }
+    if LOOKING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let waiting = Waiting;
+    ask_for_content(move |_| {
+        let _ = &waiting;
+    });
 }
 
 /// Asks for Screen Recording: macOS lists the app under it, switched off,
@@ -150,10 +206,19 @@ fn end_of(e: &NSError) -> End {
     }
 }
 
-/// What can be captured now. Without Screen Recording this makes macOS ask
-/// for it, so it's only called with it.
-fn content(switch: &Switch) -> Result<Retained<SCShareableContent>, End> {
-    let (sender, receiver) = mpsc::channel();
+/// [`end_of`], for an error that just came: a missing permission is news for
+/// [`allowed`].
+fn ended(e: &NSError) -> End {
+    let end = end_of(e);
+    if matches!(end, End::Refused(Refusal::NotAllowed, _)) {
+        TRIED.note(false);
+    }
+    end
+}
+
+/// Asks what can be captured now, and passes the answer on from one of the
+/// framework's threads. Either way it's news for [`allowed`].
+fn ask_for_content(answered: impl Fn(Result<Retained<SCShareableContent>, End>) + 'static) {
     let handler = RcBlock::new(
         move |content: *mut SCShareableContent, error: *mut NSError| {
             // SAFETY: both are null or valid for the length of the call.
@@ -161,10 +226,13 @@ fn content(switch: &Switch) -> Result<Retained<SCShareableContent>, End> {
                 Retained::retain(content).ok_or_else(|| {
                     error
                         .as_ref()
-                        .map_or(End::Failed("no content to capture".into()), end_of)
+                        .map_or(End::Failed("no content to capture".into()), ended)
                 })
             };
-            let _ = sender.send(Sent(result));
+            if result.is_ok() {
+                TRIED.note(true);
+            }
+            answered(result);
         },
     );
     // SAFETY: the handler only uses what it is passed.
@@ -174,8 +242,16 @@ fn content(switch: &Switch) -> Result<Retained<SCShareableContent>, End> {
         );
     }
     // The framework's copy of the handler is then the only one, so if it
-    // goes without an answer, so does the sender.
-    drop(handler);
+    // goes without an answer, so does what `answered` holds.
+}
+
+/// What can be captured now. An app that macOS doesn't list under Screen
+/// Recording makes it ask the user, so this is only called when [`allowed`].
+fn content(switch: &Switch) -> Result<Retained<SCShareableContent>, End> {
+    let (sender, receiver) = mpsc::channel();
+    ask_for_content(move |result| {
+        let _ = sender.send(Sent(result));
+    });
     let asked = Instant::now();
     loop {
         match receiver.recv_timeout(SLICE) {
@@ -366,7 +442,7 @@ impl Stream {
                     SCStreamOutputType::Screen,
                     Some(&queue),
                 )
-                .map_err(|e| end_of(&e))?;
+                .map_err(|e| ended(&e))?;
             stream
         };
         Ok(Self {
@@ -385,7 +461,7 @@ impl Stream {
         let handler = RcBlock::new(move |error: *mut NSError| {
             // SAFETY: null, or valid for the length of the call.
             if let Some(e) = unsafe { error.as_ref() } {
-                inbox.end(run, end_of(e));
+                inbox.end(run, ended(e));
             }
         });
         // SAFETY: the handler only uses what it is passed.
@@ -495,7 +571,7 @@ define_class!(
         #[unsafe(method(stream:didStopWithError:))]
         fn did_stop(&self, _: &SCStream, error: &NSError) {
             let ivars = self.ivars();
-            ivars.inbox.end(ivars.run(), end_of(error));
+            ivars.inbox.end(ivars.run(), ended(error));
         }
     }
 );
@@ -748,6 +824,17 @@ mod tests {
         assert!(matches!(end_of(&error(ours, -3815)), End::Failed(_)));
         let other = NSString::from_str("elsewhere");
         assert!(matches!(end_of(&error(&other, -3801)), End::Failed(_)));
+    }
+
+    /// In a running app, macOS goes on giving the answer from its start.
+    #[test]
+    fn a_real_try_counts_for_more_than_the_answer_at_the_start() {
+        let tried = Tried(AtomicU8::new(Tried::NOTHING));
+        assert!(tried.or(|| true) && !tried.or(|| false));
+        tried.note(true);
+        assert!(tried.or(|| false));
+        tried.note(false);
+        assert!(!tried.or(|| true));
     }
 
     #[test]

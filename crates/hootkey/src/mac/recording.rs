@@ -6,58 +6,59 @@
 //!   (M3.md, open question 10). An answer is a click on its button or the
 //!   window closed, and a file beside the config remembers that there was
 //!   one. After that only the menu says that it's off.
-//! - **macOS's answer is looked at once a second,** but a running app may go
-//!   on getting its old one (M3 step 12): System Settings says at the switch
-//!   that the change counts once the app has quit, and offers to reopen it.
-//!   So a stream that macOS refuses counts as a no too, until macOS's answer
-//!   turns to yes, the user asks again, or Hootkey restarts.
+//! - **A change is only seen by trying.** macOS's own answer to a running app
+//!   stays what it was at the app's start (D-uvtkr), while a real try notices
+//!   the switch at once. Off is seen when a stream next starts. On is looked
+//!   for once a second, for [`LOOK_FOR`] after the user was sent to the switch
+//!   or a stream was refused. Never before that: an app that macOS doesn't
+//!   list yet makes it ask the user.
 
 #![forbid(unsafe_code)]
 
 use std::path::Path;
+use std::time::{Duration, Instant};
+
+/// How long to look for the switch. After that the window's button starts it
+/// again, and so does Hootkey's next start.
+pub const LOOK_FOR: Duration = Duration::from_secs(10 * 60);
 
 /// Whether vision may record the screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Recording {
-    /// macOS's own answer, as last looked at.
-    says: bool,
-    /// macOS refused a stream since, whatever its answer is.
-    refused: bool,
+    on: bool,
+    /// The switch may come on until then, and macOS lists Hootkey by now.
+    until: Option<Instant>,
 }
 
 impl Recording {
-    pub fn new(says: bool) -> Self {
-        Self {
-            says,
-            refused: false,
-        }
+    pub fn new(on: bool) -> Self {
+        Self { on, until: None }
     }
 
     pub fn on(self) -> bool {
-        self.says && !self.refused
+        self.on
     }
 
-    /// macOS's answer now. A yes after a no is a new one.
-    pub fn told(self, says: bool) -> Self {
-        Self {
-            says,
-            refused: self.refused && self.says,
+    /// The newest answer. Off after on means that a stream was refused.
+    pub fn told(self, on: bool, now: Instant) -> Self {
+        match (self.on, on) {
+            (_, true) => Self::new(true),
+            (true, false) => Self::new(false).sent(now),
+            (false, false) => self,
         }
     }
 
-    pub fn refused(self) -> Self {
+    /// macOS was asked to list Hootkey, and the user sent to the switch.
+    pub fn sent(self, now: Instant) -> Self {
         Self {
-            refused: true,
+            until: Some(now + LOOK_FOR),
             ..self
         }
     }
 
-    /// The user wants it: a stream may try again.
-    pub fn wanted(self) -> Self {
-        Self {
-            refused: false,
-            ..self
-        }
+    /// Whether to look if the switch is on now.
+    pub fn look(self, now: Instant) -> bool {
+        !self.on && self.until.is_some_and(|until| now < until)
     }
 }
 
@@ -112,6 +113,8 @@ pub fn note_asked(file: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
+    const SECOND: Duration = Duration::from_secs(1);
+
     const BOTH: Asks = Asks {
         accessibility: true,
         recording: true,
@@ -146,17 +149,36 @@ mod tests {
         assert!(again.accessibility && !again.recording);
     }
 
+    /// Before that, a look would make macOS ask.
     #[test]
-    fn a_refused_stream_is_a_no_until_something_new() {
-        let on = Recording::new(true);
-        assert!(on.on());
-        let refused = on.refused();
-        assert!(!refused.on());
-        // The same old yes, every second.
-        assert!(!refused.told(true).on());
-        assert!(refused.told(false).told(true).on());
-        assert!(refused.wanted().on());
-        assert!(!Recording::new(false).wanted().on());
+    fn it_looks_only_once_the_user_was_sent_to_the_switch() {
+        let start = Instant::now();
+        let off = Recording::new(false);
+        assert!(!off.look(start));
+        assert!(!off.told(false, start).look(start + SECOND));
+        let sent = off.sent(start);
+        assert!(sent.look(start + SECOND) && !sent.on());
+        // The same old no, every second.
+        let still = sent.told(false, start + SECOND);
+        assert!(still.look(start + LOOK_FOR - SECOND));
+        assert!(!still.look(start + LOOK_FOR));
+        assert!(still.sent(start + LOOK_FOR).look(start + LOOK_FOR));
+    }
+
+    #[test]
+    fn it_stops_looking_once_the_switch_is_on() {
+        let start = Instant::now();
+        let on = Recording::new(false).sent(start).told(true, start + SECOND);
+        assert!(on.on() && !on.look(start + SECOND));
+        assert_eq!(on, Recording::new(true));
+    }
+
+    #[test]
+    fn a_refused_stream_is_a_no_and_is_looked_after() {
+        let start = Instant::now();
+        let refused = Recording::new(true).told(false, start);
+        assert!(!refused.on() && refused.look(start + SECOND));
+        assert!(refused.told(true, start + SECOND).on());
     }
 
     #[test]

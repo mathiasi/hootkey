@@ -21,11 +21,11 @@
 //! and wakes Chrome's trees. Pausing, losing Accessibility and quitting end
 //! it, on a thread of its own: it takes up to the messaging timeout.
 //!
-//! Vision needs Screen Recording, which is asked for once and looked at once
-//! a second ([`recording`]). Without it the streams stay stopped, the hints
-//! are accessibility's alone, and the menu says so. A stop from macOS's
-//! recording indicator counts as "Pause vision": vision stays off until the
-//! menu switches it on again, or Hootkey restarts.
+//! Vision needs Screen Recording, which is asked for once, and looked for
+//! while it may come on ([`recording`]). Without it the streams stay
+//! stopped, the hints are accessibility's alone, and the menu says so. A
+//! stop from macOS's recording indicator counts as "Pause vision": vision
+//! stays off until the menu switches it on again, or Hootkey restarts.
 //!
 //! What else switches vision (M3.md, the power table): Low Power Mode, heat,
 //! a lock and the displays' sleep come as notifications ([`power`]),
@@ -39,7 +39,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::{self, JoinHandle, Thread};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dispatch2::{DispatchQueue, DispatchTime};
 use hootkey_a11y::mac::{
@@ -189,7 +189,7 @@ struct App {
     /// The menu's "Pause vision", or a stop from macOS's recording indicator.
     vision_paused: bool,
     state: State,
-    /// Whether Hootkey may record the screen, as of the last second.
+    /// Whether Hootkey may record the screen, as far as it knows.
     recording: Recording,
     /// When the tap last sent something: the hotkey, a key or a click while
     /// the hints were up.
@@ -352,9 +352,7 @@ impl App {
         }
         match answer {
             Answer::Recording => {
-                self.recording = self.recording.wanted();
-                self.follow_recording();
-                self.apply_power(false);
+                self.recording = self.recording.sent(Instant::now());
             }
             Answer::Closed => self.asks = Asks::default(),
         }
@@ -378,8 +376,7 @@ impl App {
     /// The menu's line for Screen Recording: while vision is wanted and
     /// lacks it.
     fn follow_recording(&mut self) {
-        let wanted = self.settings.vision != VisionMode::Off && !self.vision_paused;
-        let needs_recording = wanted && !self.recording.on();
+        let needs_recording = self.wants_recording() && !self.recording.on();
         if needs_recording != self.state.needs_recording {
             self.set_state(State {
                 needs_recording,
@@ -388,35 +385,36 @@ impl App {
         }
     }
 
-    /// Looks at whether macOS lets Hootkey record the screen, and at what
-    /// the user's side did to vision's streams since the last look.
+    /// Whether vision is on but for Screen Recording.
+    fn wants_recording(&self) -> bool {
+        self.settings.vision != VisionMode::Off && !self.vision_paused
+    }
+
+    /// Looks at whether macOS lets Hootkey record the screen, and at whether
+    /// someone stopped vision's streams since the last look.
     fn look_at_recording(&mut self) {
-        let mut now = self.recording.told(capture::allowed());
         let refused = self
             .running
             .as_ref()
             .and_then(|r| r.vision.as_ref())
             .and_then(Vision::take_refused);
-        match refused {
-            // News only if macOS had said yes before: without that, a new
-            // stream is refused at its start, and the yes may be newer.
-            Some(Refusal::NotAllowed) if self.recording.on() && now.on() => {
-                tracing::info!("macOS says yes to Screen Recording, but refused a stream");
-                now = now.refused();
-            }
-            Some(Refusal::Stopped) if !self.vision_paused => {
-                tracing::info!(
-                    "vision was stopped from macOS's recording indicator, and stays paused until the menu switches it on"
-                );
-                self.vision_paused = true;
-                self.show_vision();
-            }
-            _ => {}
+        // One refused for want of the permission is in the answer below.
+        if refused == Some(Refusal::Stopped) && !self.vision_paused {
+            tracing::info!(
+                "vision was stopped from macOS's recording indicator, and stays paused until the menu switches it on"
+            );
+            self.vision_paused = true;
+            self.show_vision();
         }
-        if now.on() != self.recording.on() {
-            tracing::info!(on = now.on(), "Screen Recording");
+        let (on, now) = (capture::allowed(), Instant::now());
+        if on != self.recording.on() {
+            tracing::info!(on, "Screen Recording");
         }
-        self.recording = now;
+        self.recording = self.recording.told(on, now);
+        if self.recording.look(now) && self.wants_recording() {
+            // The answer is there by the next second.
+            capture::look();
+        }
         self.follow_recording();
     }
 
