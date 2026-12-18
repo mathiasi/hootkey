@@ -61,7 +61,13 @@ objc2-core-foundation = { workspace = true, features = [
     "CFNumber",
     "CFString",
 ] }
-objc2-core-graphics = { workspace = true, features = ["CGColorSpace", "CGDirectDisplay", "CGWindow"] }
+objc2-core-graphics = { workspace = true, features = [
+    "CGColorSpace",
+    "CGDirectDisplay",
+    "CGDisplayConfiguration",
+    "CGWindow",
+    "libc",
+] }
 objc2-core-media = { workspace = true, features = [
     "CMBase",
     "CMSampleBuffer",
@@ -77,10 +83,12 @@ objc2-core-video = { workspace = true, features = [
 ] }
 objc2-foundation = { workspace = true, features = [
     "NSArray",
+    "NSDistributedNotificationCenter",
     "NSError",
     "NSGeometry",
     "NSNotification",
     "NSObject",
+    "NSProcessInfo",
     "NSString",
     "NSURL",
 ] }
@@ -136,7 +144,6 @@ objc2-core-graphics = { workspace = true, features = [
     "CGEvent",
     "CGEventSource",
     "CGEventTypes",
-    "CGSession",
     "CGWindow",
     "libc",
 ] }

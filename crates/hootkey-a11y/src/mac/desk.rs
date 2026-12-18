@@ -11,12 +11,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use objc2_core_foundation::{
-    CFArray, CFBundle, CFDictionary, CFNumber, CFRetained, CFString, CFType, CFURL, CFURLPathStyle,
+    CFArray, CFBoolean, CFBundle, CFDictionary, CFNumber, CFRetained, CFString, CFType, CFURL,
+    CFURLPathStyle,
 };
 use objc2_core_graphics::{
-    CGEventSource, CGEventSourceStateID, CGEventType, CGWindowListCopyWindowInfo,
-    CGWindowListOption, kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer, kCGWindowNumber,
-    kCGWindowOwnerPID,
+    CGEventSource, CGEventSourceStateID, CGEventType, CGSessionCopyCurrentDictionary,
+    CGWindowListCopyWindowInfo, CGWindowListOption, kCGWindowAlpha, kCGWindowBounds,
+    kCGWindowLayer, kCGWindowNumber, kCGWindowOwnerPID,
 };
 
 use crate::geom::ScreenRect;
@@ -230,6 +231,23 @@ pub fn seconds_since_input() -> f64 {
         CGEventSourceStateID::CombinedSessionState,
         CGEventType(ANY_INPUT),
     )
+}
+
+/// Whether the screen is locked: the session says so.
+pub fn screen_locked() -> bool {
+    let Some(d) = CGSessionCopyCurrentDictionary() else {
+        return false;
+    };
+    // SAFETY: the session dictionary has CFString keys.
+    let d: CFRetained<CFDictionary<CFString, CFType>> = unsafe { CFRetained::cast_unchecked(d) };
+    let key = CFString::from_static_str("CGSSessionScreenIsLocked");
+    d.get(&key).is_some_and(|v| {
+        v.downcast_ref::<CFBoolean>()
+            .is_some_and(CFBoolean::as_bool)
+            || v.downcast_ref::<CFNumber>()
+                .and_then(CFNumber::as_i64)
+                .is_some_and(|n| n != 0)
+    })
 }
 
 /// Whether a process runs from a bundle: only those can have status

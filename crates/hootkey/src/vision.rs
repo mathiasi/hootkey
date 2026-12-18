@@ -48,6 +48,9 @@ pub fn apply_power(vision: &Vision, inputs: &PowerInputs) {
         hotkey = plan.hotkey,
         mode = ?inputs.mode,
         battery_saver = inputs.battery_saver,
+        hot = inputs.hot,
+        away = inputs.away,
+        fullscreen = inputs.fullscreen.map(|(m, _)| m.0),
         input_idle_s = inputs.input_idle.as_secs(),
         "vision's power changed"
     );

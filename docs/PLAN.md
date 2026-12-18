@@ -113,7 +113,7 @@ In `hootkey-engine`, against the traits, so the mocks can test it.
 | --- | --- | --- |
 | Normally | on | reads and searches unsettled tiles, within the deadline |
 | Battery saver (`GUID_POWER_SAVING_STATUS`, an event, not polled) | off | the same; more tiles are then unsettled |
-| A full-screen app on that monitor | capture closed there | accessibility only, unless Spike G shows that opening capture is quick enough |
+| A full-screen app on that monitor, and no input for 10 s ([D-zykja](decisions/2026-12-18-D-zykja.md)) | capture closed there | accessibility only at the first hotkey after it: the first image comes too late (D-043) |
 | `vision = "on-demand"` in the config | off | as on battery saver |
 | `vision = "off"`, or the tray's switch | capture closed everywhere | accessibility only |
 | Locked, or a UAC prompt | capture closed until it can be reopened | hotkey not available |
@@ -310,7 +310,7 @@ Each step ends in commits that compile and pass CI, and every run that needs you
      - **The loop:** one worker thread in `hootkey-engine`, below normal priority. It sleeps until a tile is due, reads a monitor's due tiles at once, and starts at most 4 passes a second. It holds back while hints are up. It asks accessibility for gaps at most once a second; until step 8 there are none, so every tile is watched.
      - **The power table,** as planned, plus one row: **capture parks after 60 s without input** and lets its devices go, NVIDIA's waking threads with them (D-037). Waiting for a still screen too wouldn't work: the taskbar's clock changes every minute.
      - **Battery saver** comes as an event. **`vision`** in the config is `"on"`, `"on-demand"` or `"off"`. **"Pause vision"** in the tray means `"off"` until you turn it on again.
-     - **Full-screen apps** close capture on their monitor after 2 s, keeping the device. **Alt-Tab and Task View no longer count as full-screen apps**, nor does any window of explorer.exe (D-038). In M1's logs, 232 of 397 full-screen spells lasted under 2 s.
+     - **Full-screen apps** close capture on their monitor after 2 s, keeping the device. **Alt-Tab and Task View no longer count as full-screen apps**, nor does any window of explorer.exe (D-038). In M1's logs, 232 of 397 full-screen spells lasted under 2 s. Since 2026-12-18 it closes only after 10 s without input too ([D-zykja](decisions/2026-12-18-D-zykja.md)).
      - **The caret:** a tile whose reads keep finding pixels it held before is read less often, down to once in 16 s (D-039).
      - **Idle, 10 minutes:** 0.218% of a core over the 9 slices without input, over the bar. The quiet minutes, parked, were 0.151–0.176% (n = 5), as in step 1's baseline. Parked, vision's thread used 0 cycles. The costly minutes were Claude's own window being walked, File Explorer's events, and one minute with capture open after an input. That minute cost about 0.13 points more than the quiet ones, more than the 0.05 vision may add. So vision stays within its 0.05 points because capture parks, not because an open capture is cheap.
      - **Latency:** 90 invokes, all complete. To the screen 26.5 ms at p50 and 36.0 at p95: under the 100 ms bar and the 50 ms aim, but 6 ms later than step 5's run. The loop read and searched all through the run, since each invoke dirties the tiles under the hints. Listing windows, which vision doesn't touch, was twice as slow too, and there were 20% more hints, so one run can't say how much is the loop. A run with `vision = "on-demand"` would split it.
@@ -537,7 +537,7 @@ Each step ends in commits that compile and pass CI, and every run that needs you
 - **Gaps may be wrong.** An app can report one element per region, or elements whose bounds don't match what's drawn. Then vision stays off where it's needed. Spike F measures it on the real apps, and a config list could force vision on for an app.
 - **Clickable text that accessibility calls plain text**, such as a web page's own click handlers, gets no hint from either side. It gets none in M1 either.
 - **Moving 3D views are hot tiles,** searched only at the hotkey, possibly a whole monitor of them. A full read took up to 16 ms at p95 in Spike B, so the 10 ms deadline will cut some off.
-- **A full-screen remote desktop or canvas app** is where vision is needed most. Capture closes there and opens again at the hotkey: Spike G had the first image 8–16 ms after opening, with the device kept (D-034). Closing it may not be needed, and whether an open duplication costs such an app independent flip isn't known. The same check is still open for the overlay (D-011).
+- **A full-screen remote desktop or canvas app** is where vision is needed most. So capture stays open there while there is input, and closes after 10 s without any ([D-zykja](decisions/2026-12-18-D-zykja.md)). Whether an open duplication costs such an app, or a game, independent flip isn't known. The same check is still open for the overlay (D-011).
 - **Screen pixels are sensitive.** They stay in memory, are never logged, and are only saved by `collect`.
 
 ## Not settled from M1

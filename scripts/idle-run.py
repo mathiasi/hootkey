@@ -5,8 +5,8 @@ Mac's counterpart of idle-run.ps1, for M3 Part B's step 8 and the idle row
 of its done table (docs/plans/M3.md). Run it on the Mac, unlocked, with
 Hootkey running:
 
-    scripts/idle-run.py [--minutes 10] [--slice 60] [--settle 20]
-        [--name hootkey] [--also WindowServer] [--out result.txt]
+    scripts/idle-run.py [--minutes 10] [--slice 60] [--settle 70]
+        [--name hootkey] [--also WindowServer,replayd] [--out result.txt]
 
 It only reads: it starts nothing but `caffeinate`, which keeps the Mac and
 its displays awake until the run ends, stops nothing, sends no input and
@@ -16,13 +16,20 @@ that are truly still (D-045): no input, not locked, and not in or right
 after a burst of more than 100 accessibility notices a minute, read from
 the worker's line in Hootkey's log. So coming back early spoils only those.
 
+With vision on, a slice counts only if capture was parked all through it, by
+vision's lines in the same log. Capture parks after 60 s without input,
+which is why it settles for longer than that first. If capture is open
+though there was no input for that long, the result says so: that is a fault
+in Hootkey, not in the run.
+
 The share of a core comes from the process's cycle counter
 (`proc_pid_rusage`), at a busy thread's pace, as `live quiet` counts it.
 CPU time reads higher on the Mac's efficiency cores, so it is shown beside
 cycles, not instead. Wakeups are the process's package-idle and interrupt
 wakeups. Threads have CPU time only: the kernel keeps no cycles per thread.
 Processes of other users, such as WindowServer, can't be read that way
-without root, so `--also` gives their CPU time from `ps`.
+without root, so `--also` gives their CPU time from `ps`: WindowServer and
+`replayd` are what an open stream costs beside Hootkey itself (D-050).
 
 Logs nothing and keeps no names but executables' and threads'.
 """
@@ -52,6 +59,8 @@ RU_FOOTPRINT = 7
 RU_INSTRUCTIONS, RU_CYCLES = 29, 30
 
 BURST = 100  # notices a minute (D-045)
+PARKS_AFTER = 60  # seconds without input (`power::IDLE`)
+PARKS_SLACK = 5  # seconds more: Hootkey looks once a second
 
 
 class RusageV4(ctypes.Structure):
@@ -190,36 +199,70 @@ WORKER = re.compile(
 )
 
 
+# Vision's lines: when its power changed, and once a minute.
+VISION = re.compile(
+    r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?Z\s+INFO hootkey::vision: "
+    r"vision(?:'s power changed| in the last minute) .*?\bcapture=((?:\d+:[a-z]+ ?)+)"
+)
+
+
+def log_time(m):
+    """The time of a log line, from its first two groups."""
+    t = datetime.fromisoformat(m.group(1)).replace(tzinfo=timezone.utc).timestamp()
+    return t + float(m.group(2) or 0)
+
+
+def log_lines(log_dir, pattern):
+    """The matches in the two newest logs, oldest first."""
+    for path in sorted(glob.glob(os.path.join(log_dir, "hootkey.*.log")), key=os.path.getmtime)[-2:]:
+        with open(path, errors="replace") as f:
+            for line in f:
+                m = pattern.match(line)
+                if m:
+                    yield m
+
+
 def worker_minutes(log_dir, start, end):
     """The worker's minute lines between start and end: (time, notices,
     the apps behind the most of them)."""
     out = []
-    for path in sorted(glob.glob(os.path.join(log_dir, "hootkey.*.log")), key=os.path.getmtime)[-2:]:
-        with open(path, errors="replace") as f:
-            for line in f:
-                m = WORKER.match(line)
-                if not m:
-                    continue
-                try:
-                    t = datetime.fromisoformat(m.group(1)).replace(tzinfo=timezone.utc).timestamp()
-                except ValueError:
-                    continue
-                t += float(m.group(2) or 0)
-                if not (start - 120 <= t <= end + 120):
-                    continue
-                fields = m.group(3)
-                notices = re.search(r"\bnotices=(\d+)", fields)
-                top = re.search(r"\btop=(.*)$", fields)
-                apps = []
-                if top:
-                    for part in top.group(1).split(", "):
-                        words = part.split()
-                        if len(words) >= 3:
-                            app = " ".join(words[:-2])
-                            if app not in apps:
-                                apps.append(app)
-                out.append((t, int(notices.group(1)) if notices else 0, apps[:2]))
+    for m in log_lines(log_dir, WORKER):
+        t = log_time(m)
+        if not (start - 120 <= t <= end + 120):
+            continue
+        fields = m.group(3)
+        notices = re.search(r"\bnotices=(\d+)", fields)
+        top = re.search(r"\btop=(.*)$", fields)
+        apps = []
+        if top:
+            for part in top.group(1).split(", "):
+                words = part.split()
+                if len(words) >= 3:
+                    app = " ".join(words[:-2])
+                    if app not in apps:
+                        apps.append(app)
+        out.append((t, int(notices.group(1)) if notices else 0, apps[:2]))
     return out
+
+
+def capture_states(log_dir, end):
+    """What vision's lines up to end say of capture: (time, whether it was
+    parked on every display). Each holds until the next."""
+    out = []
+    for m in log_lines(log_dir, VISION):
+        t = log_time(m)
+        if t <= end:
+            states = [d.split(":")[1] for d in m.group(3).split()]
+            out.append((t, all(s == "parked" for s in states)))
+    return sorted(out)
+
+
+def not_parked(states, a, b):
+    """Whether capture wasn't parked at some time from a to b. Nothing known
+    yet counts as parked: without vision there are no lines."""
+    before = [parked for t, parked in states if t <= a]
+    during = [parked for t, parked in states if a < t <= b]
+    return not all(before[-1:] + during)
 
 
 def burst_in(minutes, a, b):
@@ -240,9 +283,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--minutes", type=float, default=10)
     ap.add_argument("--slice", type=int, default=60, help="seconds")
-    ap.add_argument("--settle", type=int, default=20, help="seconds before the first slice")
+    ap.add_argument("--settle", type=int, default=70, help="seconds before the first slice")
     ap.add_argument("--name", default="hootkey")
-    ap.add_argument("--also", default="WindowServer", help="other processes, by name, comma-separated")
+    ap.add_argument("--also", default="WindowServer,replayd", help="other processes, by name, comma-separated")
     ap.add_argument("--log-dir", default=os.path.expanduser("~/Library/Logs/Hootkey"))
     ap.add_argument("--out")
     args = ap.parse_args()
@@ -287,6 +330,7 @@ def main():
                 "cpu_s": now["ru"]["cpu_s"] - prev["ru"]["cpu_s"],
                 "wakeups": now["ru"]["wakeups"] - prev["ru"]["wakeups"],
                 "input": now["idle_s"] is None or now["idle_s"] < took,
+                "idle_s": now["idle_s"] or 0.0,
                 "locked": prev["locked"] or now["locked"],
                 "also": {
                     k: (now["also"][k] - prev["also"][k])
@@ -303,9 +347,14 @@ def main():
     last = prev
     seconds = last["t"] - first["t"]
     minutes = worker_minutes(args.log_dir, first["t"], last["t"])
+    states = capture_states(args.log_dir, last["t"])
     for s in slices:
         s["burst"] = burst_in(minutes, s["a"], s["b"])
-        s["still"] = not s["input"] and not s["locked"] and not s["burst"]
+        s["open"] = not_parked(states, s["a"], s["b"])
+        # From here on it should have been parked.
+        due = max(s["a"], s["b"] - s["idle_s"] + PARKS_AFTER + PARKS_SLACK)
+        s["late"] = due < s["b"] and not_parked(states, due, s["b"])
+        s["still"] = not (s["input"] or s["locked"] or s["burst"] or s["open"])
     still = [s for s in slices if s["still"]]
     still_s = sum(s["s"] for s in still)
 
@@ -321,6 +370,8 @@ def main():
             return " (input)"
         if s["burst"]:
             return f" ({s['burst']})"
+        if s["open"]:
+            return " (capture open)"
         return ""
 
     lines = [
@@ -340,7 +391,7 @@ def main():
             f"{sum(s['wakeups'] for s in still) / still_s:.1f} wakeups a second"
         )
     else:
-        lines.append("No slice was still: each had input, a lock, or a burst.")
+        lines.append("No slice was still: each had input, a lock, a burst, or capture open.")
     lines.append(
         "Per slice, % of a core by cycles: "
         + ", ".join(f"{pct(s['cycles'] / hz, s['s']):.3f}{mark(s)}" for s in slices)
@@ -355,6 +406,20 @@ def main():
             else ""
         )
         lines.append(f"{name}, % of a core by CPU time, per slice: {per}{on_still}")
+    late = [i for i, s in enumerate(slices, 1) if s["late"]]
+    if not states:
+        lines.append("No vision lines in the log, so vision is taken to be off.")
+    elif late:
+        lines.append(
+            f"FAULT: capture was open in slice {', '.join(map(str, late))}, "
+            f"though there had been no input for over {PARKS_AFTER} s."
+        )
+    else:
+        parked = sum(not s["open"] for s in slices)
+        lines.append(
+            f"Capture was parked all through {parked} of {len(slices)} slices, "
+            f"and always once there had been no input for {PARKS_AFTER + PARKS_SLACK} s."
+        )
     if not minutes:
         lines.append("No worker lines in the log for the run, so bursts weren't checked.")
 

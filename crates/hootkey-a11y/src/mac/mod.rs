@@ -46,7 +46,7 @@ use crate::schedule::{Policy, Reason};
 use crate::visibility::visible_pieces;
 use crate::{A11yError, A11yEvent, A11ySnapshot, AccessibilityProvider, Unavailable, Under};
 use desk::{Listed, Listing, NORMAL_LAYER, OVERVIEW_LAYER};
-pub use desk::{What, process_cycles, seconds_since_input};
+pub use desk::{What, process_cycles, screen_locked, seconds_since_input};
 use observe::{Listener, Notice};
 pub use walk::{Bar, Limits, STATUS_DEPTH, Visit, Woke};
 
@@ -515,6 +515,8 @@ struct State {
     /// time it differed from the one before.
     listing: Arc<Vec<WindowNow<u32>>>,
     layout: u64,
+    /// By that listing ([`fullscreen`]): the monitor, and the app's process.
+    fullscreen: Option<(MonitorId, i32)>,
     /// What the Dock's items take up. Its window covers the whole display.
     dock_area: Option<ScreenRect>,
 }
@@ -691,6 +693,22 @@ fn front(listed: &[Listed]) -> Option<&Listed> {
         .find(|l| l.what == What::Window && l.layer == NORMAL_LAYER)
 }
 
+/// The monitor that a full-screen app is in front on, and the app's process
+/// (D-038): a window of the app in front is exactly as large as a display.
+/// Windows of the app's own may lie on top of it, as its toolbar's may.
+///
+/// The menu bar keeps other windows smaller than the display, unless it is
+/// set to hide itself: then a window that fills the display counts too.
+fn fullscreen(listed: &[Listed], monitors: &[MonitorArea]) -> Option<(MonitorId, i32)> {
+    let pid = front(listed)?.pid;
+    listed
+        .iter()
+        .filter(|l| l.what == What::Window && l.layer == NORMAL_LAYER)
+        .take_while(|l| l.pid == pid)
+        .find_map(|l| monitors.iter().find(|m| m.rect == l.rect))
+        .map(|m| (m.id, pid))
+}
+
 /// One invoke's composition, or why it had none.
 type InvokeComposition = Result<Arc<Composed>, Unavailable>;
 
@@ -752,8 +770,12 @@ impl MacA11y {
 
     /// After a display change.
     pub fn set_monitors(&self, monitors: &[Monitor]) {
-        lock(&self.shared.state).monitors =
-            monitors.iter().map(MonitorArea::from_monitor).collect();
+        {
+            let mut state = lock(&self.shared.state);
+            state.monitors = monitors.iter().map(MonitorArea::from_monitor).collect();
+            // Until the next listing.
+            state.fullscreen = None;
+        }
         *lock(&self.last) = None;
         *lock(&self.background) = None;
         let _ = self.tx.send(Msg::Displays);
@@ -766,6 +788,14 @@ impl MacA11y {
         let dock_area = lock(&self.shared.state).dock_area;
         topmost_at(&desk::list(), dock_area, x, y)
             .map(|l| (desk::exe_of(l.pid).to_string(), l.what))
+    }
+
+    /// The monitor a full-screen app is in front on, and the app's
+    /// executable name, for logs. By the worker's newest listing, so it
+    /// costs no listing of its own.
+    pub fn fullscreen(&self) -> Option<(MonitorId, String)> {
+        let (monitor, pid) = lock(&self.shared.state).fullscreen?;
+        Some((monitor, desk::exe_of(pid).to_string()))
     }
 
     /// The background compositions since the last call, for the log.
@@ -1444,6 +1474,58 @@ mod tests {
         rect: ScreenRect::new(3008, 642, 4688, 1692),
         ..DELL
     };
+
+    #[test]
+    fn a_full_screen_app_is_the_front_apps_window_as_large_as_a_display() {
+        const CHROME: i32 = 7;
+        const OTHER: i32 = 8;
+        let both = [DELL, BUILT_IN];
+        let window = |pid, rect| Listed {
+            pid,
+            ..listed(1, NORMAL_LAYER, What::Window, rect)
+        };
+        let video = window(CHROME, DELL.rect);
+        let toolbar = window(CHROME, ScreenRect::new(0, 0, 3008, 60));
+        let below_menu_bar = ScreenRect::new(0, 30, 3008, 1692);
+        let on_dell = Some((DELL.id, CHROME));
+
+        assert_eq!(fullscreen(std::slice::from_ref(&video), &both), on_dell);
+        assert_eq!(
+            fullscreen(&[toolbar, video.clone()], &both),
+            on_dell,
+            "its own toolbar on top"
+        );
+        assert_eq!(
+            fullscreen(&[window(CHROME, BUILT_IN.rect)], &both),
+            Some((BUILT_IN.id, CHROME))
+        );
+        assert_eq!(
+            fullscreen(&[window(CHROME, below_menu_bar)], &both),
+            None,
+            "a window that fills the display under the menu bar"
+        );
+        assert_eq!(
+            fullscreen(&[window(OTHER, below_menu_bar), video.clone()], &both),
+            None,
+            "another app in front"
+        );
+        assert_eq!(fullscreen(&[], &both), None);
+
+        // An open menu, the menu bar and a floating panel are never the app
+        // in front.
+        let above = [
+            listed(
+                2,
+                desk::MENU_LAYER,
+                What::Menu,
+                ScreenRect::new(9, 9, 99, 99),
+            ),
+            listed(3, 24, What::MenuBar, ScreenRect::new(0, 0, 3008, 30)),
+            listed(4, 3, What::Window, ScreenRect::new(50, 50, 90, 90)),
+        ];
+        let with: Vec<Listed> = above.into_iter().chain([video]).collect();
+        assert_eq!(fullscreen(&with, &both), on_dell);
+    }
 
     /// What the provider shares with its worker, with both displays.
     fn shared(dock_area: Option<ScreenRect>) -> Shared {

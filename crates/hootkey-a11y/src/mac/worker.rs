@@ -15,8 +15,8 @@ use super::desk::{self, What};
 use super::observe::{self, Notice, Scope, Watcher, kind};
 use super::walk::{self, Bar, MenuFound, Names, WalkError, Woke};
 use super::{
-    Config, Msg, Shared, State, Target, WalkOutcome, WalkReport, dock_shows, front, lock,
-    windows_now,
+    Config, Msg, Shared, State, Target, WalkOutcome, WalkReport, dock_shows, front, fullscreen,
+    lock, windows_now,
 };
 use crate::A11yEvent;
 use crate::clickable::{Item, RawElement, clickable};
@@ -588,6 +588,7 @@ impl Worker {
                 state.listing = Arc::new(windows.clone());
                 state.layout += 1;
             }
+            state.fullscreen = fullscreen(&listed, &state.monitors);
             let monitors: Vec<ScreenRect> = state.monitors.iter().map(|m| m.rect).collect();
             (windows, monitors)
         };
