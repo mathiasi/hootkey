@@ -819,6 +819,7 @@ impl Renderer {
             call: "rebuilding",
             code: HRESULT(0),
         });
+        self.clear_drawn();
         let made = (self.find_adapter)(self.origin)
             .and_then(|a| canvas(&self.window, &a, self.size, self.shared.is_some()))
             .and_then(|c| Drawing::new(c, &self.style, self.marker));
@@ -1410,6 +1411,19 @@ mod tests {
         };
         assert!(target(Some(Point::new(50, 20)), 1));
         assert!(target(None, 2));
+    }
+
+    #[test]
+    fn a_dot_that_went_with_its_device_no_longer_counts_as_drawn() {
+        let _turn = alone();
+        let mut r = renderer();
+        let dot = |text: &str| Command::Target(Some(Point::new(50, 20)), text.into(), 1);
+        apply(&mut r, dot("Look here"));
+        assert!(r.drawn.lock().unwrap().is_some());
+        lose(&mut r);
+        r.find_adapter = no_gpu;
+        apply(&mut r, dot("Now here"));
+        assert!(r.drawn.lock().unwrap().is_none());
     }
 
     #[test]
