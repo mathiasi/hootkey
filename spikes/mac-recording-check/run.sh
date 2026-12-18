@@ -18,16 +18,16 @@ if [[ "${1:-}" == --forget ]]; then
     tccutil reset ScreenCapture "$id"
     exit
 fi
-built="$here/../../out/macos/mac-recording-check.app"
-[[ -d "$built" ]] || { echo "no $built; build it first" >&2; exit 1; }
+# Run where it was built: macOS finds no app in a temporary folder by its id,
+# and System Settings then leaves it out of the list.
+app="$(cd "$here/../.." && pwd -P)/out/macos/mac-recording-check.app"
+[[ -d "$app" ]] || { echo "no $app; build it first" >&2; exit 1; }
 base="${TMPDIR:-/tmp/}hootkey-recording-check"
-app="$base/mac-recording-check.app"
 log="${1:-$base/log.txt}"
 commands="$base/commands"
 pane="x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
 rm -rf "$base"
 mkdir -p "$base"
-ditto "$built" "$app"
 : >"$commands"
 : >"$log"
 
@@ -38,6 +38,7 @@ trap 'tell quit' EXIT
 step() {
     osascript - "$1" <<'OSA' >/dev/null
 on run argv
+    activate
     display dialog (item 1 of argv) with title "Hootkey: Screen Recording check" ¬
         buttons {"Stop", "Next"} default button "Next" cancel button "Stop"
 end run
