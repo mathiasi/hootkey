@@ -89,8 +89,8 @@ impl Drop for Override {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc::channel;
-    use std::thread;
+    use std::sync::mpsc::{Sender, channel};
+    use std::thread::{self, JoinHandle};
 
     use super::*;
 
@@ -116,32 +116,50 @@ mod tests {
         info.pth_priority
     }
 
-    #[test]
-    fn the_worker_is_low_until_raised_and_again_after() {
-        let (on_start, raise) = vision_worker();
-        // Nothing to raise yet.
-        drop(raise());
-
+    /// A thread that runs `first` and then waits, and its system-wide ID. It
+    /// ends once the sender is dropped.
+    fn waiting(first: impl FnOnce() + Send + 'static) -> (u64, Sender<()>, JoinHandle<()>) {
         let (ready, started) = channel();
-        let (stop, stopped) = channel::<()>();
-        let worker = thread::spawn(move || {
-            on_start();
+        let (stop, stopped) = channel();
+        let thread = thread::spawn(move || {
+            first();
             let mut id = 0;
             // SAFETY: an out-value, and 0 for this thread.
             unsafe { libc::pthread_threadid_np(0, &raw mut id) };
             ready.send(id).unwrap();
             let _ = stopped.recv();
         });
-        let id = started.recv().unwrap();
+        (started.recv().unwrap(), stop, thread)
+    }
 
-        let mut own = 0;
-        // SAFETY: as above.
-        unsafe { libc::pthread_threadid_np(0, &raw mut own) };
+    /// The base priority of a thread that set `class` for itself, read from
+    /// here: read by the thread itself right after, it was still the old one.
+    /// Where the whole process is held down, as on GitHub's machines, that is
+    /// lower than usual, and two classes may share one.
+    fn priority_at(class: u32) -> i32 {
+        let (id, stop, thread) = waiting(move || {
+            // SAFETY: sets this thread's own class; no pointers.
+            assert_eq!(unsafe { pthread_set_qos_class_self_np(class, 0) }, 0);
+        });
+        let priority = base_priority(id);
+        drop(stop);
+        thread.join().unwrap();
+        priority
+    }
+
+    #[test]
+    fn the_worker_is_low_until_raised_and_again_after() {
+        let (on_start, raise) = vision_worker();
+        // Nothing to raise yet.
+        drop(raise());
+
+        let (id, stop, worker) = waiting(on_start);
         let low = base_priority(id);
-        assert!(low < base_priority(own), "{low} is no lower than usual");
+        assert_eq!(low, priority_at(UTILITY));
+        let high = priority_at(USER_INTERACTIVE);
         let first = raise();
         let raised = base_priority(id);
-        assert!(raised > low, "{low}, raised {raised}");
+        assert_eq!(raised > low, high > low, "{low}, raised {raised} of {high}");
         // A newer hotkey's begins before the older one's goes.
         let second = raise();
         drop(first);
