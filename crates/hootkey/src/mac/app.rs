@@ -420,10 +420,16 @@ impl App {
     fn look_at_recording(&mut self) {
         self.follow_indicator();
         let (on, now) = (capture::allowed(), Instant::now());
-        if on != self.recording.on() {
+        let changed = on != self.recording.on();
+        if changed {
             tracing::info!(on, "Screen Recording");
         }
         self.recording = self.recording.told(on, now);
+        if changed && !on && !self.recording.look(now) {
+            tracing::warn!(
+                "macOS said that the screen can be captured, then refused a stream; vision stays off until the menu's Screen Recording line is used, or Hootkey restarts"
+            );
+        }
         if self.recording.look(now) && self.wants_recording() {
             // The answer is there by the next second.
             capture::look();
