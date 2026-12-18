@@ -32,8 +32,8 @@ use hootkey_core::{MonitorId, Rect, Timestamp};
 
 use crate::rects::{around, clip};
 use crate::{
-    Capture, CaptureError, Frame, MonitorStream, PixelBuffer, PixelReader, Refusal, Retry, Switch,
-    WAIT,
+    Capture, CaptureError, Frame, MonitorStream, Openings, PixelBuffer, PixelReader, Refusal,
+    Retry, Switch, WAIT,
 };
 
 /// A started stream that sends no image for this long is let go. Spike L's
@@ -321,8 +321,8 @@ enum Stage {
         since: Instant,
     },
     Running,
-    /// The user refused it: off until the switch next opens.
-    Refused,
+    /// The user refused it: off until the switch opens after that was told.
+    Refused(Openings),
 }
 
 /// One monitor's stream from a [`Source`], with the newest image held.
@@ -416,8 +416,7 @@ impl<S: Source> HeldStream<S> {
             ?refusal,
             "capture was refused, and stays off until it's next opened: {why}"
         );
-        self.switch.report_refused(refusal);
-        Stage::Refused
+        Stage::Refused(self.switch.report_refused(refusal))
     }
 
     /// The stream stopped by itself, or never sent an image.
@@ -483,10 +482,11 @@ impl<S: Source> MonitorStream for HeldStream<S> {
                 continue;
             }
             match self.stage {
-                Stage::Refused => {
-                    if !self.switch.wait_change(Capture::Open, left) {
+                Stage::Refused(told) => {
+                    if !self.switch.wait_reopened(told, left) {
                         return Ok(None);
                     }
+                    self.close();
                     continue;
                 }
                 Stage::Off(retry) => {
@@ -904,6 +904,33 @@ mod tests {
             assert_eq!(s.next(NOW), None);
             assert_eq!(s.source.starts(), 2);
         }
+    }
+
+    /// The app may pause vision and switch it on again before the stream's
+    /// thread looks.
+    #[test]
+    fn a_refused_stream_starts_though_it_never_saw_its_switch_closed() {
+        let mut s = Setup::running();
+        let switch = s.stream.switch();
+        let reopen = || {
+            switch.set(Capture::Parked);
+            switch.set_open(true);
+        };
+        // Before the refusal was told, this isn't an answer to it.
+        reopen();
+        s.inbox.end(s.stream.run, refused(Refusal::Stopped));
+        assert_eq!(s.next(Duration::from_millis(50)), None);
+        assert_eq!(s.source.starts(), 1);
+        assert_eq!(switch.take_refused(), Some(Refusal::Stopped));
+        reopen();
+        assert_eq!(s.next(NOW), None);
+        assert_eq!(s.source.starts(), 2);
+        s.send(0, 9, None);
+        assert_eq!(s.next(SOON), Some((9, whole())));
+        // Refused again, the same opening doesn't count twice.
+        s.inbox.end(s.stream.run, refused(Refusal::Stopped));
+        assert_eq!(s.next(Duration::from_millis(50)), None);
+        assert_eq!(s.source.starts(), 2);
     }
 
     #[test]
