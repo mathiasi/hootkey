@@ -92,7 +92,9 @@ pub struct Config {
     /// listing, both go back and the front window is walked once (M3 plan,
     /// open question 6).
     pub idle_after: Duration,
-    /// Apps whose trees are switched on, by bundle identifier (D-030).
+    /// Apps whose trees are switched on, by bundle identifier (D-030):
+    /// Chrome, and Obsidian, whose sleeping tree leaves its whole window to
+    /// vision, which then hints its lines of text too (D-075).
     pub wake: Vec<String>,
     /// Apps that show other apps' status item menus, by bundle identifier:
     /// watched for menus from the start, like the apps with status items.
@@ -115,7 +117,7 @@ impl Default for Config {
             max_poll_gap: Duration::from_secs(10),
             poll_calm_after: 3,
             idle_after: Duration::from_secs(60),
-            wake: vec!["com.google.Chrome".to_owned()],
+            wake: vec!["com.google.Chrome".to_owned(), "md.obsidian".to_owned()],
             menu_hosts: vec!["com.apple.controlcenter".to_owned()],
             limits: Limits {
                 max_time: Duration::from_secs(5),
