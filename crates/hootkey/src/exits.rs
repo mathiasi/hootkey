@@ -6,20 +6,23 @@
 //!   before it was killed, crashed or hung, and roughly when.
 //! - `exits.jsonl` gets a line for each panic and each time the main thread
 //!   stops responding. Lines are written straight to the file, because the
-//!   normal log's writer thread may not get to finish.
+//!   normal log's writer thread may not get to finish. One older file is
+//!   kept beside it (`jsonl`).
 //!
 //! Windows itself records native crashes, and panics that abort because
 //! they happen in a callback, in the Application event log (checked
 //! 2026-11-23). It records nothing for a process that is killed.
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Write};
 use std::panic::PanicHookInfo;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::jsonl;
 use crate::paths::Paths;
 
 /// Where else to look for how a run ended.
@@ -137,6 +140,11 @@ pub fn begin_run(paths: &Paths) -> Option<RunFile> {
     }
 }
 
+/// Held while a thread checks `exits.jsonl`'s size and renames it. Two that
+/// found it full at once would otherwise both rename it: the second would
+/// put the new file in the older one's place.
+static ROTATING: Mutex<()> = Mutex::new(());
+
 /// One line of `exits.jsonl`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -168,10 +176,19 @@ impl ExitLine {
 
     /// Appends the line and waits until it is on disk.
     pub fn append(&self, path: &Path) -> io::Result<()> {
-        let mut line = serde_json::to_string(self).map_err(io::Error::other)?;
-        line.push('\n');
-        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-        file.write_all(line.as_bytes())?;
+        self.append_within(path, jsonl::MAX_BYTES)
+    }
+
+    fn append_within(&self, path: &Path, max: u64) -> io::Result<()> {
+        let line = serde_json::to_string(self).map_err(io::Error::other)?;
+        let line = jsonl::whole(&line);
+        {
+            let _held = ROTATING.lock().unwrap_or_else(PoisonError::into_inner);
+            // Without it, the line goes in the full file.
+            let _ = jsonl::rotate(path, line.len(), max);
+        }
+        let mut file = jsonl::open(path)?;
+        file.write_all(&line)?;
         file.sync_all()
     }
 }
@@ -291,6 +308,76 @@ mod tests {
             (lines[1].kind.as_str(), lines[1].message.as_str()),
             ("stuck", "two")
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The messages of the lines in `path`.
+    fn messages(path: &Path) -> Vec<String> {
+        fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<ExitLine>(l).unwrap().message)
+            .collect()
+    }
+
+    /// Adds a line with `message`, to a file that holds `most` like it.
+    fn append(path: &Path, message: &str, most: u64) {
+        let line = ExitLine::new("stuck", message.into());
+        let len = serde_json::to_string(&line).unwrap().len() as u64 + 1;
+        line.append_within(path, len * most).unwrap();
+    }
+
+    #[test]
+    fn a_full_exit_log_becomes_the_older_one() {
+        let dir = temp("rotate");
+        let path = dir.join("exits.jsonl");
+        for message in ["one", "two", "six", "ten"] {
+            append(&path, message, 2);
+        }
+        assert_eq!(messages(&jsonl::older(&path)), ["one", "two"]);
+        assert_eq!(messages(&path), ["six", "ten"]);
+
+        append(&path, "new", 2);
+        assert_eq!(messages(&jsonl::older(&path)), ["six", "ten"]);
+        assert_eq!(messages(&path), ["new"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_exit_log_that_cannot_be_renamed_loses_no_line() {
+        let dir = temp("stuck");
+        let path = dir.join("exits.jsonl");
+        // No file can take the place of a folder that isn't empty.
+        fs::create_dir_all(jsonl::older(&path).join("in the way")).unwrap();
+        for message in ["one", "two", "six"] {
+            append(&path, message, 2);
+        }
+        assert_eq!(messages(&path), ["one", "two", "six"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn threads_that_find_the_exit_log_full_at_once_lose_no_line() {
+        let dir = temp("threads");
+        let path = dir.join("exits.jsonl");
+        let all: Vec<String> = (10..38).map(|i| i.to_string()).collect();
+        let (before, at_once) = all.split_at(20);
+        for message in before {
+            append(&path, message, 20);
+        }
+        let start = std::sync::Barrier::new(at_once.len());
+        std::thread::scope(|s| {
+            for message in at_once {
+                s.spawn(|| {
+                    start.wait();
+                    append(&path, message, 20);
+                });
+            }
+        });
+        let mut kept = messages(&jsonl::older(&path));
+        kept.extend(messages(&path));
+        kept.sort();
+        assert_eq!(kept, all);
         let _ = fs::remove_dir_all(&dir);
     }
 }

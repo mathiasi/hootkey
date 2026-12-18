@@ -36,6 +36,12 @@ Hootkey writes its settings to `config.toml` on first start: `%APPDATA%\Hootkey\
 
 **Hints in odd places?** On macOS, tick "Save hints at each hotkey" in Hootkey's menu and use Hootkey as usual. Each hotkey that shows hints then saves `hints-<time>.json` in the log folder ("Open log folder" in the menu), and the newest 20 are kept: each hint's label and place, and the front window's elements with their roles and frames, never titles or text. A hotkey that hides the hints saves nothing, and neither does one pressed while the last save is still being written, which can take half a second on a big page; the log says "hints not saved" then. When hints land oddly, attach the file from that moment to an issue, with a screenshot of the hints if you can. Untick it when you're done.
 
+**What Hootkey writes down.** Each time you use the hotkey, Hootkey adds a line to `invokes.jsonl` in its log folder: `%LOCALAPPDATA%\Hootkey\logs` on Windows, `~/Library/Logs/Hootkey` on macOS. None of it leaves your computer.
+
+- **In a line:** when it was, the executable names of the app in front and of the one you clicked in, the monitor, how many hints there were, how it ended and how long each step took. On macOS it also has where you clicked and on what kind of element, and with the camera on, which way your head was turned. Never window titles, text or pixels. `hootkey report` sums the lines up.
+- **How much is kept:** at 5 MB, which is several thousand lines, the file is renamed to `invokes.1.jsonl`, replacing the one before, and a new one starts. So at most 10 MB is kept, with no limit on how old a line can be. To clear it sooner, quit Hootkey and delete both files.
+- **Beside it:** `exits.jsonl`, with a line for each crash or hang Hootkey noticed in itself, is kept the same way. Of the daily logs, `hootkey.<date>.log`, the newest 14 are kept.
+
 ## Status
 
 Hootkey is early. Windows comes first, macOS is close behind, and Linux comes later. Releases start at 0.1.0; until the first one is out, build Hootkey from source. Each release's notes, and `CHANGELOG.md`, list what it changed. Two milestones are under way: vision on macOS ([docs/plans/M3.md](docs/plans/M3.md)), and on Windows, choosing the monitor by where your head turns, with a webcam ([docs/plans/M4.md](docs/plans/M4.md)). [docs/PLAN.md](docs/PLAN.md) has the last one done, vision on Windows.

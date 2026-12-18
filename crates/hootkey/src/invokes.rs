@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -18,6 +18,8 @@ use hootkey_core::{MonitorId, Source, Timestamp};
 use hootkey_engine::{Action, Choice, InvokeStats, UnavailableMonitors};
 use hootkey_overlay::Presented;
 use serde::{Deserialize, Serialize};
+
+use crate::jsonl;
 
 /// One invoke, from the hotkey to its click or cancel. Times in ms.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -489,31 +491,42 @@ pub fn action_name(a: Action) -> &'static str {
 }
 
 /// `invokes.jsonl`, opened at the first line, and again after one that
-/// couldn't be written.
+/// couldn't be written or a full file (`jsonl`).
 #[derive(Debug)]
 pub struct Lines {
     path: PathBuf,
     file: Option<File>,
+    /// The most the file holds, in bytes.
+    max: u64,
 }
 
 impl Lines {
     pub fn new(path: PathBuf) -> Self {
-        Self { path, file: None }
+        Self {
+            path,
+            file: None,
+            max: jsonl::MAX_BYTES,
+        }
     }
 
     pub fn write(&mut self, line: &str) {
+        let line = jsonl::whole(line);
+        // Closed before the rename.
+        self.file = self.file.take().filter(|f| {
+            f.metadata()
+                .is_ok_and(|m| !jsonl::is_full(m.len(), line.len(), self.max))
+        });
         if self.file.is_none() {
-            match OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.path)
-            {
+            if let Err(e) = jsonl::rotate(&self.path, line.len(), self.max) {
+                tracing::warn!("invokes.jsonl is full, and can't be renamed: {e}");
+            }
+            match jsonl::open(&self.path) {
                 Ok(f) => self.file = Some(f),
                 Err(e) => tracing::warn!("can't open invokes.jsonl: {e}"),
             }
         }
         if let Some(f) = &mut self.file
-            && writeln!(f, "{line}").is_err()
+            && f.write_all(&line).is_err()
         {
             self.file = None;
         }
@@ -1012,6 +1025,9 @@ pub fn report(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::Path;
+
     use hootkey_core::{MonitorId, Timestamp};
     use hootkey_engine::{ChosenBy, Unavailable, UnavailableMonitors};
     use hootkey_gaze::{GazeEstimate, GazeRead, GazeStatus, MonitorOrder};
@@ -1662,6 +1678,99 @@ mod tests {
             !text.contains("the primary chose"),
             "a cancel acts on nothing"
         );
+    }
+
+    /// `Lines` for a file in `dir` that holds at most `max` bytes.
+    fn lines(dir: &Path, max: u64) -> Lines {
+        Lines {
+            max,
+            ..Lines::new(dir.join("invokes.jsonl"))
+        }
+    }
+
+    #[test]
+    fn a_full_invoke_log_becomes_the_older_one() {
+        let dir = jsonl::temp("invokes-rotate");
+        let mut lines = lines(&dir, 12);
+        let (path, older) = (lines.path.clone(), jsonl::older(&lines.path));
+        // Four bytes each with their newline, so three to a file.
+        for line in ["111", "222", "333"] {
+            lines.write(line);
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), "111\n222\n333\n");
+        assert!(!older.exists());
+
+        lines.write("444");
+        assert_eq!(fs::read_to_string(&older).unwrap(), "111\n222\n333\n");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "444\n");
+
+        // The next time, the file before goes. A new `Lines`, as after a
+        // restart, goes on where the last one stopped.
+        let mut lines = self::lines(&dir, 12);
+        for line in ["555", "666", "777"] {
+            lines.write(line);
+        }
+        assert_eq!(fs::read_to_string(&older).unwrap(), "444\n555\n666\n");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "777\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_invoke_log_that_cannot_be_renamed_loses_no_line() {
+        let dir = jsonl::temp("invokes-stuck");
+        let mut lines = lines(&dir, 8);
+        let older = jsonl::older(&lines.path);
+        // No file can take the place of a folder that isn't empty.
+        fs::create_dir_all(older.join("in the way")).unwrap();
+        for line in ["111", "222", "333", "444"] {
+            lines.write(line);
+        }
+        assert_eq!(
+            fs::read_to_string(&lines.path).unwrap(),
+            "111\n222\n333\n444\n"
+        );
+
+        // It is renamed once it can be.
+        fs::remove_dir_all(&older).unwrap();
+        lines.write("555");
+        assert_eq!(fs::read_to_string(&older).unwrap(), "111\n222\n333\n444\n");
+        assert_eq!(fs::read_to_string(&lines.path).unwrap(), "555\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_report_covers_both_files_and_a_line_cut_short() {
+        let dir = jsonl::temp("invokes-report");
+        let line = |exe: &str| rec(exe, 3.0, 10).to_line();
+        let mut lines = lines(&dir, (line("a.exe").len() as u64 + 1) * 2);
+        for exe in ["a.exe", "b.exe", "c.exe"] {
+            lines.write(&line(exe));
+        }
+        let files = [jsonl::older(&lines.path), lines.path.clone()];
+        let (found, text) = jsonl::read(&files).unwrap();
+        assert_eq!(found.len(), 2);
+        assert!(report(&text).starts_with("3 invokes with hints\n"));
+
+        // As a crash in the middle of a write leaves it.
+        let cut = line("d.exe");
+        let mut file = jsonl::open(&lines.path).unwrap();
+        file.write_all(&cut.as_bytes()[..cut.len() / 2]).unwrap();
+        drop(file);
+        let text = report(&jsonl::read(&files).unwrap().1);
+        assert!(
+            text.starts_with("3 invokes with hints\n(1 lines skipped: not invoke records)\n"),
+            "{text}"
+        );
+
+        // The next run's first line is whole.
+        let mut lines = Lines::new(lines.path.clone());
+        lines.write(&line("e.exe"));
+        let text = report(&jsonl::read(&files).unwrap().1);
+        assert!(
+            text.starts_with("4 invokes with hints\n(1 lines skipped: not invoke records)\n"),
+            "{text}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
