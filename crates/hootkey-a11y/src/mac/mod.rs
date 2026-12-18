@@ -37,7 +37,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use hootkey_core::{GlobalPoint, Monitor, MonitorId, Rect, Role, Timestamp};
+use hootkey_core::{GlobalPoint, Monitor, MonitorId, Rect, Role, Timestamp, WindowStack};
 
 use crate::clickable::Item;
 use crate::compose::{Composition, MonitorArea, WindowNow, WindowSnapshot, compose};
@@ -46,7 +46,7 @@ use crate::schedule::{Policy, Reason};
 use crate::visibility::visible_pieces;
 use crate::{A11yError, A11yEvent, A11ySnapshot, AccessibilityProvider, Unavailable, Under};
 use desk::{Listed, Listing, NORMAL_LAYER, OVERVIEW_LAYER};
-pub use desk::{What, process_cycles};
+pub use desk::{What, process_cycles, seconds_since_input};
 use observe::{Listener, Notice};
 pub use walk::{Bar, Limits, STATUS_DEPTH, Visit, Woke};
 
@@ -554,6 +554,21 @@ impl Shared {
             Err(TrySendError::Disconnected(_)) => false,
         });
     }
+
+    /// The windows on each monitor in `listing`, for vision's background
+    /// loop (D-079). Nothing without a listing: no list isn't no windows.
+    fn stacks(&self, listing: Option<Listing>) -> Vec<(MonitorId, Arc<WindowStack>)> {
+        let Some(listing) = listing else {
+            return Vec::new();
+        };
+        let state = lock(&self.state);
+        let windows = windows_now(&listing.windows, state.dock_area);
+        state
+            .monitors
+            .iter()
+            .map(|m| (m.id, stack(&windows, m)))
+            .collect()
+    }
 }
 
 /// The windows as compose takes them. The Dock counts only where its
@@ -574,6 +589,15 @@ fn windows_now(listed: &[Listed], dock_area: Option<ScreenRect>) -> Vec<WindowNo
             })
         })
         .collect()
+}
+
+/// Those of `windows` on `m`, for vision to tell which window it read a tile
+/// from (D-079). `windows` are [`windows_now`]'s, both at the hotkey and for
+/// the background loop: with the Dock at its window's frame in one and at
+/// its items' in the other, all of it would count as another window. An
+/// empty one is an empty desktop, which the list leaves out.
+fn stack(windows: &[WindowNow<u32>], m: &MonitorArea) -> Arc<WindowStack> {
+    Arc::new(m.stack(windows.iter().map(|w| (i64::from(w.key), w.rect))))
 }
 
 /// Mission Control's thumbnails (D-062), each as a snapshot of one button
@@ -799,10 +823,15 @@ impl MacA11y {
     pub fn compose_now(&self) -> Result<Composed, Unavailable> {
         let t = Instant::now();
         let listing = desk::try_listing().ok_or(Unavailable::NoWindowList)?;
-        Ok(self.compose_listed(&listing, t, t.elapsed()))
+        Ok(Self::compose_listed(&self.shared, &listing, t, t.elapsed()))
     }
 
-    fn compose_listed(&self, listing: &Listing, t: Instant, list_time: Duration) -> Composed {
+    fn compose_listed(
+        shared: &Shared,
+        listing: &Listing,
+        t: Instant,
+        list_time: Duration,
+    ) -> Composed {
         let listed = &listing.windows;
         // A menu's window can show another menu, as when sliding along the
         // menu bar ([`walk::same_menu`]).
@@ -812,7 +841,7 @@ impl MacA11y {
             .map(|l| (l.id, l.rect))
             .collect();
         let (windows, mut snapshots, monitors, generation) = {
-            let state = lock(&self.shared.state);
+            let state = lock(&shared.state);
             let windows = windows_now(listed, state.dock_area);
             let snapshots: HashMap<u32, Arc<WindowSnapshot>> = windows
                 .iter()
@@ -855,9 +884,14 @@ impl MacA11y {
             |_, _, _| true,
         );
         Composed {
+            // One snapshot per monitor, in the monitors' order.
             monitors: per_monitor
                 .into_iter()
-                .map(|(id, s)| (id, Arc::new(s)))
+                .zip(&monitors)
+                .map(|((id, mut s), m)| {
+                    s.windows = Some(stack(&windows, m));
+                    (id, Arc::new(s))
+                })
                 .collect(),
             front,
             windows: windows.len(),
@@ -1021,7 +1055,7 @@ impl MacA11y {
         let listing = desk::try_listing().ok_or(Unavailable::NoWindowList)?;
         let list_time = t.elapsed();
         self.wait_for_walks(&listing.windows, deadline);
-        let c = Arc::new(self.compose_listed(&listing, t, list_time));
+        let c = Arc::new(Self::compose_listed(&self.shared, &listing, t, list_time));
         if c.menus_walked < c.menus {
             // Walked for the next press, not this one (D-013).
             let _ = self.tx.send(Msg::Relist);
@@ -1102,6 +1136,11 @@ impl AccessibilityProvider for MacA11y {
         )
     }
 
+    /// One window listing, as the hotkey's.
+    fn windows(&self) -> Vec<(MonitorId, Arc<WindowStack>)> {
+        self.shared.stacks(desk::try_listing())
+    }
+
     fn gaps(&self, monitor: MonitorId) -> Option<Arc<[Rect]>> {
         let mut background = lock(&self.background);
         let now = Timestamp::now();
@@ -1134,6 +1173,8 @@ impl Drop for MacA11y {
 
 #[cfg(test)]
 mod tests {
+    use hootkey_core::{Point, StackedWindow};
+
     use super::*;
 
     fn listed(id: u32, layer: i32, what: What, rect: ScreenRect) -> Listed {
@@ -1388,5 +1429,145 @@ mod tests {
         };
         assert_eq!(clicks, [local(mc.chrome), local(mc.notes)]);
         assert!(s.elements.iter().all(|e| e.role == Role::Button));
+    }
+
+    /// The Dell, the main display, with the built-in one to its right: both
+    /// with 2 pixels per point.
+    const DELL: MonitorArea = MonitorArea {
+        id: MonitorId(2),
+        rect: ScreenRect::new(0, 0, 3008, 1692),
+        cell_px: 16,
+        px_per_unit: 2,
+    };
+    const BUILT_IN: MonitorArea = MonitorArea {
+        id: MonitorId(1),
+        rect: ScreenRect::new(3008, 642, 4688, 1692),
+        ..DELL
+    };
+
+    /// What the provider shares with its worker, with both displays.
+    fn shared(dock_area: Option<ScreenRect>) -> Shared {
+        let shared = Shared::default();
+        {
+            let mut state = lock(&shared.state);
+            state.monitors = vec![DELL, BUILT_IN];
+            state.dock_area = dock_area;
+        }
+        shared
+    }
+
+    fn listing(windows: Vec<Listed>) -> Listing {
+        Listing {
+            windows,
+            overviews: Vec::new(),
+        }
+    }
+
+    /// The windows the hotkey's snapshots have, per monitor.
+    fn at_hotkey(shared: &Shared, listing: &Listing) -> Vec<(MonitorId, Option<Arc<WindowStack>>)> {
+        MacA11y::compose_listed(shared, listing, Instant::now(), Duration::ZERO)
+            .monitors
+            .into_iter()
+            .map(|(id, s)| (id, s.windows.clone()))
+            .collect()
+    }
+
+    /// The windows on one monitor for the background loop.
+    fn in_background(shared: &Shared, listing: &Listing, monitor: MonitorId) -> Arc<WindowStack> {
+        let stacks = shared.stacks(Some(listing.clone()));
+        let (_, stack) = stacks.iter().find(|(id, _)| *id == monitor).unwrap();
+        stack.clone()
+    }
+
+    #[test]
+    fn a_snapshot_has_the_windows_of_its_monitor_in_its_pixels() {
+        let shared = shared(Some(ScreenRect::new(800, 1610, 2200, 1692)));
+        let list = listing(vec![
+            listed(1, 24, What::MenuBar, ScreenRect::new(0, 0, 3008, 30)),
+            listed(2, 20, What::Dock, DELL.rect),
+            listed(3, 0, What::Window, ScreenRect::new(2908, 700, 3108, 900)),
+            listed(4, 0, What::Window, ScreenRect::new(100, 100, 600, 500)),
+        ]);
+        let stack = |windows: &[(i64, Rect)]| {
+            let windows = windows
+                .iter()
+                .map(|&(id, frame)| StackedWindow { id, frame });
+            Some(Arc::new(WindowStack::new(windows.collect())))
+        };
+        let expected = [
+            (
+                DELL.id,
+                stack(&[
+                    (1, Rect::new(0, 0, 6016, 60)),
+                    // Where its items are, not its window.
+                    (2, Rect::new(1600, 3220, 2800, 164)),
+                    (3, Rect::new(5816, 1400, 400, 400)),
+                    (4, Rect::new(200, 200, 1000, 800)),
+                ]),
+            ),
+            // Window 3 is across both displays.
+            (BUILT_IN.id, stack(&[(3, Rect::new(-200, 116, 400, 400))])),
+        ];
+        assert_eq!(at_hotkey(&shared, &list), expected);
+    }
+
+    #[test]
+    fn the_background_loop_has_the_same_windows_as_the_hotkey() {
+        let mc = mission_control();
+        // Before a walk has found the Dock's items, and after.
+        for dock_area in [None, Some(mc.dock)] {
+            let shared = shared(dock_area);
+            let list = listing(mc.list.clone());
+            let background: Vec<_> = shared
+                .stacks(Some(list.clone()))
+                .into_iter()
+                .map(|(id, s)| (id, Some(s)))
+                .collect();
+            assert_eq!(background.len(), 2);
+            assert_eq!(background, at_hotkey(&shared, &list), "{dock_area:?}");
+        }
+    }
+
+    /// The list leaves the desktop out, so it can be empty, unlike Windows'.
+    #[test]
+    fn an_empty_desktop_has_no_windows_but_no_list_says_nothing() {
+        let shared = shared(None);
+        let empty = Some(Arc::new(WindowStack::default()));
+        let expected = [(DELL.id, empty.clone()), (BUILT_IN.id, empty)];
+        assert_eq!(at_hotkey(&shared, &listing(Vec::new())), expected);
+
+        let known = |l| shared.stacks(l).into_iter().map(|(id, _)| id);
+        let ids: Vec<MonitorId> = known(Some(listing(Vec::new()))).collect();
+        assert_eq!(ids, [DELL.id, BUILT_IN.id]);
+        assert_eq!(known(None).count(), 0);
+    }
+
+    /// Vision leaves out a box in a changed tile when another window is on
+    /// top at its click point, or the same one with another frame (D-079).
+    #[test]
+    fn after_a_switch_or_in_mission_control_another_window_is_on_top() {
+        let mc = mission_control();
+        let shared = shared(Some(mc.dock));
+        let window = |id, rect| listed(id, 0, What::Window, rect);
+        let full = ScreenRect::new(0, 30, 3008, 1604);
+        let side = ScreenRect::new(0, 30, 1000, 1604);
+        let dock = listed(2, 20, What::Dock, DELL.rect);
+        let on_dell = |windows| in_background(&shared, &listing(windows), DELL.id);
+
+        let before = on_dell(vec![dock.clone(), window(3, side), window(4, full)]);
+        let after = on_dell(vec![dock, window(4, full), window(3, side)]);
+        // In the Dell's pixels: where both windows are, where only the
+        // larger is, and on the Dock.
+        assert!(!before.same_at(&after, Point::new(1000, 1600)));
+        assert!(before.same_at(&after, Point::new(4000, 1600)));
+        assert!(before.same_at(&after, Point::new(3000, 3300)));
+
+        let shown_small = on_dell(mc.list.clone());
+        let (x, y) = mc.chrome.center();
+        let thumbnail = Point::new(x * 2, y * 2);
+        let chrome_full = on_dell(vec![window(3, full)]);
+        assert_eq!(chrome_full.top(thumbnail).map(|w| w.id), Some(3));
+        assert_eq!(shown_small.top(thumbnail).map(|w| w.id), Some(3));
+        assert!(!chrome_full.same_at(&shown_small, thumbnail));
     }
 }
