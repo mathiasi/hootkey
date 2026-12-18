@@ -23,12 +23,13 @@
 //!   the calibration's channel ([`GazeControl::calibrate`]). No estimate is
 //!   published. The session's lock and sleep still pause it.
 //! - **Lost:** no camera matches, it can't be opened, another app is
-//!   reading it (D-063), a read fails, or the models don't load. Tried
-//!   again after [`Timing::retry_first`], doubling up to
-//!   [`Timing::retry_max`]. A read that gives no frame for
-//!   [`Timing::stall`] is ended, and the camera closed and tried again.
-//!   A close that hangs holds the thread: no other camera is opened, and
-//!   on shows Lost after the stall (D-071).
+//!   reading it (D-063), a read fails, or the models don't load. Or
+//!   `gaze.json` is there and can't be read just now, as while another
+//!   program holds it: the camera isn't opened for that. Tried again after
+//!   [`Timing::retry_first`], doubling up to [`Timing::retry_max`]. A read
+//!   that gives no frame for [`Timing::stall`] is ended, and the camera
+//!   closed and tried again. A close that hangs holds the thread: no other
+//!   camera is opened, and on shows Lost after the stall (D-071).
 //! - While off, paused or uncalibrated the thread waits on a condition
 //!   variable with no timeout: it uses no cycles until something changes.
 //! - **Once a minute,** while it is awake, a line in `hootkey.log`: frames
@@ -37,6 +38,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
@@ -46,7 +48,7 @@ use std::time::{Duration, Instant};
 
 use hootkey_core::{Monitor, MonitorId, Timestamp};
 
-use crate::calibration::{CalibratedMonitor, Calibration, calibrated_monitor};
+use crate::calibration::{CalibratedMonitor, Calibration, FileError, calibrated_monitor};
 use crate::camera::{Camera, CameraError, CameraInfo, pick_camera};
 use crate::face::{FaceShape, HeadPose};
 use crate::flow::CalibrationEvent;
@@ -845,6 +847,14 @@ enum Ended {
     ModelsFailed(String),
 }
 
+/// Why there is no tracker.
+enum NoTracker {
+    /// No calibration fits, until something changes.
+    Uncalibrated(String),
+    /// The file couldn't be read this time. The next try may read it.
+    Unread(String),
+}
+
 /// The camera's [`Wake`](crate::camera::Wake), in the control while the
 /// thread reads it, so a change ends the read's wait at once (D-071).
 /// Taken out when the read ends, before the camera closes.
@@ -1061,32 +1071,52 @@ impl<P: Platform> Worker<P> {
 
     /// The tracker for this camera and these monitors, if a calibration
     /// fits them.
-    fn tracker(&mut self, camera: &CameraInfo, monitors: &[Monitor]) -> Result<Tracker, String> {
+    fn tracker(&mut self, camera: &CameraInfo, monitors: &[Monitor]) -> Result<Tracker, NoTracker> {
         let path = &self.config.calibration;
         let calibration = match Calibration::load(path) {
             Ok(Some(c)) => c,
             Ok(None) => {
-                return Err(format!(
+                return Err(NoTracker::Uncalibrated(format!(
                     "no calibration yet ({} isn't there)",
                     path.display()
-                ));
+                )));
             }
-            Err(e) => return Err(e.to_string()),
+            Err(e) => {
+                let why = e.to_string();
+                return Err(match e {
+                    // Invalid data is a file that was read, and isn't text.
+                    FileError::Io(e) if e.kind() != io::ErrorKind::InvalidData => {
+                        NoTracker::Unread(why)
+                    }
+                    _ => NoTracker::Uncalibrated(why),
+                });
+            }
         };
         // Every monitor must be known: one left out could be one the
         // calibration never saw.
         let mut now: Vec<(MonitorId, CalibratedMonitor)> = Vec::with_capacity(monitors.len());
         for m in monitors {
             let Some(device) = self.platform.monitor_device(m) else {
-                return Err(format!(
+                return Err(NoTracker::Uncalibrated(format!(
                     "monitor {} ({}) has no device ID, so no calibration can be for it",
                     m.id.0, m.name
-                ));
+                )));
             };
             now.push((m.id, calibrated_monitor(device, m)));
         }
         tracker_for(&calibration, &camera.id, &now, &self.config.tuning)
-            .map_err(|why| format!("the calibration doesn't fit: {why}"))
+            .map_err(|why| NoTracker::Uncalibrated(format!("the calibration doesn't fit: {why}")))
+    }
+
+    /// How a try ends without a tracker, for the control at `generation`.
+    fn without_tracker(&mut self, why: NoTracker, generation: u64) -> Ended {
+        match why {
+            NoTracker::Uncalibrated(why) => {
+                self.say(GazeStatus::Uncalibrated, why);
+                Ended::Uncalibrated(generation)
+            }
+            NoTracker::Unread(why) => Ended::Lost(why),
+        }
     }
 
     /// The camera is lost before it was read: the calibration, if any, is
@@ -1121,10 +1151,7 @@ impl<P: Platform> Worker<P> {
             }
             None => match self.tracker(&camera, monitors) {
                 Ok(t) => Sink::Track(Box::new(t)),
-                Err(why) => {
-                    self.say(GazeStatus::Uncalibrated, why);
-                    return Ended::Uncalibrated(generation);
-                }
+                Err(why) => return self.without_tracker(why, generation),
             },
         };
         self.set_status(GazeStatus::Starting);
@@ -1254,10 +1281,7 @@ impl<P: Platform> Worker<P> {
                 match (&mut sink, snap.want) {
                     (Sink::Track(tracker), Want::Run) => match self.tracker(info, &snap.monitors) {
                         Ok(t) => **tracker = t,
-                        Err(why) => {
-                            self.say(GazeStatus::Uncalibrated, why);
-                            return Ended::Uncalibrated(snap.generation);
-                        }
+                        Err(why) => return self.without_tracker(why, snap.generation),
                     },
                     // The same calibration goes on; a new one starts afresh.
                     (Sink::Calibrate(n), Want::Calibrate) if snap.calibrating == Some(*n) => {}

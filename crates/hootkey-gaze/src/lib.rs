@@ -176,7 +176,8 @@ pub enum GazeStatus {
     /// A face in view. [`GazeSource::current`] still gives None while
     /// unsure.
     Tracking,
-    /// The camera is unplugged or another app has it; gaze tries again.
+    /// The camera is unplugged or another app has it, or the calibration
+    /// file can't be read just now; gaze tries again.
     Lost,
 }
 
