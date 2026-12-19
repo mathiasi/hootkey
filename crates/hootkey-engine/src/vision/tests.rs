@@ -569,6 +569,30 @@ fn nothing_is_read_while_hints_may_be_on_screen() {
 }
 
 #[test]
+fn a_frame_that_may_still_show_hints_does_not_end_the_wait() {
+    // Long, so that however slow the machine, the frame below is within it.
+    let params = Params {
+        hide_margin: Duration::from_secs(60),
+        ..params()
+    };
+    let mut rig = Rig::with(&[1], true, MockA11y::new(), params);
+    rig.first_image(1);
+    assert!(until(|| rig.searches() == 24));
+
+    let handle = rig.vision.handle();
+    handle.hints_shown();
+    let start = Instant::now();
+    handle.hints_hidden(Timestamp::now());
+    // The last frame there is, as on a still screen: the hide's own.
+    rig.change(1, CARET, 0);
+    // It is read once the wait is over, and once only.
+    assert!(until(|| rig.searches() == 25));
+    assert!(start.elapsed() >= params.hide_timeout);
+    calm();
+    assert_eq!(rig.searches(), 25);
+}
+
+#[test]
 fn with_the_loop_off_frames_are_kept_but_nothing_is_read() {
     let rig = Rig::new(&[1], false, MockA11y::new());
     rig.first_image(1);

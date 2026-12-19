@@ -3,11 +3,10 @@
 //! display through `hootkey_capture::mac`, as Hootkey does, on capture
 //! threads of their own.
 //!
-//! What is on screen meanwhile is a scene from a second process, since a
-//! stream leaves its own app's windows out. macOS goes by the app's bundle
-//! for that, not by the process, so the second runs a copy of this program
-//! outside the bundle. The first has a window too, a couple of points in a
-//! corner, so that macOS lists it and it is left out, as Hootkey is.
+//! What is on screen meanwhile is a scene from a second process, which runs
+//! a copy of this program outside the app's bundle. It had to be one while a
+//! stream left its own app's windows out, as macOS goes by the bundle for
+//! that. Since D-n8e97 they are in the images, which `check` looks for.
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -71,8 +70,8 @@ impl Scene {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Part {
-    /// Screen Recording, a frame from each display, and our own window
-    /// left out of it.
+    /// Screen Recording, a frame from each display, and our own window in
+    /// the main one's.
     Check,
     Frames {
         scene: Scene,
@@ -133,15 +132,13 @@ pub fn run(part: Part) -> Result<(), String> {
         return Err("hootkey-bench needs Screen Recording: switch it on under Privacy & Security, then run this again".into());
     }
     let main = monitors.first().ok_or("no display")?;
-    let (x, y) = (main.origin.x, main.origin.y);
     // `check` looks for it in the image.
-    let own = if part == Part::Check {
-        let (dx, dy) = PAGE_AT;
-        [x + f64::from(dx), y + f64::from(dy), 200.0, 200.0]
-    } else {
-        [x, y, 2.0, 2.0]
-    };
-    let _own = Panel::show(mtm, own, ABOVE, &Fill::Colour(MAGENTA), main.scale.into());
+    let _own = (part == Part::Check).then(|| {
+        let (x, y) = PAGE_AT;
+        let (x, y) = (main.origin.x + f64::from(x), main.origin.y + f64::from(y));
+        let own = [x, y, 200.0, 200.0];
+        Panel::show(mtm, own, ABOVE, &Fill::Colour(MAGENTA), main.scale.into())
+    });
     let work = thread::spawn(move || match part {
         Part::Check => check(&monitors),
         Part::Frames { scene, seconds } => frames(&monitors, &scene, seconds),
@@ -373,12 +370,16 @@ fn check(monitors: &[Monitor]) -> Result<(), String> {
             _ => other.push(Rect::at(i as i32 % 200, i as i32 / 200, 1, 1)),
         }
     }
-    println!("under our own window, pixels that show it: {own}, the scene behind it: {scene}");
+    println!("where our own window is, pixels that show it: {own}, the scene behind it: {scene}");
     if let Some(at) = around(&other) {
         println!(
             "something else: {} pixels, within {at:?} of it",
             other.len()
         );
+    }
+    // Its edges may be mixed with the scene behind it.
+    if own * 10 < px.len() * 9 {
+        return Err("our own window isn't in the image, or something covers it".into());
     }
     Ok(())
 }

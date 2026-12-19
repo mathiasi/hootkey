@@ -50,7 +50,7 @@ use hootkey_capture::mac::{self as capture, MacCapture};
 use hootkey_capture::{Capture, Refusal};
 use hootkey_core::{GlobalPoint, Monitor, MonitorId, Scale, Timestamp};
 use hootkey_engine::power::{PowerInputs, VisionMode};
-use hootkey_engine::vision::{Options as VisionOptions, Vision};
+use hootkey_engine::vision::{Options as VisionOptions, Params as VisionParams, Vision};
 use hootkey_engine::{Action, Engine, InvokeStats, Outcome, Parts};
 use hootkey_gaze::NoGaze;
 use hootkey_input::mac::{
@@ -93,6 +93,13 @@ type MacEngine = Engine<Arc<MacA11y>, MacInjector, MacOverlay, MacKeyboard, NoGa
 
 /// Labels this long or shorter get their glyphs made before the first show.
 const LABEL_LEN_WARMED: usize = 3;
+
+/// How long after the hints are taken down a captured frame may still show
+/// them. The window server puts the hide on screen some frames after the
+/// call, not at the next refresh as on Windows: up to 130 ms in 927 hides
+/// (D-n8e97). On a still screen no frame comes after this, and vision waits
+/// for the engine's `hide_timeout`, 250 ms.
+const HIDE_MARGIN: Duration = Duration::from_millis(150);
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -288,8 +295,6 @@ fn input_idle(seconds: f64, used: Option<Timestamp>, now: Timestamp) -> Duration
 }
 
 /// Capture of every display at its points (D-050), with vision's loop.
-/// After `Engine::new`, whose panels are on screen: macOS lists an app only
-/// while it has a window there, and only then can capture leave it out.
 fn start_vision(engine: &MacEngine, a11y: &Arc<MacA11y>) -> Result<Vision, String> {
     let monitors = engine.monitors();
     let (on_worker_start, raise_worker) = qos::vision_worker();
@@ -301,7 +306,10 @@ fn start_vision(engine: &MacEngine, a11y: &Arc<MacA11y>) -> Result<Vision, Strin
         capture: Capture::Parked,
         on_worker_start: Some(on_worker_start),
         raise_worker: Some(raise_worker),
-        ..VisionOptions::default()
+        params: VisionParams {
+            hide_margin: HIDE_MARGIN,
+            ..VisionParams::default()
+        },
     };
     Vision::start(
         &MacCapture::new(monitors.to_vec()),

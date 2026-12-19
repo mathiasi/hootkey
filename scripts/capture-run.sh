@@ -8,7 +8,7 @@
 # then, on the Mac, unlocked:
 #
 #   scripts/capture-run.sh check      Screen Recording, a frame from each
-#                                     display, our own window left out of it
+#                                     display, our own window in it
 #   scripts/capture-run.sh fixtures   the Mac's fixtures, captured again
 #   scripts/capture-run.sh measure    frames, reads and openings, 7 minutes
 #   scripts/capture-run.sh hold SECONDS
