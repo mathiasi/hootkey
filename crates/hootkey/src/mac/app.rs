@@ -493,6 +493,7 @@ impl App {
                 self.apply_power(false);
                 self.set_state(State {
                     failed: false,
+                    worker_panicked: false,
                     ..self.state
                 });
                 tracing::info!("hints are ready");
@@ -1121,8 +1122,9 @@ impl App {
             return;
         }
         // A restart would take them down, and the rest of a label would go to
-        // the app in front. The next minute does it.
-        if r.engine.is_showing() {
+        // the app in front. The grab says it from the hotkey on, before the
+        // engine has heard of the press. The next minute does it.
+        if r.engine.is_showing() || r.grab.is_grabbed() {
             return;
         }
         match self.restarts.panicked(Instant::now()) {

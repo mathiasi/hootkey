@@ -39,7 +39,7 @@ use hootkey_core::{GlobalPoint, Monitor, MonitorId, Timestamp};
 use hootkey_engine::power::{PowerInputs, VisionMode};
 use hootkey_engine::vision::{Options as VisionOptions, Vision};
 use hootkey_engine::{Engine, InvokeStats, Outcome, Parts};
-use hootkey_gaze::{Check, Gaze, GazeReader};
+use hootkey_gaze::{Check, Gaze, GazeReader, GazeSource};
 use hootkey_input::win::{WinInjector, WinKeyboard, WinLayout};
 use hootkey_input::{HookEvent, KeyboardGrab, KeyboardLayout};
 use hootkey_overlay::win::{WinOverlay, fullscreen_monitor, monitors};
@@ -907,8 +907,10 @@ impl App {
             return;
         }
         // A restart would take them down, and the rest of a label would go to
-        // the app in front. The next minute does it.
-        if r.engine.is_showing() || self.calibrate.is_some() {
+        // the app in front. The grab says it from the hotkey on, before the
+        // engine has heard of the press. The next minute does it.
+        let grabbed = r.engine.parts().keyboard.is_grabbed();
+        if r.engine.is_showing() || grabbed || self.calibrate.is_some() {
             return;
         }
         match self.restarts.panicked(Instant::now()) {
@@ -935,8 +937,9 @@ impl App {
         }
     }
 
-    /// Once a minute: the walk summary, that this run is still alive, and
-    /// whether the workers are.
+    /// Once a minute: the walk summary, that this run is still alive, whether
+    /// the workers are, and the calibration again if gaze works with a file
+    /// the tray says can't be used.
     fn minute(&mut self) {
         self.log_walks();
         self.log_vision();
@@ -947,6 +950,10 @@ impl App {
             tracing::warn!("can't update run.json: {e}");
         }
         self.check_workers();
+        let status = self.gaze.as_ref().map(|g| g.read().status);
+        if gaze::check_again(self.gaze_check.as_ref(), status) {
+            self.check_calibration();
+        }
     }
 
     fn record_end(&mut self, why: &str) {
