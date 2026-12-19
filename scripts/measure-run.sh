@@ -7,18 +7,29 @@
 #
 #   scripts/mac-dev.sh exec bash scripts/mac-build.sh --bundle --release -p hootkey
 #   scripts/mac-dev.sh exec bash scripts/mac-build.sh --bundle --release -p hootkey --example drive
-#   scripts/measure-run.sh [--minutes M] [--apps finder,chrome,claude]
-#       [--displays 2,1] [--latency N] [--app Hootkey.app] [--driver drive.app]
-#       [--dry-run]
+#   scripts/measure-run.sh [--minutes M] [--apps finder,chrome,claude,canvas]
+#       [--buttons 100] [--displays 2,1] [--latency N] [--again MS,MS]
+#       [--app Hootkey.app] [--driver drive.app] [--dry-run]
 #
 # It starts `hootkey --measure`, then the driver, `drive.app`
 # (crates/hootkey/examples/drive.rs), which does the run: on each display,
 # for each app, it puts the app's window there and does the four actions on
 # targets of its own, each an invoke with injected keys: the cursor a few
-# points from the target, ⌘⇧Space, then the first label's key with the
+# points from the target, the hotkey (Caps Lock or ⌘⇧Space, as your config has
+# it; the driver refuses any other), then the first label's key with the
 # action's modifier (none, ⇧ for a right click, ⌃ for a double click, ⌥ to
-# move only). Then -latency invokes that only show the hints and cancel them,
-# for t2. It repeats the rounds until --minutes have passed (one round if 0).
+# move only). It also refuses a config with another first label key, other
+# modifiers or restore_cursor on.
+# Then --latency invokes that only show and cancel the hints,
+# for t2. --again adds two invokes in a row for each of its waits: the second
+# that many ms after the first's hints went, when capture's frames may still
+# show them. Vision should have no more boxes then than just before
+# (D-n8e97). Under 250 ms it mostly may not read yet, and can't find ours
+# whatever the frames show. Just over that it often can't read all in time, so
+# test with about 350 ms: there it had at 29 of 32 pairs, at 260 ms at 6 of 32.
+# The run fails if a display has no such pair. The second invokes
+# aren't in the times the driver sums up, nor in the report. It repeats the
+# rounds until --minutes have passed (one round if 0).
 #
 # - Finder: a folder of its own under $TMPDIR, in a window of its own: a
 #   click selects a file, a right click opens its menu (closed with Esc), a
@@ -29,14 +40,36 @@
 # - Claude: your Claude window, moved to each display and put back at the
 #   end. A click and a double click in its message box, a right click on it
 #   (its menu closed with Esc), and a move onto a button above it.
+# - canvas, only if --apps names it: canvas.html in another Chrome of its
+#   own, as `check-run.ps1 -Check canvas` has it on Windows (D-044). Each of
+#   its 100 buttons is clicked once a round, or --buttons of them, spread
+#   over the page. Accessibility sees none of them, so it is vision's done
+#   check: `--minutes 0 --apps canvas --latency 0` clicks each once on each
+#   display. A button counts if the page saw the click land on it and
+#   Hootkey logged a click; it needn't be within 1 point of the centre. It
+#   clicks only once a move, which clicks nothing, has landed on a button by
+#   vision's hint, and stops if a click lands outside the page.
 #
 # A target counts when the app did what the action should, Hootkey logged
 # the same action, the cursor ended within 1 point of the target's centre,
 # and the click watch saw the click within 1 point of Hootkey's click point.
 # The driver won't start while a window above the apps, such as a system
 # alert, covers a display, since Hootkey rightly leaves out what it covers;
-# a target one covers later is left out of the counts. It types a label key
-# only while Hootkey's keyboard tap is on, so that no key reaches the app.
+# a target one covers later is left out of the counts. The run fails if that
+# leaves an app with nothing tested on a display. A target Chrome reports no
+# element for, after 5 s of looking, counts as failed.
+#
+# For an action, it shows the hints and types each label key only with the
+# target's own window on top there and its app in front. A label key also needs
+# Hootkey's keyboard tap on, and Hootkey's log to say that the hints are up and
+# have had the keys before it, which it says only with --measure. Otherwise the
+# driver stops, leaves the target out or, if the hints went by themselves,
+# counts it as failed. What changes between that look and the key can still go
+# wrong, so an action that lands outside its window is the run's last. The
+# moves that only try whether the hints are right yet, in a new Finder window
+# and on the canvas page, click nothing and may land elsewhere. The invokes of
+# --latency and --again click and type nothing, so they are made without that
+# look, as is the hotkey that takes hints down.
 #
 # The driver is an app of its own because a process started from a shell
 # gets the shell's app's permissions: allow drive.app once under Privacy &
@@ -52,7 +85,8 @@
 # with their sums go to a folder under $TMPDIR, printed at the end.
 #
 # Keep off the keyboard and mouse while it runs: about 2 minutes a round
-# with the three apps on two displays, 1 on one.
+# with the three apps on two displays, 1 on one. The canvas page's 100
+# buttons take about 2.5 minutes a display.
 set -euo pipefail
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
@@ -65,7 +99,7 @@ while (($#)); do
         --app) app="$2"; shift 2 ;;
         --driver) driver="$2"; shift 2 ;;
         --dry-run) dry_run=true; shift ;;
-        --minutes | --apps | --displays | --latency) drive_args+=("$1" "$2"); shift 2 ;;
+        --minutes | --apps | --buttons | --displays | --latency | --again) drive_args+=("$1" "$2"); shift 2 ;;
         *) echo "measure-run: unknown argument $1" >&2; exit 2 ;;
     esac
 done
@@ -132,7 +166,8 @@ caffeinate -d -i -u -w $$ &
 from=0
 [[ -f "$invokes" ]] && from=$(wc -c <"$invokes" | tr -d ' ')
 log_lines=0
-log_file="$logs/hootkey.$(date +%Y-%m-%d).log"
+# Hootkey names its log by the UTC date.
+log_file="$logs/hootkey.$(date -u +%Y-%m-%d).log"
 [[ -f "$log_file" ]] && log_lines=$(wc -l <"$log_file" | tr -d ' ')
 
 open -n "$work/Hootkey.app" --args --measure
@@ -151,7 +186,8 @@ tail -n +1 -f "$results/drive.txt" &
 tailing=$!
 disown "$tailing"
 status=0
-drive drive run "${drive_args[@]}" \
+# bash 3.2, the Mac's own, takes an empty array for an unset one.
+drive drive run ${drive_args[@]+"${drive_args[@]}"} \
     --pages "$repo/crates/hootkey-bench/fixtures/pages" \
     --reporter "$repo/scripts/check-page.js" \
     --out "$results/results.jsonl" || status=$?
@@ -173,12 +209,25 @@ if (($(wc -c <"$invokes") < from)); then
 else
     tail -c +"$((from + 1))" "$invokes"
 fi >"$results/invokes.jsonl"
-"$hootkey" report "$results/invokes.jsonl" | tee "$results/report.txt"
+# The report without the second invokes of --again: they mostly read nothing,
+# so the times would look better with them.
+reported="$results/invokes.jsonl"
+if grep -o '"unix_ms":[0-9]*' "$results/results.jsonl" >"$results/again.txt" 2>/dev/null; then
+    reported="$results/invokes-reported.jsonl"
+    grep -v -F -f "$results/again.txt" "$results/invokes.jsonl" >"$reported" || true
+    echo "The report leaves out $(grep -c . "$results/again.txt") invokes right after a hide (--again)."
+fi
+"$hootkey" report "$reported" | tee "$results/report.txt"
 
 # Hootkey's own lines for its keyboard tap: each minute's numbers, and each
 # time macOS switched the tap off.
 if [[ -f "$log_file" ]]; then
-    tail -n +"$((log_lines + 1))" "$log_file" | grep "keyboard tap" >"$results/tap.txt" || true
+    # A run past midnight, UTC, goes on in the next day's log.
+    next_log="$logs/hootkey.$(date -u +%Y-%m-%d).log"
+    {
+        tail -n +"$((log_lines + 1))" "$log_file"
+        if [[ "$next_log" != "$log_file" && -f "$next_log" ]]; then cat "$next_log"; fi
+    } | grep "keyboard tap" >"$results/tap.txt" || true
     awk '
         /keyboard tap in the last minute/ {
             lines++

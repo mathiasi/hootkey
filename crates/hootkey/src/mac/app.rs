@@ -214,7 +214,8 @@ struct App {
     run_file: Option<RunFile>,
     /// Why the app is quitting, for the log and the run file.
     quit_why: &'static str,
-    /// `hootkey --measure`: log when hints are on screen (t2).
+    /// `hootkey --measure`: log when hints are on screen (t2), and for the
+    /// test driver that they are up, with the label keys typed so far.
     measure: bool,
     hook_tx: Sender<HookEvent>,
     hook_rx: Receiver<HookEvent>,
@@ -863,6 +864,16 @@ impl App {
                 showing: true,
                 ..self.state
             });
+        }
+        // The driver (`examples/drive.rs`) types a label's next key only once
+        // this has counted the last one. Before a label's action the keyboard
+        // is released, so a key typed until the "invoke" line would reach the
+        // app in front.
+        if self.measure
+            && let Ok(Outcome::Shown { .. } | Outcome::Narrowed { .. } | Outcome::NoMatch) = result
+            && let Some(p) = self.invoke.pending()
+        {
+            tracing::info!(keys = p.invoke.keys, "hints are up");
         }
     }
 
