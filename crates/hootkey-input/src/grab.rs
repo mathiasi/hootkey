@@ -9,7 +9,8 @@
 //! - A key whose key-down was swallowed also has its repeats and its key-up
 //!   swallowed, even after the grab ends. So no app sees a key go up that it
 //!   never saw go down, and a held key doesn't start typing into the app
-//!   once the grab ends.
+//!   once the grab ends. Only a hook that fails gives them up
+//!   ([`GrabState::let_go`]).
 //! - A key that went down *before* the grab (typically the hotkey's own
 //!   modifiers) has its key-up let through, so the app doesn't see it stuck.
 //! - Reported modifiers are only those pressed during the grab. The hotkey's
@@ -118,9 +119,9 @@ impl GrabState {
 
     /// Ends the grab and forgets the swallowed keys, for a hook that failed
     /// on an event and lets it through. The key it was for may be one of
-    /// them, and its release then has to reach the app too. A release of
-    /// another that reaches an app, with no key-down before it, does nothing
-    /// there.
+    /// them, and its release then has to reach the app too, or the app would
+    /// see it stuck. The app sees the others' releases as well, which does
+    /// nothing there, and the repeats of one that is still held, which types.
     pub fn let_go(&mut self) {
         self.grabbed.store(false, Ordering::Release);
         self.held.clear();

@@ -18,7 +18,7 @@ use hootkey_engine::{Action, Actions, ChosenBy, Config, Engine, EngineError, Out
 use hootkey_gaze::mock::MockGaze;
 use hootkey_gaze::{GazeEstimate, MonitorOrder};
 use hootkey_input::mock::{InputCall, InputLog, MockInjector, MockKeyboard, QwertyLayout};
-use hootkey_input::{HookEvent, Hotkey, InputError, KeyboardGrab, MouseButton};
+use hootkey_input::{HookEvent, Hotkey, InputError, InputInjector, KeyboardGrab, MouseButton};
 use hootkey_overlay::Presented;
 use hootkey_overlay::mock::{MockOverlay, OverlayCall, OverlayLog};
 use hootkey_vision::{Refresh, VisionSnapshot};
@@ -720,6 +720,52 @@ fn a_move_that_does_not_arrive_gives_no_click_and_releases_everything() {
     assert_eq!(rig.overlay.calls().last(), Some(&OverlayCall::HideAll));
     // The next hotkey works as usual.
     assert!(matches!(rig.hotkey(), Some(Outcome::Shown { .. })));
+}
+
+/// The user presses the hotkey while a move waits for the cursor, which
+/// doesn't get there.
+struct HotkeyDuringMove(MockKeyboard);
+
+impl InputInjector for HotkeyDuringMove {
+    fn cursor(&self) -> Result<GlobalPoint, InputError> {
+        Ok(GlobalPoint::new(200.0, 200.0))
+    }
+    fn move_to(&mut self, _: GlobalPoint) -> Result<(), InputError> {
+        assert!(!self.0.is_grabbed(), "released before the move");
+        self.0.press(HOTKEY.key, HOTKEY.modifiers);
+        Err(InputError::CursorNotThere)
+    }
+    fn click(&mut self, _: MouseButton, _: u8) -> Result<(), InputError> {
+        panic!("a click after a move that failed");
+    }
+}
+
+#[test]
+fn a_hotkey_during_a_move_that_fails_keeps_its_grab() {
+    let a11y = MockA11y::new();
+    a11y.set_elements(PRIMARY, vec![button(PRIMARY, 0)]);
+    let (tx, events) = channel();
+    let mut keyboard = MockKeyboard::new();
+    keyboard.start(HOTKEY, tx).unwrap();
+    let parts = Parts {
+        a11y,
+        injector: HotkeyDuringMove(keyboard.clone()),
+        overlay: MockOverlay::new(),
+        keyboard: keyboard.clone(),
+        gaze: MockGaze::new(None),
+        layout: QwertyLayout,
+    };
+    let monitors = vec![monitor(PRIMARY, 0.0, true)];
+    let mut engine = Engine::new(Config::default(), monitors, parts).unwrap();
+
+    keyboard.press(HOTKEY.key, HOTKEY.modifiers);
+    engine.handle(events.try_recv().unwrap()).unwrap();
+    keyboard.press(PhysicalKey::KeyA, Modifiers::NONE);
+    assert!(engine.handle(events.try_recv().unwrap()).is_err());
+    assert!(keyboard.is_grabbed(), "the second hotkey's grab");
+    let second = engine.handle(events.try_recv().unwrap()).unwrap();
+    assert!(matches!(second, Outcome::Shown { .. }));
+    assert!(keyboard.is_grabbed());
 }
 
 #[test]

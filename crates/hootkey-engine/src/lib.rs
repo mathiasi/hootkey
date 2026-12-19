@@ -506,14 +506,17 @@ where
     }
 
     pub fn handle(&mut self, event: HookEvent) -> Result<Outcome, EngineError> {
+        let invoking = matches!(event, HookEvent::Hotkey { .. });
         let result = match event {
             HookEvent::Hotkey { at } => self.invoke(at),
             HookEvent::Key(k) if k.down => self.key(k.key, k.modifiers),
             HookEvent::Key(_) => Ok(Outcome::Ignored),
             HookEvent::Mouse { at } => Ok(self.mouse(at)),
         };
-        // A failed invoke must never leave the keyboard swallowing keys.
-        if result.is_err() {
+        // A failed invoke must never leave the keyboard swallowing keys. A
+        // failed action let go of it before it began, and a hotkey pressed
+        // meanwhile may have grabbed it again since.
+        if result.is_err() && (invoking || self.is_showing()) {
             self.finish();
         }
         result
