@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.4.1](https://github.com/mathiasi/hootkey/compare/v0.4.0...v0.4.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* **gaze:** run the models 5 times a second on a 7.5 fps camera ([#117](https://github.com/mathiasi/hootkey/issues/117)) ([0a739db](https://github.com/mathiasi/hootkey/commit/0a739db89da36cbeb85bc04ea247752b77979ec2))
+* keep at most two 5 MB files of invokes.jsonl and exits.jsonl, with whole lines ([#121](https://github.com/mathiasi/hootkey/issues/121)) ([f264ab2](https://github.com/mathiasi/hootkey/commit/f264ab28dd7176caa7a1cbade91a37678972a164))
+* restart hints after a worker's panic, retry an unreadable gaze.json, and read battery saver soundly ([#120](https://github.com/mathiasi/hootkey/issues/120)) ([3672bff](https://github.com/mathiasi/hootkey/commit/3672bffc53a94015b612cd7b5f9a1ab3122f72e5))
+* the Windows and Mac apps agree on stops and display changes, and share the code ([#123](https://github.com/mathiasi/hootkey/issues/123)) ([a90be20](https://github.com/mathiasi/hootkey/commit/a90be200e8c6eb5afde230c1506a7ea63b74168a))
+* **win:** a lost key-up no longer swallows the key's next press ([#119](https://github.com/mathiasi/hootkey/issues/119)) ([795d26e](https://github.com/mathiasi/hootkey/commit/795d26e9365d6776e9b77a338a41777ebb16cccb))
+* **win:** the overlay comes back after a GPU reset, and says when it can't draw ([#130](https://github.com/mathiasi/hootkey/issues/130)) ([a0396db](https://github.com/mathiasi/hootkey/commit/a0396db51c3a76f8c17815373a79c3c6957281d2))
+
+
+### Performance Improvements
+
+* **mac:** fewer wakeups at idle, about 3 a second instead of 8 (D-un76w) ([#116](https://github.com/mathiasi/hootkey/issues/116)) ([1811ff9](https://github.com/mathiasi/hootkey/commit/1811ff917dd209639144261963da54ab15f9b28f))
+* **tilecache:** join only elements, and look only at tiles nearby ([#127](https://github.com/mathiasi/hootkey/issues/127)) ([427a2c1](https://github.com/mathiasi/hootkey/commit/427a2c1d4da4207f7070d2ed154ed29b7dabc328))
+
 ## [0.4.0](https://github.com/mathiasi/hootkey/compare/v0.3.0...v0.4.0) (2026-12-19)
 
 
