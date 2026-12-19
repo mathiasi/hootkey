@@ -4,6 +4,11 @@ name: CodeQL
 # every language it found, Swift too, whose only file is a spike with nothing
 # to build, so each run failed. Its API takes no list of languages that
 # includes Rust, so this workflow lists them instead. None needs a build.
+#
+# Pull requests get every language but Rust, whose scan takes about 10 minutes
+# where the others take about one or less. Rust is scanned on main after each
+# merge, and weekly (D-dv6q3). So on a pull request GitHub's own CodeQL check
+# says that a configuration wasn't found; that blocks nothing.
 
 on:
   push:
@@ -26,7 +31,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: [actions, javascript-typescript, python, rust]
+        language: ${{ fromJSON(github.event_name == 'pull_request'
+          && '["actions", "javascript-typescript", "python"]'
+          || '["actions", "javascript-typescript", "python", "rust"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
