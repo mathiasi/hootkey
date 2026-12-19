@@ -83,6 +83,14 @@ pub fn asks_again(on: bool, check: Option<&Check>) -> bool {
     on && matches!(check, Some(Check::Changed(_) | Check::Unusable(_)))
 }
 
+/// The check found a file it couldn't use, but gaze reads the camera with
+/// it: the file could only not be read just then, so the tray's ask may be
+/// out of date.
+pub fn check_again(check: Option<&Check>, gaze: Option<GazeStatus>) -> bool {
+    matches!(check, Some(Check::Unusable(_)))
+        && matches!(gaze, Some(GazeStatus::NoFace | GazeStatus::Tracking))
+}
+
 impl App {
     /// The gaze thread's settings: the config's camera, and `gaze.json`.
     pub(super) fn gaze_config(&self) -> GazeConfig {
@@ -304,5 +312,28 @@ mod tests {
         assert!(asks_again(true, Some(&changed)));
         assert!(asks_again(true, Some(&Check::Unusable("version 2".into()))));
         assert!(CALIBRATE_FIRST.len() <= super::super::tray::PROBLEM_MAX);
+    }
+
+    #[test]
+    fn an_unusable_file_is_checked_again_once_gaze_works_with_it() {
+        let unusable = Check::Unusable("in use by another process".into());
+        for status in [GazeStatus::NoFace, GazeStatus::Tracking] {
+            assert!(check_again(Some(&unusable), Some(status)), "{status:?}");
+            let changed = Check::Changed(Change::Monitors);
+            for check in [None, Some(&Check::Fits), Some(&changed)] {
+                assert!(!check_again(check, Some(status)), "{check:?}");
+            }
+        }
+        // Gaze hasn't read the file either, or isn't on.
+        for status in [
+            None,
+            Some(GazeStatus::Off),
+            Some(GazeStatus::Starting),
+            Some(GazeStatus::Paused),
+            Some(GazeStatus::Uncalibrated),
+            Some(GazeStatus::Lost),
+        ] {
+            assert!(!check_again(Some(&unusable), status), "{status:?}");
+        }
     }
 }

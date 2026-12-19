@@ -28,6 +28,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::{self, JoinHandle, Thread};
+use std::time::Instant;
 
 use hootkey_a11y::win::{
     Composed, Config as A11yConfig, WalkReport, WinA11y, foreground_exe, foreground_window,
@@ -38,7 +39,7 @@ use hootkey_core::{GlobalPoint, Monitor, MonitorId, Timestamp};
 use hootkey_engine::power::{PowerInputs, VisionMode};
 use hootkey_engine::vision::{Options as VisionOptions, Vision};
 use hootkey_engine::{Engine, InvokeStats, Outcome, Parts};
-use hootkey_gaze::{Check, Gaze, GazeReader};
+use hootkey_gaze::{Check, Gaze, GazeReader, GazeSource};
 use hootkey_input::win::{WinInjector, WinKeyboard, WinLayout};
 use hootkey_input::{HookEvent, KeyboardGrab, KeyboardLayout};
 use hootkey_overlay::win::{WinOverlay, fullscreen_monitor, monitors};
@@ -51,6 +52,7 @@ use crate::invokes::{
     ChoiceRecord, Composing, Ended, Invoke, Lines, MarkerSeen, Target, action_name,
 };
 use crate::paths::Paths;
+use crate::workers::{Next, Restarts};
 use crate::{logging, vision};
 use calibrate::Calibrate;
 use measure::marker_tap;
@@ -78,6 +80,8 @@ const TIMER_NOTE: usize = 6;
 /// A while after calibration's note went up: was it drawn?
 const TIMER_NOTE_DRAWN: usize = 7;
 const LABEL_LEN_WARMED: usize = 3;
+/// For the tray, while a worker that panicked isn't restarted yet.
+const WORKER_PANICKED: &str = "part of it stopped working; \"Reload config\" starts it again";
 /// Pixels are read on the overlay's device for each monitor (D-034, D-036),
 /// not on a device of their own.
 const READ_ON_OVERLAY: bool = true;
@@ -136,6 +140,9 @@ struct Running {
     /// The monitor a full-screen app is in front on, since when. Its
     /// overlay is suspended (D-011).
     fullscreen: Option<(MonitorId, Timestamp)>,
+    /// A worker panicked too soon after the last restart for it, so the tray
+    /// says so ([`App::check_workers`]).
+    worker_panicked: bool,
 }
 
 /// An invoke whose hints are up, until a click or cancel ends it.
@@ -222,6 +229,8 @@ struct App {
     watched: watched::Slot,
     /// The watchdog's thread, for the hook's waker to wake at a grab.
     watchdog: Option<Thread>,
+    /// Restarts for a worker that panicked.
+    restarts: Restarts,
 }
 
 /// The window an action went to, for its log line.
@@ -332,9 +341,11 @@ impl App {
     fn show_state(&self) {
         let on = self.settings.gaze;
         let ask = gaze::calibration_ask(on, self.gaze_check.as_ref());
+        let stopped = self.running.as_ref().is_some_and(|r| r.worker_panicked);
         let problem = self
             .problem
             .as_deref()
+            .or(stopped.then_some(WORKER_PANICKED))
             .or(self.config_problem.as_deref())
             .or(self.gaze_unsaved.as_deref())
             .or(self.gaze_problem.as_deref())
@@ -513,6 +524,7 @@ impl App {
             a11y,
             vision,
             fullscreen: None,
+            worker_panicked: false,
         })
     }
 
@@ -523,6 +535,7 @@ impl App {
         self.watched.set(None);
         if let Some(mut r) = self.running.take() {
             let vision = r.vision.take();
+            let a11y = r.a11y.clone();
             drop(r);
             // The hook is gone. What it sent and wasn't handled yet belongs
             // to the engine just stopped, not to the next start's.
@@ -533,13 +546,18 @@ impl App {
             // Its capture threads take up to a second to end, which the main
             // thread shouldn't wait for. Its loop holds the accessibility
             // provider until then, so a start right after this runs beside
-            // the old provider for that long (D-059).
+            // the old provider for that long (D-059). A loop that panicked
+            // holds it no more, so it goes with it here: its end waits for
+            // its worker's UI Automation call.
             if let Some(v) = vision {
                 self.stopping.retain(|h| !h.is_finished());
                 let spawned = thread::Builder::new()
                     .name("hootkey-vision-stop".into())
-                    .spawn(move || drop(v));
-                // If it couldn't spawn, `v` was dropped here instead.
+                    .spawn(move || {
+                        drop(a11y);
+                        drop(v);
+                    });
+                // If it couldn't spawn, both were dropped here instead.
                 if let Ok(h) = spawned {
                     self.stopping.push(h);
                 }
@@ -886,7 +904,59 @@ impl App {
         vision::log_minute(v, g.composed, g.time);
     }
 
-    /// Once a minute: the walk summary, and that this run is still alive.
+    /// Restarts the hints if accessibility's worker or a thread of vision's
+    /// panicked, or has the tray say so, and tries again after such a restart
+    /// failed ([`crate::workers`]).
+    fn check_workers(&mut self) {
+        let Some(r) = &mut self.running else {
+            if !self.paused && !self.locked && self.restarts.again(Instant::now()) {
+                tracing::info!("the restart after a worker's panic failed; trying again");
+                self.start();
+                self.restarts.ended(self.running.is_some());
+            }
+            return;
+        };
+        let accessibility = r.a11y.worker_panicked();
+        let vision = r.vision.as_ref().is_some_and(Vision::thread_panicked);
+        if !accessibility && !vision {
+            self.restarts.ended(true);
+            return;
+        }
+        // A restart would take them down, and the rest of a label would go to
+        // the app in front. The grab says it from the hotkey on, before the
+        // engine has heard of the press. The next minute does it.
+        let grabbed = r.engine.parts().keyboard.is_grabbed();
+        if r.engine.is_showing() || grabbed || self.calibrate.is_some() {
+            return;
+        }
+        match self.restarts.panicked(Instant::now()) {
+            Next::Restart => {
+                tracing::error!(
+                    accessibility,
+                    vision,
+                    "a worker panicked, as exits.jsonl says; restarting hints"
+                );
+                self.stop();
+                self.start();
+                self.restarts.ended(self.running.is_some());
+            }
+            Next::Show => {
+                if !r.worker_panicked {
+                    tracing::error!(
+                        accessibility,
+                        vision,
+                        "a worker panicked again soon after a restart, so the next one waits"
+                    );
+                }
+                r.worker_panicked = true;
+                self.show_state();
+            }
+        }
+    }
+
+    /// Once a minute: the walk summary, that this run is still alive, whether
+    /// the workers are, and the calibration again if gaze works with a file
+    /// the tray says can't be used.
     fn minute(&mut self) {
         self.log_walks();
         self.log_vision();
@@ -895,6 +965,11 @@ impl App {
             && let Err(e) = run.alive(exits::unix_ms())
         {
             tracing::warn!("can't update run.json: {e}");
+        }
+        self.check_workers();
+        let status = self.gaze.as_ref().map(|g| g.read().status);
+        if gaze::check_again(self.gaze_check.as_ref(), status) {
+            self.check_calibration();
         }
     }
 
@@ -1206,6 +1281,7 @@ pub fn run(measure: bool) -> ExitCode {
         checks: 0,
         watched,
         watchdog,
+        restarts: Restarts::default(),
     };
     // Before the first start, so Hootkey never starts on a locked session.
     app.watch_session();

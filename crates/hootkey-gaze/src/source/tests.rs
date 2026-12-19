@@ -794,6 +794,78 @@ fn without_a_calibration_for_this_setup_the_camera_stays_closed() {
     until("tracking", || tracking(&gaze));
 }
 
+/// Keeps the calibration file from being read until dropped, as antivirus
+/// may: it is open without sharing.
+#[cfg(windows)]
+fn unreadable(file: &File) -> impl Sized + use<> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true).share_mode(0).open(&file.0).unwrap()
+}
+
+/// Keeps the calibration file from being read until dropped: a link to
+/// itself is in its place. Both come by a rename, so there is never no file.
+#[cfg(unix)]
+fn unreadable(file: &File) -> impl Sized + use<> {
+    struct Aside(PathBuf, PathBuf);
+    impl Drop for Aside {
+        fn drop(&mut self) {
+            std::fs::rename(&self.1, &self.0).unwrap();
+        }
+    }
+    let (aside, link) = (
+        file.0.with_extension("aside"),
+        file.0.with_extension("link"),
+    );
+    std::fs::copy(&file.0, &aside).unwrap();
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&file.0, &link).unwrap();
+    std::fs::rename(&link, &file.0).unwrap();
+    Aside(file.0.clone(), aside)
+}
+
+#[test]
+fn a_calibration_that_cant_be_read_just_now_is_tried_again() {
+    let (gaze, control, world, file) = start("unreadable");
+    let held = unreadable(&file);
+    control.set_on(true);
+    until("lost", || gaze.status() == GazeStatus::Lost);
+    // Over several tries, the camera stays closed.
+    sleep(4 * TIMING.retry_first);
+    assert_eq!(gaze.status(), GazeStatus::Lost);
+    assert_eq!(world.opens.load(Ordering::SeqCst), 0);
+    // Nothing tells the thread that it can be read again.
+    drop(held);
+    until("tracking", || tracking(&gaze));
+}
+
+#[test]
+fn a_calibration_that_cant_be_read_after_a_change_is_tried_again() {
+    let (gaze, control, world, file) = start("unreadable-later");
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    let held = unreadable(&file);
+    control.reload_calibration();
+    until("lost", || gaze.status() == GazeStatus::Lost);
+    until("closed", || !world.open_now.load(Ordering::SeqCst));
+    assert_eq!(gaze.current(), None);
+    drop(held);
+    until("tracking", || tracking(&gaze));
+}
+
+#[test]
+fn a_calibration_that_cant_be_used_is_uncalibrated_until_a_change() {
+    let (gaze, control, world, file) = start("unusable");
+    // Half a file, and one that isn't text: reading either again is no help.
+    for bytes in [&b"{"[..], b"\xff"] {
+        std::fs::write(&file.0, bytes).unwrap();
+        control.set_on(true);
+        until("uncalibrated", || gaze.status() == GazeStatus::Uncalibrated);
+        assert_eq!(world.opens.load(Ordering::SeqCst), 0);
+        control.set_on(false);
+    }
+}
+
 #[test]
 fn the_same_monitors_under_new_numbers_keep_the_calibration() {
     let (gaze, control, _world, _file) = start("renumbered");

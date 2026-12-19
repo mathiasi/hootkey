@@ -54,6 +54,9 @@ mod walks;
 mod watchdog;
 #[cfg(windows)]
 mod win;
+// Platform-free, so that it is tested everywhere.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+mod workers;
 
 use std::io::Write;
 use std::path::PathBuf;

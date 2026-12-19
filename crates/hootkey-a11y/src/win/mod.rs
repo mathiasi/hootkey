@@ -148,6 +148,11 @@ enum Msg {
     /// The monitors changed: list the windows again.
     Relist,
     Stop,
+    /// Panic, in a walk of the window in front or between walks.
+    #[cfg(test)]
+    Panic {
+        walking: bool,
+    },
 }
 
 #[derive(Default)]
@@ -280,6 +285,15 @@ impl WinA11y {
         *lock(&self.last) = None;
         *lock(&self.background) = None;
         let _ = self.tx.send(Msg::Relist);
+    }
+
+    /// Whether the worker's thread has ended, which before this is dropped
+    /// only a panic does. Snapshots are composed from its last walks from
+    /// then on, so what changed since is missing or out of place, and while
+    /// the window it was walking is in front, each waits for its deadline.
+    /// Only another provider walks again.
+    pub fn worker_panicked(&self) -> bool {
+        self.worker.as_ref().is_some_and(JoinHandle::is_finished)
     }
 
     /// The background compositions since the last call, for the log.
@@ -504,6 +518,11 @@ impl Drop for WinA11y {
 mod tests {
     use super::*;
 
+    /// Held by each test that starts providers. UI Automation gave `E_FAIL`
+    /// in 11 of 12 runs when two threads made the process's first clients at
+    /// the same time. The app starts one at a time.
+    static STARTS: Mutex<()> = Mutex::new(());
+
     /// The app's restart after a display change: vision's loop still holds
     /// the old provider while the new one starts, and ends it later, on a
     /// thread of its own (D-059). On 2026-12-04 the new one failed with "the
@@ -511,11 +530,45 @@ mod tests {
     /// five hours.
     #[test]
     fn a_provider_starts_while_the_one_before_is_still_held() {
+        let _starts = lock(&STARTS);
         let old = Arc::new(WinA11y::start(&[], Config::default()).unwrap());
         let held_by_vision = Arc::clone(&old);
         drop(old);
         let new = WinA11y::start(&[], Config::default());
         assert!(new.is_ok(), "{:?}", new.err());
         drop(held_by_vision);
+    }
+
+    /// An invoke still gets its snapshot, at its deadline at the latest.
+    #[test]
+    fn a_worker_that_panicked_is_told_and_holds_no_invoke() {
+        let _starts = lock(&STARTS);
+        // Away from every window, so that the worker walks none.
+        let monitor = Monitor {
+            id: MonitorId(1),
+            name: "far".into(),
+            size_px: (100, 100),
+            scale: 1.0,
+            origin: GlobalPoint::new(90_000.0, 90_000.0),
+            px_per_global: 1.0,
+            primary: true,
+        };
+        for walking in [false, true] {
+            let a11y = WinA11y::start(std::slice::from_ref(&monitor), Config::default()).unwrap();
+            assert!(!a11y.worker_panicked());
+            a11y.tx.send(Msg::Panic { walking }).unwrap();
+            let start = Instant::now();
+            while !a11y.worker_panicked() {
+                assert!(start.elapsed() < Duration::from_secs(10), "still runs");
+                thread::sleep(Duration::from_millis(5));
+            }
+            let start = Instant::now();
+            let deadline = Timestamp::now().saturating_add(Duration::from_millis(20));
+            let snapshot = a11y.snapshot(monitor.id, deadline);
+            assert!(snapshot.is_ok(), "walking {walking}: {snapshot:?}");
+            // With room for a slow machine.
+            let took = start.elapsed();
+            assert!(took < Duration::from_secs(1), "walking {walking}: {took:?}");
+        }
     }
 }
