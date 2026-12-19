@@ -932,11 +932,28 @@ mod tests {
     }
 
     /// Both crates list the outputs, so both must name and place them alike.
+    /// On the monitors there are, which may be none.
     #[test]
-    fn every_monitor_the_overlay_lists_is_found() {
-        let monitors = hootkey_overlay::win::monitors().unwrap();
-        let capture = WinCapture::new(&monitors).unwrap();
-        assert_eq!(capture.monitors().unwrap(), monitors);
+    fn only_the_monitors_the_overlay_lists_are_found() {
+        let found = |m: &Monitor| {
+            let desktop = Desktop {
+                monitor: m.id,
+                spot: &d3d::Spot::of(m),
+                size: m.size_px,
+            };
+            (
+                desktop.find().is_ok(),
+                WinCapture::new(std::slice::from_ref(m)).is_ok(),
+            )
+        };
+        for m in hootkey_overlay::win::monitors().unwrap() {
+            assert_eq!(found(&m), (true, true), "{m:?}");
+            let in_its_place = Monitor {
+                name: "another".into(),
+                ..m
+            };
+            assert_eq!(found(&in_its_place), (false, false));
+        }
     }
 
     #[test]
