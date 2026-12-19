@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SA
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
     DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_ERROR_WAS_STILL_DRAWING,
-    DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT, DXGI_OUTPUT_DESC, IDXGIAdapter1,
+    DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT, DXGI_OUTPUT_DESC, IDXGIAdapter1, IDXGIDevice,
     IDXGIFactory1, IDXGIKeyedMutex, IDXGIOutput, IDXGIOutput1, IDXGIOutput5,
     IDXGIOutputDuplication, IDXGIResource,
 };
@@ -70,7 +70,7 @@ pub struct Output {
     pub output: IDXGIOutput,
     pub spot: Spot,
     /// The adapter's, if it told: no other adapter has it at the same time.
-    luid: Option<LUID>,
+    pub luid: Option<LUID>,
     /// What listed it.
     factory: IDXGIFactory1,
 }
@@ -155,6 +155,16 @@ pub fn device(adapter: &IDXGIAdapter1) -> Result<Gpu> {
 pub fn context(device: &ID3D11Device) -> Result<ID3D11DeviceContext> {
     // SAFETY: plain query on a live device.
     unsafe { device.GetImmediateContext() }
+}
+
+/// The [`Output::luid`] of the adapter a device is on, if it tells.
+pub fn luid(device: &ID3D11Device) -> Option<LUID> {
+    let dxgi: IDXGIDevice = device.cast().ok()?;
+    // SAFETY: plain query on a live device.
+    let adapter = unsafe { dxgi.GetAdapter() }.ok()?;
+    // SAFETY: plain query on a live adapter.
+    let desc = unsafe { adapter.GetDesc() }.ok()?;
+    Some(desc.AdapterLuid)
 }
 
 /// Why the device was lost, if it was.
