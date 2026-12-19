@@ -454,8 +454,11 @@ mod tool {
         let load_reader = match case {
             Case::Shared => {
                 let d = overlay.device(m.id).ok_or("the overlay isn't readable")?;
-                let device =
-                    ReadDevice::drawn_with_d2d(d.device, d.lock).map_err(err("overlay device"))?;
+                let device = ReadDevice::drawn_with_d2d(move || {
+                    let d = d.get();
+                    (d.device, d.lock)
+                })
+                .map_err(err("overlay device"))?;
                 Some(stream.reader_on(device))
             }
             Case::Own => {
@@ -497,7 +500,7 @@ mod tool {
             let at = Timestamp::now();
             overlay.show(m.id, &hints).map_err(err("show"))?;
             let until = Instant::now() + Duration::from_secs(1);
-            let t1 = wait_for(&prx, until, |p| p.show == i).map(|p| ms(at, p.at));
+            let t1 = wait_for(&prx, until, |p| p.show == i && p.drawn).map(|p| ms(at, p.at));
             let t2 = wait_for(&seen, until, |s| s.0 == i % 2 && s.1 >= at).map(|s| ms(at, s.1));
             shows.push(ShowRec {
                 at,

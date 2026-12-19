@@ -282,6 +282,10 @@ fn main() {
         }
         for _ in 0..shows.len() {
             if let Ok(p) = rx.recv_timeout(Duration::from_secs(2)) {
+                if !p.drawn {
+                    println!("{round} show, monitor {}: couldn't be drawn", p.monitor.0);
+                    continue;
+                }
                 println!(
                     "{round} show, monitor {}: handed to the compositor {:.1} ms after the show call",
                     p.monitor.0,
