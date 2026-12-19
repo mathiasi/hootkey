@@ -18,14 +18,15 @@
 //! - `clean`: a tile was read since the last invoke, and nothing is dirty,
 //!   so it is joined once;
 //! - `dirty`: as after a change of the whole screen that no read has seen,
-//!   so each detection's window is looked up, but all are still there;
+//!   so each element's window is looked up, but all are still there;
 //! - `gone`: the same, and a window over the left half closed, so what is
 //!   left is joined again.
 //!
 //! Before each timed call, a buffer larger than the processor's caches is
 //! written, since at the hotkey the cache's results are from some time ago.
-//! It prints counts and times only, and for a corpus a number per image, not
-//! its name.
+//! It prints counts, times and, as `output`, a hash of the elements that
+//! stay and those left out, to compare builds by: the same hash is the same
+//! result. A corpus's images get a number, not their name.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::hint::black_box;

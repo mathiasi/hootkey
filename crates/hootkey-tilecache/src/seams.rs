@@ -146,9 +146,9 @@ pub(crate) fn join_pieces(
     // cut it on fewer sides.
     let mut better: Vec<Vec<usize>> = Vec::new();
     let screen = Rect::new(0, 0, monitor.0, monitor.1);
-    // The tiles that overlap the one at hand: at most eight in a grid, or a
-    // few more at its shifted last row and column. What lies in it can be in
-    // no others, and asking every tile about every detection was most of the
+    // The tiles that overlap the one at hand: eight inside a grid, and up to
+    // 15 near its shifted last row and column. What lies in it can be in no
+    // others, and asking every tile about every detection was most of the
     // join's time on a large monitor (#91).
     let mut near: Vec<usize> = Vec::new();
     for (t, td) in tiles.iter().enumerate() {
@@ -529,12 +529,17 @@ mod tests {
 
     #[test]
     fn boxes_over_every_seam_of_a_grid_come_back_whole() {
-        // The last row and column are shifted back, so more tiles overlap
-        // there than elsewhere.
-        let size = (1000, 700);
+        // The columns start at 0, 224, 448, 672 and 688, the rows at 0, 224,
+        // 448 and 456. The last of each is shifted back so far that it
+        // overlaps the two before it, and its edge cuts boxes.
+        let size = (944, 712);
         let grid = crate::TileGrid::new(size, 256, 32).unwrap();
-        let boxes: Vec<Rect> = (0..700 / 30)
-            .flat_map(|r| (0..1000 / 60).map(move |c| Rect::new(c * 60, r * 30, 40, 20)))
+        let most = grid.tiles().map(|t| grid.tiles_overlapping(&t).count());
+        assert_eq!(most.max(), Some(16), "15 others, and itself");
+        let boxes: Vec<Rect> = (0..=712 - 20)
+            .step_by(30)
+            .flat_map(|y| (0..=944 - 40).step_by(60).map(move |x| (x, y)))
+            .map(|(x, y)| Rect::new(x, y, 40, 20))
             .collect();
         let found: Vec<(Rect, Vec<Detection>)> = grid
             .tiles()
