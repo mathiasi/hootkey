@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.4.2](https://github.com/mathiasi/hootkey/compare/v0.4.1...v0.4.2) (2026-12-19)
+
+
+### Bug Fixes
+
+* **a11y:** hidden web checkboxes get their drawn box on Windows ([#142](https://github.com/mathiasi/hootkey/issues/142)) ([973fbd8](https://github.com/mathiasi/hootkey/commit/973fbd81bee8e7cc6d62cbf655694ad3acc61f93))
+* **mac:** a lost key-up after Shift + Caps Lock no longer swallows the next Caps Lock press ([#138](https://github.com/mathiasi/hootkey/issues/138)) ([036a896](https://github.com/mathiasi/hootkey/commit/036a8961a8b9fd8ccfb8a487db4a06eb3f9580f4))
+* **mac:** a panic in an event tap lets the key through, and a click waits for the cursor ([#139](https://github.com/mathiasi/hootkey/issues/139)) ([32e5fd8](https://github.com/mathiasi/hootkey/commit/32e5fd849117c152c0330f1887a3829e2be986aa))
+* **win:** vision finds its graphics adapter again after a driver update ([#140](https://github.com/mathiasi/hootkey/issues/140)) ([5ca4936](https://github.com/mathiasi/hootkey/commit/5ca4936e6c288329ec11eb0b6ca02439ea36f189))
+* **win:** vision is tried again after it couldn't start with the hints ([#143](https://github.com/mathiasi/hootkey/issues/143)) ([fc995c6](https://github.com/mathiasi/hootkey/commit/fc995c6ad9378ce2fa12df0433f0bade465fde83))
+* **win:** vision's reads follow capture to another GPU ([#144](https://github.com/mathiasi/hootkey/issues/144)) ([2448834](https://github.com/mathiasi/hootkey/commit/2448834afb4beb51daba014d19aba99604b693dc))
+
 ## [0.4.1](https://github.com/mathiasi/hootkey/compare/v0.4.0...v0.4.1) (2026-12-19)
 
 
