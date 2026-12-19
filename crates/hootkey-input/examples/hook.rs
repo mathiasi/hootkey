@@ -174,7 +174,10 @@ fn main() {
             }
             Ok(HookEvent::Key(k)) => {
                 println!("  {:?} with {:?}", k.key, k.modifiers);
-                grabbed_at = Some(Instant::now());
+                // Not a key that was on its way when Esc released the grab.
+                if grabbed_at.is_some() {
+                    grabbed_at = Some(Instant::now());
+                }
                 if k.key == PhysicalKey::Escape {
                     release(&keyboard, "Esc");
                     grabbed_at = None;
