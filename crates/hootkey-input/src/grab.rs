@@ -9,7 +9,8 @@
 //! - A key whose key-down was swallowed also has its repeats and its key-up
 //!   swallowed, even after the grab ends. So no app sees a key go up that it
 //!   never saw go down, and a held key doesn't start typing into the app
-//!   once the grab ends.
+//!   once the grab ends. Only a hook that fails gives them up
+//!   ([`GrabState::let_go`]).
 //! - A key that went down *before* the grab (typically the hotkey's own
 //!   modifiers) has its key-up let through, so the app doesn't see it stuck.
 //! - Reported modifiers are only those pressed during the grab. The hotkey's
@@ -114,6 +115,17 @@ impl GrabState {
         // The same room to spare as `REPEATS_WITHIN` leaves.
         let within = slowest.saturating_add(Duration::from_secs(2));
         self.repeats_within = within.max(REPEATS_WITHIN);
+    }
+
+    /// Ends the grab and forgets the swallowed keys, for a hook that failed
+    /// on an event and lets it through. The key it was for may be one of
+    /// them, and its release then has to reach the app too, or the app would
+    /// see it stuck. The app sees the others' releases as well, which does
+    /// nothing there, and the repeats of one that is still held, which types.
+    pub fn let_go(&mut self) {
+        self.grabbed.store(false, Ordering::Release);
+        self.held.clear();
+        self.disguise.clear();
     }
 
     /// Whether a key-down at `now` can be the repeat of a key that last went
@@ -769,6 +781,25 @@ mod tests {
         assert_eq!(*asked.borrow(), []);
         s.on_key(key(CAPS, true), ask);
         assert_eq!(*asked.borrow(), [ModifierKey::LeftShift]);
+    }
+
+    #[test]
+    fn a_hook_that_lets_go_keeps_no_key_from_the_apps() {
+        let mut s = state();
+        down(&mut s, CTRL);
+        down(&mut s, ALT);
+        down(&mut s, SPACE);
+        down(&mut s, SHIFT);
+        // The hook failed on this one, and let it through.
+        assert!(reported_key(down(&mut s, A)).is_some());
+        s.let_go();
+        assert!(!s.is_grabbed());
+        for held in [A, SHIFT, SPACE, ALT, CTRL] {
+            assert_eq!(up(&mut s, held), Decision::Pass, "{held:#x}");
+        }
+        assert_eq!(down(&mut s, A), Decision::Pass);
+        // The next hotkey grabs again.
+        assert!(is_hotkey(hotkey(&mut s)));
     }
 
     #[test]

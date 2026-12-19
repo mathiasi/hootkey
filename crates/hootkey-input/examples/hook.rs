@@ -20,7 +20,12 @@
 //! On the Mac, built as an app with `scripts/mac-build.sh --bundle` and
 //! allowed under Accessibility:
 //!
-//!   hook [seconds]   (default 30, at most 55)
+//!   hook [seconds] [panic]   (default 30, at most 55)
+//!
+//! With `panic`, the tap's callback panics at every second key it reports
+//! (#93): Caps Lock grabs, and the next key panics. That key is let through
+//! to the app in front, and the grab ends. Were it Caps Lock's turn, it would
+//! do nothing.
 //!
 //! The same, without tones; Caps Lock is F18 while it runs (D-072), and is
 //! put back when it ends. A guard, this example started again in a process
@@ -42,6 +47,7 @@ fn main() {
 #[cfg(target_os = "macos")]
 fn main() {
     use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc::{RecvTimeoutError, channel};
     use std::time::{Duration, Instant};
 
@@ -58,9 +64,10 @@ fn main() {
         return;
     }
 
-    let seconds: u64 = std::env::args()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
+    let seconds: u64 = args
+        .iter()
+        .skip(1)
+        .find_map(|s| s.parse().ok())
         .unwrap_or(30)
         .clamp(1, 55);
     // The watchdog: if this process still runs 5 s after its time, it is
@@ -81,7 +88,18 @@ fn main() {
         return;
     }
 
-    let mut keyboard = match MacKeyboard::new() {
+    let keyboard = if args.iter().skip(1).any(|a| a == "panic") {
+        println!("the tap's callback will panic at every second key");
+        // The waker runs in the callback, after each key is reported.
+        let reported = AtomicU64::new(0);
+        MacKeyboard::with_waker(move || {
+            let before = reported.fetch_add(1, Ordering::Relaxed);
+            assert!(before.is_multiple_of(2), "forced, to try what the tap does");
+        })
+    } else {
+        MacKeyboard::new()
+    };
+    let mut keyboard = match keyboard {
         Ok(k) => k,
         Err(e) => {
             eprintln!("{e}");
@@ -125,6 +143,7 @@ fn main() {
         }
     };
     println!("tap running for {seconds} s; press Caps Lock");
+    let grab = keyboard.grab_release();
 
     let release = |keyboard: &MacKeyboard, why: &str| {
         keyboard.set_grabbed(false);
@@ -155,7 +174,10 @@ fn main() {
             }
             Ok(HookEvent::Key(k)) => {
                 println!("  {:?} with {:?}", k.key, k.modifiers);
-                grabbed_at = Some(Instant::now());
+                // Not a key that was on its way when Esc released the grab.
+                if grabbed_at.is_some() {
+                    grabbed_at = Some(Instant::now());
+                }
                 if k.key == PhysicalKey::Escape {
                     release(&keyboard, "Esc");
                     grabbed_at = None;
@@ -167,6 +189,10 @@ fn main() {
         }
         if grabbed_at.is_some_and(|t| t.elapsed() > Duration::from_secs(10)) {
             release(&keyboard, "10 s without a key");
+            grabbed_at = None;
+        }
+        if grabbed_at.is_some() && !grab.is_grabbed() {
+            println!("released (by the tap itself, as after a panic)");
             grabbed_at = None;
         }
         if mac::secure_input() != secure {

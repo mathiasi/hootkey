@@ -506,14 +506,17 @@ where
     }
 
     pub fn handle(&mut self, event: HookEvent) -> Result<Outcome, EngineError> {
+        let invoking = matches!(event, HookEvent::Hotkey { .. });
         let result = match event {
             HookEvent::Hotkey { at } => self.invoke(at),
             HookEvent::Key(k) if k.down => self.key(k.key, k.modifiers),
             HookEvent::Key(_) => Ok(Outcome::Ignored),
             HookEvent::Mouse { at } => Ok(self.mouse(at)),
         };
-        // A failed invoke must never leave the keyboard swallowing keys.
-        if result.is_err() {
+        // A failed invoke must never leave the keyboard swallowing keys. A
+        // failed action let go of it before it began, and a hotkey pressed
+        // meanwhile may have grabbed it again since.
+        if result.is_err() && (invoking || self.is_showing()) {
             self.finish();
         }
         result
@@ -838,6 +841,7 @@ where
         let back = (self.config.actions.restore_cursor && action != Action::Move)
             .then(|| self.parts.injector.cursor().ok())
             .flatten();
+        // A move that fails gives no click, which could land anywhere.
         self.parts.injector.move_to(at)?;
         match action {
             Action::Click => self.parts.injector.click(MouseButton::Left, 1)?,
@@ -845,8 +849,11 @@ where
             Action::DoubleClick => self.parts.injector.click(MouseButton::Left, 2)?,
             Action::Move => {}
         }
-        if let Some(back) = back {
-            self.parts.injector.move_to(back)?;
+        // The action is done, wherever the cursor is now.
+        if let Some(back) = back
+            && let Err(e) = self.parts.injector.move_to(back)
+        {
+            tracing::warn!("the cursor wasn't put back after the click: {e}");
         }
         Ok(Outcome::Clicked {
             at,

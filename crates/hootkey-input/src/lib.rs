@@ -27,6 +27,7 @@ pub enum MouseButton {
 
 pub trait InputInjector: Send {
     fn cursor(&self) -> Result<GlobalPoint, InputError>;
+    /// After an error, a click could land anywhere, so don't send one.
     fn move_to(&mut self, to: GlobalPoint) -> Result<(), InputError>;
     fn click(&mut self, button: MouseButton, count: u8) -> Result<(), InputError>;
 }
@@ -116,6 +117,10 @@ pub enum InputError {
     /// see keys or send clicks.
     #[error("Hootkey isn't allowed under Privacy & Security, Accessibility")]
     NotAllowed,
+    /// macOS: the cursor wasn't where it was sent in time. It may still get
+    /// there, or the user's mouse took it elsewhere.
+    #[error("the cursor didn't get to where it was sent in time")]
+    CursorNotThere,
     #[error("the keyboard hook is already running")]
     AlreadyStarted,
     /// macOS: Caps Lock couldn't be mapped to F18, which a hotkey with Caps

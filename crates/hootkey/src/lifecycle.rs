@@ -77,6 +77,8 @@ impl<T> Lifecycle<T> {
                 | Outcome::NoMatch
                 | Outcome::Clicked { .. }
                 | Outcome::Stale { .. })
+                // With hints up, only a key's action can fail.
+                | Err(_)
         );
         if typed && let Some(p) = &mut self.pending {
             p.invoke.keys += 1;
@@ -404,6 +406,15 @@ mod tests {
         ] {
             assert_eq!(name(Ok(goes_on)), None, "{goes_on:?}");
         }
+    }
+
+    #[test]
+    fn a_label_whose_click_failed_counts_as_typed() {
+        let mut app = app(1);
+        app.press(PhysicalKey::CapsLock);
+        let failed = EngineError::Input(InputError::CursorNotThere);
+        assert_eq!(app.invoke.handled(&Err(failed)), Some(Ending::Error));
+        assert_eq!(app.invoke.pending().unwrap().invoke.keys, 1);
     }
 
     #[test]

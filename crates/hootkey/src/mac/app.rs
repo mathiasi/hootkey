@@ -859,8 +859,8 @@ impl App {
     }
 
     /// Hints are up, but the keyboard isn't grabbed: the watchdog released
-    /// it while the main thread hung, or Accessibility went. Keys reach the
-    /// apps again, so the hints go too.
+    /// it while the main thread hung, Accessibility went, or the tap's
+    /// callback panicked. Keys reach the apps again, so the hints go too.
     fn released(&mut self) {
         if self.running.as_ref().is_some_and(|r| !r.grab.is_grabbed())
             && self.take_down(Ending::Released)
