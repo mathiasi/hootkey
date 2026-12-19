@@ -62,7 +62,9 @@ impl Walker {
         super::uia::Query::new(connection, transaction).map(Self)
     }
 
-    /// Each element with its UI Automation control type ID.
+    /// Each element with its UI Automation control type ID. A tiny
+    /// clickable one has the box around it instead, where it can
+    /// ([`crate::clickable::grow_tiny`]).
     pub fn walk(&self, key: isize) -> Result<Vec<(RawElement, i32)>, WalkError> {
         self.0.walk_typed(desk::hwnd(key))
     }

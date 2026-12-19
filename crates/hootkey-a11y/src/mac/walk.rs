@@ -435,7 +435,7 @@ fn walk_with(
             visit,
         }));
     }
-    clickable::grow_tiny(&mut out.raw, &places);
+    clickable::grow_tiny(&mut out.raw, &places, clip);
     out.messages = ax::messages() - messages;
     Ok(out)
 }

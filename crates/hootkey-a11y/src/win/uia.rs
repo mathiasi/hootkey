@@ -150,19 +150,7 @@ impl Query {
             .element_from_handle(Handle::from(hwnd))
             .map_err(fail)?;
         let root = root.build_updated_cache(&self.cache).map_err(fail)?;
-        let mut found = Vec::new();
-        let mut stack = vec![(root, None)];
-        while let Some((el, parent)) = stack.pop() {
-            let mut holder = parent;
-            if let Some(read) = read(&el, parent) {
-                if !read.raw.bounds.is_empty() {
-                    holder = Some(found.len());
-                }
-                found.push(read);
-            }
-            let children = cached_children(&el).map_err(fail)?;
-            stack.extend(children.into_iter().rev().map(|child| (child, holder)));
-        }
+        let found = flatten(root, read, cached_children).map_err(fail)?;
         Ok(settle(&found))
     }
 }
@@ -178,9 +166,61 @@ struct Read {
     parent: Option<usize>,
 }
 
+impl Read {
+    /// `raw` as the app gives it. What isn't in the walk is no control that
+    /// a tiny one has to mind, and no tiny one to grow.
+    fn new(raw: RawElement, control_type: i32, walked: bool, parent: Option<usize>) -> Self {
+        let raw = if walked {
+            raw
+        } else {
+            RawElement {
+                kind: Kind::Other,
+                has_action: false,
+                ..raw
+            }
+        };
+        Self {
+            raw,
+            control_type,
+            walked,
+            parent,
+        }
+    }
+}
+
+/// The tree from `root` down, each element before those inside it. One that
+/// can't be read is left out, but not those inside it.
+fn flatten<E>(
+    root: E,
+    read: impl Fn(&E, Option<usize>) -> Option<Read>,
+    children: impl Fn(&E) -> uiautomation::Result<Vec<E>>,
+) -> uiautomation::Result<Vec<Read>> {
+    let mut found: Vec<Read> = Vec::new();
+    let mut stack = vec![(root, None)];
+    while let Some((el, parent)) = stack.pop() {
+        let mut holder = parent;
+        if let Some(read) = read(&el, parent) {
+            if !read.raw.bounds.is_empty() {
+                holder = Some(found.len());
+            }
+            found.push(read);
+        }
+        stack.extend(
+            children(&el)?
+                .into_iter()
+                .rev()
+                .map(|child| (child, holder)),
+        );
+    }
+    Ok(found)
+}
+
 /// The walk: the elements that belong to it, the tiny ones among them
-/// grown to what holds them.
+/// grown to what holds them. The first is the window itself.
 fn settle(found: &[Read]) -> Vec<(RawElement, i32)> {
+    let window = found
+        .first()
+        .map_or_else(ScreenRect::default, |r| r.raw.bounds);
     let mut raw: Vec<RawElement> = found.iter().map(|r| r.raw).collect();
     let places: Vec<Place> = found
         .iter()
@@ -189,7 +229,7 @@ fn settle(found: &[Read]) -> Vec<(RawElement, i32)> {
             tiny: clickable::is_tiny(&r.raw.bounds),
         })
         .collect();
-    clickable::grow_tiny(&mut raw, &places);
+    clickable::grow_tiny(&mut raw, &places, window);
     raw.into_iter()
         .zip(found)
         .filter(|(_, r)| r.walked)
@@ -222,23 +262,13 @@ fn read(el: &UIElement, parent: Option<usize>) -> Option<Read> {
         cached_bool(el, UIProperty::IsControlElement) && !cached_bool(el, UIProperty::IsOffscreen);
     let raw = RawElement {
         bounds: ScreenRect::new(r.get_left(), r.get_top(), r.get_right(), r.get_bottom()),
-        // What isn't in the walk is no control a tiny one has to mind.
-        kind: if walked {
-            control_type::kind(control_type)
-        } else {
-            Kind::Other
-        },
+        kind: control_type::kind(control_type),
         enabled: cached_bool(el, UIProperty::IsEnabled),
         // Whether an interactive element has an action of its own decides
         // the double hints (D-040).
-        has_action: walked && PATTERNS.iter().any(|&p| cached_bool(el, p)),
+        has_action: PATTERNS.iter().any(|&p| cached_bool(el, p)),
     };
-    Some(Read {
-        raw,
-        control_type,
-        walked,
-        parent,
-    })
+    Some(Read::new(raw, control_type, walked, parent))
 }
 
 #[cfg(test)]
@@ -252,17 +282,13 @@ mod tests {
         (left, top, w, h): (i32, i32, i32, i32),
         parent: Option<usize>,
     ) -> Read {
-        Read {
-            raw: RawElement {
-                bounds: ScreenRect::new(left, top, left + w, top + h),
-                kind: control_type::kind(control_type),
-                enabled: true,
-                has_action: false,
-            },
-            control_type,
-            walked: true,
-            parent,
-        }
+        let raw = RawElement {
+            bounds: ScreenRect::new(left, top, left + w, top + h),
+            kind: control_type::kind(control_type),
+            enabled: true,
+            has_action: false,
+        };
+        Read::new(raw, control_type, true, parent)
     }
 
     fn acts(mut read: Read) -> Read {
@@ -270,12 +296,9 @@ mod tests {
         read
     }
 
-    /// As `read` gives an element that isn't a control element.
-    fn only_holds(mut read: Read) -> Read {
-        read.raw.kind = Kind::Other;
-        read.raw.has_action = false;
-        read.walked = false;
-        read
+    /// The same, but no control element.
+    fn only_holds(read: Read) -> Read {
+        Read::new(read.raw, read.control_type, false, read.parent)
     }
 
     /// What Chrome 159 gave at 100% for a row that takes clicks, with a
@@ -310,6 +333,64 @@ mod tests {
         let items = clickable::clickable(&raw, ScreenRect::new(0, 0, 1000, 900));
         let roles: Vec<Role> = items.iter().map(|i| i.role).collect();
         assert_eq!(roles, [Role::Other, Role::CheckBox, Role::Link]);
+    }
+
+    #[test]
+    fn a_button_that_is_no_control_element_is_no_rival() {
+        let mut found = row();
+        // Beside the checkbox, in its box, with an action.
+        found[3] = only_holds(acts(el(control_type::BUTTON, (41, 186, 20, 23), Some(1))));
+        let walk = settle(&found);
+        assert_eq!(walk.len(), 3);
+        assert_eq!(walk[1].0.bounds, ScreenRect::new(41, 186, 63, 209));
+    }
+
+    /// A node of a tree to flatten: its left edge, which tells it from the
+    /// others; its width; and what is inside it.
+    struct Node(i32, i32, Vec<Node>);
+
+    #[test]
+    fn a_tree_comes_flat_in_its_order_and_each_knows_its_holder() {
+        const UNREADABLE: i32 = -1;
+        let tree = Node(
+            0,
+            100,
+            vec![
+                Node(10, 20, vec![Node(11, 5, vec![]), Node(12, 5, vec![])]),
+                // Without an area, so what is inside it is held by the root.
+                Node(30, 0, vec![Node(31, 5, vec![])]),
+                Node(40, UNREADABLE, vec![Node(41, 5, vec![])]),
+                Node(50, 20, vec![]),
+            ],
+        );
+        let read = |n: &&Node, parent| {
+            (n.1 != UNREADABLE).then(|| el(control_type::PANE, (n.0, 0, n.1, 10), parent))
+        };
+        let found = flatten(&tree, read, |n| Ok(n.2.iter().collect())).unwrap();
+        let got: Vec<(i32, Option<i32>)> = found
+            .iter()
+            .map(|r| {
+                let holder = r.parent.map(|p| found[p].raw.bounds.left);
+                (r.raw.bounds.left, holder)
+            })
+            .collect();
+        let want = [
+            (0, None),
+            (10, Some(0)),
+            (11, Some(10)),
+            (12, Some(10)),
+            (30, Some(0)),
+            (31, Some(0)),
+            (41, Some(0)),
+            (50, Some(0)),
+        ];
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn a_tree_whose_children_cannot_be_read_is_an_error() {
+        let fails = |_: &()| Err(uiautomation::Error::new(-1, "gone"));
+        assert!(flatten((), |(), _| None, fails).is_err());
     }
 
     #[test]
