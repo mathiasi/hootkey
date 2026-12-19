@@ -326,8 +326,14 @@ pub const TINY_CLIMB: usize = 3;
 pub struct Place {
     /// The nearest element above it in the walk with an area, by index.
     pub parent: Option<usize>,
-    /// Its own frame, before clipping, is under [`TINY`] on both sides.
+    /// Its own frame, before clipping, is tiny ([`is_tiny`]).
     pub tiny: bool,
+}
+
+/// Whether an element's own frame is under [`TINY`] on both sides. One
+/// without an area isn't tiny: it isn't drawn at all.
+pub fn is_tiny(frame: &ScreenRect) -> bool {
+    !frame.is_empty() && frame.width() < i64::from(TINY) && frame.height() < i64::from(TINY)
 }
 
 fn counts(e: &RawElement) -> bool {
@@ -777,6 +783,15 @@ mod tests {
 
     fn place(parent: Option<usize>, tiny: bool) -> Place {
         Place { parent, tiny }
+    }
+
+    #[test]
+    fn only_a_small_frame_with_an_area_is_tiny() {
+        assert!(is_tiny(&ScreenRect::new(40, 185, 41, 187)));
+        assert!(is_tiny(&ScreenRect::new(0, 0, 3, 3)));
+        assert!(!is_tiny(&ScreenRect::new(0, 0, 4, 3)));
+        assert!(!is_tiny(&ScreenRect::new(0, 0, 3, 4)));
+        assert!(!is_tiny(&ScreenRect::new(5, 5, 5, 5)));
     }
 
     #[test]

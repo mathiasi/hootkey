@@ -46,8 +46,8 @@ pub fn windows() -> Vec<Window> {
         .collect()
 }
 
-/// Walks windows with the provider's query: one `FindAll` over the
-/// window's subtree for control elements that aren't off screen.
+/// Walks windows with the provider's query: one `BuildUpdatedCache` over
+/// the window's subtree, for the control elements that aren't off screen.
 pub struct Walker(super::uia::Query);
 
 impl fmt::Debug for Walker {

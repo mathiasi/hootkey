@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The per-window query from the M1 plan and Spike C: one
-//! `FindAllBuildCache` over the window's subtree for control elements that
-//! are not off-screen, caching only what deciding "clickable" needs, and no
-//! live element references (element mode "none").
+//! The per-window query: one `BuildUpdatedCache` over the window's subtree
+//! for the elements that are not off-screen, caching only what deciding
+//! "clickable" needs, and no live element references (element mode "none").
+//! A walk is the control elements among them, as from the flat
+//! `FindAllBuildCache` of the M1 plan and Spike C. The tree also says what
+//! holds each one, which a tiny target needs ([`clickable::grow_tiny`]),
+//! and Chromium answers it in about half the time (docs/plans/M3.md, step
+//! 6).
 
 #![allow(
     unsafe_code,
@@ -12,7 +16,7 @@
 use std::marker::PhantomData;
 use std::time::Duration;
 
-use uiautomation::core::{UIAutomation, UICacheRequest, UICondition, UIElement};
+use uiautomation::core::{UIAutomation, UICacheRequest, UIElement};
 use uiautomation::types::{ElementMode, Handle, TreeScope, UIProperty};
 use uiautomation::variants::Variant;
 use windows::Win32::Foundation::HWND;
@@ -24,7 +28,7 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::core::Interface;
 
-use crate::clickable::{RawElement, control_type};
+use crate::clickable::{self, Kind, Place, RawElement, control_type};
 use crate::geom::ScreenRect;
 
 const PATTERNS: [UIProperty; 4] = [
@@ -86,7 +90,6 @@ fn client(connection: Duration, transaction: Duration) -> windows::core::Result<
 pub struct Query {
     ua: UIAutomation,
     cache: UICacheRequest,
-    condition: UICondition,
 }
 
 fn ms(d: Duration) -> u32 {
@@ -107,6 +110,8 @@ impl Query {
             UIProperty::BoundingRectangle,
             UIProperty::ControlType,
             UIProperty::IsEnabled,
+            UIProperty::IsControlElement,
+            UIProperty::IsOffscreen,
         ]
         .into_iter()
         .chain(PATTERNS)
@@ -114,21 +119,19 @@ impl Query {
             cache.add_property(p).map_err(s)?;
         }
         cache.set_element_mode(ElementMode::None).map_err(s)?;
-        let control = ua
-            .create_property_condition(UIProperty::IsControlElement, Variant::from(true), None)
-            .map_err(s)?;
+        cache.set_tree_scope(TreeScope::Subtree).map_err(s)?;
+        // Not only control elements: the box around a page's hidden
+        // checkbox isn't one in Chrome.
         let onscreen = ua
             .create_property_condition(UIProperty::IsOffscreen, Variant::from(false), None)
             .map_err(s)?;
-        let condition = ua.create_and_condition(control, onscreen).map_err(s)?;
-        Ok(Self {
-            ua,
-            cache,
-            condition,
-        })
+        cache.set_tree_filter(onscreen).map_err(s)?;
+        Ok(Self { ua, cache })
     }
 
-    /// Every on-screen control element of the window, as plain data.
+    /// Every on-screen control element of the window, as plain data, in
+    /// tree order: each before those inside it. A tiny clickable one has
+    /// the box around it instead, where it can ([`clickable::grow_tiny`]).
     pub fn walk(&self, hwnd: HWND) -> Result<Vec<RawElement>, WalkError> {
         Ok(self.walk_typed(hwnd)?.into_iter().map(|(e, _)| e).collect())
     }
@@ -146,10 +149,60 @@ impl Query {
             .ua
             .element_from_handle(Handle::from(hwnd))
             .map_err(fail)?;
-        let found = root
-            .find_all_build_cache(TreeScope::Subtree, &self.condition, &self.cache)
-            .map_err(fail)?;
-        Ok(found.iter().filter_map(raw).collect())
+        let root = root.build_updated_cache(&self.cache).map_err(fail)?;
+        let mut found = Vec::new();
+        let mut stack = vec![(root, None)];
+        while let Some((el, parent)) = stack.pop() {
+            let mut holder = parent;
+            if let Some(read) = read(&el, parent) {
+                if !read.raw.bounds.is_empty() {
+                    holder = Some(found.len());
+                }
+                found.push(read);
+            }
+            let children = cached_children(&el).map_err(fail)?;
+            stack.extend(children.into_iter().rev().map(|child| (child, holder)));
+        }
+        Ok(settle(&found))
+    }
+}
+
+/// One element of the window's tree.
+struct Read {
+    raw: RawElement,
+    control_type: i32,
+    /// A control element on screen, so one of the walk's. The others only
+    /// hold those.
+    walked: bool,
+    /// The nearest element above it with an area, by index.
+    parent: Option<usize>,
+}
+
+/// The walk: the elements that belong to it, the tiny ones among them
+/// grown to what holds them.
+fn settle(found: &[Read]) -> Vec<(RawElement, i32)> {
+    let mut raw: Vec<RawElement> = found.iter().map(|r| r.raw).collect();
+    let places: Vec<Place> = found
+        .iter()
+        .map(|r| Place {
+            parent: r.parent,
+            tiny: clickable::is_tiny(&r.raw.bounds),
+        })
+        .collect();
+    clickable::grow_tiny(&mut raw, &places);
+    raw.into_iter()
+        .zip(found)
+        .filter(|(_, r)| r.walked)
+        .map(|(raw, r)| (raw, r.control_type))
+        .collect()
+}
+
+/// An element without children has a null array for them, which the
+/// bindings give as an error without a code.
+fn cached_children(el: &UIElement) -> uiautomation::Result<Vec<UIElement>> {
+    match el.get_cached_children() {
+        Err(e) if e.code() == 0 => Ok(Vec::new()),
+        children => children,
     }
 }
 
@@ -160,17 +213,124 @@ fn cached_bool(el: &UIElement, p: UIProperty) -> bool {
         .unwrap_or(false)
 }
 
-fn raw(el: &UIElement) -> Option<(RawElement, i32)> {
+/// Reads from the cache alone, so without a call into the app.
+fn read(el: &UIElement, parent: Option<usize>) -> Option<Read> {
     let r = el.get_cached_bounding_rectangle().ok()?;
     let control_type = el.get_cached_control_type().ok()? as i32;
-    // Read from the cache, so no call into the app: whether an interactive
-    // element has an action of its own decides the double hints (D-040).
-    let has_action = PATTERNS.iter().any(|&p| cached_bool(el, p));
+    // The root comes whether or not it passes the filter.
+    let walked =
+        cached_bool(el, UIProperty::IsControlElement) && !cached_bool(el, UIProperty::IsOffscreen);
     let raw = RawElement {
         bounds: ScreenRect::new(r.get_left(), r.get_top(), r.get_right(), r.get_bottom()),
-        kind: control_type::kind(control_type),
+        // What isn't in the walk is no control a tiny one has to mind.
+        kind: if walked {
+            control_type::kind(control_type)
+        } else {
+            Kind::Other
+        },
         enabled: cached_bool(el, UIProperty::IsEnabled),
-        has_action,
+        // Whether an interactive element has an action of its own decides
+        // the double hints (D-040).
+        has_action: walked && PATTERNS.iter().any(|&p| cached_bool(el, p)),
     };
-    Some((raw, control_type))
+    Some(Read {
+        raw,
+        control_type,
+        walked,
+        parent,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use hootkey_core::Role;
+
+    use super::*;
+
+    fn el(
+        control_type: i32,
+        (left, top, w, h): (i32, i32, i32, i32),
+        parent: Option<usize>,
+    ) -> Read {
+        Read {
+            raw: RawElement {
+                bounds: ScreenRect::new(left, top, left + w, top + h),
+                kind: control_type::kind(control_type),
+                enabled: true,
+                has_action: false,
+            },
+            control_type,
+            walked: true,
+            parent,
+        }
+    }
+
+    fn acts(mut read: Read) -> Read {
+        read.raw.has_action = true;
+        read
+    }
+
+    /// As `read` gives an element that isn't a control element.
+    fn only_holds(mut read: Read) -> Read {
+        read.raw.kind = Kind::Other;
+        read.raw.has_action = false;
+        read.walked = false;
+        read
+    }
+
+    /// What Chrome 159 gave at 100% for a row that takes clicks, with a
+    /// hidden checkbox, the label that draws its box, and a link
+    /// (docs/plans/M3.md, step 6).
+    fn row() -> Vec<Read> {
+        use control_type::{CHECK_BOX, GROUP, HYPERLINK};
+        vec![
+            acts(el(GROUP, (41, 167, 938, 62), None)),
+            only_holds(el(GROUP, (41, 186, 22, 23), Some(0))),
+            acts(el(CHECK_BOX, (40, 185, 1, 2), Some(1))),
+            only_holds(el(GROUP, (41, 186, 20, 23), Some(1))),
+            acts(el(HYPERLINK, (75, 189, 69, 17), Some(0))),
+        ]
+    }
+
+    #[test]
+    fn a_hidden_checkbox_takes_the_box_that_is_no_control_element() {
+        let walk = settle(&row());
+        let types: Vec<i32> = walk.iter().map(|(_, t)| *t).collect();
+        assert_eq!(
+            types,
+            [
+                control_type::GROUP,
+                control_type::CHECK_BOX,
+                control_type::HYPERLINK
+            ]
+        );
+        assert_eq!(walk[1].0.bounds, ScreenRect::new(41, 186, 63, 209));
+
+        let raw: Vec<RawElement> = walk.iter().map(|(e, _)| *e).collect();
+        let items = clickable::clickable(&raw, ScreenRect::new(0, 0, 1000, 900));
+        let roles: Vec<Role> = items.iter().map(|i| i.role).collect();
+        assert_eq!(roles, [Role::Other, Role::CheckBox, Role::Link]);
+    }
+
+    #[test]
+    fn an_element_without_an_area_stays_without_one() {
+        let mut found = row();
+        found[2].raw.bounds = ScreenRect::new(41, 186, 41, 186);
+        assert_eq!(
+            settle(&found)[1].0.bounds,
+            ScreenRect::new(41, 186, 41, 186)
+        );
+    }
+
+    #[test]
+    fn hidden_inputs_that_share_a_box_keep_their_own() {
+        use control_type::{GROUP, RADIO_BUTTON};
+        let found = [
+            only_holds(el(GROUP, (41, 664, 200, 31), None)),
+            acts(el(RADIO_BUTTON, (60, 673, 1, 2), Some(0))),
+            acts(el(RADIO_BUTTON, (140, 673, 1, 2), Some(0))),
+        ];
+        let bounds: Vec<ScreenRect> = settle(&found).iter().map(|(e, _)| e.bounds).collect();
+        assert_eq!(bounds, [found[1].raw.bounds, found[2].raw.bounds]);
+    }
 }

@@ -382,10 +382,7 @@ fn walk_with(
             });
             places.push(Place {
                 parent: p.parent,
-                tiny: node.rect.is_some_and(|r| {
-                    r.width() < i64::from(clickable::TINY)
-                        && r.height() < i64::from(clickable::TINY)
-                }),
+                tiny: node.rect.is_some_and(|r| clickable::is_tiny(&r)),
             });
             if p.depth > 0 {
                 out.area = Some(union(out.area, bounds));
