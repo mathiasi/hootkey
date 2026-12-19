@@ -46,7 +46,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hootkey_core::{Monitor, Point, Rect, Timestamp};
-use hootkey_vision::{Detection, TileImage, Wanted};
+use hootkey_vision::{Detection, DetectionKind, TileImage, Wanted};
 
 use crate::seams::{self, Piece, TileDetections};
 use crate::{TileError, TileGrid, pixels};
@@ -747,9 +747,11 @@ impl TileCache {
         self.tiles[id.0].results.first().map(|e| e.hash)
     }
 
-    /// Every tile's current result as one list, joined at the seams, in the
-    /// monitor's logical pixels. Dirty tiles give their last result, and
-    /// blind ones none. It is joined again only after that changed.
+    /// The elements in every tile's current result as one list, joined at
+    /// the seams, in the monitor's logical pixels. Words aren't joined: no
+    /// hint is made of one, and they are more than half of what is found
+    /// (#91). Dirty tiles give their last result, and blind ones none. It is
+    /// joined again only after that changed.
     pub fn joined(&mut self) -> Arc<[Detection]> {
         if self.rejoin {
             let (joined, pieces) = self.join(|_, _| true);
@@ -760,7 +762,7 @@ impl TileCache {
         Arc::clone(&self.joined)
     }
 
-    /// The detections that `keep` takes, asked with each one's tile and its
+    /// The elements that `keep` takes, asked with each one's tile and its
     /// place there, joined at the seams.
     fn join(&self, keep: impl Fn(usize, usize) -> bool) -> (Vec<Detection>, Vec<Piece>) {
         let tiles: Vec<TileDetections<'_>> = self
@@ -774,12 +776,14 @@ impl TileCache {
                 },
             })
             .collect();
-        seams::join_pieces(self.logical, &tiles, keep)
+        seams::join_pieces(self.logical, &tiles, |t, k| {
+            tiles[t].detections[k].kind == DetectionKind::Element && keep(t, k)
+        })
     }
 
     /// [`TileCache::joined`] without what is `gone`, and what that left out
-    /// of it. `gone` is asked of each detection of each tile that isn't
-    /// clean, with the detection in the monitor's logical pixels. A clean
+    /// of it. `gone` is asked of each element of each tile that isn't
+    /// clean, with the element in the monitor's logical pixels. A clean
     /// tile's are of what is on screen, so they always stay.
     ///
     /// One joined from several is clicked in its own middle, so each of
@@ -800,7 +804,10 @@ impl TileCache {
                 Some(e) if !t.blind && t.since.is_some() => e
                     .detections
                     .iter()
-                    .map(|d| gone(TileId(i), &on_monitor(d, &t.bounds)))
+                    .map(|d| {
+                        d.kind == DetectionKind::Element
+                            && gone(TileId(i), &on_monitor(d, &t.bounds))
+                    })
                     .collect(),
                 _ => Vec::new(),
             })
