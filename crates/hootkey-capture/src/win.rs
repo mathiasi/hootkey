@@ -14,7 +14,7 @@
 //!   to staging, and maps without it. The overlay makes another device after
 //!   a GPU reset, and its readers move to it at their next read. While the
 //!   device a reader was given is lost, or on another GPU than the shadow, it
-//!   reads on one of its own.
+//!   reads on one of its own. The read that finds the loss fails.
 //! - **Access lost** (a lock, UAC, a mode change), whatever error
 //!   `AcquireNextFrame` gives: the duplication is dropped and opened again,
 //!   every 20 ms for half a second and then every 250 ms ([`crate::Retry`]),
