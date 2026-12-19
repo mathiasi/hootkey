@@ -330,8 +330,8 @@ pub struct Place {
     pub parent: Option<usize>,
     /// Its own frame, before clipping, is tiny ([`is_tiny`]).
     pub tiny: bool,
-    /// It cuts off what is inside it: a page, or something that scrolls or
-    /// hides what doesn't fit.
+    /// It cuts off what is inside it: a page, or something that scrolls. On
+    /// Windows also what hides the part that doesn't fit.
     pub cuts: bool,
 }
 
@@ -446,11 +446,11 @@ pub fn grow_tiny(raw: &mut [RawElement], places: &[Place], window: ScreenRect) {
             }
             let rival = raw.iter().enumerate().any(|(j, o)| {
                 let (x, y) = o.bounds.center();
-                let small = places.get(j).is_some_and(|p| p.tiny) || as_small(&o.bounds, &e.bounds);
                 rivals(o)
                     && !chain.contains(&j)
                     && !inside(&held, &o.bounds)
-                    && (held.contains(x, y) || (small && is_below(places, j, a)))
+                    && (held.contains(x, y)
+                        || (as_small(&o.bounds, &e.bounds) && is_below(places, j, a)))
             });
             if !rival && held.area() < quarter && !is_cut(raw, places, a) {
                 grown.push((i, held));
@@ -1082,8 +1082,8 @@ mod tests {
 
     #[test]
     fn an_input_just_over_the_limit_shares_the_box_too() {
-        // A list on a page zoomed to 300%: rounding makes the first input
-        // 3×3 and the second 3×4, both left of the box.
+        // A list on a zoomed page: rounding makes the first input 3×3 and
+        // the second 3×4, both left of the box.
         let mut raw = [
             el(ct::GROUP, 120, 300, 420, 434),
             el(ct::CHECK_BOX, 117, 297, 120, 300),

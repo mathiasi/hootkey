@@ -5,8 +5,7 @@
 //! A walk is the control elements among them, as from the flat
 //! `FindAllBuildCache` of the M1 plan and Spike C. The tree also says what
 //! holds each one, which a tiny target needs ([`clickable::grow_tiny`]),
-//! and Chromium answers it in under two thirds of the time
-//! (docs/plans/M3.md, step 6).
+//! and it took less time (docs/plans/M3.md, step 6).
 
 #![allow(
     unsafe_code,
