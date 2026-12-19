@@ -23,12 +23,13 @@
 //!   the calibration's channel ([`GazeControl::calibrate`]). No estimate is
 //!   published. The session's lock and sleep still pause it.
 //! - **Lost:** no camera matches, it can't be opened, another app is
-//!   reading it (D-063), a read fails, or the models don't load. Tried
-//!   again after [`Timing::retry_first`], doubling up to
-//!   [`Timing::retry_max`]. A read that gives no frame for
-//!   [`Timing::stall`] is ended, and the camera closed and tried again.
-//!   A close that hangs holds the thread: no other camera is opened, and
-//!   on shows Lost after the stall (D-071).
+//!   reading it (D-063), a read fails, or the models don't load. Or
+//!   `gaze.json` is there and can't be read just now, as while another
+//!   program holds it: the camera isn't opened for that. Tried again after
+//!   [`Timing::retry_first`], doubling up to [`Timing::retry_max`]. A read
+//!   that gives no frame for [`Timing::stall`] is ended, and the camera
+//!   closed and tried again. A close that hangs holds the thread: no other
+//!   camera is opened, and on shows Lost after the stall (D-071).
 //! - While off, paused or uncalibrated the thread waits on a condition
 //!   variable with no timeout: it uses no cycles until something changes.
 //! - **Once a minute,** while it is awake, a line in `hootkey.log`: frames
@@ -37,6 +38,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
@@ -46,7 +48,7 @@ use std::time::{Duration, Instant};
 
 use hootkey_core::{Monitor, MonitorId, Timestamp};
 
-use crate::calibration::{CalibratedMonitor, Calibration, calibrated_monitor};
+use crate::calibration::{CalibratedMonitor, Calibration, FileError, calibrated_monitor};
 use crate::camera::{Camera, CameraError, CameraInfo, pick_camera};
 use crate::face::{FaceShape, HeadPose};
 use crate::flow::CalibrationEvent;
@@ -56,7 +58,7 @@ use crate::pose;
 use crate::slot::Slot;
 use crate::stats::{Every, Minute};
 use crate::track::{Tracker, Tuning};
-use crate::{GazeEstimate, GazeRead, GazeSource, GazeStatus};
+use crate::{GazeEstimate, GazeRead, GazeSource, GazeStatus, Newest};
 
 /// The camera's assumed field of view across, degrees (D-066). The
 /// calibration file's version changes with it (D-067).
@@ -136,42 +138,68 @@ impl Timing {
 }
 
 /// Which frames the models run on: one every period, on a schedule, so a
-/// 30 fps camera averages 5 a second too. A frame up to a quarter period
-/// early or late keeps the schedule. A camera set to no more than one
-/// frame a period isn't scheduled: each of its frames is taken, whatever
-/// its jitter.
+/// 30 fps camera averages 5 a second too. The first frame within half a
+/// frame's time of when one is due is taken, or within a quarter period if
+/// that is longer: at 7.5 fps, 133 and 267 ms after the last by turns. A
+/// camera set to no more than one frame a period isn't scheduled: each of
+/// its frames is taken, whatever its jitter.
 #[derive(Debug)]
 struct Cadence {
     every: Duration,
+    /// How long before it is due a frame is taken.
+    early: Duration,
     due: Option<Instant>,
 }
 
 impl Cadence {
+    /// For a camera whose rate isn't known: a frame up to a quarter period
+    /// early is taken, as for one at 10 fps or more.
     fn new(every: Duration) -> Self {
-        Self { every, due: None }
+        Self {
+            every,
+            early: every / 4,
+            due: None,
+        }
     }
 
     /// For a camera set to `fps`.
     fn for_camera(every: Duration, fps: Option<f64>) -> Self {
+        let Some(fps) = fps.filter(|f| *f > 0.0) else {
+            return Self::new(every);
+        };
         // 1% over, for a rate Media Foundation gives as a ratio.
-        let slow = fps.is_some_and(|f| f > 0.0 && f * every.as_secs_f64() <= 1.01);
-        Self::new(if slow { Duration::ZERO } else { every })
+        if fps * every.as_secs_f64() <= 1.01 {
+            return Self::new(Duration::ZERO);
+        }
+        // With more than half a frame's time to go, the next frame is
+        // nearer. A quarter period at least, for the jitter of a camera
+        // that gives fewer frames than it is set to.
+        let frame = Duration::from_secs_f64(1.0 / fps);
+        let scheduled = Self::new(every);
+        Self {
+            early: scheduled.early.max(frame / 2),
+            ..scheduled
+        }
     }
 
     /// Whether the models run on a frame read at `now`.
     fn take(&mut self, now: Instant) -> bool {
-        let slack = self.every / 4;
-        if self.due.is_some_and(|due| now + slack < due) {
+        if self.due.is_some_and(|due| now + self.early < due) {
             return false;
         }
-        // The next is due a period after this one was. A frame later than
-        // the slack starts the schedule anew from itself, so the frames
+        // The next is due a period after this one was. The frame after one
+        // just too early is as late as that one was early, and a quarter
+        // period more is for jitter. A frame that needs some of that moves
+        // the schedule along: if it stayed halfway between two frames,
+        // jitter would pick the one before or after each due time. A frame
+        // later still starts the schedule anew from itself, so the frames
         // after it don't come in a burst.
-        let from = match self.due {
-            Some(due) if now <= due + slack => due,
-            _ => now,
-        };
-        self.due = Some(from + self.every);
+        let late = self.early + self.every / 4;
+        let next = now + self.every;
+        self.due = Some(match self.due {
+            Some(due) if now <= due + late => (due + self.every).max(next - self.early),
+            _ => next,
+        });
         true
     }
 }
@@ -257,28 +285,38 @@ fn want_code(w: Want) -> u8 {
     }
 }
 
-fn status_code(s: GazeStatus) -> u8 {
-    match s {
-        GazeStatus::Off => 0,
-        GazeStatus::Paused => 1,
-        GazeStatus::Starting => 2,
-        GazeStatus::Uncalibrated => 3,
-        GazeStatus::NoFace => 4,
-        GazeStatus::Tracking => 5,
-        GazeStatus::Lost => 6,
-    }
+/// The codes statuses cross threads as. Both ways and the test's list come
+/// from this one, so that none can miss a status: one left out of it doesn't
+/// build.
+macro_rules! status_codes {
+    ($($status:ident = $code:literal),+ $(,)?) => {
+        #[cfg(test)]
+        const STATUSES: &[GazeStatus] = &[$(GazeStatus::$status),+];
+
+        fn status_code(s: GazeStatus) -> u8 {
+            match s {
+                $(GazeStatus::$status => $code,)+
+            }
+        }
+
+        /// None for a number that is no status's code.
+        fn status_of(code: u8) -> Option<GazeStatus> {
+            match code {
+                $($code => Some(GazeStatus::$status),)+
+                _ => None,
+            }
+        }
+    };
 }
 
-fn status_of(code: u8) -> GazeStatus {
-    match code {
-        1 => GazeStatus::Paused,
-        2 => GazeStatus::Starting,
-        3 => GazeStatus::Uncalibrated,
-        4 => GazeStatus::NoFace,
-        5 => GazeStatus::Tracking,
-        6 => GazeStatus::Lost,
-        _ => GazeStatus::Off,
-    }
+status_codes! {
+    Off = 0,
+    Paused = 1,
+    Starting = 2,
+    Uncalibrated = 3,
+    NoFace = 4,
+    Tracking = 5,
+    Lost = 6,
 }
 
 /// The state's name in the log.
@@ -528,7 +566,9 @@ impl Shared {
     /// The thread's state as it set it, and for which activation.
     fn worker_status(&self) -> (u64, GazeStatus) {
         let packed = self.status.load(Ordering::Acquire);
-        (packed >> 8, status_of((packed & 0xff) as u8))
+        // Only a status's code is ever stored, so there always is one.
+        let s = status_of((packed & 0xff) as u8).unwrap_or(GazeStatus::Off);
+        (packed >> 8, s)
     }
 
     fn progress(&self) {
@@ -578,7 +618,11 @@ impl Shared {
             }
             // Switched on; the thread hasn't woken yet.
             GazeStatus::Off | GazeStatus::Paused => GazeStatus::Starting,
-            s => s,
+            GazeStatus::Starting
+            | GazeStatus::Uncalibrated
+            | GazeStatus::NoFace
+            | GazeStatus::Tracking
+            | GazeStatus::Lost => s,
         }
     }
 
@@ -598,12 +642,18 @@ impl Shared {
             tries += 1;
             let settled = status == after;
             if settled || tries == TRIES {
-                let sure = newest.is_some_and(|e| e.usable(at, self.min_confidence).is_some());
+                let tracking = settled && after == GazeStatus::Tracking;
+                let newest = match newest {
+                    None => Newest::None,
+                    Some(e) if tracking && e.usable(at, self.min_confidence).is_some() => {
+                        Newest::Usable(e)
+                    }
+                    Some(e) => Newest::Refused(e),
+                };
                 return GazeRead {
                     at,
                     status: after,
                     newest,
-                    usable: settled && after == GazeStatus::Tracking && sure,
                 };
             }
         }
@@ -845,6 +895,14 @@ enum Ended {
     ModelsFailed(String),
 }
 
+/// Why there is no tracker.
+enum NoTracker {
+    /// No calibration fits, until something changes.
+    Uncalibrated(String),
+    /// The file couldn't be read this time. The next try may read it.
+    Unread(String),
+}
+
 /// The camera's [`Wake`](crate::camera::Wake), in the control while the
 /// thread reads it, so a change ends the read's wait at once (D-071).
 /// Taken out when the read ends, before the camera closes.
@@ -1061,32 +1119,52 @@ impl<P: Platform> Worker<P> {
 
     /// The tracker for this camera and these monitors, if a calibration
     /// fits them.
-    fn tracker(&mut self, camera: &CameraInfo, monitors: &[Monitor]) -> Result<Tracker, String> {
+    fn tracker(&mut self, camera: &CameraInfo, monitors: &[Monitor]) -> Result<Tracker, NoTracker> {
         let path = &self.config.calibration;
         let calibration = match Calibration::load(path) {
             Ok(Some(c)) => c,
             Ok(None) => {
-                return Err(format!(
+                return Err(NoTracker::Uncalibrated(format!(
                     "no calibration yet ({} isn't there)",
                     path.display()
-                ));
+                )));
             }
-            Err(e) => return Err(e.to_string()),
+            Err(e) => {
+                let why = e.to_string();
+                return Err(match e {
+                    // Invalid data is a file that was read, and isn't text.
+                    FileError::Io(e) if e.kind() != io::ErrorKind::InvalidData => {
+                        NoTracker::Unread(why)
+                    }
+                    _ => NoTracker::Uncalibrated(why),
+                });
+            }
         };
         // Every monitor must be known: one left out could be one the
         // calibration never saw.
         let mut now: Vec<(MonitorId, CalibratedMonitor)> = Vec::with_capacity(monitors.len());
         for m in monitors {
             let Some(device) = self.platform.monitor_device(m) else {
-                return Err(format!(
+                return Err(NoTracker::Uncalibrated(format!(
                     "monitor {} ({}) has no device ID, so no calibration can be for it",
                     m.id.0, m.name
-                ));
+                )));
             };
             now.push((m.id, calibrated_monitor(device, m)));
         }
         tracker_for(&calibration, &camera.id, &now, &self.config.tuning)
-            .map_err(|why| format!("the calibration doesn't fit: {why}"))
+            .map_err(|why| NoTracker::Uncalibrated(format!("the calibration doesn't fit: {why}")))
+    }
+
+    /// How a try ends without a tracker, for the control at `generation`.
+    fn without_tracker(&mut self, why: NoTracker, generation: u64) -> Ended {
+        match why {
+            NoTracker::Uncalibrated(why) => {
+                self.say(GazeStatus::Uncalibrated, why);
+                Ended::Uncalibrated(generation)
+            }
+            NoTracker::Unread(why) => Ended::Lost(why),
+        }
     }
 
     /// The camera is lost before it was read: the calibration, if any, is
@@ -1121,10 +1199,7 @@ impl<P: Platform> Worker<P> {
             }
             None => match self.tracker(&camera, monitors) {
                 Ok(t) => Sink::Track(Box::new(t)),
-                Err(why) => {
-                    self.say(GazeStatus::Uncalibrated, why);
-                    return Ended::Uncalibrated(generation);
-                }
+                Err(why) => return self.without_tracker(why, generation),
             },
         };
         self.set_status(GazeStatus::Starting);
@@ -1254,10 +1329,7 @@ impl<P: Platform> Worker<P> {
                 match (&mut sink, snap.want) {
                     (Sink::Track(tracker), Want::Run) => match self.tracker(info, &snap.monitors) {
                         Ok(t) => **tracker = t,
-                        Err(why) => {
-                            self.say(GazeStatus::Uncalibrated, why);
-                            return Ended::Uncalibrated(snap.generation);
-                        }
+                        Err(why) => return self.without_tracker(why, snap.generation),
                     },
                     // The same calibration goes on; a new one starts afresh.
                     (Sink::Calibrate(n), Want::Calibrate) if snap.calibrating == Some(*n) => {}

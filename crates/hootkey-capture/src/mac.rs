@@ -28,14 +28,14 @@
     reason = "ScreenCaptureKit's classes and completion handlers, Core Media's attachments, Core Video's pixel buffers and the host clock"
 )]
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained};
-use hootkey_core::{Monitor, MonitorId, Rect, Timestamp};
+use hootkey_core::{Monitor, MonitorId, Rect, Timestamp, space};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
@@ -78,29 +78,63 @@ const STOPPED: Duration = Duration::from_secs(2);
 const SLICE: Duration = Duration::from_millis(50);
 
 /// What macOS said when something was really tried, since this app started.
-static TRIED: Tried = Tried(AtomicU8::new(Tried::NOTHING));
-/// A [`look`] is waiting for its answer.
-static LOOKING: AtomicBool = AtomicBool::new(false);
+static TRIED: Tried = Tried(Mutex::new(None));
+/// The [`look`] that waits for its answer.
+static LOOKING: Looking = Looking(Mutex::new(None));
 
-/// The newest real answer about Screen Recording.
-struct Tried(AtomicU8);
+/// The newest real answer about Screen Recording, and when it was asked for.
+///
+/// Newest by the question, not by the answer: macOS's answers can take
+/// seconds, and a late one to an older question says nothing about a switch
+/// or a stream since.
+struct Tried(Mutex<Option<(Instant, bool)>>);
 
 impl Tried {
-    const NOTHING: u8 = 0;
-    const YES: u8 = 1;
-    const NO: u8 = 2;
+    fn newest(&self) -> MutexGuard<'_, Option<(Instant, bool)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
-    fn note(&self, yes: bool) {
-        let answer = if yes { Self::YES } else { Self::NO };
-        self.0.store(answer, Ordering::Release);
+    /// The answer to what was asked at `asked`.
+    fn note(&self, asked: Instant, yes: bool) {
+        let mut newest = self.newest();
+        if newest.is_none_or(|(at, _)| at <= asked) {
+            *newest = Some((asked, yes));
+        }
     }
 
     /// The newest answer, or `at_start`'s if nothing was tried.
     fn or(&self, at_start: impl FnOnce() -> bool) -> bool {
-        match self.0.load(Ordering::Acquire) {
-            Self::YES => true,
-            Self::NO => false,
-            _ => at_start(),
+        let newest = *self.newest();
+        newest.map_or_else(at_start, |(_, yes)| yes)
+    }
+}
+
+/// Lets one look ask at a time, known by when it asked. One without an
+/// answer for [`ANSWER`] is given up on: macOS may keep its handler and never
+/// call it, and then no look would ask again until a restart.
+struct Looking(Mutex<Option<Instant>>);
+
+impl Looking {
+    fn asked(&self) -> MutexGuard<'_, Option<Instant>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether a look may ask at `now`. If so, it's the one that waits.
+    fn begin(&self, now: Instant) -> bool {
+        let mut asked = self.asked();
+        if asked.is_some_and(|at| now.duration_since(at) < ANSWER) {
+            return false;
+        }
+        *asked = Some(now);
+        true
+    }
+
+    /// The look that asked at `at` is over. One that was given up on leaves
+    /// the one after it waiting.
+    fn end(&self, at: Instant) {
+        let mut asked = self.asked();
+        if *asked == Some(at) {
+            *asked = None;
         }
     }
 }
@@ -113,23 +147,24 @@ pub fn allowed() -> bool {
 
 /// Asks macOS what can be captured, so that [`allowed`] knows about a change
 /// in System Settings. It doesn't wait for the answer, and does nothing while
-/// an earlier one is still to come.
+/// an earlier one is still to come, unless that is overdue.
 ///
 /// Only for an app that macOS lists under Screen Recording, as it does after
 /// [`ask`] or a refused stream: then it answers without a question, also when
 /// the answer is no. An app that isn't listed makes it ask the user.
 pub fn look() {
     /// Goes with the handler, whether or not that was ever called.
-    struct Waiting;
+    struct Waiting(Instant);
     impl Drop for Waiting {
         fn drop(&mut self) {
-            LOOKING.store(false, Ordering::Release);
+            LOOKING.end(self.0);
         }
     }
-    if LOOKING.swap(true, Ordering::AcqRel) {
+    let now = Instant::now();
+    if !LOOKING.begin(now) {
         return;
     }
-    let waiting = Waiting;
+    let waiting = Waiting(now);
     ask_for_content(move |_| {
         let _ = &waiting;
     });
@@ -206,12 +241,12 @@ fn end_of(e: &NSError) -> End {
     }
 }
 
-/// [`end_of`], for an error that just came: a missing permission is news for
-/// [`allowed`].
-fn ended(e: &NSError) -> End {
+/// [`end_of`], for the answer to what was asked at `asked`: a missing
+/// permission is news for [`allowed`].
+fn ended(e: &NSError, asked: Instant) -> End {
     let end = end_of(e);
     if matches!(end, End::Refused(Refusal::NotAllowed, _)) {
-        TRIED.note(false);
+        TRIED.note(asked, false);
     }
     end
 }
@@ -219,18 +254,18 @@ fn ended(e: &NSError) -> End {
 /// Asks what can be captured now, and passes the answer on from one of the
 /// framework's threads. Either way it's news for [`allowed`].
 fn ask_for_content(answered: impl Fn(Result<Retained<SCShareableContent>, End>) + 'static) {
+    let asked = Instant::now();
     let handler = RcBlock::new(
         move |content: *mut SCShareableContent, error: *mut NSError| {
             // SAFETY: both are null or valid for the length of the call.
             let result = unsafe {
                 Retained::retain(content).ok_or_else(|| {
-                    error
-                        .as_ref()
-                        .map_or(End::Failed("no content to capture".into()), ended)
+                    let none = End::Failed("no content to capture".into());
+                    error.as_ref().map_or(none, |e| ended(e, asked))
                 })
             };
             if result.is_ok() {
-                TRIED.note(true);
+                TRIED.note(asked, true);
             }
             answered(result);
         },
@@ -442,7 +477,7 @@ impl Stream {
                     SCStreamOutputType::Screen,
                     Some(&queue),
                 )
-                .map_err(|e| ended(&e))?;
+                .map_err(|e| ended(&e, Instant::now()))?;
             stream
         };
         Ok(Self {
@@ -458,10 +493,11 @@ impl Stream {
     /// Asks the stream to start as `run`, without waiting for it.
     fn start(&self, run: Run, inbox: Arc<Inbox<Surface>>) {
         self.run.store(run.0, Ordering::Release);
+        let asked = Instant::now();
         let handler = RcBlock::new(move |error: *mut NSError| {
             // SAFETY: null, or valid for the length of the call.
             if let Some(e) = unsafe { error.as_ref() } {
-                inbox.end(run, ended(e));
+                inbox.end(run, ended(e, asked));
             }
         });
         // SAFETY: the handler only uses what it is passed.
@@ -571,7 +607,8 @@ define_class!(
         #[unsafe(method(stream:didStopWithError:))]
         fn did_stop(&self, _: &SCStream, error: &NSError) {
             let ivars = self.ivars();
-            ivars.inbox.end(ivars.run(), ended(error));
+            // It ran until now.
+            ivars.inbox.end(ivars.run(), ended(error, Instant::now()));
         }
     }
 );
@@ -591,7 +628,7 @@ struct Info {
     /// When it was put on screen, in the host clock's ticks.
     ticks: Option<i64>,
     /// Grown by [`GROW`]; `None` if it doesn't say.
-    dirty: Option<Vec<Rect>>,
+    dirty: Option<Vec<Rect<space::Image>>>,
 }
 
 impl Info {
@@ -627,7 +664,7 @@ impl Info {
 }
 
 /// The dirty rects of an image of `size`, or `None` if one can't be read.
-fn dirty_rects(list: &CFType, size: (u32, u32)) -> Option<Vec<Rect>> {
+fn dirty_rects(list: &CFType, size: (u32, u32)) -> Option<Vec<Rect<space::Image>>> {
     let list = list.downcast_ref::<CFArray>()?;
     // SAFETY: an array of Core Foundation objects.
     let list = unsafe { &*(&raw const *list).cast::<CFArray<CFType>>() };
@@ -829,12 +866,64 @@ mod tests {
     /// In a running app, macOS goes on giving the answer from its start.
     #[test]
     fn a_real_try_counts_for_more_than_the_answer_at_the_start() {
-        let tried = Tried(AtomicU8::new(Tried::NOTHING));
+        let tried = Tried(Mutex::new(None));
+        let start = Instant::now();
         assert!(tried.or(|| true) && !tried.or(|| false));
-        tried.note(true);
+        tried.note(start, true);
         assert!(tried.or(|| false));
-        tried.note(false);
+        tried.note(start + SLICE, false);
         assert!(!tried.or(|| true));
+    }
+
+    /// Else a given-up look's no, after a newer one's yes, would count as a
+    /// refused stream, and its yes would hide one.
+    #[test]
+    fn a_late_answer_to_an_older_question_does_not_count() {
+        let first = Instant::now();
+        let second = first + ANSWER;
+        for newer in [true, false] {
+            let tried = Tried(Mutex::new(None));
+            tried.note(second, newer);
+            tried.note(first, !newer);
+            assert_eq!(tried.or(|| !newer), newer);
+        }
+    }
+
+    /// Where macOS always takes longer than a look is waited for, a newer
+    /// look has asked by then.
+    #[test]
+    fn a_late_answer_counts_until_a_newer_question_has_one() {
+        let tried = Tried(Mutex::new(None));
+        let first = Instant::now();
+        tried.note(first, true);
+        assert!(tried.or(|| false));
+        tried.note(first + ANSWER, false);
+        assert!(!tried.or(|| true));
+    }
+
+    #[test]
+    fn one_look_asks_at_a_time() {
+        let looking = Looking(Mutex::new(None));
+        let start = Instant::now();
+        assert!(looking.begin(start));
+        assert!(!looking.begin(start + SLICE));
+        looking.end(start);
+        assert!(looking.begin(start + SLICE));
+    }
+
+    #[test]
+    fn a_look_that_is_never_answered_is_given_up_on() {
+        let looking = Looking(Mutex::new(None));
+        let first = Instant::now();
+        let second = first + ANSWER;
+        assert!(looking.begin(first));
+        assert!(!looking.begin(second - SLICE));
+        assert!(looking.begin(second));
+        // The first one's answer, after all.
+        looking.end(first);
+        assert!(!looking.begin(second + SLICE));
+        looking.end(second);
+        assert!(looking.begin(second + SLICE));
     }
 
     #[test]
@@ -844,7 +933,7 @@ mod tests {
         let list: &CFType = list.as_ref();
         assert_eq!(
             dirty_rects(list, (100, 50)),
-            Some(vec![Rect::new(9, 19, 32, 31), Rect::new(0, 0, 6, 6)])
+            Some(vec![Rect::at(9, 19, 32, 31), Rect::at(0, 0, 6, 6)])
         );
     }
 

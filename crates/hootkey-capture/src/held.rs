@@ -28,7 +28,7 @@
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use hootkey_core::{MonitorId, Rect, Timestamp};
+use hootkey_core::{MonitorId, Rect, Timestamp, space};
 
 use crate::rects::{around, clip};
 use crate::{
@@ -60,7 +60,7 @@ impl Rows<'_> {
     /// wants of it. A row is in a memory page of its own, so reading the
     /// areas one by one touches each page again for every area across it:
     /// in Spike L that took twice as long as copying the box around them.
-    fn copy(&self, areas: &[Rect], out: &mut PixelBuffer) -> bool {
+    fn copy(&self, areas: &[Rect<space::Image>], out: &mut PixelBuffer) -> bool {
         let Some(all) = around(areas) else {
             return true;
         };
@@ -135,12 +135,12 @@ pub(crate) trait Source: Send {
 enum Change {
     #[default]
     Nothing,
-    Rects(Vec<Rect>),
+    Rects(Vec<Rect<space::Image>>),
     Whole,
 }
 
 impl Change {
-    fn add(&mut self, dirty: Option<Vec<Rect>>) {
+    fn add(&mut self, dirty: Option<Vec<Rect<space::Image>>>) {
         let Some(mut dirty) = dirty else {
             *self = Self::Whole;
             return;
@@ -227,7 +227,7 @@ impl<I: Image> Inbox<I> {
 
     /// A frame of `run`, put on screen at `at`, that changed `dirty`; `None`
     /// if the system didn't say what changed.
-    pub fn frame(&self, run: Run, image: I, at: Timestamp, dirty: Option<Vec<Rect>>) {
+    pub fn frame(&self, run: Run, image: I, at: Timestamp, dirty: Option<Vec<Rect<space::Image>>>) {
         let mut mail = self.mail();
         if mail.run != Some(run) {
             return;
@@ -338,7 +338,7 @@ pub(crate) struct HeldStream<S: Source> {
     /// When the last image was put on screen.
     shown_at: Timestamp,
     first_image: Duration,
-    dirty: Vec<Rect>,
+    dirty: Vec<Rect<space::Image>>,
 }
 
 impl<S: Source> HeldStream<S> {
@@ -517,7 +517,7 @@ impl<S: Source> MonitorStream for HeldStream<S> {
                     self.dirty = match change {
                         Change::Rects(rects) => rects,
                         Change::Whole | Change::Nothing => {
-                            vec![Rect::new(0, 0, size.0, size.1)]
+                            vec![Rect::at(0, 0, size.0, size.1)]
                         }
                     };
                     return Ok(Some(Frame {
@@ -556,11 +556,15 @@ impl<S: Source> MonitorStream for HeldStream<S> {
 struct HeldReader<I> {
     inbox: Arc<Inbox<I>>,
     /// The areas of a read, clipped to the image.
-    wanted: Vec<Rect>,
+    wanted: Vec<Rect<space::Image>>,
 }
 
 impl<I: Image> PixelReader for HeldReader<I> {
-    fn read(&mut self, areas: &[Rect], out: &mut PixelBuffer) -> Result<Timestamp, CaptureError> {
+    fn read(
+        &mut self,
+        areas: &[Rect<space::Image>],
+        out: &mut PixelBuffer,
+    ) -> Result<Timestamp, CaptureError> {
         out.clear();
         let Shown { image, at } = self.inbox.drawn().ok_or(CaptureError::NoImage)?;
         let size = image.size();
@@ -724,34 +728,34 @@ mod tests {
         }
 
         /// A frame of the newest run, at `at`.
-        fn send(&self, tint: u8, at: u64, dirty: Option<Vec<Rect>>) {
+        fn send(&self, tint: u8, at: u64, dirty: Option<Vec<Rect<space::Image>>>) {
             let image = Picture::new(SIZE, tint);
             self.inbox
                 .frame(self.stream.run, image, Timestamp(at), dirty);
         }
 
         /// The next frame's time and dirty rects.
-        fn next(&mut self, timeout: Duration) -> Option<(u64, Vec<Rect>)> {
+        fn next(&mut self, timeout: Duration) -> Option<(u64, Vec<Rect<space::Image>>)> {
             let f = self.stream.next_frame(timeout).unwrap();
             f.map(|f| (f.presented_at.0, f.dirty.to_vec()))
         }
 
-        fn read(&self, areas: &[Rect]) -> Result<(u64, PixelBuffer), CaptureError> {
+        fn read(&self, areas: &[Rect<space::Image>]) -> Result<(u64, PixelBuffer), CaptureError> {
             let mut out = PixelBuffer::default();
             let at = self.stream.reader()?.read(areas, &mut out)?;
             Ok((at.0, out))
         }
     }
 
-    fn whole() -> Vec<Rect> {
-        vec![Rect::new(0, 0, SIZE.0, SIZE.1)]
+    fn whole() -> Vec<Rect<space::Image>> {
+        vec![Rect::at(0, 0, SIZE.0, SIZE.1)]
     }
 
     #[test]
     fn the_first_image_is_all_dirty_and_later_ones_say_what_changed() {
         let mut s = Setup::new();
         assert_eq!(s.next(NOW), None);
-        let spot = Rect::new(1, 2, 3, 4);
+        let spot = Rect::at(1, 2, 3, 4);
         s.send(0, 5, Some(vec![spot]));
         assert_eq!(s.next(SOON), Some((5, whole())));
         s.send(0, 6, Some(vec![spot]));
@@ -762,7 +766,7 @@ mod tests {
     #[test]
     fn frames_that_come_between_two_calls_are_added_up() {
         let mut s = Setup::running();
-        let (a, b) = (Rect::new(0, 0, 5, 5), Rect::new(9, 9, 5, 5));
+        let (a, b) = (Rect::at(0, 0, 5, 5), Rect::at(9, 9, 5, 5));
         s.send(0, 2, Some(vec![a]));
         s.send(0, 3, Some(vec![b]));
         assert_eq!(s.next(SOON), Some((3, vec![a, b])));
@@ -771,7 +775,7 @@ mod tests {
 
     /// The tint of the image readers get, and when it was shown.
     fn seen(s: &Setup) -> (u8, u64) {
-        let (at, out) = s.read(&[Rect::new(0, 0, 1, 1)]).unwrap();
+        let (at, out) = s.read(&[Rect::at(0, 0, 1, 1)]).unwrap();
         (out.get(0).unwrap().bgra[2], at)
     }
 
@@ -803,7 +807,7 @@ mod tests {
     fn too_many_rects_count_as_the_whole_screen() {
         let mut s = Setup::running();
         for i in 0..=MAX_RECTS {
-            s.send(0, i as u64, Some(vec![Rect::new(0, 0, 1, 1)]));
+            s.send(0, i as u64, Some(vec![Rect::at(0, 0, 1, 1)]));
         }
         assert_eq!(s.next(SOON), Some((MAX_RECTS as u64, whole())));
     }
@@ -812,9 +816,9 @@ mod tests {
     fn an_image_of_another_size_is_all_dirty() {
         let mut s = Setup::running();
         let image = Picture::new((8, 6), 0);
-        let spot = Some(vec![Rect::new(1, 1, 1, 1)]);
+        let spot = Some(vec![Rect::at(1, 1, 1, 1)]);
         s.inbox.frame(s.stream.run, image, Timestamp(2), spot);
-        assert_eq!(s.next(SOON), Some((2, vec![Rect::new(0, 0, 8, 6)])));
+        assert_eq!(s.next(SOON), Some((2, vec![Rect::at(0, 0, 8, 6)])));
     }
 
     #[test]
@@ -827,7 +831,7 @@ mod tests {
             assert!(matches!(s.read(&whole()), Err(CaptureError::NoImage)));
             s.stream.switch().set_open(true);
             assert_eq!(s.next(NOW), None);
-            s.send(0, 9, Some(vec![Rect::new(1, 1, 1, 1)]));
+            s.send(0, 9, Some(vec![Rect::at(1, 1, 1, 1)]));
             assert_eq!(s.next(SOON), Some((9, whole())), "all dirty once back");
         }
         assert!(
@@ -864,7 +868,7 @@ mod tests {
             vec![Call::Start(1), Call::Forget, Call::Start(2)]
         );
         assert!(matches!(s.read(&whole()), Err(CaptureError::NoImage)));
-        s.send(0, 8, Some(vec![Rect::new(1, 1, 1, 1)]));
+        s.send(0, 8, Some(vec![Rect::at(1, 1, 1, 1)]));
         assert_eq!(s.next(SOON), Some((8, whole())));
     }
 
@@ -1043,7 +1047,7 @@ mod tests {
     }
 
     /// What `area` of a picture holds.
-    fn pixels(area: Rect, tint: u8) -> Vec<u8> {
+    fn pixels(area: Rect<space::Image>, tint: u8) -> Vec<u8> {
         (area.y..area.y + area.h as i32)
             .flat_map(|y| (area.x..area.x + area.w as i32).map(move |x| (x, y)))
             .flat_map(|(x, y)| [x as u8, y as u8, tint, 255])
@@ -1055,10 +1059,10 @@ mod tests {
         let s = Setup::running();
         // Two that overlap, one far from them, and the last row's end.
         let areas = [
-            Rect::new(3, 2, 8, 6),
-            Rect::new(9, 4, 8, 6),
-            Rect::new(0, 20, 4, 4),
-            Rect::new(36, 26, 4, 4),
+            Rect::at(3, 2, 8, 6),
+            Rect::at(9, 4, 8, 6),
+            Rect::at(0, 20, 4, 4),
+            Rect::at(36, 26, 4, 4),
         ];
         let (_, out) = s.read(&areas).unwrap();
         let got: Vec<_> = out.iter().map(|p| (p.area, p.bgra.to_vec())).collect();
@@ -1070,14 +1074,14 @@ mod tests {
         let s = Setup::running();
         let (at, out) = s
             .read(&[
-                Rect::new(-4, -4, 8, 8),
-                Rect::new(100, 0, 5, 5),
-                Rect::new(38, 28, 9, 9),
+                Rect::at(-4, -4, 8, 8),
+                Rect::at(100, 0, 5, 5),
+                Rect::at(38, 28, 9, 9),
             ])
             .unwrap();
-        let inside: Vec<Rect> = out.iter().map(|p| p.area).collect();
+        let inside: Vec<Rect<space::Image>> = out.iter().map(|p| p.area).collect();
         assert_eq!(at, 1);
-        assert_eq!(inside, [Rect::new(0, 0, 4, 4), Rect::new(38, 28, 2, 2)]);
+        assert_eq!(inside, [Rect::at(0, 0, 4, 4), Rect::at(38, 28, 2, 2)]);
         assert!(s.read(&[]).unwrap().1.is_empty());
     }
 

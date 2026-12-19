@@ -621,6 +621,7 @@ impl OverlayRenderer for MacOverlay {
             let _ = tx.send(Presented {
                 monitor,
                 at: Timestamp::now(),
+                drawn: true,
                 show: shows,
             });
         }

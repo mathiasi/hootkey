@@ -17,12 +17,14 @@ use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use enigo::{Button, Coordinate, Direction, Enigo, Mouse, Settings};
 use hootkey_core::{GlobalPoint, PhysicalKey, Timestamp};
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Accessibility::FILTERKEYS;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS,
     KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAP_VIRTUAL_KEY_TYPE, MAPVK_VK_TO_VSC_EX,
@@ -30,11 +32,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
-    HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
-    SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOWS_HOOK_ID, WM_APP,
-    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
-    WM_XBUTTONDOWN,
+    CallNextHookEx, DispatchMessageW, FKF_FILTERKEYSON, GetForegroundWindow, GetMessageW,
+    GetWindowThreadProcessId, HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP, MSG,
+    MSLLHOOKSTRUCT, PostThreadMessageW, SPI_GETFILTERKEYS, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SetWindowsHookExW, SystemParametersInfoW, TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WINDOWS_HOOK_ID, WM_APP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
+    WM_QUIT, WM_RBUTTONDOWN, WM_XBUTTONDOWN,
 };
 use windows::core::{Owned, PCWSTR};
 
@@ -227,8 +230,10 @@ impl KeyboardGrab for WinKeyboard {
             // The hooks go with it.
             post(tid, WM_QUIT);
             let _ = handle.join();
+            // Only here: without a thread, `HOOK` is empty or another
+            // instance's, as when `start` refused this one.
+            clear_hook();
         }
-        clear_hook();
         self.grabbed.store(false, Ordering::Release);
     }
 }
@@ -267,13 +272,17 @@ fn install_hook(id: WINDOWS_HOOK_ID, proc: HookProc) -> windows::core::Result<Ow
 /// This thread's message loop, until `WM_QUIT`. At [`MOUSE_ON`] or
 /// [`MOUSE_OFF`] the mouse hook is put in or taken out as the grab is now,
 /// whichever came: a release's `MOUSE_OFF` can come after the next hotkey's
-/// `MOUSE_ON`.
+/// `MOUSE_ON`. Filter Keys' repeat is read at each grab too, after the
+/// hotkey was handled, so it doesn't hold that up.
 fn message_loop() {
     let mut mouse: Option<Owned<HHOOK>> = None;
     let mut msg = MSG::default();
     // SAFETY: a valid out-pointer.
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
         if matches!(msg.message, MOUSE_ON | MOUSE_OFF) {
+            if msg.message == MOUSE_ON {
+                follow_filter_keys();
+            }
             if !is_grabbed() {
                 mouse = None;
             } else if mouse.is_none() {
@@ -287,6 +296,40 @@ fn message_loop() {
         // SAFETY: as above.
         unsafe { DispatchMessageW(&msg) };
     }
+}
+
+/// Tells the hook how slowly Filter Keys has held keys repeat now.
+fn follow_filter_keys() {
+    let mut keys = FILTERKEYS {
+        cbSize: size_of::<FILTERKEYS>() as u32,
+        ..FILTERKEYS::default()
+    };
+    // SAFETY: this action fills in a FILTERKEYS with its size set, which
+    // `keys` is. Nothing is changed.
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETFILTERKEYS,
+            keys.cbSize,
+            Some((&raw mut keys).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    if read.is_err() {
+        return;
+    }
+    let mut hook = HOOK.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(ctx) = hook.as_mut() {
+        ctx.state.set_slowest_repeat(slowest_repeat(&keys));
+    }
+}
+
+/// The longest Filter Keys waits between two key-downs of a held key. Zero
+/// if it is off, when the keyboard's own settings count.
+fn slowest_repeat(keys: &FILTERKEYS) -> Duration {
+    if keys.dwFlags & FKF_FILTERKEYSON == 0 {
+        return Duration::ZERO;
+    }
+    Duration::from_millis(u64::from(keys.iDelayMSec.max(keys.iRepeatMSec)))
 }
 
 fn thread_id() -> u32 {
@@ -591,6 +634,51 @@ mod tests {
         release.release();
         assert!(!keyboard.is_grabbed());
         assert!(!release.is_grabbed());
+    }
+
+    #[test]
+    fn filter_keys_slow_the_repeat_only_while_they_are_on() {
+        let mut keys = FILTERKEYS {
+            iDelayMSec: 5000,
+            iRepeatMSec: 700,
+            ..FILTERKEYS::default()
+        };
+        assert_eq!(slowest_repeat(&keys), Duration::ZERO);
+        keys.dwFlags = FKF_FILTERKEYSON;
+        assert_eq!(slowest_repeat(&keys), Duration::from_secs(5));
+        keys.iRepeatMSec = 8000;
+        assert_eq!(slowest_repeat(&keys), Duration::from_secs(8));
+    }
+
+    /// The only test that touches `HOOK`, which the whole process shares.
+    /// No hook is installed: the first keyboard is set up as `start` leaves
+    /// it, with a thread that has nothing to do, so no key is ever held up.
+    #[test]
+    fn a_refused_second_keyboard_leaves_the_running_hook_alone() {
+        let (events, _rx) = channel();
+        let mut running = WinKeyboard::new();
+        running.thread = Some((0, thread::spawn(|| {})));
+        running.grabbed.store(true, Ordering::Release);
+        *HOOK.lock().unwrap() = Some(HookContext {
+            state: GrabState::new(Hotkey::DEFAULT, running.grabbed.clone()),
+            events: events.clone(),
+            waker: None,
+        });
+
+        let mut second = WinKeyboard::new();
+        assert_eq!(
+            second.start(Hotkey::DEFAULT, events),
+            Err(InputError::AlreadyStarted)
+        );
+        second.stop();
+        drop(second);
+        // `is_grabbed` reads it through the running keyboard's context.
+        assert!(is_grabbed(), "the running hook's context is gone");
+        assert!(running.is_grabbed());
+
+        // Its own stop does clear it, so that another can start.
+        running.stop();
+        assert!(HOOK.lock().unwrap().is_none());
     }
 
     #[test]

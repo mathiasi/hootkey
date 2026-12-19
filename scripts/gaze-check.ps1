@@ -106,12 +106,18 @@ function Log-Length {
         try { $fs.Length } finally { $fs.Dispose() }
     } catch { [long]0 }
 }
-function Log-Since([long]$offset) {
-    $fs = [IO.File]::Open($invokes, 'Open', 'Read', 'ReadWrite')
+function Read-From([string]$path, [long]$offset) {
+    $fs = [IO.File]::Open($path, 'Open', 'Read', 'ReadWrite')
     try {
         [void]$fs.Seek($offset, 'Begin')
         ([IO.StreamReader]::new($fs)).ReadToEnd()
     } finally { $fs.Dispose() }
+}
+# The lines since the log was $offset long. A full one is renamed to
+# invokes.1.jsonl, and the next line starts a new, shorter one.
+function Log-Since([long]$offset) {
+    if ((Log-Length) -ge $offset) { return Read-From $invokes $offset }
+    (Read-From ([IO.Path]::ChangeExtension($invokes, '1.jsonl')) $offset) + (Read-From $invokes 0)
 }
 
 # The calibration and the switch, as far as files say.

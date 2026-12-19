@@ -13,6 +13,10 @@ publish.workspace = true
 # would; on Windows, `hootkey stall` does, for `win::STALL`. Never in a build
 # for use.
 stall = []
+# A test switch for a lost GPU device (#83), on Windows: `hootkey lose-device`
+# has the running Hootkey lose its overlays' devices, as a GPU reset would,
+# and nothing outside it. Never in a build for use.
+device-loss = ["hootkey-overlay/device-loss"]
 
 [dependencies]
 hootkey-capture.workspace = true

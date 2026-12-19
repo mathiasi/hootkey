@@ -29,6 +29,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::core::{Error, Interface, Result};
 
+use hootkey_core::space::Image;
 use hootkey_core::{Point, Rect};
 
 use crate::rects::Move;
@@ -298,7 +299,7 @@ pub fn release_sync(keyed: &IDXGIKeyedMutex, key: u64) {
     let _ = unsafe { keyed.ReleaseSync(key) };
 }
 
-fn as_box(r: &Rect) -> D3D11_BOX {
+fn as_box(r: &Rect<Image>) -> D3D11_BOX {
     D3D11_BOX {
         left: r.x as u32,
         top: r.y as u32,
@@ -322,7 +323,7 @@ pub fn copy_area(
     ctx: &ID3D11DeviceContext,
     to: &ID3D11Texture2D,
     from: &ID3D11Texture2D,
-    area: &Rect,
+    area: &Rect<Image>,
 ) {
     let (x, y) = (area.x as u32, area.y as u32);
     // SAFETY: textures of ctx's device, of one size and format; the box lies
@@ -381,16 +382,21 @@ pub struct Metadata {
     dirty: Vec<RECT>,
 }
 
-fn rect(r: &RECT) -> Rect {
+fn rect(r: &RECT) -> Rect<Image> {
     let w = u32::try_from(i64::from(r.right) - i64::from(r.left)).unwrap_or(0);
     let h = u32::try_from(i64::from(r.bottom) - i64::from(r.top)).unwrap_or(0);
-    Rect::new(r.left, r.top, w, h)
+    Rect::at(r.left, r.top, w, h)
 }
 
 impl Metadata {
     /// The held frame's move and dirty rects, as reported. False if they
     /// couldn't be read.
-    pub fn read(&mut self, held: &Held<'_>, moves: &mut Vec<Move>, dirty: &mut Vec<Rect>) -> bool {
+    pub fn read(
+        &mut self,
+        held: &Held<'_>,
+        moves: &mut Vec<Move>,
+        dirty: &mut Vec<Rect<Image>>,
+    ) -> bool {
         moves.clear();
         dirty.clear();
         let total = held.info.TotalMetadataBufferSize as usize;
@@ -410,7 +416,7 @@ impl Metadata {
         }
         let n = (used as usize / size_of::<DXGI_OUTDUPL_MOVE_RECT>()).min(cap);
         moves.extend(self.moves[..n].iter().map(|m| Move {
-            from: Point::new(m.SourcePoint.x, m.SourcePoint.y),
+            from: Point::at(m.SourcePoint.x, m.SourcePoint.y),
             to: rect(&m.DestinationRect),
         }));
 
@@ -481,7 +487,7 @@ pub fn try_map<'a>(
 impl Mapped<'_> {
     /// Copies `area`'s rows into `out`, packed. False, copying nothing, if
     /// the area isn't inside the texture or `out` has the wrong size.
-    pub fn copy_rows(&self, area: &Rect, out: &mut [u8]) -> bool {
+    pub fn copy_rows(&self, area: &Rect<Image>, out: &mut [u8]) -> bool {
         let row = area.w as usize * 4;
         let inside = area.x >= 0
             && area.y >= 0
@@ -518,4 +524,44 @@ pub fn counter() -> (i64, i64) {
     // SAFETY: a valid out-pointer.
     let _ = unsafe { QueryPerformanceCounter(&mut count) };
     (count, per_second)
+}
+
+/// For tests: Windows' software renderer, which every computer has.
+#[cfg(test)]
+pub fn software() -> IDXGIAdapter1 {
+    use windows::Win32::Graphics::Dxgi::IDXGIFactory4;
+
+    // SAFETY: plain creation call.
+    let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory1() }.unwrap();
+    // SAFETY: plain query on a live factory.
+    unsafe { factory.EnumWarpAdapter() }.unwrap()
+}
+
+/// For tests: a device as the overlay's is, with the lock of a Direct2D
+/// factory that draws on it.
+#[cfg(test)]
+pub fn drawn_device(adapter: &IDXGIAdapter1) -> (ID3D11Device, ID2D1Multithread) {
+    use windows::Win32::Graphics::Direct2D::{
+        D2D1_FACTORY_TYPE_MULTI_THREADED, D2D1CreateFactory, ID2D1Factory1,
+    };
+
+    let gpu = device(adapter).unwrap();
+    protect(&gpu.ctx).unwrap();
+    // SAFETY: plain creation call.
+    let factory: ID2D1Factory1 =
+        unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None) }.unwrap();
+    (gpu.device, factory.cast().unwrap())
+}
+
+/// For tests: puts `byte` everywhere in a shadow, as a captured frame would.
+#[cfg(test)]
+pub fn fill(ctx: &ID3D11DeviceContext, shadow: &SharedTexture, byte: u8) {
+    let (w, h) = shadow.size;
+    let pixels = vec![byte; (w * h * 4) as usize];
+    assert!(acquire_sync(&shadow.keyed, 0, 500).unwrap());
+    // SAFETY: a texture of ctx's device, held through its keyed mutex, and
+    // pixels for all of it with rows of `w * 4` bytes.
+    unsafe { ctx.UpdateSubresource(&shadow.texture, 0, None, pixels.as_ptr().cast(), w * 4, 0) };
+    release_sync(&shadow.keyed, 0);
+    flush(ctx);
 }

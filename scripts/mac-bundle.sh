@@ -5,7 +5,7 @@
 #
 # The app's name is the app path's, without .app: Hootkey.app is "Hootkey".
 # The version goes in Info.plist; without one, it is the workspace's, from
-# Cargo.toml. MACOSX_DEPLOYMENT_TARGET, 11.0 if unset, is the app's minimum
+# Cargo.toml. MACOSX_DEPLOYMENT_TARGET, 14.0 if unset, is the app's minimum
 # macOS. Anything at the app path is replaced.
 #
 # It doesn't sign the app. scripts/mac-build.sh signs it with the
@@ -71,7 +71,7 @@ cat >"$app/Contents/Info.plist" <<EOF
     <key>CFBundleVersion</key>
     <string>$version</string>
     <key>LSMinimumSystemVersion</key>
-    <string>${MACOSX_DEPLOYMENT_TARGET:-11.0}</string>
+    <string>${MACOSX_DEPLOYMENT_TARGET:-14.0}</string>
     <key>LSUIElement</key>
     <true/>
     $icon

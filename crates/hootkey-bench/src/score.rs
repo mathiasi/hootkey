@@ -5,13 +5,18 @@
 //!   target is an element M1 hints, smaller than a quarter of its window,
 //!   at least half of it showing, and at least 6 logical px each way.
 //! - **extras:** detections whose click point is in no element: neither a
-//!   target nor anything known under Hootkey's rule. These are the hints nobody
-//!   wants.
+//!   target nor anything known under Hootkey's rule. And each detection after
+//!   the first on the same element. These are the hints nobody wants.
+//!
+//! A detection is on one element, for the extras: the smallest target that
+//! holds its click point, or else the smallest known one. So hints on a
+//! button's icon and on its text are two on the button, but one on a row and
+//! one on a button in it are on an element each.
 //!
 //! A detection counts for the window that shows at its click point, and only
 //! that window's elements can be found by it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hootkey_core::Point;
 use hootkey_core::merge::VisionBox;
@@ -29,11 +34,12 @@ pub struct Score {
     pub found: usize,
     /// Element detections at or above the threshold.
     pub detections: usize,
+    /// Of those, in no element, or on one that has a detection already.
     pub extras: usize,
     pub words: usize,
     /// Detections the merge keeps: the hints vision would add.
     pub hints: usize,
-    /// Of those, in no element.
+    /// Of those, in no element, or on one that has a hint already.
     pub hint_extras: usize,
     /// Targets a kept hint's click point is in. Only a blind window's can
     /// be: elsewhere targets are known, so the merge drops what's on them.
@@ -81,6 +87,21 @@ fn inside(a: &Annotation, p: Point) -> bool {
     px >= x && px < x + w && py >= y && py < y + h
 }
 
+/// The element a detection is on, of those `on` says hold its click point,
+/// as its index in `anns`: the smallest target, or else the smallest known.
+fn element_at(
+    anns: &[&Annotation],
+    ds: &Dataset,
+    img: &Image,
+    on: impl Fn(&Annotation) -> bool,
+) -> Option<usize> {
+    anns.iter()
+        .enumerate()
+        .filter(|(_, a)| on(a) && is_element(a, ds, img))
+        .min_by_key(|(_, a)| (!is_target(a, ds, img), a.area))
+        .map(|(i, _)| i)
+}
+
 /// One image's score, and per window. `boxes` are the element detections
 /// in physical pixels, all of them; those under `threshold` are left out.
 /// `kept` indexes the merge's hints into `boxes`.
@@ -102,11 +123,6 @@ pub fn image(
         .iter()
         .copied()
         .filter(|a| is_target(a, ds, img))
-        .collect();
-    let elements: Vec<&Annotation> = anns
-        .iter()
-        .copied()
-        .filter(|a| is_element(a, ds, img))
         .collect();
     let owner_at = |p: Point| owner.get(p.x, p.y);
 
@@ -131,6 +147,12 @@ pub fn image(
             total.hint_found += 1;
         }
     }
+    // Whether a detection at `p` is an extra, given the elements `taken` by
+    // those before it.
+    let extra = |p: Point, taken: &mut BTreeSet<usize>| {
+        element_at(&anns, ds, img, |a| on(a, p)).is_none_or(|e| !taken.insert(e))
+    };
+    let mut taken = BTreeSet::new();
     for b in &shown {
         let Some(w) = owner_at(b.click_point) else {
             continue;
@@ -138,11 +160,12 @@ pub fn image(
         let s = per.entry(w).or_default();
         s.detections += 1;
         total.detections += 1;
-        if !elements.iter().any(|a| on(a, b.click_point)) {
+        if extra(b.click_point, &mut taken) {
             s.extras += 1;
             total.extras += 1;
         }
     }
+    let mut taken = BTreeSet::new();
     for &k in kept {
         let p = boxes[k].click_point;
         let Some(w) = owner_at(p) else {
@@ -151,7 +174,7 @@ pub fn image(
         let s = per.entry(w).or_default();
         s.hints += 1;
         total.hints += 1;
-        if !elements.iter().any(|a| on(a, p)) {
+        if extra(p, &mut taken) {
             s.hint_extras += 1;
             total.hint_extras += 1;
         }
@@ -267,5 +290,35 @@ mod tests {
         let (ds, img, owner) = setup(vec![ann(0, [10, 10, 40, 20], true, &[CHOSEN.key()])]);
         let (s, _) = image(&ds, &img, &owner, &[vb(20, 20)], &[0], 0, 0.5);
         assert_eq!((s.hint_found, s.hint_extras), (1, 0));
+    }
+
+    #[test]
+    fn each_detection_after_the_first_on_an_element_is_an_extra() {
+        // A button with a text of its own inside, and a text elsewhere.
+        let (ds, img, owner) = setup(vec![
+            ann(0, [10, 10, 60, 20], true, &[CHOSEN.key()]),
+            ann(0, [40, 12, 25, 16], false, &[CHOSEN.key()]),
+            ann(0, [100, 10, 60, 20], false, &[CHOSEN.key()]),
+        ]);
+        // On the button's icon, its text, and the icon again; then the text.
+        let boxes = [vb(20, 20), vb(50, 20), vb(22, 20), vb(110, 20), vb(140, 20)];
+        let (s, per) = image(&ds, &img, &owner, &boxes, &[0, 1, 3], 0, 0.5);
+        assert_eq!((s.found, s.detections, s.extras), (1, 5, 3));
+        assert_eq!((s.hint_found, s.hints, s.hint_extras), (1, 3, 1));
+        assert_eq!((per[&0].extras, per[&0].hint_extras), (3, 1));
+    }
+
+    #[test]
+    fn one_on_a_row_and_one_on_a_button_in_it_are_no_extras() {
+        let (ds, img, owner) = setup(vec![
+            ann(0, [10, 10, 100, 20], true, &[CHOSEN.key()]),
+            ann(0, [80, 12, 20, 16], true, &[CHOSEN.key()]),
+        ]);
+        let boxes = [vb(90, 20), vb(20, 20)];
+        let (s, _) = image(&ds, &img, &owner, &boxes, &[], 0, 0.5);
+        assert_eq!((s.found, s.extras), (2, 0));
+        let boxes = [vb(90, 20), vb(20, 20), vb(85, 20)];
+        let (s, _) = image(&ds, &img, &owner, &boxes, &[], 0, 0.5);
+        assert_eq!((s.found, s.extras), (2, 1));
     }
 }

@@ -59,6 +59,7 @@ mod tool {
     use hootkey_capture::win::{ReadDevice, WinCapture, WinReader};
     use hootkey_capture::{CaptureThread, MonitorStream, PixelBuffer, PixelReader, WAIT};
     use hootkey_core::labels::assign;
+    use hootkey_core::space::Image;
     use hootkey_core::{DEFAULT_ALPHABET, Label, Monitor, Point, Rect, Timestamp};
     use hootkey_overlay::win::{MARKER, Style, WinOverlay, marker_parity, monitors, set_dpi_aware};
     use hootkey_overlay::{Hint, OverlayRenderer, Presented, label_texts};
@@ -138,7 +139,7 @@ mod tool {
     }
 
     /// The tiles of `hootkey-tilecache`'s grid nearest `at`: 256 logical px.
-    fn tiles(m: &Monitor, n: usize, at: Point) -> Vec<Rect> {
+    fn tiles(m: &Monitor, n: usize, at: Point<Image>) -> Vec<Rect<Image>> {
         let side = (256.0 * m.scale) as i32;
         let step = side - (32.0 * m.scale) as i32;
         let (w, h) = (m.size_px.0 as i32, m.size_px.1 as i32);
@@ -147,7 +148,7 @@ mod tool {
         while y < h {
             let mut x = 0;
             while x < w {
-                let r = Rect::new(
+                let r = Rect::at(
                     x.min(w - side).max(0),
                     y.min(h - side).max(0),
                     side as u32,
@@ -158,7 +159,7 @@ mod tool {
             }
             y += step;
         }
-        let d = |r: &Rect| {
+        let d = |r: &Rect<Image>| {
             let c = r.center();
             i64::from(c.x - at.x).pow(2) + i64::from(c.y - at.y).pow(2)
         };
@@ -167,13 +168,13 @@ mod tool {
         all
     }
 
-    fn load_areas(m: &Monitor, load: &str, rng: &mut Rng) -> Res<Vec<Rect>> {
-        let at = Point::new(
+    fn load_areas(m: &Monitor, load: &str, rng: &mut Rng) -> Res<Vec<Rect<Image>>> {
+        let at = Point::at(
             rng.below(u64::from(m.size_px.0)) as i32,
             rng.below(u64::from(m.size_px.1)) as i32,
         );
         Ok(match load {
-            "whole" => vec![Rect::new(0, 0, m.size_px.0, m.size_px.1)],
+            "whole" => vec![Rect::at(0, 0, m.size_px.0, m.size_px.1)],
             "16" => tiles(m, 16, at),
             "1" => tiles(m, 1, at),
             _ => return Err(format!("--load is whole, 16 or 1, not {load}")),
@@ -366,9 +367,11 @@ mod tool {
             .collect())
     }
 
-    fn marker() -> Rect {
+    /// Where the overlay paints it: a monitor's own pixels, as its images'
+    /// are on Windows.
+    fn marker() -> Rect<Image> {
         let (x, y, side) = MARKER;
-        Rect::new(x, y, side.unsigned_abs(), side.unsigned_abs())
+        Rect::at(x, y, side.unsigned_abs(), side.unsigned_abs())
     }
 
     /// The capture thread; the marker's colour changes as (parity, when on
@@ -454,8 +457,11 @@ mod tool {
         let load_reader = match case {
             Case::Shared => {
                 let d = overlay.device(m.id).ok_or("the overlay isn't readable")?;
-                let device =
-                    ReadDevice::drawn_with_d2d(d.device, d.lock).map_err(err("overlay device"))?;
+                let device = ReadDevice::drawn_with_d2d(move || {
+                    let d = d.get();
+                    (d.device, d.lock)
+                })
+                .map_err(err("overlay device"))?;
                 Some(stream.reader_on(device))
             }
             Case::Own => {
@@ -497,7 +503,7 @@ mod tool {
             let at = Timestamp::now();
             overlay.show(m.id, &hints).map_err(err("show"))?;
             let until = Instant::now() + Duration::from_secs(1);
-            let t1 = wait_for(&prx, until, |p| p.show == i).map(|p| ms(at, p.at));
+            let t1 = wait_for(&prx, until, |p| p.show == i && p.drawn).map(|p| ms(at, p.at));
             let t2 = wait_for(&seen, until, |s| s.0 == i % 2 && s.1 >= at).map(|s| ms(at, s.1));
             shows.push(ShowRec {
                 at,

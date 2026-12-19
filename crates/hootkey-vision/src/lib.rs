@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hootkey_core::merge::VisionBox;
-use hootkey_core::{MonitorId, Point, Rect, Timestamp, WindowStack};
+use hootkey_core::space::{self, Logical, Physical, Space, Tile};
+use hootkey_core::{MonitorId, Point, Rect, Scale, Timestamp, WindowStack};
 
 pub mod classic;
 #[cfg(any(test, feature = "mock"))]
@@ -51,23 +52,49 @@ pub enum DetectionKind {
     Word,
 }
 
+/// What was found, in `S`'s coordinates: the detector's are in the tile's
+/// own logical pixels, and the tile cache's, once joined, in the monitor's.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Detection {
-    /// Tile-local logical pixels; the tile cache maps them back to monitor pixels.
-    pub bounds: Rect,
-    pub click_point: Point,
+pub struct Detection<S: Space> {
+    pub bounds: Rect<S>,
+    pub click_point: Point<S>,
     pub confidence: f32,
     pub kind: DetectionKind,
 }
 
+impl Detection<Tile> {
+    /// The same detection on the monitor that `tile` is of.
+    pub fn on_monitor(&self, tile: &Rect<Logical>) -> Detection<Logical> {
+        Detection {
+            bounds: self.bounds.on_monitor(tile),
+            click_point: self.click_point.on_monitor(tile),
+            confidence: self.confidence,
+            kind: self.kind,
+        }
+    }
+}
+
+impl Detection<Logical> {
+    /// As the merge takes it: every physical pixel it covers, clicked at the
+    /// one nearest its click point.
+    pub fn to_box(&self, scale: Scale<Physical>) -> VisionBox {
+        VisionBox {
+            bounds: self.bounds.to_pixels(scale),
+            click_point: self.click_point.to_pixels(scale),
+            confidence: self.confidence,
+        }
+    }
+}
+
 pub trait Detector: Send {
     fn name(&self) -> &'static str;
-    /// Appends to `out`, so the caller can reuse one buffer on the hot path.
+    /// `scale` is that of the image the tile was downscaled from. Appends to
+    /// `out`, so the caller can reuse one buffer on the hot path.
     fn detect(
         &mut self,
         tile: &TileImage<'_>,
-        scale: f32,
-        out: &mut Vec<Detection>,
+        scale: Scale<space::Image>,
+        out: &mut Vec<Detection<Tile>>,
     ) -> Result<(), DetectError>;
 }
 

@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use hootkey_core::Rect;
+use hootkey_core::space::Image;
 
 /// Areas of one monitor's image, BGRA, each packed row after row. A
 /// reader clears it and fills it, so one buffer can be used for every read.
@@ -15,14 +16,14 @@ pub struct PixelBuffer {
 
 #[derive(Clone, Copy, Debug)]
 struct Part {
-    area: Rect,
+    area: Rect<Image>,
     offset: usize,
 }
 
-/// One area's pixels, in its monitor's physical pixels.
+/// One area's pixels.
 #[derive(Clone, Copy, Debug)]
 pub struct AreaPixels<'a> {
-    pub area: Rect,
+    pub area: Rect<Image>,
     /// `area.h` rows of `stride` bytes.
     pub bgra: &'a [u8],
     pub stride: usize,
@@ -59,7 +60,7 @@ impl PixelBuffer {
 
     /// For backends: adds `area` and returns its bytes, zeroed, to fill
     /// row after row.
-    pub fn push(&mut self, area: Rect) -> &mut [u8] {
+    pub fn push(&mut self, area: Rect<Image>) -> &mut [u8] {
         let offset = self.bytes.len();
         let len = area.w as usize * 4 * area.h as usize;
         self.bytes.resize(offset + len, 0);
@@ -91,11 +92,11 @@ mod tests {
     #[test]
     fn areas_come_back_in_order_with_their_rows() {
         let mut buf = PixelBuffer::default();
-        buf.push(Rect::new(0, 0, 2, 1)).copy_from_slice(&[1; 8]);
-        buf.push(Rect::new(5, 5, 1, 2)).copy_from_slice(&[2; 8]);
+        buf.push(Rect::at(0, 0, 2, 1)).copy_from_slice(&[1; 8]);
+        buf.push(Rect::at(5, 5, 1, 2)).copy_from_slice(&[2; 8]);
         assert_eq!(buf.len(), 2);
         let b = buf.get(1).unwrap();
-        assert_eq!(b.area, Rect::new(5, 5, 1, 2));
+        assert_eq!(b.area, Rect::at(5, 5, 1, 2));
         assert_eq!(b.stride, 4);
         assert_eq!(b.bgra, &[2; 8]);
         assert_eq!(buf.iter().count(), 2);
@@ -105,8 +106,8 @@ mod tests {
     #[test]
     fn a_row_is_filled_in_its_own_area() {
         let mut buf = PixelBuffer::default();
-        buf.push(Rect::new(0, 0, 2, 1));
-        buf.push(Rect::new(5, 5, 1, 2));
+        buf.push(Rect::at(0, 0, 2, 1));
+        buf.push(Rect::at(5, 5, 1, 2));
         buf.row_mut(1, 1).unwrap().fill(7);
         assert_eq!(buf.get(0).unwrap().bgra, &[0; 8]);
         assert_eq!(buf.get(1).unwrap().bgra, &[0, 0, 0, 0, 7, 7, 7, 7]);
@@ -117,7 +118,7 @@ mod tests {
     #[test]
     fn clearing_keeps_nothing() {
         let mut buf = PixelBuffer::default();
-        buf.push(Rect::new(0, 0, 3, 3));
+        buf.push(Rect::at(0, 0, 3, 3));
         buf.clear();
         assert!(buf.is_empty());
         assert!(buf.get(0).is_none());

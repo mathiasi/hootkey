@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use hootkey_core::merge::{MergeRules, VisionBox, keep_vision};
+use hootkey_core::space::Logical;
 use hootkey_vision::classic::confidence;
 use hootkey_vision::{ClassicDetector, Detection, DetectionKind, Detector};
 
@@ -108,7 +109,7 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
 /// One image's results from the first round.
 #[derive(Debug)]
 pub struct ImageResult {
-    pub detections: Vec<Detection>,
+    pub detections: Vec<Detection<Logical>>,
     /// Element detections in physical pixels, all of them.
     pub boxes: Vec<VisionBox>,
     /// Indices into `boxes` of the hints the merge keeps.
@@ -122,10 +123,15 @@ pub struct ImageResult {
 /// Elements of the whole image searched at once that the tiles, joined at
 /// their seams, have nothing for at an IoU of a half: how many there are,
 /// and how many of them are lost.
-fn seam_loss(whole: &[Detection], tiled: &[Detection], threshold: f32) -> (usize, usize) {
-    let elements = |d: &&Detection| d.kind == DetectionKind::Element && d.confidence >= threshold;
-    let tiled: Vec<&Detection> = tiled.iter().filter(elements).collect();
-    let whole: Vec<&Detection> = whole.iter().filter(elements).collect();
+fn seam_loss(
+    whole: &[Detection<Logical>],
+    tiled: &[Detection<Logical>],
+    threshold: f32,
+) -> (usize, usize) {
+    let elements =
+        |d: &&Detection<Logical>| d.kind == DetectionKind::Element && d.confidence >= threshold;
+    let tiled: Vec<&Detection<Logical>> = tiled.iter().filter(elements).collect();
+    let whole: Vec<&Detection<Logical>> = whole.iter().filter(elements).collect();
     let lost = whole
         .iter()
         .filter(|w| !tiled.iter().any(|t| t.bounds.iou(&w.bounds) >= 0.5))
@@ -394,11 +400,11 @@ mod tests {
 
     use super::*;
 
-    fn el(x: i32, w: u32, c: f32) -> Detection {
-        let bounds = Rect::new(x, 0, w, 10);
+    fn el(x: i32, w: u32, c: f32) -> Detection<Logical> {
+        let bounds = Rect::at(x, 0, w, 10);
         Detection {
             bounds,
-            click_point: Point::new(x, 5),
+            click_point: Point::at(x, 5),
             confidence: c,
             kind: DetectionKind::Element,
         }

@@ -22,7 +22,8 @@
 mod components;
 mod text;
 
-use hootkey_core::{Point, Rect};
+use hootkey_core::space::{self, Tile};
+use hootkey_core::{Point, Rect, Scale};
 
 use crate::{DetectError, Detection, DetectionKind, Detector, TileImage};
 use components::{Comp, Scratch};
@@ -200,16 +201,16 @@ fn bx(c: &Comp) -> Bx {
     }
 }
 
-fn rect(b: &Bx) -> Rect {
+fn rect(b: &Bx) -> Rect<Tile> {
     // Tiles are far smaller than i32::MAX.
-    Rect::new(b.x0 as i32, b.y0 as i32, b.w(), b.h())
+    Rect::at(b.x0 as i32, b.y0 as i32, b.w(), b.h())
 }
 
-fn detection(b: &Bx, confidence: f32, kind: DetectionKind) -> Detection {
+fn detection(b: &Bx, confidence: f32, kind: DetectionKind) -> Detection<Tile> {
     let r = rect(b);
     Detection {
         bounds: r,
-        click_point: Point::new(r.x + (r.w / 2) as i32, r.y + (r.h / 2) as i32),
+        click_point: Point::at(r.x + (r.w / 2) as i32, r.y + (r.h / 2) as i32),
         confidence,
         kind,
     }
@@ -490,7 +491,7 @@ impl ClassicDetector {
         })
     }
 
-    fn emit(&self, w: u32, out: &mut Vec<Detection>) {
+    fn emit(&self, w: u32, out: &mut Vec<Detection<Tile>>) {
         let floor = self.params.floor;
         let mut push = |b: &Bx, c: f32, kind| {
             if c >= floor {
@@ -544,15 +545,15 @@ impl Detector for ClassicDetector {
     fn detect(
         &mut self,
         tile: &TileImage<'_>,
-        scale: f32,
-        out: &mut Vec<Detection>,
+        scale: Scale<space::Image>,
+        out: &mut Vec<Detection<Tile>>,
     ) -> Result<(), DetectError> {
         tile.check()?;
         let (w, h) = (tile.width, tile.height);
         if w == 0 || h == 0 {
             return Ok(());
         }
-        let t = if scale > 1.01 {
+        let t = if scale.get() > 1.01 {
             self.params.edge_scaled
         } else {
             self.params.edge

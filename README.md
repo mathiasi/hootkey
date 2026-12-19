@@ -22,7 +22,7 @@ Download the zip for your system from [Releases](https://github.com/mathiasi/hoo
 
 - **Windows:** unzip it anywhere and run `hootkey.exe`. Hootkey isn't code-signed yet, so the first time, SmartScreen may say "Windows protected your PC": choose **More info**, then **Run anyway**.
   - **Apps running as administrator** get no hints from this build, and the hotkey does nothing while one is in front. Windows keeps normal programs out of them. A second build that you sign yourself gets them, and [CONTRIBUTING.md](CONTRIBUTING.md#the-uiaccess-build-on-windows) shows how.
-- **macOS:** unzip it and move `Hootkey.app` to Applications. Hootkey isn't notarised yet, so the first time you open it, macOS refuses. Then go to System Settings → Privacy & Security, choose **Open Anyway**, and open it again. Hootkey then asks for Accessibility, which it can't do without, and once for Screen Recording, which is optional: with it, Hootkey also finds buttons that an app doesn't describe, by looking at the screen. What it sees stays in memory. An update keeps the permissions you gave the version before.
+- **macOS 14 or later:** unzip it and move `Hootkey.app` to Applications. Hootkey isn't notarised yet, so the first time you open it, macOS refuses. Then go to System Settings → Privacy & Security, choose **Open Anyway**, and open it again. Hootkey then asks for Accessibility, which it can't do without, and once for Screen Recording, which is optional: with it, Hootkey also finds buttons that an app doesn't describe, by looking at the screen. What it sees stays in memory. An update keeps the permissions you gave the version before.
 
 `SHA256SUMS.txt` on each release lists the zips' checksums.
 
@@ -35,6 +35,13 @@ Download the zip for your system from [Releases](https://github.com/mathiasi/hoo
 Hootkey writes its settings to `config.toml` on first start: `%APPDATA%\Hootkey\config.toml` on Windows, `~/Library/Application Support/Hootkey/config.toml` on macOS. Change the hotkey, the label keys or the labels' look there, then choose "Reload config" in Hootkey's tray or menu-bar menu. If Hootkey can't use a value, such as a key it doesn't know or a number written as text, it uses that value's default instead and puts a dot on the owl. A setting it doesn't know is ignored, with the dot too. The log says which.
 
 **Hints in odd places?** On macOS, tick "Save hints at each hotkey" in Hootkey's menu and use Hootkey as usual. Each hotkey that shows hints then saves `hints-<time>.json` in the log folder ("Open log folder" in the menu), and the newest 20 are kept: each hint's label and place, and the front window's elements with their roles and frames, never titles or text. A hotkey that hides the hints saves nothing, and neither does one pressed while the last save is still being written, which can take half a second on a big page; the log says "hints not saved" then. When hints land oddly, attach the file from that moment to an issue, with a screenshot of the hints if you can. Untick it when you're done.
+
+**What Hootkey writes down.** Each time you use the hotkey, Hootkey adds a line to `invokes.jsonl` in its log folder: `%LOCALAPPDATA%\Hootkey\logs` on Windows, `~/Library/Logs/Hootkey` on macOS. None of it leaves your computer.
+
+- **In a line:** when it was, the executable names of the app in front and of the one you clicked in, the monitor, how many hints there were, how it ended and how long each step took. Windows adds the kind of window you clicked in and, with the camera on, which way your head was turned. macOS adds where you clicked and on what kind of element. Never window titles, text or pixels. `hootkey report` sums the lines up.
+- **How much is kept:** at 5 MB, which is several thousand lines, the file is renamed to `invokes.1.jsonl`, replacing the one before, and a new one starts. So at most 10 MB is kept, with no limit on how old a line can be.
+- **Beside it:** `exits.jsonl`, with a line for each crash or hang Hootkey noticed in itself, is kept the same way. The daily logs, `hootkey.<date>.log`, name apps too: the one in front each time you use the hotkey, and once a minute each app whose windows Hootkey read to find what's clickable, also when you didn't press it. The newest 14 are kept.
+- **To clear all of it,** quit Hootkey and delete the files in the log folder.
 
 ## Status
 
