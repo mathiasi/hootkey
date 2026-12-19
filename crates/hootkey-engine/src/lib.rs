@@ -886,7 +886,7 @@ impl<A, I, O, K, G, L> fmt::Debug for Engine<A, I, O, K, G, L> {
 
 #[cfg(test)]
 mod tests {
-    use hootkey_gaze::{GazeEstimate, GazeStatus};
+    use hootkey_gaze::{GazeEstimate, GazeStatus, Newest};
 
     use super::*;
 
@@ -910,18 +910,22 @@ mod tests {
 
     fn read(order: &[u32], usable: bool) -> GazeRead {
         let at = Timestamp::now();
+        let e = GazeEstimate {
+            monitor: MonitorId(order[0]),
+            confidence: 0.9,
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            at,
+            order: MonitorOrder::new(ids(order)),
+        };
         GazeRead {
             at,
             status: GazeStatus::Tracking,
-            newest: order.first().map(|&m| GazeEstimate {
-                monitor: MonitorId(m),
-                confidence: 0.9,
-                yaw_deg: 0.0,
-                pitch_deg: 0.0,
-                at,
-                order: MonitorOrder::new(ids(order)),
-            }),
-            usable,
+            newest: if usable {
+                Newest::Usable(e)
+            } else {
+                Newest::Refused(e)
+            },
         }
     }
 

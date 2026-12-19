@@ -56,7 +56,7 @@ use crate::pose;
 use crate::slot::Slot;
 use crate::stats::{Every, Minute};
 use crate::track::{Tracker, Tuning};
-use crate::{GazeEstimate, GazeRead, GazeSource, GazeStatus};
+use crate::{GazeEstimate, GazeRead, GazeSource, GazeStatus, Newest};
 
 /// The camera's assumed field of view across, degrees (D-066). The
 /// calibration file's version changes with it (D-067).
@@ -598,12 +598,18 @@ impl Shared {
             tries += 1;
             let settled = status == after;
             if settled || tries == TRIES {
-                let sure = newest.is_some_and(|e| e.usable(at, self.min_confidence).is_some());
+                let tracking = settled && after == GazeStatus::Tracking;
+                let newest = match newest {
+                    None => Newest::None,
+                    Some(e) if tracking && e.usable(at, self.min_confidence).is_some() => {
+                        Newest::Usable(e)
+                    }
+                    Some(e) => Newest::Refused(e),
+                };
                 return GazeRead {
                     at,
                     status: after,
                     newest,
-                    usable: settled && after == GazeStatus::Tracking && sure,
                 };
             }
         }

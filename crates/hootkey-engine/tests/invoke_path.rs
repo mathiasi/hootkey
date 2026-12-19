@@ -1152,7 +1152,7 @@ fn an_invoke_records_what_chose_its_monitor_and_what_gaze_said() {
     );
     let c = rig.engine.last_invoke().unwrap().choice;
     assert_eq!((c.by, c.gaze_unused()), (ChosenBy::Cursor, Some("unsure")));
-    assert_eq!(c.gaze.newest.map(|e| e.yaw_deg), Some(20.0));
+    assert_eq!(c.gaze.newest.any().map(|e| e.yaw_deg), Some(20.0));
     rig.press(PhysicalKey::Escape);
 
     // Sure, but of a monitor the engine doesn't have.

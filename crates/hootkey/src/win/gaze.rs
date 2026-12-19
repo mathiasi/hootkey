@@ -205,7 +205,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use hootkey_core::{GlobalPoint, Timestamp};
-    use hootkey_gaze::{Change, GazeEstimate, MonitorOrder};
+    use hootkey_gaze::{Change, GazeEstimate, MonitorOrder, Newest};
 
     use super::*;
 
@@ -222,20 +222,24 @@ mod tests {
         vec![m(6, 0.0), m(1, -2560.0), m(5, 2560.0)]
     }
 
-    fn read(status: GazeStatus, monitor: Option<u32>, usable: bool) -> GazeRead {
-        let at = Timestamp(1_000_000_000);
+    const AT: Timestamp = Timestamp(1_000_000_000);
+
+    fn read(status: GazeStatus, newest: Newest) -> GazeRead {
         GazeRead {
-            at,
+            at: AT,
             status,
-            newest: monitor.map(|m| GazeEstimate {
-                monitor: MonitorId(m),
-                confidence: 0.9,
-                yaw_deg: 0.0,
-                pitch_deg: 0.0,
-                at,
-                order: MonitorOrder::new([MonitorId(m)]),
-            }),
-            usable,
+            newest,
+        }
+    }
+
+    fn estimate(monitor: u32) -> GazeEstimate {
+        GazeEstimate {
+            monitor: MonitorId(monitor),
+            confidence: 0.9,
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            at: AT,
+            order: MonitorOrder::new([MonitorId(monitor)]),
         }
     }
 
@@ -244,7 +248,14 @@ mod tests {
         let desk = desk();
         let state =
             |on, calibrating, r: Option<GazeRead>| camera_state(on, calibrating, r.as_ref(), &desk);
-        let tracking = |m, usable| Some(read(GazeStatus::Tracking, Some(m), usable));
+        let tracking = |m, usable| {
+            let newest = if usable {
+                Newest::Usable(estimate(m))
+            } else {
+                Newest::Refused(estimate(m))
+            };
+            Some(read(GazeStatus::Tracking, newest))
+        };
         assert_eq!(state(false, false, None), "off");
         assert_eq!(state(false, false, tracking(1, true)), "off");
         assert_eq!(state(false, true, None), "calibrating");
@@ -259,7 +270,7 @@ mod tests {
             (GazeStatus::Lost, "lost, trying again"),
             (GazeStatus::Tracking, "unsure"),
         ] {
-            assert_eq!(state(true, false, Some(read(status, None, false))), words);
+            assert_eq!(state(true, false, Some(read(status, Newest::None))), words);
         }
         assert_eq!(state(true, false, tracking(1, true)), "the left monitor");
         assert_eq!(state(true, false, tracking(5, true)), "the right monitor");
