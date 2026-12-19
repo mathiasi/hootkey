@@ -43,7 +43,7 @@ pub trait Source {
 ///
 /// `lasting` tries have failed for so long that the place may be stale,
 /// whatever the failures say: it could refuse as a locked one does, or open
-/// and be lost at once, for good. So the monitor is looked up first. If it
+/// and be lost before its first frame, for good. So the monitor is looked up first. If it
 /// isn't found, it may still open where it was.
 pub fn open<S: Source>(
     source: &S,
@@ -270,7 +270,7 @@ mod tests {
         assert_eq!(*pc.made.borrow(), [2]);
     }
 
-    /// It refuses as a locked one does, or opens and is then lost at once.
+    /// It refuses as a locked one does, or opens and is then lost.
     #[test]
     fn a_stale_output_that_hides_it_is_found_out_once_the_tries_last() {
         for answer in [Err(Needs::Time), Ok(())] {

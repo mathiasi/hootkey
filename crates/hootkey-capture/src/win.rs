@@ -12,9 +12,9 @@
 //!   same GPU, the overlay's for that monitor or one of their own
 //!   ([`ReadDevice`]). A reader takes the keyed mutex only to queue its copy
 //!   to staging, and maps without it. The overlay makes another device after
-//!   a GPU reset, and its readers move to it at their next read. Until then,
-//!   and while the shadow is on another GPU than the device a reader was
-//!   given, a new shadow is read on a device of the reader's own.
+//!   a GPU reset, and its readers move to it at their next read. While the
+//!   device a reader was given is lost, or on another GPU than the shadow, it
+//!   reads on one of its own.
 //! - **Access lost** (a lock, UAC, a mode change), whatever error
 //!   `AcquireNextFrame` gives: the duplication is dropped and opened again,
 //!   every 20 ms for half a second and then every 250 ms ([`crate::Retry`]),
@@ -126,7 +126,7 @@ impl ReadDevice {
             ));
         }
         let ctx = d3d::context(&device).map_err(os("GetImmediateContext"))?;
-        Ok((Gpu { device, ctx }, DeviceLock::D2d(lock)))
+        Ok((Gpu::new(device, ctx), DeviceLock::D2d(lock)))
     }
 
     /// Moves to the device its owner has now. True if that is another one,
@@ -145,8 +145,8 @@ impl ReadDevice {
 
     /// Whether the shadow `p` can be opened on it.
     fn serves(&self, p: &Published) -> bool {
-        let device = &self.gpu.device;
-        serves(d3d::removed(device).is_some(), d3d::luid(device), p.luid)
+        let lost = self.gpu.removed().is_some();
+        serves(lost, d3d::luid(&self.gpu.device), p.luid)
     }
 
     /// A device of the readers' own on that GPU. Readers of several
@@ -163,7 +163,7 @@ impl ReadDevice {
 }
 
 /// Whether a device that was `lost` or not, on one adapter, can open a shadow
-/// on another: only on the same one. If either didn't tell, opening it says.
+/// on another: only on the same one. If either didn't tell, it is tried.
 fn serves(lost: bool, device: Option<LUID>, shadow: Option<LUID>) -> bool {
     !lost && (device.is_none() || shadow.is_none() || device == shadow)
 }
@@ -905,8 +905,9 @@ impl PixelReader for WinReader {
         self.areas = wanted;
         if matches!(result, Err(CaptureError::Os(_))) {
             // Perhaps its device was lost, while the shadow's was not: the
-            // next read chooses again.
+            // next read chooses again. What was copied may be anything.
             open.shadow = None;
+            out.clear();
         }
         result
     }
@@ -971,7 +972,12 @@ impl WinReader {
                 ));
             }
         }
-        Ok(Timestamp(at))
+        // Nothing above has to fail on a lost device: the copy can be left
+        // out, and the read then gives what was there before.
+        match on.gpu.removed() {
+            Some(e) => Err(os("the reader's device was lost")(e)),
+            None => Ok(Timestamp(at)),
+        }
     }
 }
 
@@ -1200,6 +1206,24 @@ mod tests {
 
         rig.publish(3, rig.luids().0);
         assert!(rig.read(20) == (true, rig.overlays()));
+    }
+
+    #[test]
+    fn a_reader_whose_device_alone_is_lost_goes_on_with_one_of_its_own() {
+        let mut rig = Rig::new();
+        let overlays = rig.overlays();
+        assert!(rig.read(10) == (true, overlays.clone()));
+        rig.reader.device.gpu.pretend_lost = true;
+        let (areas, mut out) = ([Rect::at(2, 2, 3, 3)], PixelBuffer::default());
+        let read = rig.reader.read(&areas, &mut out);
+        assert!(matches!(read, Err(CaptureError::Os(_))), "{read:?}");
+        assert!(out.is_empty(), "nothing of it may be used");
+        let (same, own) = rig.read(20);
+        assert!(same && own != overlays);
+        assert!(rig.read(30) == (true, own));
+
+        *rig.overlay.lock().unwrap() = d3d::drawn_device(&d3d::software());
+        assert!(rig.read(40) == (true, rig.overlays()), "the new one serves");
     }
 
     #[test]

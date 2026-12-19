@@ -126,6 +126,29 @@ pub fn outputs() -> Result<Vec<Output>> {
 pub struct Gpu {
     pub device: ID3D11Device,
     pub ctx: ID3D11DeviceContext,
+    /// For tests: answers as a device does that was removed.
+    #[cfg(test)]
+    pub pretend_lost: bool,
+}
+
+impl Gpu {
+    pub fn new(device: ID3D11Device, ctx: ID3D11DeviceContext) -> Self {
+        Self {
+            device,
+            ctx,
+            #[cfg(test)]
+            pretend_lost: false,
+        }
+    }
+
+    /// Why the device was lost, if it was.
+    pub fn removed(&self) -> Option<Error> {
+        #[cfg(test)]
+        if self.pretend_lost {
+            return Some(windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED.into());
+        }
+        removed(&self.device)
+    }
 }
 
 /// A device on that GPU.
@@ -145,10 +168,8 @@ pub fn device(adapter: &IDXGIAdapter1) -> Result<Gpu> {
             Some(&mut ctx),
         )
     }?;
-    Ok(Gpu {
-        device: device.ok_or_else(|| Error::from(E_POINTER))?,
-        ctx: ctx.ok_or_else(|| Error::from(E_POINTER))?,
-    })
+    let device = device.ok_or_else(|| Error::from(E_POINTER))?;
+    Ok(Gpu::new(device, ctx.ok_or_else(|| Error::from(E_POINTER))?))
 }
 
 /// The immediate context of a device made elsewhere.
