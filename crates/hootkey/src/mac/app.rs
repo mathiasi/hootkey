@@ -82,7 +82,7 @@ use super::watched::{self, Slot, Watching};
 use super::{qos, signals, timer};
 use crate::config::{self, Settings};
 use crate::exits::{self, RunFile};
-use crate::invokes::{Composing, Ended, Invoke, Lines, MarkerSeen, Target, action_name};
+use crate::invokes::{Composing, Ended, Ending, Invoke, Lines, MarkerSeen, Target};
 use crate::paths::Paths;
 use crate::workers::{Next, Restarts};
 use crate::{instance, logging, vision};
@@ -655,7 +655,7 @@ impl App {
             if let Some(r) = &mut self.running {
                 r.engine.cancel();
             }
-            self.finish_invoke("cancel", Timestamp::now(), Target::default(), None);
+            self.finish_invoke(Ending::Cancel, Timestamp::now(), Target::default(), None);
         }
         self.settle_clicks(true);
         self.watched.set(None);
@@ -843,7 +843,7 @@ impl App {
                     p.invoke.source = Some(source);
                 }
                 let check = (action != Action::Move).then_some((before, at));
-                self.finish_invoke(action_name(action), now, target, check);
+                self.finish_invoke(action.into(), now, target, check);
             }
             Ok(Outcome::Stale { at }) => {
                 // Where the click would have gone, and what is there now.
@@ -854,10 +854,12 @@ impl App {
                 if let Some(p) = &mut self.pending {
                     p.invoke.keys += 1;
                 }
-                self.finish_invoke("stale", now, target, None);
+                self.finish_invoke(Ending::Stale, now, target, None);
             }
-            Ok(Outcome::Cancelled) => self.finish_invoke("cancel", now, Target::default(), None),
-            Ok(Outcome::Mouse) => self.finish_invoke("mouse", now, Target::default(), None),
+            Ok(Outcome::Cancelled) => {
+                self.finish_invoke(Ending::Cancel, now, Target::default(), None)
+            }
+            Ok(Outcome::Mouse) => self.finish_invoke(Ending::Mouse, now, Target::default(), None),
             Ok(Outcome::NothingToHint) => {
                 tracing::info!("hotkey: nothing to hint");
                 // A line too, so it says why when accessibility had nothing
@@ -865,12 +867,12 @@ impl App {
                 if let Some(stats) = r.engine.last_invoke() {
                     self.pending = Some(Pending::new(stats, r, now));
                 }
-                self.finish_invoke("nothing", now, Target::default(), None);
+                self.finish_invoke(Ending::Nothing, now, Target::default(), None);
             }
             Ok(Outcome::Ignored) => {}
             Err(e) => {
                 tracing::warn!("invoke failed: {e}");
-                self.finish_invoke("error", now, Target::default(), None);
+                self.finish_invoke(Ending::Error, now, Target::default(), None);
             }
         }
         // After the hints are on screen, so it costs them nothing.
@@ -892,7 +894,7 @@ impl App {
         if r.engine.is_showing() && !r.grab.is_grabbed() {
             r.engine.cancel();
             tracing::warn!("the keyboard was released with hints up; they're taken down");
-            self.finish_invoke("released", Timestamp::now(), Target::default(), None);
+            self.finish_invoke(Ending::Released, Timestamp::now(), Target::default(), None);
         }
     }
 
@@ -913,7 +915,7 @@ impl App {
             return;
         }
         r.engine.cancel();
-        self.finish_invoke(front.name(), Timestamp::now(), Target::default(), None);
+        self.finish_invoke(front.into(), Timestamp::now(), Target::default(), None);
     }
 
     /// macOS switched the tap off since the last look, for a callback too
@@ -972,7 +974,7 @@ impl App {
     /// reached the apps.
     fn finish_invoke(
         &mut self,
-        outcome: &str,
+        outcome: Ending,
         end: Timestamp,
         target: Target,
         check: Option<(Timestamp, GlobalPoint)>,
@@ -1010,7 +1012,7 @@ impl App {
             vision_dropped_hints = record.vision_dropped_hints,
             t1_ms = record.t1_ms.map(|t| format!("{t:.1}")),
             t2_ms = record.t2_ms.map(|t| format!("{t:.1}")),
-            outcome,
+            outcome = outcome.to_string(),
             "invoke"
         );
         match check {

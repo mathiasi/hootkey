@@ -19,6 +19,8 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSObjectProtocol};
 
+use crate::invokes::Ending;
+
 /// What came to the front.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Front {
@@ -26,12 +28,11 @@ pub enum Front {
     Space,
 }
 
-impl Front {
-    /// For the invoke line's outcome.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::App => "app",
-            Self::Space => "space",
+impl From<Front> for Ending {
+    fn from(f: Front) -> Self {
+        match f {
+            Front::App => Self::App,
+            Front::Space => Self::Space,
         }
     }
 }
