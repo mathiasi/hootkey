@@ -8,11 +8,12 @@
 //! Threads of their own: the keyboard hook, one renderer per monitor, the
 //! accessibility worker with its WinEvent listener, and unless `vision` is
 //! off, one capture thread per monitor and vision's worker
-//! ([`hootkey_engine::vision`]). With `--measure`, the capture threads also
-//! watch for the overlay's marker. With `gaze` on, or once the camera was
-//! calibrated, the gaze thread ([`gaze`]). The watchdog ([`watched`]),
-//! which gives back the keyboard and hides the hints if the main thread
-//! stops answering.
+//! ([`hootkey_engine::vision`]). If vision couldn't start with the hints, each
+//! later try has a thread too ([`App::follow_vision`]). With `--measure`, the
+//! capture threads also watch for the overlay's marker. With `gaze` on, or
+//! once the camera was calibrated, the gaze thread ([`gaze`]). The watchdog
+//! ([`watched`]), which gives back the keyboard and hides the hints if the
+//! main thread stops answering.
 
 mod calibrate;
 mod gaze;
@@ -33,6 +34,7 @@ use std::time::Instant;
 use hootkey_a11y::win::{
     Config as A11yConfig, WalkReport, WinA11y, foreground_exe, foreground_window, window_at,
 };
+use hootkey_capture::Capture;
 use hootkey_capture::win::{ReadDevice, WinCapture};
 use hootkey_core::{GlobalPoint, Monitor, MonitorId, Timestamp};
 use hootkey_engine::power::{PowerInputs, VisionMode};
@@ -41,7 +43,7 @@ use hootkey_engine::{Choice, Engine, InvokeStats, Outcome, Parts};
 use hootkey_gaze::{Check, Gaze, GazeReader, GazeSource};
 use hootkey_input::win::{WinInjector, WinKeyboard, WinLayout};
 use hootkey_input::{HookEvent, KeyboardGrab, KeyboardLayout};
-use hootkey_overlay::win::{WinOverlay, fullscreen_monitor, monitors};
+use hootkey_overlay::win::{CurrentDevice, WinOverlay, fullscreen_monitor, monitors};
 use hootkey_overlay::{Presented, label_texts};
 use hootkey_vision::ClassicDetector;
 
@@ -50,6 +52,7 @@ use crate::exits::{self, RunFile};
 use crate::invokes::{ChoiceRecord, Composing, Ending, Invoke, Lines, MarkerSeen, Target};
 use crate::lifecycle::{Finished, Lifecycle, Pending};
 use crate::paths::Paths;
+use crate::vision_tries::VisionTries;
 use crate::workers::{Next, Restarts};
 use crate::{displays, logging, vision};
 use calibrate::Calibrate;
@@ -133,14 +136,24 @@ struct Running {
     engine: HootEngine,
     a11y: Arc<WinA11y>,
     /// Capture and the background loop, and with `--measure` the marker's
-    /// watch. `None` with `vision = "off"`, or if capture couldn't start.
+    /// watch. `None` with `vision = "off"`, or while it couldn't start.
     vision: Option<Vision>,
+    /// Vision is wanted and couldn't start, so it is tried again.
+    vision_down: Option<VisionDown>,
     /// The monitor a full-screen app is in front on, since when. Its
     /// overlay is suspended (D-011).
     fullscreen: Option<(MonitorId, Timestamp)>,
     /// A worker panicked too soon after the last restart for it, so the tray
     /// says so ([`App::check_workers`]).
     worker_panicked: bool,
+}
+
+/// Vision that couldn't start with the hints.
+struct VisionDown {
+    tries: VisionTries,
+    /// The try under way, on a thread of its own. It belongs to these hints:
+    /// [`App::stop`] lets it go, so it never reaches the next ones.
+    trying: Option<JoinHandle<Result<Vision, String>>>,
 }
 
 /// What is kept with an invoke while its hints are up.
@@ -247,47 +260,76 @@ fn target(monitors: &[Monitor], at: GlobalPoint) -> Target {
     }
 }
 
-/// Capture of every monitor, reading on the overlay's devices, with
-/// vision's loop, and with `measure` the marker's watch on the same capture
-/// threads.
-fn start_vision(
-    engine: &HootEngine,
-    a11y: &Arc<WinA11y>,
-    background: bool,
-    measure: Option<&Sender<MarkerSeen>>,
-) -> Result<Vision, String> {
-    let monitors = engine.monitors();
-    let mut capture = WinCapture::new(monitors).map_err(|e| e.to_string())?;
-    for m in monitors {
-        if let Some(d) = engine.parts().overlay.device(m.id) {
+/// What vision starts with, taken from the engine on the main thread, so that
+/// another thread can start it.
+struct VisionStart {
+    monitors: Vec<Monitor>,
+    /// The overlay's, for reading.
+    devices: Vec<(MonitorId, CurrentDevice)>,
+    a11y: Arc<WinA11y>,
+    /// What each monitor's capture does until the power policy says.
+    capture: Capture,
+    /// With `--measure`: where the marker's sightings go.
+    measure: Option<Sender<MarkerSeen>>,
+}
+
+impl VisionStart {
+    fn new(
+        engine: &HootEngine,
+        a11y: &Arc<WinA11y>,
+        capture: Capture,
+        measure: Option<&Sender<MarkerSeen>>,
+    ) -> Self {
+        let monitors = engine.monitors().to_vec();
+        let overlay = &engine.parts().overlay;
+        let devices = monitors
+            .iter()
+            .filter_map(|m| Some((m.id, overlay.device(m.id)?)))
+            .collect();
+        Self {
+            monitors,
+            devices,
+            a11y: a11y.clone(),
+            capture,
+            measure: measure.cloned(),
+        }
+    }
+
+    /// Capture of every monitor, reading on the overlay's devices, with
+    /// vision's loop, and with `measure` the marker's watch on the same
+    /// capture threads.
+    fn start(self) -> Result<Vision, String> {
+        let mut capture = WinCapture::new(&self.monitors).map_err(|e| e.to_string())?;
+        for (id, d) in self.devices {
             let device = ReadDevice::drawn_with_d2d(move || {
                 let d = d.get();
                 (d.device, d.lock)
             })
             .map_err(|e| format!("reading on the overlay's device: {e}"))?;
-            capture.read_on(m.id, device);
+            capture.read_on(id, device);
         }
+        let options = VisionOptions {
+            background: false,
+            capture: self.capture,
+            on_worker_start: Some(Box::new(sys::lower_this_threads_priority)),
+            ..VisionOptions::default()
+        };
+        let detector = Box::new(ClassicDetector::new(Default::default()));
+        Vision::start(
+            &capture,
+            &self.monitors,
+            self.a11y,
+            detector,
+            options,
+            |stream| {
+                // Without the marker, invokes are still logged, only without t2.
+                marker_tap(stream, self.measure.as_ref()?)
+                    .inspect_err(|e| tracing::warn!("measuring needs a reader: {e}"))
+                    .ok()
+            },
+        )
+        .map_err(|e| e.to_string())
     }
-    let options = VisionOptions {
-        background,
-        on_worker_start: Some(Box::new(sys::lower_this_threads_priority)),
-        ..VisionOptions::default()
-    };
-    let detector = Box::new(ClassicDetector::new(Default::default()));
-    Vision::start(
-        &capture,
-        monitors,
-        a11y.clone(),
-        detector,
-        options,
-        |stream| {
-            // Without the marker, invokes are still logged, only without t2.
-            marker_tap(stream, measure?)
-                .inspect_err(|e| tracing::warn!("measuring needs a reader: {e}"))
-                .ok()
-        },
-    )
-    .map_err(|e| e.to_string())
 }
 
 impl App {
@@ -502,15 +544,19 @@ impl App {
         // Hints work without vision: capture failing isn't a problem to show.
         let vision = vision_wanted.then(|| {
             let measure = self.measure.then_some(&self.seen_tx);
-            start_vision(&engine, &a11y, false, measure)
+            VisionStart::new(&engine, &a11y, Capture::Open, measure)
+                .start()
                 .inspect(|_| {
                     let mode = self.settings.vision;
                     tracing::info!(?mode, measure = self.measure, "vision started");
                 })
-                .inspect_err(|e| tracing::warn!("vision couldn't start: {e}"))
-                .ok()
+                .inspect_err(|e| tracing::warn!("vision couldn't start, so it is tried again: {e}"))
         });
-        let vision = vision.flatten();
+        let vision_down = matches!(vision, Some(Err(_))).then(|| VisionDown {
+            tries: VisionTries::new(Instant::now()),
+            trying: None,
+        });
+        let vision = vision.and_then(Result::ok);
         if let Some(v) = &vision {
             engine.set_vision(Arc::new(v.handle()));
         }
@@ -518,6 +564,7 @@ impl App {
             engine,
             a11y,
             vision,
+            vision_down,
             fullscreen: None,
             worker_panicked: false,
         })
@@ -538,6 +585,7 @@ impl App {
         self.watched.set(None);
         if let Some(mut r) = self.running.take() {
             let vision = r.vision.take();
+            let trying = r.vision_down.take().and_then(|d| d.trying);
             let a11y = r.a11y.clone();
             drop(r);
             // The hook is gone. What it sent and wasn't handled yet belongs
@@ -551,16 +599,21 @@ impl App {
             // provider until then, so a start right after this runs beside
             // the old provider for that long (D-059). A loop that panicked
             // holds it no more, so it goes with it here: its end waits for
-            // its worker's UI Automation call.
-            if let Some(v) = vision {
+            // its worker's UI Automation call. A try to start vision holds the
+            // provider too, until it is done.
+            if vision.is_some() || trying.is_some() {
                 self.stopping.retain(|h| !h.is_finished());
                 let spawned = thread::Builder::new()
                     .name("hootkey-vision-stop".into())
                     .spawn(move || {
                         drop(a11y);
-                        drop(v);
+                        drop(vision);
+                        // Not joined: a GPU driver may keep it for long, and
+                        // quitting waits for this thread. One under way drops
+                        // what it comes to itself.
+                        drop(trying);
                     });
-                // If it couldn't spawn, both were dropped here instead.
+                // If it couldn't spawn, they were dropped here instead.
                 if let Ok(h) = spawned {
                     self.stopping.push(h);
                 }
@@ -572,6 +625,73 @@ impl App {
     fn join_stopping(&mut self) {
         for h in self.stopping.drain(..) {
             let _ = h.join();
+        }
+    }
+
+    /// Every second, while vision couldn't start with the hints: takes what a
+    /// try came to, or begins one that is due ([`crate::vision_tries`]). A try
+    /// makes GPU devices, and in a driver update that may take long, so it
+    /// runs on a thread of its own and the hotkey doesn't wait for it. While
+    /// hints are up or the hotkey was just pressed, all of it waits: the
+    /// engine keeps one vision from a show to its hide.
+    fn follow_vision(&mut self) {
+        let wanted =
+            self.measure || (self.settings.vision != VisionMode::Off && !self.vision_paused);
+        let Some(r) = &mut self.running else {
+            return;
+        };
+        if r.engine.is_showing() || r.engine.parts().keyboard.is_grabbed() {
+            return;
+        }
+        let Some(down) = &mut r.vision_down else {
+            return;
+        };
+        let now = Instant::now();
+        let tried = match &down.trying {
+            Some(t) if !t.is_finished() => return,
+            Some(_) => down.trying.take().map(|t| {
+                t.join()
+                    .unwrap_or_else(|_| Err("the try panicked, as exits.jsonl says".into()))
+            }),
+            None if down.tries.begin(now, wanted) => {
+                let measure = self.measure.then_some(&self.seen_tx);
+                // Closed until it is taken over, as vision may be paused by
+                // then. Parked would let the devices go that it just made.
+                let start = VisionStart::new(&r.engine, &r.a11y, Capture::Closed, measure);
+                let spawned = thread::Builder::new()
+                    .name("hootkey-vision-start".into())
+                    .spawn(move || start.start());
+                match spawned {
+                    Ok(t) => {
+                        down.trying = Some(t);
+                        None
+                    }
+                    Err(e) => Some(Err(format!("starting a thread: {e}"))),
+                }
+            }
+            None => None,
+        };
+        match tried {
+            None => {}
+            Some(Ok(v)) => {
+                let failed = down.tries.failures();
+                r.engine.set_vision(Arc::new(v.handle()));
+                r.vision = Some(v);
+                r.vision_down = None;
+                let mode = self.settings.vision;
+                tracing::info!(
+                    ?mode,
+                    measure = self.measure,
+                    failed,
+                    "vision started after all"
+                );
+                self.apply_power(false);
+            }
+            Some(Err(e)) => {
+                if let Some(failed) = down.tries.failed(now) {
+                    tracing::warn!(failed, "vision still can't start, trying again: {e}");
+                }
+            }
         }
     }
 
@@ -737,6 +857,7 @@ impl App {
         self.watch_session();
         self.follow_lock();
         self.check_fullscreen();
+        self.follow_vision();
         self.apply_power(false);
         // The time since the last input, and what gaze is doing now.
         self.follow_sleep();
@@ -841,9 +962,13 @@ impl App {
 
     /// Docking, undocking, resolution and scale changes, and light or dark
     /// mode: the tray icon follows the taskbar. Hints that couldn't start
-    /// are tried again too ([`displays::starts_again`]).
+    /// are tried again too ([`displays::starts_again`]), and so is vision that
+    /// couldn't, at the next tick, if the hints stay.
     fn display_changed(&mut self) {
         self.tray.redraw();
+        if let Some(down) = self.running.as_mut().and_then(|r| r.vision_down.as_mut()) {
+            down.tries.displays_changed(Instant::now());
+        }
         let Ok(now) = monitors() else {
             return;
         };
