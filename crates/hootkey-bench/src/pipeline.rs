@@ -6,7 +6,8 @@
 use std::time::Instant;
 
 use hootkey_core::merge::{Area, MergeRules, VisionBox, keep_vision};
-use hootkey_core::{Point, Rect};
+use hootkey_core::space::{Image, Logical};
+use hootkey_core::{Rect, Scale};
 use hootkey_tilecache::TileGrid;
 use hootkey_tilecache::pixels;
 use hootkey_tilecache::seams::{self, TileDetections};
@@ -72,25 +73,26 @@ pub fn logical(img: &Bgra, scale: f64) -> (u32, u32) {
     )
 }
 
-/// Detections for the whole monitor, in its logical pixels, after seams;
-/// and how many tiles it took.
+/// Detections for the whole monitor, after seams; and how many tiles it
+/// took.
 pub fn detect(
     det: &mut ClassicDetector,
     img: &Bgra,
     scale: f64,
     cfg: &Config,
     times: &mut Times,
-) -> Result<(Vec<Detection>, usize), String> {
+) -> Result<(Vec<Detection<Logical>>, usize), String> {
     let size = logical(img, scale);
+    let image = Scale::<Image>::new(scale as f32);
     let grid = TileGrid::new(size, cfg.tile, cfg.overlap).map_err(|e| e.to_string())?;
-    let tiles: Vec<Rect> = grid.tiles().collect();
+    let tiles: Vec<Rect<Logical>> = grid.tiles().collect();
     let src = img.view();
     let mut buf = Vec::new();
-    let mut found: Vec<Vec<Detection>> = Vec::with_capacity(tiles.len());
+    let mut found = Vec::with_capacity(tiles.len());
     let mut monitor = 0.0;
     for t in &tiles {
         let t0 = Instant::now();
-        pixels::downscale(&src, scale as f32, *t, &mut buf);
+        pixels::downscale(&src, image, *t, &mut buf);
         let d = us(t0);
         let t1 = Instant::now();
         let h = pixels::hash(&buf);
@@ -104,7 +106,7 @@ pub fn detect(
         };
         let mut out = Vec::new();
         let t2 = Instant::now();
-        det.detect(&tile, scale as f32, &mut out)
+        det.detect(&tile, image, &mut out)
             .map_err(|e| e.to_string())?;
         let s = us(t2);
         times.downscale.push(d);
@@ -134,10 +136,12 @@ pub fn detect_whole(
     det: &mut ClassicDetector,
     img: &Bgra,
     scale: f64,
-) -> Result<Vec<Detection>, String> {
+) -> Result<Vec<Detection<Logical>>, String> {
     let (w, h) = logical(img, scale);
+    let image = Scale::<Image>::new(scale as f32);
+    let whole = Rect::at(0, 0, w, h);
     let mut buf = Vec::new();
-    pixels::downscale(&img.view(), scale as f32, Rect::new(0, 0, w, h), &mut buf);
+    pixels::downscale(&img.view(), image, whole, &mut buf);
     let tile = TileImage {
         bgra: &buf,
         stride: w as usize * 4,
@@ -145,32 +149,17 @@ pub fn detect_whole(
         height: h,
     };
     let mut out = Vec::new();
-    det.detect(&tile, scale as f32, &mut out)
+    det.detect(&tile, image, &mut out)
         .map_err(|e| e.to_string())?;
-    Ok(out)
+    Ok(out.iter().map(|d| d.on_monitor(&whole)).collect())
 }
 
-fn phys(v: i32, s: f64) -> i32 {
-    (f64::from(v) * s).round() as i32
-}
-
-/// A logical rectangle in physical pixels.
-pub fn to_physical(r: &Rect, s: f64) -> Rect {
-    let (x0, y0) = (phys(r.x, s), phys(r.y, s));
-    let x1 = (f64::from(r.x + r.w as i32) * s).round() as i32;
-    let y1 = (f64::from(r.y + r.h as i32) * s).round() as i32;
-    Rect::new(x0, y0, (x1 - x0).max(1) as u32, (y1 - y0).max(1) as u32)
-}
-
-/// The elements among `dets`, in physical pixels, as the merge takes them.
-pub fn boxes(dets: &[Detection], scale: f64) -> Vec<VisionBox> {
+/// The elements among `dets`, as the merge takes them, and as Hootkey does.
+pub fn boxes(dets: &[Detection<Logical>], scale: f64) -> Vec<VisionBox> {
+    let scale = Scale::new(scale as f32);
     dets.iter()
         .filter(|d| d.kind == DetectionKind::Element)
-        .map(|d| VisionBox {
-            bounds: to_physical(&d.bounds, scale),
-            click_point: Point::new(phys(d.click_point.x, scale), phys(d.click_point.y, scale)),
-            confidence: d.confidence,
-        })
+        .map(|d| d.to_box(scale))
         .collect()
 }
 
@@ -190,22 +179,26 @@ pub fn merge<G: Area + ?Sized>(
 
 #[cfg(test)]
 mod tests {
+    use hootkey_core::Point;
+
     use super::*;
 
     #[test]
-    fn logical_rectangles_scale_back_to_physical_ones() {
-        assert_eq!(
-            to_physical(&Rect::new(10, 20, 30, 40), 1.5),
-            Rect::new(15, 30, 45, 60)
-        );
-        assert_eq!(
-            to_physical(&Rect::new(1, 1, 1, 1), 1.5),
-            Rect::new(2, 2, 1, 1)
-        );
-        assert_eq!(
-            to_physical(&Rect::new(7, 3, 5, 2), 1.0),
-            Rect::new(7, 3, 5, 2)
-        );
+    fn boxes_are_the_elements_in_the_monitors_own_pixels() {
+        let found = |kind| Detection {
+            bounds: Rect::at(1, 1, 1, 1),
+            click_point: Point::at(1, 1),
+            confidence: 0.5,
+            kind,
+        };
+        let dets = [found(DetectionKind::Word), found(DetectionKind::Element)];
+        let want = VisionBox {
+            // Every pixel it covers: from 1.5 to 3.
+            bounds: Rect::new(1, 1, 2, 2),
+            click_point: Point::new(2, 2),
+            confidence: 0.5,
+        };
+        assert_eq!(boxes(&dets, 1.5), [want]);
     }
 
     #[test]

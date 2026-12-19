@@ -17,14 +17,17 @@ use std::sync::mpsc::Sender;
 
 use hootkey_capture::{CaptureError, MonitorStream, PixelBuffer};
 use hootkey_core::Rect;
+use hootkey_core::space::Image;
 use hootkey_engine::vision::Tap;
 use hootkey_overlay::win::{MARKER, marker_parity};
 
 use crate::invokes::MarkerSeen;
 
-fn marker() -> Rect {
+/// Where the overlay paints it: a monitor's own pixels, as its images' are
+/// on Windows.
+fn marker() -> Rect<Image> {
     let (x, y, side) = MARKER;
-    Rect::new(x, y, side.unsigned_abs(), side.unsigned_abs())
+    Rect::at(x, y, side.unsigned_abs(), side.unsigned_abs())
 }
 
 /// Watches `stream`'s frames for the marker, on its capture thread; each

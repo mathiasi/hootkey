@@ -153,7 +153,8 @@ pub enum ChosenBy {
 }
 
 impl ChosenBy {
-    /// Its name in `invokes.jsonl`.
+    /// Its name in `hootkey.log`. `invokes.jsonl` has the same one, from the
+    /// app's `Chooser`.
     pub fn name(self) -> &'static str {
         match self {
             Self::Gaze => "gaze",

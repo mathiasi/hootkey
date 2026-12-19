@@ -48,9 +48,7 @@ use hootkey_vision::ClassicDetector;
 
 use crate::config::{self, Settings};
 use crate::exits::{self, RunFile};
-use crate::invokes::{
-    ChoiceRecord, Composing, Ended, Invoke, Lines, MarkerSeen, Target, action_name,
-};
+use crate::invokes::{ChoiceRecord, Composing, Ended, Ending, Invoke, Lines, MarkerSeen, Target};
 use crate::paths::Paths;
 use crate::workers::{Next, Restarts};
 use crate::{logging, vision};
@@ -334,7 +332,7 @@ impl App {
         if r.engine.is_showing() {
             r.engine.cancel();
             tracing::warn!("the keyboard was released with hints up; they're taken down");
-            self.finish_invoke("released", Timestamp::now(), Target::default());
+            self.finish_invoke(Ending::Released, Timestamp::now(), Target::default());
         }
     }
 
@@ -644,7 +642,7 @@ impl App {
                     p.invoke.keys += 1;
                     p.invoke.source = Some(source);
                 }
-                self.finish_invoke(action_name(action), now, target);
+                self.finish_invoke(action.into(), now, target);
             }
             Ok(Outcome::Stale { at }) => {
                 // Where the click would have gone, and what is there now.
@@ -652,10 +650,10 @@ impl App {
                 if let Some(p) = &mut self.pending {
                     p.invoke.keys += 1;
                 }
-                self.finish_invoke("stale", now, target);
+                self.finish_invoke(Ending::Stale, now, target);
             }
-            Ok(Outcome::Cancelled) => self.finish_invoke("cancel", now, Target::default()),
-            Ok(Outcome::Mouse) => self.finish_invoke("mouse", now, Target::default()),
+            Ok(Outcome::Cancelled) => self.finish_invoke(Ending::Cancel, now, Target::default()),
+            Ok(Outcome::Mouse) => self.finish_invoke(Ending::Mouse, now, Target::default()),
             Ok(Outcome::NothingToHint) => {
                 tracing::info!("hotkey: nothing to hint");
                 // A line too, so it says why when accessibility had nothing
@@ -664,18 +662,18 @@ impl App {
                     let composed = r.a11y.last_composed();
                     self.pending = Some(Pending::new(stats, composed, front, now));
                 }
-                self.finish_invoke("nothing", now, Target::default());
+                self.finish_invoke(Ending::Nothing, now, Target::default());
             }
             Ok(Outcome::Ignored) => {}
             Err(e) => {
                 tracing::warn!("invoke failed: {e}");
-                self.finish_invoke("error", now, Target::default());
+                self.finish_invoke(Ending::Error, now, Target::default());
             }
         }
     }
 
     /// Logs the invoke and appends its line to `invokes.jsonl`.
-    fn finish_invoke(&mut self, outcome: &str, end: Timestamp, target: Target) {
+    fn finish_invoke(&mut self, outcome: Ending, end: Timestamp, target: Target) {
         let presented: Vec<Presented> = self.presented_rx.try_iter().collect();
         let seen: Vec<MarkerSeen> = self.seen_rx.try_iter().collect();
         let Some(p) = self.pending.take() else {
@@ -705,7 +703,7 @@ impl App {
             vision_dropped_hints = record.vision_dropped_hints,
             t1_ms = record.t1_ms.map(|t| format!("{t:.1}")),
             t2_ms = record.t2_ms.map(|t| format!("{t:.1}")),
-            outcome,
+            outcome = outcome.to_string(),
             "invoke"
         );
         self.invokes
@@ -853,7 +851,7 @@ impl App {
             return;
         }
         r.engine.cancel();
-        self.finish_invoke("app", Timestamp::now(), Target::default());
+        self.finish_invoke(Ending::App, Timestamp::now(), Target::default());
     }
 
     /// Off the hotkey path, so that the next show needn't raise them.

@@ -32,6 +32,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use hootkey_core::space::Image;
 use hootkey_core::{Monitor, MonitorId, Rect, Timestamp};
 use windows::Win32::Graphics::Direct2D::ID2D1Multithread;
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
@@ -334,8 +335,8 @@ pub struct WinStream {
     clock: Clock,
     metadata: Metadata,
     moves: Vec<Move>,
-    reported: Vec<Rect>,
-    dirty: Vec<Rect>,
+    reported: Vec<Rect<Image>>,
+    dirty: Vec<Rect<Image>>,
 }
 
 impl std::fmt::Debug for WinStream {
@@ -529,7 +530,7 @@ impl WinStream {
             self.whole = true;
             self.publish();
         }
-        let screen = Rect::new(0, 0, size.0, size.1);
+        let screen = Rect::at(0, 0, size.0, size.1);
         let whole = self.whole
             || !self
                 .metadata
@@ -662,7 +663,7 @@ pub struct WinReader {
     device: ReadDevice,
     published: Arc<ShadowState>,
     opened: Option<Opened>,
-    areas: Vec<Rect>,
+    areas: Vec<Rect<Image>>,
 }
 
 impl std::fmt::Debug for WinReader {
@@ -705,7 +706,11 @@ impl WinReader {
 }
 
 impl PixelReader for WinReader {
-    fn read(&mut self, areas: &[Rect], out: &mut PixelBuffer) -> Result<Timestamp, CaptureError> {
+    fn read(
+        &mut self,
+        areas: &[Rect<Image>],
+        out: &mut PixelBuffer,
+    ) -> Result<Timestamp, CaptureError> {
         out.clear();
         let mut wanted = std::mem::take(&mut self.areas);
         let result = self.read_into(areas, &mut wanted, out);
@@ -717,8 +722,8 @@ impl PixelReader for WinReader {
 impl WinReader {
     fn read_into(
         &mut self,
-        areas: &[Rect],
-        wanted: &mut Vec<Rect>,
+        areas: &[Rect<Image>],
+        wanted: &mut Vec<Rect<Image>>,
         out: &mut PixelBuffer,
     ) -> Result<Timestamp, CaptureError> {
         self.open()?;
@@ -804,7 +809,7 @@ mod tests {
         let mut read = |colour: u8| {
             d3d::fill(&capture.gpu.ctx, &capture.shadow, colour);
             let mut out = PixelBuffer::default();
-            reader.read(&[Rect::new(2, 2, 3, 3)], &mut out).unwrap();
+            reader.read(&[Rect::at(2, 2, 3, 3)], &mut out).unwrap();
             let same = out.get(0).unwrap().bgra.iter().all(|&b| b == colour);
             (same, reader.device.gpu.device.clone())
         };

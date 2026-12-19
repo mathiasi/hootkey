@@ -7,6 +7,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use hootkey_core::space::Image;
 use hootkey_core::{Monitor, MonitorId, Rect, Timestamp};
 
 use crate::rects::clip;
@@ -16,14 +17,14 @@ use crate::{CaptureError, Frame, MonitorStream, PixelBuffer, PixelReader, Screen
 #[derive(Clone, Debug, Default)]
 pub struct MockFrame {
     /// As the stream reports it, move rects included.
-    pub dirty: Vec<Rect>,
+    pub dirty: Vec<Rect<Image>>,
     /// The whole screen after this frame, BGRA, row after row; `None`
     /// leaves the image as it was.
     pub image: Option<Vec<u8>>,
 }
 
 impl MockFrame {
-    pub fn dirty(dirty: Vec<Rect>) -> Self {
+    pub fn dirty(dirty: Vec<Rect<Image>>) -> Self {
         Self { dirty, image: None }
     }
 
@@ -31,7 +32,7 @@ impl MockFrame {
     pub fn filled(size: (u32, u32), bgra: [u8; 4]) -> Self {
         let px = size.0 as usize * size.1 as usize;
         Self {
-            dirty: vec![Rect::new(0, 0, size.0, size.1)],
+            dirty: vec![Rect::at(0, 0, size.0, size.1)],
             image: Some(bgra.repeat(px)),
         }
     }
@@ -150,7 +151,11 @@ struct MockReader {
 }
 
 impl PixelReader for MockReader {
-    fn read(&mut self, areas: &[Rect], out: &mut PixelBuffer) -> Result<Timestamp, CaptureError> {
+    fn read(
+        &mut self,
+        areas: &[Rect<Image>],
+        out: &mut PixelBuffer,
+    ) -> Result<Timestamp, CaptureError> {
         out.clear();
         let image = self.image.lock().unwrap_or_else(PoisonError::into_inner);
         let Some((bgra, at)) = image.as_ref() else {
@@ -189,7 +194,7 @@ mod tests {
 
     #[test]
     fn stream_replays_frames_then_reports_no_change() {
-        let dirty = Rect::new(1, 0, 2, 1);
+        let dirty = Rect::at(1, 0, 2, 1);
         let capture = MockCapture::new(vec![monitor(1)])
             .with_frames(MonitorId(1), vec![MockFrame::dirty(vec![dirty])]);
         let mut stream = capture.open(MonitorId(1)).unwrap();
@@ -224,7 +229,7 @@ mod tests {
         let mut reader = stream.reader().unwrap();
         let mut buf = PixelBuffer::default();
         assert!(matches!(
-            reader.read(&[Rect::new(0, 0, 1, 1)], &mut buf),
+            reader.read(&[Rect::at(0, 0, 1, 1)], &mut buf),
             Err(CaptureError::NoImage)
         ));
 
@@ -235,13 +240,13 @@ mod tests {
             .unwrap()
             .presented_at;
         let read_at = reader
-            .read(&[Rect::new(2, 1, 5, 5), Rect::new(9, 9, 1, 1)], &mut buf)
+            .read(&[Rect::at(2, 1, 5, 5), Rect::at(9, 9, 1, 1)], &mut buf)
             .unwrap();
         assert_eq!(read_at, at);
         // Clipped to the screen; the area outside it is left out.
         assert_eq!(buf.len(), 1);
         let a = buf.get(0).unwrap();
-        assert_eq!(a.area, Rect::new(2, 1, 2, 1));
+        assert_eq!(a.area, Rect::at(2, 1, 2, 1));
         assert_eq!(a.bgra, &[1, 2, 3, 4, 9, 9, 9, 255]);
     }
 
@@ -253,11 +258,11 @@ mod tests {
         let mut reader = stream.reader().unwrap();
         let mut buf = PixelBuffer::default();
         let _ = stream.next_frame(Duration::ZERO).unwrap();
-        assert!(reader.read(&[Rect::new(0, 0, 1, 1)], &mut buf).is_ok());
+        assert!(reader.read(&[Rect::at(0, 0, 1, 1)], &mut buf).is_ok());
         stream.switch().set(crate::Capture::Parked);
         assert!(stream.next_frame(Duration::ZERO).unwrap().is_none());
         assert!(matches!(
-            reader.read(&[Rect::new(0, 0, 1, 1)], &mut buf),
+            reader.read(&[Rect::at(0, 0, 1, 1)], &mut buf),
             Err(CaptureError::NoImage)
         ));
     }
