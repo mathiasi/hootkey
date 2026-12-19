@@ -48,7 +48,7 @@ use hootkey_a11y::mac::{
 };
 use hootkey_capture::mac::{self as capture, MacCapture};
 use hootkey_capture::{Capture, Refusal};
-use hootkey_core::{GlobalPoint, Monitor, MonitorId, Timestamp};
+use hootkey_core::{GlobalPoint, Monitor, MonitorId, Scale, Timestamp};
 use hootkey_engine::power::{PowerInputs, VisionMode};
 use hootkey_engine::vision::{Options as VisionOptions, Vision};
 use hootkey_engine::{Action, Engine, InvokeStats, Outcome, Parts};
@@ -295,7 +295,7 @@ fn start_vision(engine: &MacEngine, a11y: &Arc<MacA11y>) -> Result<Vision, Strin
     let monitors = engine.monitors();
     let (on_worker_start, raise_worker) = qos::vision_worker();
     let options = VisionOptions {
-        capture_scale: Some(1.0),
+        capture_scale: Some(Scale::new(1.0)),
         // As the power policy says, right after. Until then nothing is
         // captured, since vision may be paused.
         background: false,

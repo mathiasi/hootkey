@@ -36,7 +36,10 @@ use std::time::Instant;
 use hootkey_bench::image::Bgra;
 use hootkey_bench::report::percentile;
 use hootkey_bench::run;
-use hootkey_core::{GlobalPoint, Monitor, MonitorId, Rect, StackedWindow, Timestamp, WindowStack};
+use hootkey_core::space::{Logical, Tile};
+use hootkey_core::{
+    GlobalPoint, Monitor, MonitorId, Rect, Scale, StackedWindow, Timestamp, WindowStack,
+};
 use hootkey_tilecache::{Params, Read, TileCache, TileGrid};
 use hootkey_vision::{ClassicDetector, Detection, DetectionKind, Detector, TileImage};
 
@@ -50,10 +53,10 @@ const EVICT: usize = 64 << 20;
 struct Found {
     name: String,
     size: (u32, u32),
-    tiles: Vec<Vec<Detection>>,
+    tiles: Vec<Vec<Detection<Tile>>>,
 }
 
-fn grid(size: (u32, u32)) -> Result<Vec<Rect>, String> {
+fn grid(size: (u32, u32)) -> Result<Vec<Rect<Logical>>, String> {
     let p = Params::default();
     let g = TileGrid::new(size, p.tile, p.overlap).map_err(|e| e.to_string())?;
     Ok(g.tiles().collect())
@@ -80,7 +83,7 @@ fn searched(name: String, img: &Bgra, size: (u32, u32)) -> Result<Found, String>
             height: t.h,
         };
         let mut out = Vec::new();
-        det.detect(&tile, 1.0, &mut out)
+        det.detect(&tile, Scale::new(1.0), &mut out)
             .map_err(|e| e.to_string())?;
         tiles.push(out);
     }
@@ -96,10 +99,10 @@ fn dense(size: (u32, u32)) -> Result<Found, String> {
         let mut out = Vec::new();
         for y in (0..h).step_by(14) {
             for x in (0..w).step_by(32) {
-                let Some(b) = Rect::new(x, y, 24, 10).intersection(&t) else {
+                let Some(b) = Rect::at(x, y, 24, 10).intersection(&t) else {
                     continue;
                 };
-                let bounds = Rect::new(b.x - t.x, b.y - t.y, b.w, b.h);
+                let bounds = Rect::at(b.x - t.x, b.y - t.y, b.w, b.h);
                 out.push(Detection {
                     bounds,
                     click_point: bounds.center(),
@@ -165,7 +168,7 @@ fn windows(size: (u32, u32)) -> Vec<StackedWindow> {
 
 /// The elements the engine would take, as a number to compare builds by,
 /// and how many there are.
-fn elements(of: &[Detection], hasher: &mut DefaultHasher) -> usize {
+fn elements(of: &[Detection<Logical>], hasher: &mut DefaultHasher) -> usize {
     let found = of.iter().filter(|d| d.kind == DetectionKind::Element);
     let mut n = 0;
     for d in found {
@@ -192,8 +195,9 @@ fn time(
         px_per_global: 1.0,
         primary: true,
     };
-    let mut cache = TileCache::new(&monitor, 1.0, Params::default(), Timestamp(0))
+    let mut cache = TileCache::new(&monitor, Scale::new(1.0), Params::default(), Timestamp(0))
         .map_err(|e| e.to_string())?;
+    let scale = cache.scale();
     let ids: Vec<_> = cache.ids().collect();
     for (&id, found) in ids.iter().zip(&f.tiles) {
         cache.store(id, read(1), id.index() as u64, found.clone());
@@ -210,7 +214,7 @@ fn time(
         );
     }
     let then = WindowStack::new(then);
-    let all = [Rect::new(0, 0, f.size.0, f.size.1)];
+    let all = [Rect::at(0, 0, f.size.0, f.size.1)];
     let mut times = Vec::with_capacity(n);
     let mut last = (0, 0, 0);
     for k in 0..n as u64 {
@@ -225,7 +229,8 @@ fn time(
         }
         black_box(&mut *evict);
         let t = Instant::now();
-        let (stay, gone) = cache.joined_without(|_, d| !then.same_at(&now, d.click_point));
+        let (stay, gone) =
+            cache.joined_without(|_, d| !then.same_at(&now, d.click_point.to_pixels(scale)));
         times.push(t.elapsed().as_secs_f64() * 1e6);
         let mut hasher = DefaultHasher::new();
         let stayed = elements(&stay, &mut hasher);
