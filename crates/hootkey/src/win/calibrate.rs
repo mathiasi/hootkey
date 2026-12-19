@@ -40,7 +40,7 @@ use hootkey_overlay::win::monitors;
 
 use super::{App, DISPLAY_MESSAGES, TIMER_CALIBRATE, TIMER_NOTE, TIMER_NOTE_DRAWN, sys};
 use crate::exits;
-use crate::invokes::Target;
+use crate::invokes::{Ending, Target};
 
 /// How often the flow is looked at while the dots are up.
 pub const TICK_MS: u32 = 50;
@@ -136,7 +136,7 @@ impl App {
         };
         if r.engine.is_showing() {
             r.engine.cancel();
-            self.finish_invoke("cancel", Timestamp::now(), Target::default());
+            self.finish_invoke(Ending::Cancel, Timestamp::now(), Target::default());
         }
         // Whether a full-screen app is in front now, not at the last
         // second's check: only one coming to the front ends calibration, so

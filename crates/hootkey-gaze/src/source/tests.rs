@@ -2178,9 +2178,10 @@ fn a_calibration_maps_its_monitors_to_todays_numbers() {
 
 #[test]
 fn every_status_has_a_code_and_a_name() {
-    use GazeStatus::*;
-    for s in [Off, Paused, Starting, Uncalibrated, NoFace, Tracking, Lost] {
-        assert_eq!(status_of(status_code(s)), s);
+    for &s in STATUSES {
+        assert_eq!(status_of(status_code(s)), Some(s));
         assert!(!status_name(s).is_empty());
     }
+    let codes = (0..=u8::MAX).filter(|&c| status_of(c).is_some());
+    assert_eq!(codes.count(), STATUSES.len(), "no other number is one's");
 }

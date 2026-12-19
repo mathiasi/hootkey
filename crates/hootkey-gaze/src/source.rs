@@ -285,28 +285,38 @@ fn want_code(w: Want) -> u8 {
     }
 }
 
-fn status_code(s: GazeStatus) -> u8 {
-    match s {
-        GazeStatus::Off => 0,
-        GazeStatus::Paused => 1,
-        GazeStatus::Starting => 2,
-        GazeStatus::Uncalibrated => 3,
-        GazeStatus::NoFace => 4,
-        GazeStatus::Tracking => 5,
-        GazeStatus::Lost => 6,
-    }
+/// The codes statuses cross threads as. Both ways and the test's list come
+/// from this one, so that none can miss a status: one left out of it doesn't
+/// build.
+macro_rules! status_codes {
+    ($($status:ident = $code:literal),+ $(,)?) => {
+        #[cfg(test)]
+        const STATUSES: &[GazeStatus] = &[$(GazeStatus::$status),+];
+
+        fn status_code(s: GazeStatus) -> u8 {
+            match s {
+                $(GazeStatus::$status => $code,)+
+            }
+        }
+
+        /// None for a number that is no status's code.
+        fn status_of(code: u8) -> Option<GazeStatus> {
+            match code {
+                $($code => Some(GazeStatus::$status),)+
+                _ => None,
+            }
+        }
+    };
 }
 
-fn status_of(code: u8) -> GazeStatus {
-    match code {
-        1 => GazeStatus::Paused,
-        2 => GazeStatus::Starting,
-        3 => GazeStatus::Uncalibrated,
-        4 => GazeStatus::NoFace,
-        5 => GazeStatus::Tracking,
-        6 => GazeStatus::Lost,
-        _ => GazeStatus::Off,
-    }
+status_codes! {
+    Off = 0,
+    Paused = 1,
+    Starting = 2,
+    Uncalibrated = 3,
+    NoFace = 4,
+    Tracking = 5,
+    Lost = 6,
 }
 
 /// The state's name in the log.
@@ -556,7 +566,9 @@ impl Shared {
     /// The thread's state as it set it, and for which activation.
     fn worker_status(&self) -> (u64, GazeStatus) {
         let packed = self.status.load(Ordering::Acquire);
-        (packed >> 8, status_of((packed & 0xff) as u8))
+        // Only a status's code is ever stored, so there always is one.
+        let s = status_of((packed & 0xff) as u8).unwrap_or(GazeStatus::Off);
+        (packed >> 8, s)
     }
 
     fn progress(&self) {
@@ -606,7 +618,11 @@ impl Shared {
             }
             // Switched on; the thread hasn't woken yet.
             GazeStatus::Off | GazeStatus::Paused => GazeStatus::Starting,
-            s => s,
+            GazeStatus::Starting
+            | GazeStatus::Uncalibrated
+            | GazeStatus::NoFace
+            | GazeStatus::Tracking
+            | GazeStatus::Lost => s,
         }
     }
 

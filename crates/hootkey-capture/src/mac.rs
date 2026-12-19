@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained};
-use hootkey_core::{Monitor, MonitorId, Rect, Timestamp};
+use hootkey_core::{Monitor, MonitorId, Rect, Timestamp, space};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
@@ -628,7 +628,7 @@ struct Info {
     /// When it was put on screen, in the host clock's ticks.
     ticks: Option<i64>,
     /// Grown by [`GROW`]; `None` if it doesn't say.
-    dirty: Option<Vec<Rect>>,
+    dirty: Option<Vec<Rect<space::Image>>>,
 }
 
 impl Info {
@@ -664,7 +664,7 @@ impl Info {
 }
 
 /// The dirty rects of an image of `size`, or `None` if one can't be read.
-fn dirty_rects(list: &CFType, size: (u32, u32)) -> Option<Vec<Rect>> {
+fn dirty_rects(list: &CFType, size: (u32, u32)) -> Option<Vec<Rect<space::Image>>> {
     let list = list.downcast_ref::<CFArray>()?;
     // SAFETY: an array of Core Foundation objects.
     let list = unsafe { &*(&raw const *list).cast::<CFArray<CFType>>() };
@@ -933,7 +933,7 @@ mod tests {
         let list: &CFType = list.as_ref();
         assert_eq!(
             dirty_rects(list, (100, 50)),
-            Some(vec![Rect::new(9, 19, 32, 31), Rect::new(0, 0, 6, 6)])
+            Some(vec![Rect::at(9, 19, 32, 31), Rect::at(0, 0, 6, 6)])
         );
     }
 

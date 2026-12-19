@@ -13,6 +13,7 @@ pub mod seams;
 pub use cache::{Lookup, Params, Read, TileCache, TileId, TileState};
 
 use hootkey_core::Rect;
+use hootkey_core::space::Logical;
 
 /// Overlapping square tiles covering one monitor's logical area. The last
 /// tile in each row and column is shifted back to end exactly on the edge, so
@@ -49,17 +50,20 @@ impl TileGrid {
         })
     }
 
-    pub fn tiles(&self) -> impl Iterator<Item = Rect> + '_ {
+    pub fn tiles(&self) -> impl Iterator<Item = Rect<Logical>> + '_ {
         let xs = starts(self.width, self.tile, self.overlap);
         let ys = starts(self.height, self.tile, self.overlap);
         let (w, h) = (self.tile.min(self.width), self.tile.min(self.height));
         ys.into_iter()
             .flat_map(move |y| xs.clone().into_iter().map(move |x| (x, y)))
-            .map(move |(x, y)| Rect::new(as_i32(x), as_i32(y), w, h))
+            .map(move |(x, y)| Rect::at(as_i32(x), as_i32(y), w, h))
     }
 
     /// Tiles that overlap `area`, e.g. a dirty rect.
-    pub fn tiles_overlapping<'a>(&'a self, area: &'a Rect) -> impl Iterator<Item = Rect> + 'a {
+    pub fn tiles_overlapping<'a>(
+        &'a self,
+        area: &'a Rect<Logical>,
+    ) -> impl Iterator<Item = Rect<Logical>> + 'a {
         self.tiles().filter(move |t| t.intersection(area).is_some())
     }
 }
@@ -97,7 +101,7 @@ mod tests {
         for y in (0..1067).step_by(3).chain([1066]) {
             for x in (0..1707).step_by(3).chain([1706]) {
                 assert!(
-                    tiles.iter().any(|t| t.contains(Point::new(x, y))),
+                    tiles.iter().any(|t| t.contains(Point::at(x, y))),
                     "({x}, {y}) uncovered"
                 );
             }
@@ -107,7 +111,7 @@ mod tests {
     #[test]
     fn tiles_stay_inside_the_monitor() {
         let g = grid(1707, 1067);
-        let screen = Rect::new(0, 0, 1707, 1067);
+        let screen = Rect::at(0, 0, 1707, 1067);
         assert!(g.tiles().all(|t| screen.intersection(&t) == Some(t)));
     }
 
@@ -120,13 +124,13 @@ mod tests {
     #[test]
     fn a_monitor_smaller_than_one_tile_is_one_cropped_tile() {
         let tiles: Vec<_> = grid(100, 50).tiles().collect();
-        assert_eq!(tiles, vec![Rect::new(0, 0, 100, 50)]);
+        assert_eq!(tiles, vec![Rect::at(0, 0, 100, 50)]);
     }
 
     #[test]
     fn a_dirty_rect_maps_to_the_tiles_under_it() {
         let g = grid(1024, 1024);
-        let dirty = Rect::new(10, 10, 4, 4);
+        let dirty = Rect::at(10, 10, 4, 4);
         assert_eq!(g.tiles_overlapping(&dirty).count(), 1);
     }
 
