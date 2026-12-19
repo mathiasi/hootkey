@@ -878,6 +878,137 @@ fn a_faster_camera_runs_the_models_5_times_a_second() {
     assert_eq!(kept(&mut Cadence::new(Duration::ZERO), &thirty), 300);
 }
 
+/// When the models run, of frames read at these times: ms from any start.
+fn runs(mut cadence: Cadence, frames: &[f64]) -> Vec<f64> {
+    let t = Instant::now();
+    let read = |ms: f64| t + Duration::from_secs_f64(ms / 1000.0);
+    let taken = frames.iter().filter(|&&ms| cadence.take(read(ms)));
+    taken.copied().collect()
+}
+
+/// 10 s of frames at `fps`, from 1 s on, each up to `jitter` ms early or
+/// late. `seed` changes which.
+fn ten_seconds(fps: f64, jitter: f64, seed: u32) -> Vec<f64> {
+    let late = |i: u32| jitter * (f64::from(i) * 2.3 + f64::from(seed)).sin();
+    (0..)
+        .map(|i| (i, 1000.0 + f64::from(i) * 1000.0 / fps))
+        .take_while(|(_, ms)| *ms < 10_999.0)
+        .map(|(i, ms)| ms + late(i))
+        .collect()
+}
+
+/// 5 runs a second within 5% over 10 s, and no gap over 300 ms, after
+/// which an estimate is too old to use (`GazeEstimate::MAX_AGE`).
+fn assert_5_a_second(ran: &[f64], what: &str) {
+    assert!((48..=52).contains(&ran.len()), "{what}: {} runs", ran.len());
+    let longest = ran.windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max);
+    assert!(longest <= 300.0, "{what}: a gap of {longest} ms");
+}
+
+const FASTER_THAN_5: [f64; 4] = [7.5, 10.0, 15.0, 30.0];
+const EVERY: Duration = Duration::from_millis(200);
+
+#[test]
+fn a_camera_at_7_5_fps_runs_the_models_5_times_a_second_too() {
+    // A due time halfway between two frames, every other time: one frame
+    // is skipped, then two are taken.
+    let ran = runs(
+        Cadence::for_camera(EVERY, Some(7.5)),
+        &ten_seconds(7.5, 0.0, 0),
+    );
+    let gaps: Vec<f64> = ran.windows(2).map(|w| (w[1] - w[0]).round()).collect();
+    for pair in gaps.windows(2) {
+        assert!(pair == [133.0, 267.0] || pair == [267.0, 133.0], "{gaps:?}");
+    }
+    for fps in FASTER_THAN_5 {
+        // Even frames, then frames up to 15 ms early or late.
+        for (jitter, seed) in [(0.0, 0), (15.0, 0), (15.0, 1), (15.0, 2), (15.0, 3)] {
+            let frames = ten_seconds(fps, jitter, seed);
+            // Also for a camera that doesn't tell its rate.
+            for set in [Some(fps), None] {
+                let ran = runs(Cadence::for_camera(EVERY, set), &frames);
+                assert_5_a_second(&ran, &format!("{fps} fps, {jitter} ms, {seed}, {set:?}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_camera_slower_than_it_is_set_to_runs_the_models_5_times_a_second() {
+    // In dim light a camera may give fewer frames than it is set to.
+    for fps in [5.0, 7.5, 10.0, 15.0] {
+        for seed in 0..4 {
+            let ran = runs(
+                Cadence::for_camera(EVERY, Some(30.0)),
+                &ten_seconds(fps, 15.0, seed),
+            );
+            assert_5_a_second(&ran, &format!("30 fps giving {fps}, {seed}"));
+        }
+    }
+}
+
+#[test]
+fn a_long_gap_between_frames_is_followed_by_no_burst() {
+    for fps in FASTER_THAN_5 {
+        for seed in 0..4 {
+            // 10 s of frames, 1.07 s without any, and 10 s more.
+            let before = ten_seconds(fps, 15.0, seed);
+            let resumed = before[before.len() - 1] + 1070.0;
+            let after = ten_seconds(fps, 15.0, seed + 4);
+            let after: Vec<f64> = after.iter().map(|ms| ms - after[0] + resumed).collect();
+            let frames = [before, after.clone()].concat();
+            let ran = runs(Cadence::for_camera(EVERY, Some(fps)), &frames);
+            let ran: Vec<f64> = ran.into_iter().filter(|ms| *ms >= resumed).collect();
+            let what = format!("{fps} fps, {seed}");
+            // The first frame after it is taken, and the schedule goes on
+            // from that one.
+            assert_eq!(ran[0], resumed, "{what}");
+            assert_5_a_second(&ran, &what);
+            let first_second = ran.iter().filter(|ms| **ms < resumed + 1000.0);
+            assert!(first_second.count() <= 6, "{what}: {ran:?}");
+        }
+    }
+}
+
+#[test]
+fn a_frame_up_to_half_a_frames_time_early_is_taken() {
+    // At 7.5 fps that is 67 ms, more than the quarter period.
+    let early = [0.0, 140.0];
+    assert_eq!(runs(Cadence::for_camera(EVERY, Some(7.5)), &early), early);
+    assert_eq!(runs(Cadence::for_camera(EVERY, Some(10.0)), &early), [0.0]);
+    // At 6 fps the quarter period alone gives about 4 runs a second. One
+    // frame in six is skipped, so a gap of 333 ms can't be avoided.
+    for seed in 0..4 {
+        let ran = runs(
+            Cadence::for_camera(EVERY, Some(6.0)),
+            &ten_seconds(6.0, 15.0, seed),
+        );
+        assert!((48..=52).contains(&ran.len()), "{seed}: {} runs", ran.len());
+    }
+}
+
+#[test]
+fn a_late_first_frame_doesnt_keep_the_schedule_between_two_frames() {
+    // At 10 fps a schedule half a frame off would have jitter pick the
+    // frame before or after each due time, with gaps of 100 to 300 ms.
+    for late in [30.0, 40.0, 50.0, 60.0, 70.0] {
+        for seed in 0..4 {
+            let mut frames = ten_seconds(10.0, 15.0, seed);
+            frames[0] += late;
+            let ran = runs(Cadence::for_camera(EVERY, Some(10.0)), &frames);
+            let gaps: Vec<f64> = ran.windows(2).map(|w| w[1] - w[0]).collect();
+            // The late frames among them move the schedule onto the frames,
+            // so they are few: half of all gaps if it stayed.
+            let uneven = gaps.iter().filter(|g| (**g - 200.0).abs() > 50.0);
+            let uneven = uneven.count();
+            assert!(
+                uneven * 4 <= gaps.len(),
+                "{late} ms late, {seed}: {uneven} in {gaps:.0?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn an_unplugged_camera_is_lost_until_it_is_back() {
     let (gaze, control, world, _file) = start("unplugged");

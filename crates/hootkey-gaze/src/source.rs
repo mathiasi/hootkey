@@ -136,42 +136,68 @@ impl Timing {
 }
 
 /// Which frames the models run on: one every period, on a schedule, so a
-/// 30 fps camera averages 5 a second too. A frame up to a quarter period
-/// early or late keeps the schedule. A camera set to no more than one
-/// frame a period isn't scheduled: each of its frames is taken, whatever
-/// its jitter.
+/// 30 fps camera averages 5 a second too. The first frame within half a
+/// frame's time of when one is due is taken, or within a quarter period if
+/// that is longer: at 7.5 fps, 133 and 267 ms after the last by turns. A
+/// camera set to no more than one frame a period isn't scheduled: each of
+/// its frames is taken, whatever its jitter.
 #[derive(Debug)]
 struct Cadence {
     every: Duration,
+    /// How long before it is due a frame is taken.
+    early: Duration,
     due: Option<Instant>,
 }
 
 impl Cadence {
+    /// For a camera whose rate isn't known: a frame up to a quarter period
+    /// early is taken, as for one at 10 fps or more.
     fn new(every: Duration) -> Self {
-        Self { every, due: None }
+        Self {
+            every,
+            early: every / 4,
+            due: None,
+        }
     }
 
     /// For a camera set to `fps`.
     fn for_camera(every: Duration, fps: Option<f64>) -> Self {
+        let Some(fps) = fps.filter(|f| *f > 0.0) else {
+            return Self::new(every);
+        };
         // 1% over, for a rate Media Foundation gives as a ratio.
-        let slow = fps.is_some_and(|f| f > 0.0 && f * every.as_secs_f64() <= 1.01);
-        Self::new(if slow { Duration::ZERO } else { every })
+        if fps * every.as_secs_f64() <= 1.01 {
+            return Self::new(Duration::ZERO);
+        }
+        // With more than half a frame's time to go, the next frame is
+        // nearer. A quarter period at least, for the jitter of a camera
+        // that gives fewer frames than it is set to.
+        let frame = Duration::from_secs_f64(1.0 / fps);
+        let scheduled = Self::new(every);
+        Self {
+            early: scheduled.early.max(frame / 2),
+            ..scheduled
+        }
     }
 
     /// Whether the models run on a frame read at `now`.
     fn take(&mut self, now: Instant) -> bool {
-        let slack = self.every / 4;
-        if self.due.is_some_and(|due| now + slack < due) {
+        if self.due.is_some_and(|due| now + self.early < due) {
             return false;
         }
-        // The next is due a period after this one was. A frame later than
-        // the slack starts the schedule anew from itself, so the frames
+        // The next is due a period after this one was. The frame after one
+        // just too early is as late as that one was early, and a quarter
+        // period more is for jitter. A frame that needs some of that moves
+        // the schedule along: if it stayed halfway between two frames,
+        // jitter would pick the one before or after each due time. A frame
+        // later still starts the schedule anew from itself, so the frames
         // after it don't come in a burst.
-        let from = match self.due {
-            Some(due) if now <= due + slack => due,
-            _ => now,
-        };
-        self.due = Some(from + self.every);
+        let late = self.early + self.every / 4;
+        let next = now + self.every;
+        self.due = Some(match self.due {
+            Some(due) if now <= due + late => (due + self.every).max(next - self.early),
+            _ => next,
+        });
         true
     }
 }
