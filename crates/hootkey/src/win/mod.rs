@@ -31,14 +31,13 @@ use std::thread::{self, JoinHandle, Thread};
 use std::time::Instant;
 
 use hootkey_a11y::win::{
-    Composed, Config as A11yConfig, WalkReport, WinA11y, foreground_exe, foreground_window,
-    window_at,
+    Config as A11yConfig, WalkReport, WinA11y, foreground_exe, foreground_window, window_at,
 };
 use hootkey_capture::win::{ReadDevice, WinCapture};
 use hootkey_core::{GlobalPoint, Monitor, MonitorId, Timestamp};
 use hootkey_engine::power::{PowerInputs, VisionMode};
 use hootkey_engine::vision::{Options as VisionOptions, Vision};
-use hootkey_engine::{Engine, InvokeStats, Outcome, Parts};
+use hootkey_engine::{Choice, Engine, InvokeStats, Outcome, Parts};
 use hootkey_gaze::{Check, Gaze, GazeReader, GazeSource};
 use hootkey_input::win::{WinInjector, WinKeyboard, WinLayout};
 use hootkey_input::{HookEvent, KeyboardGrab, KeyboardLayout};
@@ -48,10 +47,11 @@ use hootkey_vision::ClassicDetector;
 
 use crate::config::{self, Settings};
 use crate::exits::{self, RunFile};
-use crate::invokes::{ChoiceRecord, Composing, Ended, Ending, Invoke, Lines, MarkerSeen, Target};
+use crate::invokes::{ChoiceRecord, Composing, Ending, Invoke, Lines, MarkerSeen, Target};
+use crate::lifecycle::{Finished, Lifecycle, Pending};
 use crate::paths::Paths;
 use crate::workers::{Next, Restarts};
-use crate::{logging, vision};
+use crate::{displays, logging, vision};
 use calibrate::Calibrate;
 use measure::marker_tap;
 pub use sys::attach_console;
@@ -143,28 +143,31 @@ struct Running {
     worker_panicked: bool,
 }
 
-/// An invoke whose hints are up, until a click or cancel ends it.
-struct Pending {
-    invoke: Invoke,
-    composed: Option<Arc<Composed>>,
+/// What is kept with an invoke while its hints are up.
+struct Kept {
+    /// What chose its monitor, for its line.
+    choice: Choice,
     /// The top-level window in front at the hotkey. Another one coming to
     /// the front ends the hints (D-064).
     front: Option<i64>,
 }
 
-impl Pending {
-    /// For the invoke `stats` describes, from what is in front `now`.
-    fn new(
-        stats: InvokeStats,
-        composed: Option<Arc<Composed>>,
-        front: Option<i64>,
-        now: Timestamp,
-    ) -> Self {
-        Self {
-            invoke: Invoke::new(stats, now, foreground_exe),
-            composed,
+/// The invoke `stats` describes, just handled by `r`, from what is in front
+/// `now`.
+fn pending(stats: InvokeStats, r: &Running, front: Option<i64>, now: Timestamp) -> Pending<Kept> {
+    Pending {
+        invoke: Invoke::new(stats, now, foreground_exe),
+        composing: r.a11y.last_composed().map(|c| Composing {
+            list: c.list_time,
+            compose: c.compose_time,
+            occluded: Some(c.occluded),
+            unwalked: c.unwalked,
+        }),
+        vision: r.vision.as_ref().is_some_and(Vision::hotkey),
+        kept: Kept {
+            choice: stats.choice,
             front,
-        }
+        },
     }
 }
 
@@ -177,13 +180,11 @@ struct App {
     hook_tx: Sender<HookEvent>,
     hook_rx: Receiver<HookEvent>,
     presented_tx: Sender<Presented>,
-    presented_rx: Receiver<Presented>,
     walks_tx: Sender<WalkReport>,
     walks_rx: Receiver<WalkReport>,
     /// `hootkey --measure`: log when hints are on screen (t2).
     measure: bool,
     seen_tx: Sender<MarkerSeen>,
-    seen_rx: Receiver<MarkerSeen>,
     running: Option<Running>,
     paused: bool,
     /// The session is locked, so nothing runs ([`App::follow_lock`]).
@@ -201,7 +202,8 @@ struct App {
     /// A config value Hootkey couldn't use, which [`config::summary`] puts
     /// in words. Apart from `problem`, which a start clears.
     config_problem: Option<String>,
-    pending: Option<Pending>,
+    /// The invoke whose hints are up, if any.
+    invoke: Lifecycle<Kept>,
     invokes: Lines,
     walk_stats: WalkStats,
     run_file: Option<RunFile>,
@@ -326,13 +328,8 @@ impl App {
         if self.calibrate.is_some() {
             self.cancel_calibration("the main thread stopped answering");
         }
-        let Some(r) = &mut self.running else {
-            return;
-        };
-        if r.engine.is_showing() {
-            r.engine.cancel();
+        if self.take_down(Ending::Released) {
             tracing::warn!("the keyboard was released with hints up; they're taken down");
-            self.finish_invoke(Ending::Released, Timestamp::now(), Target::default());
         }
     }
 
@@ -526,9 +523,17 @@ impl App {
         })
     }
 
+    /// Stops the hints, ending an invoke that is up.
     fn stop(&mut self) {
         // It draws on the overlays and grabs through the hook, which go now.
         self.cancel_calibration("hints stopped");
+        let stopped = self
+            .running
+            .as_mut()
+            .and_then(|r| self.invoke.stop(&mut r.engine));
+        if let Some(f) = stopped {
+            self.log_invoke(f);
+        }
         // Before them: its handles reach their threads.
         self.watched.set(None);
         if let Some(mut r) = self.running.take() {
@@ -561,7 +566,6 @@ impl App {
                 }
             }
         }
-        self.pending = None;
     }
 
     /// Waits for the visions being dropped.
@@ -624,90 +628,65 @@ impl App {
             .flatten();
         let result = r.engine.handle(e);
         let now = Timestamp::now();
-        match result {
-            Ok(Outcome::Shown { .. }) => {
-                if let Some(stats) = r.engine.last_invoke() {
-                    let composed = r.a11y.last_composed();
-                    self.pending = Some(Pending::new(stats, composed, front, now));
-                }
+        if matches!(result, Ok(Outcome::Shown { .. } | Outcome::NothingToHint))
+            && let Some(stats) = r.engine.last_invoke()
+        {
+            self.invoke.start(pending(stats, r, front, now));
+        }
+        let target = match &result {
+            // For a stale one, where the click would have gone, and what is
+            // there now.
+            Ok(Outcome::Clicked { at, .. } | Outcome::Stale { at }) => {
+                target(r.engine.monitors(), *at)
             }
-            Ok(Outcome::Narrowed { .. } | Outcome::NoMatch) => {
-                if let Some(p) = &mut self.pending {
-                    p.invoke.keys += 1;
-                }
-            }
-            Ok(Outcome::Clicked { at, action, source }) => {
-                let target = target(r.engine.monitors(), at);
-                if let Some(p) = &mut self.pending {
-                    p.invoke.keys += 1;
-                    p.invoke.source = Some(source);
-                }
-                self.finish_invoke(action.into(), now, target);
-            }
-            Ok(Outcome::Stale { at }) => {
-                // Where the click would have gone, and what is there now.
-                let target = target(r.engine.monitors(), at);
-                if let Some(p) = &mut self.pending {
-                    p.invoke.keys += 1;
-                }
-                self.finish_invoke(Ending::Stale, now, target);
-            }
-            Ok(Outcome::Cancelled) => self.finish_invoke(Ending::Cancel, now, Target::default()),
-            Ok(Outcome::Mouse) => self.finish_invoke(Ending::Mouse, now, Target::default()),
             Ok(Outcome::NothingToHint) => {
                 tracing::info!("hotkey: nothing to hint");
-                // A line too, so it says why when accessibility had nothing
-                // (D-077).
-                if let Some(stats) = r.engine.last_invoke() {
-                    let composed = r.a11y.last_composed();
-                    self.pending = Some(Pending::new(stats, composed, front, now));
-                }
-                self.finish_invoke(Ending::Nothing, now, Target::default());
+                Target::default()
             }
-            Ok(Outcome::Ignored) => {}
+            Ok(_) => Target::default(),
             Err(e) => {
                 tracing::warn!("invoke failed: {e}");
-                self.finish_invoke(Ending::Error, now, Target::default());
+                Target::default()
             }
+        };
+        if let Some(outcome) = self.invoke.handled(&result)
+            && let Some(f) = self.invoke.finish(outcome, now, target)
+        {
+            self.log_invoke(f);
         }
     }
 
-    /// Logs the invoke and appends its line to `invokes.jsonl`.
-    fn finish_invoke(&mut self, outcome: Ending, end: Timestamp, target: Target) {
-        let presented: Vec<Presented> = self.presented_rx.try_iter().collect();
-        let seen: Vec<MarkerSeen> = self.seen_rx.try_iter().collect();
-        let Some(p) = self.pending.take() else {
-            return;
-        };
-        let choice = p.invoke.stats.choice;
-        let composing = p.composed.as_deref().map(|c| Composing {
-            list: c.list_time,
-            compose: c.compose_time,
-            occluded: Some(c.occluded),
-            unwalked: c.unwalked,
-        });
-        let ended = Ended {
-            outcome,
-            at: end,
-            target,
-            composing,
-            vision: self.running.as_ref().is_some_and(|r| r.vision.is_some()),
-        };
-        let record = p.invoke.record(ended, &presented, &seen);
+    /// Takes down hints that are up, and ends their invoke with `outcome`.
+    /// False if none were up.
+    fn take_down(&mut self, outcome: Ending) -> bool {
+        let down = self
+            .running
+            .as_mut()
+            .and_then(|r| self.invoke.take_down(&mut r.engine, outcome));
+        let was_up = down.is_some();
+        if let Some(f) = down {
+            self.log_invoke(f);
+        }
+        was_up
+    }
+
+    /// Logs an invoke that ended, and appends its line to `invokes.jsonl`.
+    fn log_invoke(&mut self, ended: Finished<Kept>) {
+        let Finished { record, kept } = ended;
         tracing::info!(
             exe = %record.exe,
             hints = record.hints,
             monitor = record.monitor,
-            by = choice.by.name(),
+            by = kept.choice.by.name(),
             vision_hints = record.vision_hints,
             vision_dropped_hints = record.vision_dropped_hints,
             t1_ms = record.t1_ms.map(|t| format!("{t:.1}")),
             t2_ms = record.t2_ms.map(|t| format!("{t:.1}")),
-            outcome = outcome.to_string(),
+            outcome = record.outcome.to_string(),
             "invoke"
         );
         self.invokes
-            .write(&record.to_line_with(&ChoiceRecord::new(&choice)));
+            .write(&record.to_line_with(&ChoiceRecord::new(&kept.choice)));
     }
 
     /// Suspends the overlay on a monitor where a full-screen app is in
@@ -843,15 +822,14 @@ impl App {
     /// is in front than when they showed, so they go (D-064). One that comes
     /// to the front again, as some apps do, changes nothing.
     fn end_on_another_front(&mut self) {
-        let Some(r) = &mut self.running else {
+        let Some(r) = &self.running else {
             return;
         };
-        let then = self.pending.as_ref().map(|p| p.front);
+        let then = self.invoke.pending().map(|p| p.kept.front);
         if !r.engine.is_showing() || then.is_none_or(|f| f == foreground_window()) {
             return;
         }
-        r.engine.cancel();
-        self.finish_invoke(Ending::App, Timestamp::now(), Target::default());
+        self.take_down(Ending::App);
     }
 
     /// Off the hotkey path, so that the next show needn't raise them.
@@ -862,23 +840,24 @@ impl App {
     }
 
     /// Docking, undocking, resolution and scale changes, and light or dark
-    /// mode: the tray icon follows the taskbar.
+    /// mode: the tray icon follows the taskbar. Hints that couldn't start
+    /// are tried again too ([`displays::starts_again`]).
     fn display_changed(&mut self) {
         self.tray.redraw();
         let Ok(now) = monitors() else {
             return;
         };
-        let same = self
-            .running
-            .as_ref()
-            .is_some_and(|r| r.engine.monitors() == now.as_slice());
-        if same || self.paused || self.locked {
+        let drawn_on = self.running.as_ref().map(|r| r.engine.monitors());
+        if !displays::starts_again(drawn_on, &now, !self.paused && !self.locked) {
             return;
         }
-        tracing::info!(
-            monitors = now.len(),
-            "the displays changed; restarting hints"
-        );
+        let monitors = now.len();
+        if drawn_on.is_some() {
+            tracing::info!(monitors, "the displays changed; restarting hints");
+        } else {
+            // Nothing to compare with, so they may be the same.
+            tracing::info!(monitors, "the hints weren't running; trying them again");
+        }
         self.stop();
         self.start();
     }
@@ -1249,12 +1228,10 @@ pub fn run(measure: bool) -> ExitCode {
         hook_tx,
         hook_rx,
         presented_tx,
-        presented_rx,
         walks_tx,
         walks_rx,
         measure,
         seen_tx,
-        seen_rx,
         running: None,
         paused: false,
         locked: false,
@@ -1264,7 +1241,7 @@ pub fn run(measure: bool) -> ExitCode {
         stopping: Vec::new(),
         problem: None,
         config_problem,
-        pending: None,
+        invoke: Lifecycle::new(presented_rx, seen_rx),
         invokes,
         walk_stats: WalkStats::default(),
         run_file,

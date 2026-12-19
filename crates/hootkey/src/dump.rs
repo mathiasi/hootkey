@@ -17,6 +17,7 @@
 
 use std::path::{Path, PathBuf};
 
+use hootkey_core::whole_file::{self, Flush};
 use hootkey_core::{Element, Monitor, Point, Rect, Source};
 use serde::Serialize;
 
@@ -36,15 +37,22 @@ pub fn path_in(logs: &Path, unix_ms: u64) -> PathBuf {
     logs.join(format!("hints-{unix_ms}.json"))
 }
 
-/// A dump being written: `hints-<unix_ms>.json.part`.
-const PART: &str = "json.part";
-
 /// The time in a dump's file name, or `None` for any other file.
 fn unix_ms_of(name: &str) -> Option<u64> {
     name.strip_prefix("hints-")?
         .strip_suffix(".json")?
         .parse()
         .ok()
+}
+
+/// Whether `name` is a part of a dump: one being written
+/// ([`whole_file::staged_for`]), or left as `hints-<unix_ms>.json.part` by a
+/// Hootkey from before #90.
+fn is_part(name: &str) -> bool {
+    whole_file::staged_for(name)
+        .or_else(|| name.strip_suffix(".part"))
+        .and_then(unix_ms_of)
+        .is_some()
 }
 
 /// Removes all but the newest [`KEEP`] dumps in `logs`, and the parts of
@@ -61,7 +69,7 @@ pub fn prune(logs: &Path) -> std::io::Result<usize> {
         };
         if let Some(at) = unix_ms_of(name) {
             dumps.push((at, e.path()));
-        } else if name.strip_suffix(".part").and_then(unix_ms_of).is_some() {
+        } else if is_part(name) {
             parts.push(e.path());
         }
     }
@@ -239,15 +247,13 @@ fn matching(nodes: &[Node], bounds: [f64; 4]) -> Vec<usize> {
         .collect()
 }
 
-/// Writes `dump` to `path` as one line of JSON.
+/// Writes `dump` to `path` as one line of JSON, whole or not at all. Each
+/// dump is a file of its own, so a part that a save leaves when Hootkey is
+/// stopped is the next [`prune`]'s to remove.
 pub fn write(path: &Path, dump: &Dump) -> std::io::Result<()> {
     let mut bytes = serde_json::to_vec(dump).map_err(std::io::Error::other)?;
     bytes.push(b'\n');
-    // Whole or not at all: a save that stops leaves only the part, which
-    // the next prune removes.
-    let part = path.with_extension(PART);
-    std::fs::write(&part, bytes)?;
-    std::fs::rename(&part, path)
+    whole_file::write(path, &bytes, Flush::Later)
 }
 
 /// What an accessibility role or subrole may hold in a dump: an
@@ -406,6 +412,7 @@ mod tests {
     #[test]
     fn write_puts_one_line_of_json_in_the_file() {
         let dir = std::env::temp_dir().join(format!("hootkey-dump-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = path_in(&dir, 1);
         let d = dump(
@@ -421,7 +428,7 @@ mod tests {
 
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text.lines().count(), 1);
-        assert!(!path.with_extension(PART).exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no part");
         let back: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(back["exe"], "Finder");
         std::fs::remove_dir_all(&dir).unwrap();
@@ -452,20 +459,26 @@ mod tests {
             "hints-x.json",
             "hints-5.txt",
             "hints-x.json.part",
+            "hints-x.json.7-3.part",
+            "run.json.7-3.part",
         ] {
             std::fs::write(dir.join(other), "").unwrap();
         }
-        // A save that stopped before its rename.
-        std::fs::write(path_in(&dir, 5000).with_extension(PART), "{").unwrap();
+        // Saves that stopped before their rename, one as they were named
+        // before.
+        let parts = ["hints-5000.json.7-3.part", "hints-5001.json.part"].map(|n| dir.join(n));
+        for part in &parts {
+            std::fs::write(part, "{").unwrap();
+        }
 
-        assert_eq!(prune(&dir).unwrap(), 3);
+        assert_eq!(prune(&dir).unwrap(), 4);
 
         assert!(!path_in(&dir, 900).exists());
         assert!(!path_in(&dir, 1000).exists());
         assert!(path_in(&dir, 2000).exists());
-        assert!(!path_in(&dir, 5000).with_extension(PART).exists());
+        assert!(!parts.iter().any(|p| p.exists()));
         let left = std::fs::read_dir(&dir).unwrap().count();
-        assert_eq!(left, KEEP + 4);
+        assert_eq!(left, KEEP + 6);
         assert_eq!(prune(&dir).unwrap(), 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -6,10 +6,9 @@
 //! value. Only text that isn't TOML gives every default.
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
+use std::path::Path;
 
+use hootkey_core::whole_file::{Flush, Staged};
 use hootkey_core::{DEFAULT_ALPHABET, Modifiers, PhysicalKey};
 use hootkey_engine::power::VisionMode;
 use hootkey_engine::{ActionModifier, Actions};
@@ -729,95 +728,29 @@ fn gaze_reads_back(text: &str, wanted: &str) -> Result<(), String> {
     }
 }
 
-/// Writes `out` to a staging file of its own beside `path` (see
-/// [`staging`]) and renames it over `path`, so a failed write never leaves
-/// half a file. `read` is the file as it was read, None if there was none:
-/// if it has changed since, as an editor or another Hootkey may have saved
-/// it, nothing is written, as the rename would undo that change. That
-/// narrows the window to the time between the check and the rename; it
-/// can't close it, as an editor takes no lock Hootkey could share. Staging
-/// files left behind are removed first (see [`remove_abandoned`]).
+/// Writes `out` to the file at `path`, whole or not at all
+/// ([`hootkey_core::whole_file`]): each Windows session can run a Hootkey,
+/// and they share the config's folder. `read` is the file as it was read,
+/// None if there was none: if it has changed since, as an editor or another
+/// Hootkey may have saved it, nothing is written, as that would undo the
+/// change. That narrows the window to the time between the check and the
+/// rename; it can't close it, as an editor takes no lock Hootkey could
+/// share.
 #[cfg_attr(
     not(windows),
     allow(dead_code, reason = "gaze comes to the Mac in M4's Part B")
 )]
 fn replace(path: &Path, read: Option<&str>, out: &str) -> Result<(), String> {
-    remove_abandoned(path);
-    let part = staging(path);
-    let written = fs::write(&part, out)
-        .map_err(|e| e.to_string())
-        .and_then(|()| {
-            let now = match fs::read_to_string(path) {
-                Ok(t) => Some(t),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => return Err(e.to_string()),
-            };
-            if now.as_deref() != read {
-                return Err("the file changed as the switch wrote it".into());
-            }
-            fs::rename(&part, path).map_err(|e| e.to_string())
-        });
-    if written.is_err() {
-        let _ = fs::remove_file(&part);
+    let staged = Staged::new(path, out.as_bytes(), Flush::Later).map_err(|e| e.to_string())?;
+    let now = match fs::read_to_string(path) {
+        Ok(t) => Some(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.to_string()),
+    };
+    if now.as_deref() != read {
+        return Err("the file changed as the switch wrote it".into());
     }
-    written
-}
-
-/// A staging file beside `path` for one write: this process's and this
-/// write's own. Each Windows session can run a Hootkey, and they share the
-/// config's folder.
-#[cfg_attr(
-    not(windows),
-    allow(dead_code, reason = "gaze comes to the Mac in M4's Part B")
-)]
-fn staging(path: &Path) -> PathBuf {
-    static WRITES: AtomicU64 = AtomicU64::new(0);
-    let n = WRITES.fetch_add(1, Ordering::Relaxed);
-    let mut part = path.as_os_str().to_owned();
-    part.push(format!(".{}-{n}.part", std::process::id()));
-    PathBuf::from(part)
-}
-
-/// How old a staging file is before it counts as left behind, by a
-/// Hootkey stopped between its write and its rename: far longer than one
-/// write takes.
-const ABANDONED: Duration = Duration::from_secs(60);
-
-/// Removes the staging files beside `path` that are [`ABANDONED`] old,
-/// as [`staging`] names them: no other file. Best effort.
-#[cfg_attr(
-    not(windows),
-    allow(dead_code, reason = "gaze comes to the Mac in M4's Part B")
-)]
-fn remove_abandoned(path: &Path) {
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
-        return;
-    };
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let prefix = format!("{}.", name.to_string_lossy());
-    let is_staging = |file: &str| {
-        file.strip_prefix(&prefix)
-            .and_then(|f| f.strip_suffix(".part"))
-            .and_then(|middle| middle.split_once('-'))
-            .is_some_and(|(pid, n)| {
-                [pid, n]
-                    .iter()
-                    .all(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
-            })
-    };
-    for entry in entries.flatten() {
-        let old = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|m| SystemTime::now().duration_since(m).ok())
-            .is_some_and(|age| age >= ABANDONED);
-        if old && is_staging(&entry.file_name().to_string_lossy()) {
-            let _ = fs::remove_file(entry.path());
-        }
-    }
+    staged.commit().map_err(|e| e.to_string())
 }
 
 /// The target the config's notes are logged under. Each app's log lets it
@@ -1086,6 +1019,10 @@ pub fn load(path: &Path) -> (Settings, Vec<String>) {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::time::SystemTime;
+
+    use hootkey_core::whole_file::ABANDONED;
     use hootkey_engine::Action;
 
     use super::*;
@@ -1403,8 +1340,6 @@ mod tests {
     fn each_gaze_write_stages_in_a_file_of_its_own() {
         let dir = TestDir::new("staging");
         let path = dir.0.join("config.toml");
-        assert_ne!(staging(&path), staging(&path));
-        assert_eq!(staging(&path).parent(), Some(dir.0.as_path()));
         // Another Hootkey's write, staged and not yet renamed, isn't
         // touched by a write or by a refused one.
         let theirs = dir.0.join("config.toml.4-0.part");
@@ -1418,7 +1353,7 @@ mod tests {
                 .write(true)
                 .open(&p)
                 .unwrap()
-                .set_modified(SystemTime::now() - ABANDONED - Duration::from_secs(1))
+                .set_modified(SystemTime::now() - ABANDONED * 2)
                 .unwrap();
             p
         };

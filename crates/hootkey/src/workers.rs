@@ -11,7 +11,8 @@
 //!
 //! A restart can fail, and then there are no hints at all, where old ones
 //! still worked before it. Nobody asked for it, so it is tried again, as
-//! often as a worker that panics each time.
+//! often as a worker that panics each time. A display change tries any start
+//! that failed again, at once and whatever the cause ([`crate::displays`]).
 
 #![forbid(unsafe_code)]
 

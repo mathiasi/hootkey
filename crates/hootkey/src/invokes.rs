@@ -30,6 +30,10 @@ pub enum Ending {
     RightClick,
     DoubleClick,
     Move,
+    /// Esc or the hotkey again, or Hootkey stopping with the hints up, as for
+    /// a display change or `hootkey quit`: on Windows since #90, which wrote
+    /// no line before. Pause, Reload and Quit in the tray or menu bar are
+    /// [`Self::Mouse`]: the click that opens the menu ends the hints first.
     Cancel,
     Error,
     /// The keyboard was released with hints up.

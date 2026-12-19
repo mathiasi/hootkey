@@ -20,11 +20,10 @@
 #![forbid(unsafe_code)]
 
 use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
+use std::path::Path;
 
 use hootkey_core::Monitor;
+use hootkey_core::whole_file::{self, Flush};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -313,28 +312,20 @@ impl Calibration {
         }
     }
 
-    /// Writes the file at `path`, and its folder if need be: to a file
-    /// beside it first, then renamed over it, so the gaze thread never
-    /// reads half a file. Each save has a file of its own to stage in, so
+    /// Writes the file at `path`, and its folder if need be: whole or not at
+    /// all ([`whole_file`]), so the gaze thread never reads half a file, and
     /// two Hootkeys sharing the folder, from two Windows sessions of one
-    /// user, each rename only the calibration they checked. The last
-    /// rename wins, and either is a whole calibration.
+    /// user, each save only the calibration they checked.
     ///
-    /// The samples go nowhere else: a staging file whose write or rename
-    /// fails is removed at once, and one left by a Hootkey stopped between
-    /// the two is removed by the next save, once it is a minute old.
+    /// The samples go nowhere else: no staging file of a save that failed
+    /// stays, and one left by a Hootkey stopped mid-save is removed by the
+    /// next save, once it is a minute old.
     pub fn save(&self, path: &Path) -> Result<(), FileError> {
         let text = self.to_json()?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        remove_abandoned(path);
-        let part = staging(path);
-        let saved = std::fs::write(&part, text).and_then(|()| std::fs::rename(&part, path));
-        if saved.is_err() {
-            let _ = std::fs::remove_file(&part);
-        }
-        Ok(saved?)
+        Ok(whole_file::write(path, text.as_bytes(), Flush::Later)?)
     }
 
     /// The file's text, pretty-printed JSON.
@@ -460,59 +451,12 @@ impl PointReport {
     }
 }
 
-/// How old a staging file must be before a save takes it for one left by a
-/// Hootkey stopped mid-save. A save renames its file right after writing
-/// it, so another session's save under way is far younger.
-const ABANDONED: Duration = Duration::from_secs(60);
-
-/// Removes the staging files beside `path` that are [`ABANDONED`] old,
-/// as [`staging`] names them: no other file. Best effort.
-fn remove_abandoned(path: &Path) {
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
-        return;
-    };
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let prefix = format!("{}.", name.to_string_lossy());
-    let is_ours = |file: &str| {
-        let Some(middle) = file
-            .strip_prefix(&prefix)
-            .and_then(|f| f.strip_suffix(".part"))
-        else {
-            return false;
-        };
-        middle.split_once('-').is_some_and(|(pid, n)| {
-            [pid, n]
-                .iter()
-                .all(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
-        })
-    };
-    for entry in entries.flatten() {
-        let old = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|m| SystemTime::now().duration_since(m).ok())
-            .is_some_and(|age| age >= ABANDONED);
-        if old && is_ours(&entry.file_name().to_string_lossy()) {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
-}
-
-/// A staging file beside `path` for one save: this process's and this
-/// save's own, as two processes may share the folder.
-fn staging(path: &Path) -> PathBuf {
-    static SAVES: AtomicU64 = AtomicU64::new(0);
-    let n = SAVES.fetch_add(1, Ordering::Relaxed);
-    let mut part = path.as_os_str().to_owned();
-    part.push(format!(".{}-{n}.part", std::process::id()));
-    PathBuf::from(part)
-}
-
 #[cfg(test)]
 mod tests {
+    use std::time::SystemTime;
+
+    use hootkey_core::whole_file::ABANDONED;
+
     use super::*;
     use crate::pose::Angles;
 
@@ -855,7 +799,6 @@ mod tests {
     fn each_save_stages_in_a_file_of_its_own() {
         let dir = Dir::new("save-staging");
         let path = dir.0.join("gaze.json");
-        assert_ne!(staging(&path), staging(&path));
         // Another Hootkey's save, staged and not yet renamed, isn't touched.
         let theirs = dir.0.join("gaze.json.4-0.part");
         std::fs::create_dir_all(&dir.0).unwrap();
@@ -869,7 +812,7 @@ mod tests {
                 .write(true)
                 .open(&p)
                 .unwrap()
-                .set_modified(SystemTime::now() - ABANDONED - Duration::from_secs(1))
+                .set_modified(SystemTime::now() - ABANDONED * 2)
                 .unwrap();
             p
         };

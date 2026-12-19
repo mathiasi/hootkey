@@ -40,7 +40,7 @@ use hootkey_overlay::win::monitors;
 
 use super::{App, DISPLAY_MESSAGES, TIMER_CALIBRATE, TIMER_NOTE, TIMER_NOTE_DRAWN, sys};
 use crate::exits;
-use crate::invokes::{Ending, Target};
+use crate::invokes::Ending;
 
 /// How often the flow is looked at while the dots are up.
 pub const TICK_MS: u32 = 50;
@@ -130,14 +130,11 @@ impl App {
         if matches!(self.calibrate, Some(Calibrate::Dots(_))) {
             return;
         }
-        let Some(r) = self.running.as_mut() else {
+        if self.running.is_none() {
             tracing::info!("calibrating needs hints running; they aren't");
             return;
-        };
-        if r.engine.is_showing() {
-            r.engine.cancel();
-            self.finish_invoke(Ending::Cancel, Timestamp::now(), Target::default());
         }
+        self.take_down(Ending::Cancel);
         // Whether a full-screen app is in front now, not at the last
         // second's check: only one coming to the front ends calibration, so
         // one already there wouldn't. Its dots would cover that app, which

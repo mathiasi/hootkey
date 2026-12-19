@@ -480,10 +480,6 @@ where
         self.last_target
     }
 
-    pub fn is_showing(&self) -> bool {
-        matches!(self.state, State::Showing { .. })
-    }
-
     /// The hints up now, best-ranked first: each label as it was drawn,
     /// and its element. Only those the keys typed so far still match, as
     /// the overlay shows; empty while none are up. For a dump of what the
@@ -507,11 +503,6 @@ where
                 (text, h.element)
             })
             .collect()
-    }
-
-    /// Hides the hints and releases the keyboard, as Esc does.
-    pub fn cancel(&mut self) {
-        self.finish();
     }
 
     pub fn handle(&mut self, event: HookEvent) -> Result<Outcome, EngineError> {
@@ -862,6 +853,18 @@ where
             action,
             source: element.source,
         })
+    }
+}
+
+/// Taking the hints down needs only the overlay and the keyboard.
+impl<A, I, O: OverlayRenderer, K: KeyboardGrab, G, L> Engine<A, I, O, K, G, L> {
+    pub fn is_showing(&self) -> bool {
+        matches!(self.state, State::Showing { .. })
+    }
+
+    /// Hides the hints and releases the keyboard, as Esc does.
+    pub fn cancel(&mut self) {
+        self.finish();
     }
 
     fn finish(&mut self) {
