@@ -6,13 +6,16 @@
 //!                            (t2), watching a marker with Desktop
 //!                            Duplication, or ScreenCaptureKit on the Mac
 //!   hootkey report [file]    p50, p95 and max of each invoke step, from
-//!                            invokes.jsonl in the log folder by default
+//!                            invokes.1.jsonl and invokes.jsonl in the log
+//!                            folder, or from the given file alone
 //!   hootkey quit             asks the running Hootkey to quit
 //!
 //! On the Mac, `hootkey caps-lock-guard <file>` is the process the app
 //! starts to put Caps Lock back if it ends without doing so (D-072). On
 //! Windows, a build with the `stall` feature also has `hootkey stall`, which
-//! holds the running Hootkey's main thread for 20 s (D-073).
+//! holds the running Hootkey's main thread for 20 s (D-073), and one with
+//! `device-loss` has `hootkey lose-device`, which loses its overlays' GPU
+//! devices as a GPU reset would (#83).
 //!
 //! A release build is a Windows GUI app, so it never opens a console. For
 //! `report` it borrows the console of the terminal it was started from.
@@ -39,6 +42,8 @@ mod instance;
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 mod invokes;
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+mod jsonl;
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 mod lifecycle;
 #[cfg(any(windows, target_os = "macos"))]
 mod logging;
@@ -56,6 +61,9 @@ mod walks;
 mod watchdog;
 #[cfg(windows)]
 mod win;
+// Platform-free, so that it is tested everywhere.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+mod workers;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -67,7 +75,9 @@ const USAGE: &str = "\
 usage:
   hootkey                  run in the tray
   hootkey --measure        also log when hints are on screen (t2)
-  hootkey report [file]    p50, p95 and max of each invoke step
+  hootkey report [file]    p50, p95 and max of each invoke step, from
+                           invokes.1.jsonl (the older lines) and invokes.jsonl
+                           in the log folder, or from the given file alone
   hootkey quit             ask the running Hootkey to quit";
 
 /// Prints to the terminal Hootkey was started from, if there is one.
@@ -80,22 +90,24 @@ fn out(text: &str) {
 }
 
 fn report(file: Option<&String>) -> ExitCode {
-    let path = match (file, Paths::new()) {
-        (Some(f), _) => PathBuf::from(f),
-        (None, Some(p)) => p.invokes(),
+    let files = match (file, Paths::new()) {
+        (Some(f), _) => vec![PathBuf::from(f)],
+        (None, Some(p)) => vec![jsonl::older(&p.invokes()), p.invokes()],
         (None, None) => {
             out("no home folder, so no log folder; give the file");
             return ExitCode::FAILURE;
         }
     };
-    match std::fs::read_to_string(&path) {
-        Ok(text) => {
-            out(&format!("{}\n", path.display()));
-            out(&invokes::report(&text));
+    match jsonl::read(&files) {
+        Ok((found, text)) => {
+            for path in found {
+                out(&path.display().to_string());
+            }
+            out(&format!("\n{}", invokes::report(&text)));
             ExitCode::SUCCESS
         }
         Err(e) => {
-            out(&format!("{}: {e}", path.display()));
+            out(&e);
             ExitCode::FAILURE
         }
     }
@@ -103,7 +115,13 @@ fn report(file: Option<&String>) -> ExitCode {
 
 #[cfg(windows)]
 fn quit() -> ExitCode {
-    match win::quit_running() {
+    told(win::quit_running())
+}
+
+/// Whether the running Hootkey took a message; `Ok(false)` if none runs.
+#[cfg(windows)]
+fn told(sent: Result<bool, String>) -> ExitCode {
+    match sent {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => {
             out("Hootkey isn't running.");
@@ -122,19 +140,7 @@ fn quit() -> ExitCode {
 /// one would, to see the watchdog at work (D-073).
 #[cfg(all(windows, feature = "stall"))]
 fn stall() -> ExitCode {
-    match win::stall_running() {
-        Ok(true) => ExitCode::SUCCESS,
-        Ok(false) => {
-            out("Hootkey isn't running.");
-            ExitCode::FAILURE
-        }
-        Err(e) => {
-            out(&format!(
-                "Hootkey is running, but didn't take the message: {e}"
-            ));
-            ExitCode::FAILURE
-        }
-    }
+    told(win::stall_running())
 }
 
 /// How long `hootkey quit` waits for the running Hootkey to end.
@@ -200,6 +206,8 @@ fn main() -> ExitCode {
         Some("quit") => quit(),
         #[cfg(all(windows, feature = "stall"))]
         Some("stall") => stall(),
+        #[cfg(all(windows, feature = "device-loss"))]
+        Some("lose-device") => told(win::lose_device_running()),
         #[cfg(target_os = "macos")]
         Some(mac::guard::ARG) => mac::guard::run(args.get(1)),
         Some("report") => report(args.get(1)),

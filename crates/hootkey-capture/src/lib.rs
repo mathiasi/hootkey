@@ -14,6 +14,7 @@
 
 use std::time::Duration;
 
+use hootkey_core::space::Image;
 use hootkey_core::{Monitor, MonitorId, Rect, Timestamp};
 
 #[cfg(any(test, target_os = "macos"))]
@@ -64,7 +65,11 @@ pub trait PixelReader: Send {
     /// Copies `areas` of the newest image into `out`, all from that image,
     /// and returns when it was put on screen. Areas are clipped to the
     /// image, and those outside it are left out of `out`.
-    fn read(&mut self, areas: &[Rect], out: &mut PixelBuffer) -> Result<Timestamp, CaptureError>;
+    fn read(
+        &mut self,
+        areas: &[Rect<Image>],
+        out: &mut PixelBuffer,
+    ) -> Result<Timestamp, CaptureError>;
 }
 
 /// A change on one monitor.
@@ -73,12 +78,12 @@ pub struct Frame<'a> {
     pub monitor: MonitorId,
     /// When this image was put on screen.
     pub presented_at: Timestamp,
-    /// The image's size. Dirty rects and reads are in its pixels, which are
-    /// the monitor's own on Windows and its points on the Mac.
+    /// The image's size, in its own pixels ([`Image`]), as dirty rects and
+    /// reads are.
     pub size_px: (u32, u32),
     /// What changed since the last frame, move rects at both ends included.
     /// The whole screen for the first image after capture opens.
-    pub dirty: &'a [Rect],
+    pub dirty: &'a [Rect<Image>],
 }
 
 #[derive(Debug, thiserror::Error)]

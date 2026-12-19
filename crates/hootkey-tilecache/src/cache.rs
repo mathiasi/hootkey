@@ -32,11 +32,11 @@
 //! every tile dirty, and **blind** until a read of an image from after it,
 //! so a result from before is never taken for what is on screen.
 //!
-//! **Two scales.** Frames and reads are in the pixels of capture's images;
-//! gaps and the cursor are in the monitor's own. They are the same on
-//! Windows, but the Mac's images have one pixel per point, while a Retina
-//! monitor has two (D-050). Tiles and results are in logical pixels, so each
-//! side is mapped to them by its own scale.
+//! **Two scales.** Frames and reads are in the pixels of capture's images
+//! ([`space::Image`]); gaps and the cursor are in the monitor's own. They are
+//! the same on Windows, but the Mac's images have one pixel per point, while
+//! a Retina monitor has two (D-050). Tiles and results are in logical pixels,
+//! so each side is mapped to them by its own [`Scale`].
 //!
 //! A dirty tile's result may be of something no longer there too. The cache
 //! can't tell, but its owner may: [`TileCache::joined_without`] leaves out
@@ -45,8 +45,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use hootkey_core::{Monitor, Point, Rect, Timestamp};
-use hootkey_vision::{Detection, TileImage, Wanted};
+use hootkey_core::space::{self, Image, Logical, Physical};
+use hootkey_core::{Monitor, Point, Rect, Scale, Timestamp};
+use hootkey_vision::{Detection, DetectionKind, TileImage, Wanted};
 
 use crate::seams::{self, Piece, TileDetections};
 use crate::{TileError, TileGrid, pixels};
@@ -184,16 +185,15 @@ impl Frames {
 #[derive(Clone, Debug)]
 struct Entry {
     hash: u64,
-    /// In the tile's own logical pixels, as the detector returns them.
-    detections: Vec<Detection>,
+    /// As the detector returns them.
+    detections: Vec<Detection<space::Tile>>,
 }
 
 #[derive(Clone, Debug)]
 struct Tile {
-    /// In the monitor's logical pixels.
-    bounds: Rect,
-    /// What to read for it, in the image's pixels.
-    area_px: Rect,
+    bounds: Rect<Logical>,
+    /// What to read for it.
+    area_px: Rect<Image>,
     /// Read in the background, and at the hotkey.
     watched: bool,
     /// Its newest change, in our hints' frames too: what it settles from.
@@ -352,18 +352,17 @@ impl Tile {
 pub struct TileCache {
     params: Params,
     logical: (u32, u32),
-    /// The monitor's physical pixels per logical one.
-    scale: f32,
-    /// The image's pixels per logical one, and its size in them.
-    capture_scale: f32,
+    scale: Scale<Physical>,
+    /// The image's, and its size in its own pixels.
+    capture_scale: Scale<Image>,
     image: (u32, u32),
     tiles: Vec<Tile>,
     frames: Frames,
-    /// A frame's dirty rects in logical pixels, kept to save allocating.
-    dirty: Vec<Rect>,
+    /// A frame's dirty rects, kept to save allocating.
+    dirty: Vec<Rect<Logical>>,
     /// When capture last stopped.
     lost: Option<Timestamp>,
-    joined: Arc<[Detection]>,
+    joined: Arc<[Detection<Logical>]>,
     /// The tiles' detections that `joined` is made of.
     pieces: Vec<Piece>,
     rejoin: bool,
@@ -371,19 +370,16 @@ pub struct TileCache {
 
 impl TileCache {
     /// Every tile starts dirty since `at`, with nothing read.
-    /// `capture_scale` is how many of its images' pixels capture has per
-    /// logical one: the monitor's own scale if it gives the monitor's
-    /// pixels.
+    /// `capture_scale` is that of capture's images: as the monitor's own if
+    /// they are of its pixels.
     pub fn new(
         monitor: &Monitor,
-        capture_scale: f32,
+        capture_scale: Scale<Image>,
         params: Params,
         at: Timestamp,
     ) -> Result<Self, TileError> {
-        // Below 1, a tile would be read from fewer pixels than it has.
-        let at_least_1 = |s: f32| if s.is_finite() && s >= 1.0 { s } else { 1.0 };
-        let (scale, capture_scale) = (at_least_1(monitor.scale), at_least_1(capture_scale));
-        let (s, c) = (f64::from(scale), f64::from(capture_scale));
+        let scale = Scale::new(monitor.scale);
+        let (s, c) = (scale.get(), capture_scale.get());
         let (w, h) = monitor.size_px;
         let logical = (
             (f64::from(w) / s).round() as u32,
@@ -400,7 +396,10 @@ impl TileCache {
             .tiles()
             .map(|bounds| Tile {
                 bounds,
-                area_px: physical(&bounds, c, image),
+                area_px: bounds
+                    .to_pixels(capture_scale)
+                    .intersection(&Rect::at(0, 0, image.0, image.1))
+                    .unwrap_or_default(),
                 watched: true,
                 last_change: None,
                 last_own: None,
@@ -450,15 +449,14 @@ impl TileCache {
         self.logical
     }
 
-    /// The monitor's physical pixels per logical one: for gaps, the cursor
-    /// and what is done with the results.
-    pub fn scale(&self) -> f32 {
+    /// The monitor's: for gaps, the cursor and what is done with the
+    /// results.
+    pub fn scale(&self) -> Scale<Physical> {
         self.scale
     }
 
-    /// The image's pixels per logical one: for frames, reads and the
-    /// detector.
-    pub fn capture_scale(&self) -> f32 {
+    /// The image's: for frames, reads and the detector.
+    pub fn capture_scale(&self) -> Scale<Image> {
         self.capture_scale
     }
 
@@ -474,21 +472,20 @@ impl TileCache {
         (0..self.tiles.len()).map(TileId)
     }
 
-    /// The tile, in the monitor's logical pixels. Panics if `id` isn't one
-    /// of this cache's, as do the other methods that take one.
-    pub fn bounds(&self, id: TileId) -> Rect {
+    /// The tile. Panics if `id` isn't one of this cache's, as do the other
+    /// methods that take one.
+    pub fn bounds(&self, id: TileId) -> Rect<Logical> {
         self.tiles[id.0].bounds
     }
 
-    /// What to read for the tile, in the image's pixels: every one its
-    /// logical pixels cover, within the image.
-    pub fn area_px(&self, id: TileId) -> Rect {
+    /// What to read for the tile: every pixel of the image its logical
+    /// pixels cover.
+    pub fn area_px(&self, id: TileId) -> Rect<Image> {
         self.tiles[id.0].area_px
     }
 
-    /// A frame put on screen at `at` changed `dirty`, in the image's pixels,
-    /// move rects included.
-    pub fn frame(&mut self, at: Timestamp, dirty: &[Rect]) {
+    /// A frame put on screen at `at` changed `dirty`, move rects included.
+    pub fn frame(&mut self, at: Timestamp, dirty: &[Rect<Image>]) {
         self.set_dirty(dirty);
         let n = self.frames.push(at);
         let recent = self.frames.within(at, self.params.hot_window);
@@ -515,7 +512,7 @@ impl TileCache {
     /// hints may have been on it (D-049). Its tiles are dirty, but it
     /// doesn't make them hot or keep them so, and isn't counted among the
     /// monitor's frames.
-    pub fn frame_under_hints(&mut self, at: Timestamp, dirty: &[Rect]) {
+    pub fn frame_under_hints(&mut self, at: Timestamp, dirty: &[Rect<Image>]) {
         self.set_dirty(dirty);
         for t in &mut self.tiles {
             if self
@@ -528,12 +525,19 @@ impl TileCache {
         }
     }
 
-    /// `dirty`, in the image's pixels, as logical rects within the monitor.
-    fn set_dirty(&mut self, dirty: &[Rect]) {
-        let s = f64::from(self.capture_scale);
+    /// `dirty` as logical rects within the monitor.
+    fn set_dirty(&mut self, dirty: &[Rect<Image>]) {
+        let (scale, screen) = (self.capture_scale, self.screen());
         self.dirty.clear();
-        self.dirty
-            .extend(dirty.iter().filter_map(|r| logical(r, s, self.logical)));
+        self.dirty.extend(
+            dirty
+                .iter()
+                .filter_map(|r| r.to_logical(scale).intersection(&screen)),
+        );
+    }
+
+    fn screen(&self) -> Rect<Logical> {
+        Rect::at(0, 0, self.logical.0, self.logical.1)
     }
 
     /// Capture stopped at `at`: what changes from then on goes unseen. Every
@@ -574,13 +578,31 @@ impl TileCache {
     }
 
     /// Tiles the background reads, and at the hotkey: those that overlap
-    /// `areas`, in the monitor's physical pixels (the gaps). All of them
-    /// until it is called.
+    /// `areas`, the gaps. All of them until it is called.
+    ///
+    /// ```
+    /// # use hootkey_core::Rect;
+    /// # use hootkey_tilecache::TileCache;
+    /// fn gaps_changed(cache: &mut TileCache, gaps: &[Rect]) {
+    ///     cache.watch(gaps);
+    /// }
+    /// ```
+    ///
+    /// What capture says changed is in its images' pixels, which on the Mac
+    /// aren't the monitor's:
+    ///
+    /// ```compile_fail,E0308
+    /// # use hootkey_core::{Rect, space};
+    /// # use hootkey_tilecache::TileCache;
+    /// fn gaps_changed(cache: &mut TileCache, dirty: &[Rect<space::Image>]) {
+    ///     cache.watch(dirty);
+    /// }
+    /// ```
     pub fn watch(&mut self, areas: &[Rect]) {
-        let s = f64::from(self.scale);
-        let areas: Vec<Rect> = areas
+        let screen = self.screen();
+        let areas: Vec<Rect<Logical>> = areas
             .iter()
-            .filter_map(|r| logical(r, s, self.logical))
+            .filter_map(|r| r.to_logical(self.scale).intersection(&screen))
             .collect();
         for t in &mut self.tiles {
             t.watched = areas.iter().any(|a| a.intersection(&t.bounds).is_some());
@@ -627,10 +649,9 @@ impl TileCache {
     }
 
     /// The tiles to read at the hotkey: watched and not clean, hot or
-    /// unsettled ones too, nearest `cursor` (the monitor's physical pixels)
-    /// first.
+    /// unsettled ones too, nearest `cursor` first.
     pub fn on_demand(&self, cursor: Point) -> Vec<TileId> {
-        let s = f64::from(self.scale);
+        let s = self.scale.get();
         let (cx, cy) = (f64::from(cursor.x) / s, f64::from(cursor.y) / s);
         let mut ids: Vec<(f64, TileId)> = self
             .tiles
@@ -674,7 +695,13 @@ impl TileCache {
     /// The tile's logical pixels, from `src`: part of the image, whose
     /// top-left pixel is `origin` in it, such as what was read for
     /// [`TileCache::area_px`]. Hash them with [`pixels::hash`].
-    pub fn tile_pixels(&self, id: TileId, src: &TileImage<'_>, origin: Point, out: &mut Vec<u8>) {
+    pub fn tile_pixels(
+        &self,
+        id: TileId,
+        src: &TileImage<'_>,
+        origin: Point<Image>,
+        out: &mut Vec<u8>,
+    ) {
         pixels::downscale_from(
             src,
             origin,
@@ -713,11 +740,17 @@ impl TileCache {
         Lookup::Cached
     }
 
-    /// What the detector found in the tile's pixels, in its own logical
-    /// pixels: now the tile's current result. The oldest of its results
-    /// goes when it has more than four. New pixels end its repeats, from a
-    /// read at the hotkey too. A background read counts for the rate limit.
-    pub fn store(&mut self, id: TileId, read: Read, hash: u64, detections: Vec<Detection>) {
+    /// What the detector found in the tile's pixels: now the tile's current
+    /// result. The oldest of its results goes when it has more than four. New
+    /// pixels end its repeats, from a read at the hotkey too. A background
+    /// read counts for the rate limit.
+    pub fn store(
+        &mut self,
+        id: TileId,
+        read: Read,
+        hash: u64,
+        detections: Vec<Detection<space::Tile>>,
+    ) {
         let keep = self.params.results.max(1);
         let t = &mut self.tiles[id.0];
         if !read.at_hotkey {
@@ -733,9 +766,8 @@ impl TileCache {
         self.sees(id, read.image);
     }
 
-    /// The tile's current result, in its own logical pixels; empty if it
-    /// was never read.
-    pub fn detections(&self, id: TileId) -> &[Detection] {
+    /// The tile's current result; empty if it was never read.
+    pub fn detections(&self, id: TileId) -> &[Detection<space::Tile>] {
         self.tiles[id.0]
             .results
             .first()
@@ -747,10 +779,12 @@ impl TileCache {
         self.tiles[id.0].results.first().map(|e| e.hash)
     }
 
-    /// Every tile's current result as one list, joined at the seams, in the
-    /// monitor's logical pixels. Dirty tiles give their last result, and
-    /// blind ones none. It is joined again only after that changed.
-    pub fn joined(&mut self) -> Arc<[Detection]> {
+    /// The elements in every tile's current result as one list, joined at
+    /// the seams. Words aren't joined: no hint is made of one, and they are
+    /// more than half of what is found (#91). Dirty tiles give their last
+    /// result, and blind ones none. It is joined again only after that
+    /// changed.
+    pub fn joined(&mut self) -> Arc<[Detection<Logical>]> {
         if self.rejoin {
             let (joined, pieces) = self.join(|_, _| true);
             self.joined = joined.into();
@@ -760,9 +794,9 @@ impl TileCache {
         Arc::clone(&self.joined)
     }
 
-    /// The detections that `keep` takes, asked with each one's tile and its
+    /// The elements that `keep` takes, asked with each one's tile and its
     /// place there, joined at the seams.
-    fn join(&self, keep: impl Fn(usize, usize) -> bool) -> (Vec<Detection>, Vec<Piece>) {
+    fn join(&self, keep: impl Fn(usize, usize) -> bool) -> (Vec<Detection<Logical>>, Vec<Piece>) {
         let tiles: Vec<TileDetections<'_>> = self
             .tiles
             .iter()
@@ -774,13 +808,14 @@ impl TileCache {
                 },
             })
             .collect();
-        seams::join_pieces(self.logical, &tiles, keep)
+        seams::join_pieces(self.logical, &tiles, |t, k| {
+            tiles[t].detections[k].kind == DetectionKind::Element && keep(t, k)
+        })
     }
 
     /// [`TileCache::joined`] without what is `gone`, and what that left out
-    /// of it. `gone` is asked of each detection of each tile that isn't
-    /// clean, with the detection in the monitor's logical pixels. A clean
-    /// tile's are of what is on screen, so they always stay.
+    /// of it. `gone` is asked of each element of each tile that isn't
+    /// clean. A clean tile's are of what is on screen, so they always stay.
     ///
     /// One joined from several is clicked in its own middle, so each of
     /// those tiles is asked of it too, and the detection of one that says it
@@ -788,8 +823,8 @@ impl TileCache {
     /// isn't among those left out.
     pub fn joined_without(
         &mut self,
-        mut gone: impl FnMut(TileId, &Detection) -> bool,
-    ) -> (Arc<[Detection]>, Vec<Detection>) {
+        mut gone: impl FnMut(TileId, &Detection<Logical>) -> bool,
+    ) -> (Arc<[Detection<Logical>]>, Vec<Detection<Logical>>) {
         let all = self.joined();
         // Which detections go, of each tile that has any and isn't clean.
         let mut goes: Vec<Vec<bool>> = self
@@ -800,14 +835,17 @@ impl TileCache {
                 Some(e) if !t.blind && t.since.is_some() => e
                     .detections
                     .iter()
-                    .map(|d| gone(TileId(i), &on_monitor(d, &t.bounds)))
+                    .map(|d| {
+                        d.kind == DetectionKind::Element
+                            && gone(TileId(i), &d.on_monitor(&t.bounds))
+                    })
                     .collect(),
                 _ => Vec::new(),
             })
             .collect();
         let mut again = goes.iter().flatten().any(|&g| g);
         // What stays and its pieces, once anything goes.
-        let mut stay: Option<(Vec<Detection>, Vec<Piece>)> = None;
+        let mut stay: Option<(Vec<Detection<Logical>>, Vec<Piece>)> = None;
         // Each round leaves out one more at least, so it ends.
         loop {
             if again {
@@ -847,41 +885,8 @@ impl TileCache {
     }
 }
 
-/// A detection in `tile`'s own pixels, in the monitor's logical ones.
-fn on_monitor(d: &Detection, tile: &Rect) -> Detection {
-    let (b, c) = (d.bounds, d.click_point);
-    Detection {
-        bounds: Rect::new(tile.x + b.x, tile.y + b.y, b.w, b.h),
-        click_point: Point::new(tile.x + c.x, tile.y + c.y),
-        ..*d
-    }
-}
-
-/// The logical pixels that `r`, at `s` pixels per logical one, touches,
-/// within `size`.
-fn logical(r: &Rect, s: f64, size: (u32, u32)) -> Option<Rect> {
-    let x0 = (f64::from(r.x) / s).floor();
-    let y0 = (f64::from(r.y) / s).floor();
-    let x1 = ((f64::from(r.x) + f64::from(r.w)) / s).ceil();
-    let y1 = ((f64::from(r.y) + f64::from(r.h)) / s).ceil();
-    let r = Rect::new(x0 as i32, y0 as i32, (x1 - x0) as u32, (y1 - y0) as u32);
-    r.intersection(&Rect::new(0, 0, size.0, size.1))
-}
-
-/// The pixels that a logical rect covers, at `s` per logical one, within
-/// `size`.
-fn physical(r: &Rect, s: f64, size: (u32, u32)) -> Rect {
-    let x0 = (f64::from(r.x) * s).floor();
-    let y0 = (f64::from(r.y) * s).floor();
-    let x1 = ((f64::from(r.x) + f64::from(r.w)) * s).ceil();
-    let y1 = ((f64::from(r.y) + f64::from(r.h)) * s).ceil();
-    let r = Rect::new(x0 as i32, y0 as i32, (x1 - x0) as u32, (y1 - y0) as u32);
-    r.intersection(&Rect::new(0, 0, size.0, size.1))
-        .unwrap_or_default()
-}
-
 /// From a point to the nearest pixel of `r`; zero inside it.
-fn distance(r: &Rect, x: f64, y: f64) -> f64 {
+fn distance(r: &Rect<Logical>, x: f64, y: f64) -> f64 {
     let (x0, y0) = (f64::from(r.x), f64::from(r.y));
     let (x1, y1) = (x0 + f64::from(r.w), y0 + f64::from(r.h));
     let dx = (x0 - x).max(x - x1).max(0.0);

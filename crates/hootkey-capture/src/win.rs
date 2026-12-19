@@ -11,7 +11,8 @@
 //! - **Readers** open the shadow by its handle on another device of the
 //!   same GPU, the overlay's for that monitor or one of their own
 //!   ([`ReadDevice`]). A reader takes the keyed mutex only to queue its copy
-//!   to staging, and maps without it.
+//!   to staging, and maps without it. The overlay makes another device after
+//!   a GPU reset, and its readers move to it at their next read.
 //! - **Access lost** (a lock, UAC, a mode change), whatever error
 //!   `AcquireNextFrame` gives: the duplication is dropped and opened again,
 //!   every 20 ms for half a second and then every 250 ms ([`crate::Retry`]),
@@ -31,6 +32,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use hootkey_core::space::Image;
 use hootkey_core::{Monitor, MonitorId, Rect, Timestamp};
 use windows::Win32::Graphics::Direct2D::ID2D1Multithread;
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
@@ -54,12 +56,17 @@ fn os(what: &'static str) -> impl Fn(windows::core::Error) -> CaptureError {
     move |e| CaptureError::Os(format!("{what}: {e}"))
 }
 
+/// A device Direct2D draws on as its owner has it now, and its lock.
+type Newest = Arc<dyn Fn() -> (ID3D11Device, ID2D1Multithread) + Send + Sync>;
+
 /// The device a reader reads on, and the lock that keeps its immediate
 /// context to one thread at a time.
 #[derive(Clone)]
 pub struct ReadDevice {
     gpu: Gpu,
     lock: DeviceLock,
+    /// Where to ask for the device again, if it is someone else's.
+    newest: Option<Newest>,
 }
 
 impl std::fmt::Debug for ReadDevice {
@@ -74,22 +81,46 @@ impl std::fmt::Debug for ReadDevice {
 
 impl ReadDevice {
     /// A device Direct2D draws on from another thread, as the overlay's
-    /// (D-034). Reads take `lock`, its Direct2D factory's, which must be
+    /// (D-034). Reads take its lock, its Direct2D factory's, which must be
     /// multithreaded; whoever presents on the device must take it too.
+    ///
+    /// `newest` gives the device and its lock, and is asked again at each
+    /// read: the owner of a device that was lost makes another.
     pub fn drawn_with_d2d(
-        device: ID3D11Device,
-        lock: ID2D1Multithread,
+        newest: impl Fn() -> (ID3D11Device, ID2D1Multithread) + Send + Sync + 'static,
     ) -> Result<Self, CaptureError> {
+        let (gpu, lock) = Self::locked_by_d2d(newest())?;
+        Ok(Self {
+            gpu,
+            lock,
+            newest: Some(Arc::new(newest)),
+        })
+    }
+
+    fn locked_by_d2d(
+        (device, lock): (ID3D11Device, ID2D1Multithread),
+    ) -> Result<(Gpu, DeviceLock), CaptureError> {
         if !d3d::d2d_locks(&lock) {
             return Err(CaptureError::Unsupported(
                 "the Direct2D factory isn't multithreaded, so it can't share its device".into(),
             ));
         }
         let ctx = d3d::context(&device).map_err(os("GetImmediateContext"))?;
-        Ok(Self {
-            gpu: Gpu { device, ctx },
-            lock: DeviceLock::D2d(lock),
-        })
+        Ok((Gpu { device, ctx }, DeviceLock::D2d(lock)))
+    }
+
+    /// Moves to the device its owner has now. True if that is another one,
+    /// on which nothing is open yet.
+    fn follow(&mut self) -> Result<bool, CaptureError> {
+        let Some(newest) = &self.newest else {
+            return Ok(false);
+        };
+        let now = newest();
+        if now.0 == self.gpu.device {
+            return Ok(false);
+        }
+        (self.gpu, self.lock) = Self::locked_by_d2d(now)?;
+        Ok(true)
     }
 
     /// A device of the readers' own on that GPU. Readers of several
@@ -100,6 +131,7 @@ impl ReadDevice {
         Ok(Self {
             gpu,
             lock: DeviceLock::D3d(lock),
+            newest: None,
         })
     }
 }
@@ -303,8 +335,8 @@ pub struct WinStream {
     clock: Clock,
     metadata: Metadata,
     moves: Vec<Move>,
-    reported: Vec<Rect>,
-    dirty: Vec<Rect>,
+    reported: Vec<Rect<Image>>,
+    dirty: Vec<Rect<Image>>,
 }
 
 impl std::fmt::Debug for WinStream {
@@ -498,7 +530,7 @@ impl WinStream {
             self.whole = true;
             self.publish();
         }
-        let screen = Rect::new(0, 0, size.0, size.1);
+        let screen = Rect::at(0, 0, size.0, size.1);
         let whole = self.whole
             || !self
                 .metadata
@@ -631,7 +663,7 @@ pub struct WinReader {
     device: ReadDevice,
     published: Arc<ShadowState>,
     opened: Option<Opened>,
-    areas: Vec<Rect>,
+    areas: Vec<Rect<Image>>,
 }
 
 impl std::fmt::Debug for WinReader {
@@ -643,8 +675,12 @@ impl std::fmt::Debug for WinReader {
 }
 
 impl WinReader {
-    /// Opens the shadow as it is now on this reader's device, if it is new.
+    /// Opens the shadow as it is now on this reader's device, if either is
+    /// new.
     fn open(&mut self) -> Result<(), CaptureError> {
+        if self.device.follow()? {
+            self.opened = None;
+        }
         let Some(p) = self.published.get() else {
             // The stream let its device go: so does this reader.
             self.opened = None;
@@ -670,7 +706,11 @@ impl WinReader {
 }
 
 impl PixelReader for WinReader {
-    fn read(&mut self, areas: &[Rect], out: &mut PixelBuffer) -> Result<Timestamp, CaptureError> {
+    fn read(
+        &mut self,
+        areas: &[Rect<Image>],
+        out: &mut PixelBuffer,
+    ) -> Result<Timestamp, CaptureError> {
         out.clear();
         let mut wanted = std::mem::take(&mut self.areas);
         let result = self.read_into(areas, &mut wanted, out);
@@ -682,8 +722,8 @@ impl PixelReader for WinReader {
 impl WinReader {
     fn read_into(
         &mut self,
-        areas: &[Rect],
-        wanted: &mut Vec<Rect>,
+        areas: &[Rect<Image>],
+        wanted: &mut Vec<Rect<Image>>,
         out: &mut PixelBuffer,
     ) -> Result<Timestamp, CaptureError> {
         self.open()?;
@@ -737,5 +777,50 @@ impl WinReader {
             }
         }
         Ok(Timestamp(at))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// On the software adapter, so no screen is read: a reader of a shadow
+    /// that holds `colour`s the test puts in it.
+    #[test]
+    fn a_reader_moves_to_the_device_its_owner_makes_after_a_loss() {
+        let adapter = d3d::software();
+        let capture = Dev::new(&adapter, (8, 8)).unwrap();
+        let published = Arc::new(ShadowState::default());
+        published.set(Published {
+            generation: 1,
+            handle: capture.shadow.handle,
+            size: (8, 8),
+            image_at: Arc::new(AtomicU64::new(1)),
+        });
+        let overlay = Arc::new(Mutex::new(d3d::drawn_device(&adapter)));
+        let owner = overlay.clone();
+        let device = ReadDevice::drawn_with_d2d(move || owner.lock().unwrap().clone()).unwrap();
+        let mut reader = WinReader {
+            device,
+            published,
+            opened: None,
+            areas: Vec::new(),
+        };
+        let mut read = |colour: u8| {
+            d3d::fill(&capture.gpu.ctx, &capture.shadow, colour);
+            let mut out = PixelBuffer::default();
+            reader.read(&[Rect::at(2, 2, 3, 3)], &mut out).unwrap();
+            let same = out.get(0).unwrap().bgra.iter().all(|&b| b == colour);
+            (same, reader.device.gpu.device.clone())
+        };
+
+        let first = overlay.lock().unwrap().0.clone();
+        assert!(read(10) == (true, first.clone()));
+        assert!(read(20) == (true, first.clone()));
+        let second = d3d::drawn_device(&adapter);
+        *overlay.lock().unwrap() = second.clone();
+        assert!(second.0 != first);
+        assert!(read(30) == (true, second.0.clone()), "the same shadow");
+        assert!(read(40) == (true, second.0));
     }
 }

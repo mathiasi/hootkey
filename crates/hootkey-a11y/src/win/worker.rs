@@ -223,6 +223,13 @@ impl Worker {
             Msg::Relist => self.relist_soon(Timestamp::now()),
             Msg::Invalidate(monitor) => self.invalidate(monitor),
             Msg::Event(e) => self.event(e),
+            #[cfg(test)]
+            Msg::Panic { walking } => {
+                if walking {
+                    lock(&self.shared.state).walking = desk::foreground();
+                }
+                panic!("the test's panic");
+            }
         }
         true
     }

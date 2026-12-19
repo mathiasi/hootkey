@@ -18,7 +18,7 @@ use hootkey_engine::{Engine, EngineError, Outcome};
 use hootkey_input::KeyboardGrab;
 use hootkey_overlay::{OverlayRenderer, Presented};
 
-use crate::invokes::{Composing, Ended, Invoke, InvokeRecord, MarkerSeen, Target, action_name};
+use crate::invokes::{Composing, Ended, Ending, Invoke, InvokeRecord, MarkerSeen, Target};
 
 /// An invoke whose hints are up, as it was at its hotkey.
 #[derive(Debug)]
@@ -70,7 +70,7 @@ impl<T> Lifecycle<T> {
     /// What the engine made of a key or the mouse. Counts a key typed, and
     /// keeps where the hint acted on came from. Gives the outcome to
     /// [`Self::finish`] the invoke with, if this ended it.
-    pub fn handled(&mut self, result: &Result<Outcome, EngineError>) -> Option<&'static str> {
+    pub fn handled(&mut self, result: &Result<Outcome, EngineError>) -> Option<Ending> {
         let typed = matches!(
             result,
             Ok(Outcome::Narrowed { .. }
@@ -92,21 +92,25 @@ impl<T> Lifecycle<T> {
                 if let Some(p) = &mut self.pending {
                     p.invoke.source = Some(*source);
                 }
-                Some(action_name(*action))
+                Some((*action).into())
             }
-            Ok(Outcome::Stale { .. }) => Some("stale"),
-            Ok(Outcome::Cancelled) => Some("cancel"),
-            Ok(Outcome::Mouse) => Some("mouse"),
-            Ok(Outcome::NothingToHint) => Some("nothing"),
-            Err(_) => Some("error"),
+            Ok(Outcome::Stale { .. }) => Some(Ending::Stale),
+            Ok(Outcome::Cancelled) => Some(Ending::Cancel),
+            Ok(Outcome::Mouse) => Some(Ending::Mouse),
+            Ok(Outcome::NothingToHint) => Some(Ending::Nothing),
+            Err(_) => Some(Ending::Error),
         }
     }
 
-    /// Ends the invoke, `at` then, with `outcome` (see
-    /// [`InvokeRecord::outcome`]) and where its action went. `None` if none
-    /// is up, so that one ended twice, as by the watchdog's release and then
-    /// a stop, still gets one line.
-    pub fn finish(&mut self, outcome: &str, at: Timestamp, target: Target) -> Option<Finished<T>> {
+    /// Ends the invoke, `at` then, with `outcome` and where its action went.
+    /// `None` if none is up, so that one ended twice, as by the watchdog's
+    /// release and then a stop, still gets one line.
+    pub fn finish(
+        &mut self,
+        outcome: Ending,
+        at: Timestamp,
+        target: Target,
+    ) -> Option<Finished<T>> {
         // Read even with none up, so that they don't pile up.
         let presented: Vec<Presented> = self.presented.try_iter().collect();
         let seen: Vec<MarkerSeen> = self.seen.try_iter().collect();
@@ -130,7 +134,7 @@ impl<T> Lifecycle<T> {
     pub fn take_down<A, I, O: OverlayRenderer, K: KeyboardGrab, G, L>(
         &mut self,
         engine: &mut Engine<A, I, O, K, G, L>,
-        outcome: &str,
+        outcome: Ending,
     ) -> Option<Finished<T>> {
         if !engine.is_showing() {
             return None;
@@ -146,7 +150,7 @@ impl<T> Lifecycle<T> {
         &mut self,
         engine: &mut Engine<A, I, O, K, G, L>,
     ) -> Option<Finished<T>> {
-        self.take_down(engine, "cancel")
+        self.take_down(engine, Ending::Cancel)
     }
 }
 
@@ -167,6 +171,7 @@ mod tests {
     use hootkey_overlay::mock::MockOverlay;
 
     use super::*;
+    use crate::invokes::HintSource;
 
     const MONITOR: MonitorId = MonitorId(5);
 
@@ -280,7 +285,7 @@ mod tests {
             }
         }
 
-        fn take_down(&mut self, outcome: &str) {
+        fn take_down(&mut self, outcome: Ending) {
             let f = self.invoke.take_down(&mut self.engine, outcome);
             self.write(f);
         }
@@ -290,8 +295,8 @@ mod tests {
             self.write(f);
         }
 
-        fn outcomes(&self) -> Vec<&str> {
-            self.lines.iter().map(|r| r.outcome.as_str()).collect()
+        fn outcomes(&self) -> Vec<Ending> {
+            self.lines.iter().map(|r| r.outcome).collect()
         }
     }
 
@@ -303,11 +308,11 @@ mod tests {
         app.stop();
         assert!(!app.engine.is_showing(), "the hints are down");
         assert!(!app.keyboard.is_grabbed(), "and the keys reach the apps");
-        assert_eq!(app.outcomes(), ["cancel"]);
+        assert_eq!(app.outcomes(), [Ending::Cancel]);
         assert_eq!((app.lines[0].hints, app.lines[0].keys), (3, 0));
         // As a quit does, which stops again once the loop has ended.
         app.stop();
-        assert_eq!(app.outcomes(), ["cancel"]);
+        assert_eq!(app.outcomes(), [Ending::Cancel]);
     }
 
     #[test]
@@ -320,7 +325,7 @@ mod tests {
         let (label, _) = app.keys();
         app.press(label);
         app.stop();
-        assert_eq!(app.outcomes(), ["click"]);
+        assert_eq!(app.outcomes(), [Ending::Click]);
     }
 
     #[test]
@@ -330,14 +335,14 @@ mod tests {
         // The watchdog, while the main thread hung. The engine learns of it
         // from the app.
         app.keyboard.set_grabbed(false);
-        app.take_down("released");
-        app.take_down("released");
+        app.take_down(Ending::Released);
+        app.take_down(Ending::Released);
         app.stop();
-        assert_eq!(app.outcomes(), ["released"]);
+        assert_eq!(app.outcomes(), [Ending::Released]);
         // And the next invoke is its own.
         app.press(PhysicalKey::CapsLock);
         app.stop();
-        assert_eq!(app.outcomes(), ["released", "cancel"]);
+        assert_eq!(app.outcomes(), [Ending::Released, Ending::Cancel]);
     }
 
     #[test]
@@ -351,8 +356,8 @@ mod tests {
         app.press(label);
         assert!(app.invoke.pending().is_none());
         let r = &app.lines[0];
-        assert_eq!((r.outcome.as_str(), r.keys), ("click", 2));
-        assert_eq!(r.source.as_deref(), Some("a11y"));
+        assert_eq!((r.outcome, r.keys), (Ending::Click, 2));
+        assert_eq!(r.source, Some(HintSource::A11y));
     }
 
     #[test]
@@ -360,13 +365,13 @@ mod tests {
         let mut some = app(3);
         some.press(PhysicalKey::CapsLock);
         some.press(PhysicalKey::CapsLock);
-        assert_eq!(some.outcomes(), ["cancel"]);
+        assert_eq!(some.outcomes(), [Ending::Cancel]);
         assert_eq!(some.lines[0].keys, 0, "the hotkey isn't a typed key");
 
         let mut none = app(0);
         none.press(PhysicalKey::CapsLock);
         none.stop();
-        assert_eq!(none.outcomes(), ["nothing"]);
+        assert_eq!(none.outcomes(), [Ending::Nothing]);
     }
 
     #[test]
@@ -379,14 +384,14 @@ mod tests {
             source: Source::Vision,
         };
         let mut name = |r| app.invoke.handled(&r);
-        assert_eq!(name(Ok(clicked(Action::Click))), Some("click"));
-        assert_eq!(name(Ok(clicked(Action::Move))), Some("move"));
-        assert_eq!(name(Ok(Outcome::Stale { at })), Some("stale"));
-        assert_eq!(name(Ok(Outcome::Cancelled)), Some("cancel"));
-        assert_eq!(name(Ok(Outcome::Mouse)), Some("mouse"));
-        assert_eq!(name(Ok(Outcome::NothingToHint)), Some("nothing"));
+        assert_eq!(name(Ok(clicked(Action::Click))), Some(Ending::Click));
+        assert_eq!(name(Ok(clicked(Action::Move))), Some(Ending::Move));
+        assert_eq!(name(Ok(Outcome::Stale { at })), Some(Ending::Stale));
+        assert_eq!(name(Ok(Outcome::Cancelled)), Some(Ending::Cancel));
+        assert_eq!(name(Ok(Outcome::Mouse)), Some(Ending::Mouse));
+        assert_eq!(name(Ok(Outcome::NothingToHint)), Some(Ending::Nothing));
         let failed = EngineError::Input(InputError::AlreadyStarted);
-        assert_eq!(name(Err(failed)), Some("error"));
+        assert_eq!(name(Err(failed)), Some(Ending::Error));
         let shown = Outcome::Shown {
             hints: 1,
             target: MONITOR,
@@ -410,8 +415,9 @@ mod tests {
         app.presented
             .send(Presented {
                 monitor: MONITOR,
-                show: 1,
                 at,
+                drawn: true,
+                show: 1,
             })
             .unwrap();
         app.stop();

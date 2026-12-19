@@ -74,7 +74,7 @@ impl Canvas {
         }
     }
 
-    fn detect(&self) -> Vec<Detection> {
+    fn detect(&self) -> Vec<Detection<Tile>> {
         let tile = TileImage {
             bgra: &self.px,
             stride: self.w * 4,
@@ -83,19 +83,19 @@ impl Canvas {
         };
         let mut d = ClassicDetector::default();
         let mut out = Vec::new();
-        d.detect(&tile, 1.0, &mut out).unwrap();
+        d.detect(&tile, Scale::new(1.0), &mut out).unwrap();
         out
     }
 }
 
-fn elements(d: &[Detection]) -> Vec<(Rect, f32)> {
+fn elements(d: &[Detection<Tile>]) -> Vec<(Rect<Tile>, f32)> {
     d.iter()
         .filter(|d| d.kind == DetectionKind::Element)
         .map(|d| (d.bounds, d.confidence))
         .collect()
 }
 
-fn words(d: &[Detection]) -> usize {
+fn words(d: &[Detection<Tile>]) -> usize {
     d.iter().filter(|d| d.kind == DetectionKind::Word).count()
 }
 
@@ -108,11 +108,11 @@ fn a_filled_button_is_one_element_and_its_label_is_not_another() {
     // The outline's edges sit one pixel above and left of the fill.
     assert_eq!(
         elements(&d),
-        vec![(Rect::new(39, 49, 101, 27), confidence::FILLED_BOX)]
+        vec![(Rect::at(39, 49, 101, 27), confidence::FILLED_BOX)]
     );
     assert_eq!(words(&d), 2);
     let e = d.iter().find(|d| d.kind == DetectionKind::Element).unwrap();
-    assert_eq!(e.click_point, Point::new(89, 62));
+    assert_eq!(e.click_point, Point::at(89, 62));
 }
 
 #[test]
@@ -138,8 +138,8 @@ fn empty_outlines_are_fields_and_check_boxes() {
     assert_eq!(
         got,
         vec![
-            (Rect::new(19, 19, 161, 27), confidence::FIELD),
-            (Rect::new(19, 79, 15, 15), confidence::CHECK_BOX),
+            (Rect::at(19, 19, 161, 27), confidence::FIELD),
+            (Rect::at(19, 79, 15, 15), confidence::CHECK_BOX),
         ]
     );
 }
@@ -226,7 +226,7 @@ fn the_one_edge_that_shows_of_a_faint_box_does_not_join_two_buttons() {
         c.line(next, 24, &[5], INK);
         let got = elements(&c.detect());
         assert_eq!(got.len(), 2, "{after}: {got:?}");
-        let inside = |r: &Rect, x: usize| r.x <= x as i32 && x as i32 <= r.x + r.w as i32;
+        let inside = |r: &Rect<Tile>, x: usize| r.x <= x as i32 && x as i32 <= r.x + r.w as i32;
         assert!(got.iter().all(|(r, _)| !(inside(r, 10) && inside(r, next))));
         assert!(got.iter().all(|(_, conf)| *conf == confidence::LABEL));
     }
@@ -266,7 +266,7 @@ fn a_button_cut_by_the_tile_edge_is_still_a_box() {
     let got = elements(&c.detect());
     assert_eq!(
         got,
-        vec![(Rect::new(149, 29, 51, 27), confidence::FILLED_BOX)]
+        vec![(Rect::at(149, 29, 51, 27), confidence::FILLED_BOX)]
     );
 }
 
@@ -295,7 +295,7 @@ fn a_short_buffer_is_an_error() {
     let mut out = Vec::new();
     assert!(
         ClassicDetector::default()
-            .detect(&tile, 1.0, &mut out)
+            .detect(&tile, Scale::new(1.0), &mut out)
             .is_err()
     );
 }

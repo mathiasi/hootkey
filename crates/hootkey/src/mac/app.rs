@@ -17,9 +17,10 @@
 //! watched at the busy pace at once.
 //!
 //! The accessibility worker is kept when the engine starts again after a
-//! reload or a display change, since a new one walks every window again
-//! and wakes Chrome's trees. Pausing, losing Accessibility and quitting end
-//! it, on a thread of its own: it takes up to the messaging timeout.
+//! reload, a display change or a panic of vision's, since a new one walks
+//! every window again and wakes Chrome's trees. Pausing, losing
+//! Accessibility, its own panic and quitting end it, on a thread of its own:
+//! it takes up to the messaging timeout.
 //!
 //! Vision needs Screen Recording, which is asked for once, and looked for
 //! while it may come on ([`recording`]). Without it the streams stay
@@ -47,7 +48,7 @@ use hootkey_a11y::mac::{
 };
 use hootkey_capture::mac::{self as capture, MacCapture};
 use hootkey_capture::{Capture, Refusal};
-use hootkey_core::{GlobalPoint, Monitor, MonitorId, Timestamp};
+use hootkey_core::{GlobalPoint, Monitor, MonitorId, Scale, Timestamp};
 use hootkey_engine::power::{PowerInputs, VisionMode};
 use hootkey_engine::vision::{Options as VisionOptions, Vision};
 use hootkey_engine::{Action, Engine, InvokeStats, Outcome, Parts};
@@ -82,9 +83,10 @@ use super::{qos, signals, timer};
 use crate::config::{self, Settings};
 use crate::displays::starts_again;
 use crate::exits::{self, RunFile};
-use crate::invokes::{Composing, Invoke, Lines, MarkerSeen, Target};
+use crate::invokes::{Composing, Ending, Invoke, Lines, MarkerSeen, Target};
 use crate::lifecycle::{Finished, Lifecycle, Pending};
 use crate::paths::Paths;
+use crate::workers::{Next, Restarts};
 use crate::{instance, logging, vision};
 
 type MacEngine = Engine<Arc<MacA11y>, MacInjector, MacOverlay, MacKeyboard, NoGaze, MacLayout>;
@@ -155,6 +157,9 @@ struct Running {
     tap_off_logged: u64,
     /// The display a full-screen app is in front on, since when.
     fullscreen: Option<(MonitorId, Timestamp)>,
+    /// A worker panicked too soon after the last restart for it, so the menu
+    /// bar says so ([`App::check_workers`]).
+    worker_panicked: bool,
 }
 
 /// The invoke `stats` describes, just handled by `r`, from what is in front
@@ -238,6 +243,8 @@ struct App {
     /// may be running, whose remap a leftover scan could take for an ended
     /// run's, so neither the scan nor a remap is done.
     instance_held: bool,
+    /// Restarts for a worker that panicked.
+    restarts: Restarts,
 }
 
 /// Logs what was done with each remap of Caps Lock left over. Says whether
@@ -287,7 +294,7 @@ fn start_vision(engine: &MacEngine, a11y: &Arc<MacA11y>) -> Result<Vision, Strin
     let monitors = engine.monitors();
     let (on_worker_start, raise_worker) = qos::vision_worker();
     let options = VisionOptions {
-        capture_scale: Some(1.0),
+        capture_scale: Some(Scale::new(1.0)),
         // As the power policy says, right after. Until then nothing is
         // captured, since vision may be paused.
         background: false,
@@ -419,10 +426,16 @@ impl App {
     fn look_at_recording(&mut self) {
         self.follow_indicator();
         let (on, now) = (capture::allowed(), Instant::now());
-        if on != self.recording.on() {
+        let changed = on != self.recording.on();
+        if changed {
             tracing::info!(on, "Screen Recording");
         }
         self.recording = self.recording.told(on, now);
+        if changed && !on && !self.recording.look(now) {
+            tracing::warn!(
+                "macOS said that the screen can be captured, then refused a stream; vision stays off until the menu's Screen Recording line is used, or Hootkey restarts"
+            );
+        }
         if self.recording.look(now) && self.wants_recording() {
             // The answer is there by the next second.
             capture::look();
@@ -486,6 +499,7 @@ impl App {
                 self.apply_power(false);
                 self.set_state(State {
                     failed: false,
+                    worker_panicked: false,
                     ..self.state
                 });
                 tracing::info!("hints are ready");
@@ -628,6 +642,7 @@ impl App {
             _clicks: clicks,
             tap_off_logged: 0,
             fullscreen: None,
+            worker_panicked: false,
         })
     }
 
@@ -736,9 +751,13 @@ impl App {
         }
     }
 
-    /// Starts the hints again, with the same provider.
+    /// Starts the hints again, with the same provider unless its worker
+    /// panicked.
     fn restart(&mut self) {
-        let kept = self.stop();
+        let mut kept = self.stop();
+        if let Some(dead) = kept.take_if(|a11y| a11y.worker_panicked()) {
+            self.retire(dead);
+        }
         self.start(kept);
     }
 
@@ -843,7 +862,8 @@ impl App {
     /// it while the main thread hung, or Accessibility went. Keys reach the
     /// apps again, so the hints go too.
     fn released(&mut self) {
-        if self.running.as_ref().is_some_and(|r| !r.grab.is_grabbed()) && self.take_down("released")
+        if self.running.as_ref().is_some_and(|r| !r.grab.is_grabbed())
+            && self.take_down(Ending::Released)
         {
             tracing::warn!("the keyboard was released with hints up; they're taken down");
         }
@@ -860,13 +880,13 @@ impl App {
             .pending()
             .is_some_and(|p| p.invoke.stats.started > at);
         if !after {
-            self.take_down(front.name());
+            self.take_down(front.into());
         }
     }
 
     /// Takes down hints that are up, and ends their invoke with `outcome`.
     /// False if none were up.
-    fn take_down(&mut self, outcome: &str) -> bool {
+    fn take_down(&mut self, outcome: Ending) -> bool {
         let down = self
             .running
             .as_mut()
@@ -953,7 +973,7 @@ impl App {
             vision_dropped_hints = record.vision_dropped_hints,
             t1_ms = record.t1_ms.map(|t| format!("{t:.1}")),
             t2_ms = record.t2_ms.map(|t| format!("{t:.1}")),
-            outcome = record.outcome.as_str(),
+            outcome = record.outcome.to_string(),
             "invoke"
         );
         match check {
@@ -1029,9 +1049,13 @@ impl App {
     /// macOS, full-screen apps and vision's power. Once a minute the walks,
     /// the tap's and vision's numbers and the run record.
     fn tick(&mut self) {
+        // Before the state is copied: taking hints down changes it.
+        self.released();
+        self.tap_switched_off();
         let mut now = State {
             trusted: accessibility_trusted(),
             secure_input: secure_input(),
+            worker_panicked: self.running.as_ref().is_some_and(|r| r.worker_panicked),
             ..self.state
         };
         if now.trusted != self.state.trusted {
@@ -1046,8 +1070,6 @@ impl App {
             .running
             .as_ref()
             .is_some_and(|r| r.engine.parts().keyboard.state() == TapState::LostAccess);
-        self.released();
-        self.tap_switched_off();
         self.set_state(now);
         if lost || !now.trusted {
             if self.running.is_some() {
@@ -1068,9 +1090,58 @@ impl App {
         }
     }
 
+    /// Restarts the hints if accessibility's worker or a thread of vision's
+    /// panicked, or has the menu bar say so, and tries again after such a
+    /// restart failed ([`crate::workers`]).
+    fn check_workers(&mut self) {
+        let Some(r) = &mut self.running else {
+            let wanted = !self.state.paused && self.state.trusted;
+            if wanted && self.restarts.again(Instant::now()) {
+                tracing::info!("the restart after a worker's panic failed; trying again");
+                self.start(None);
+                self.restarts.ended(self.running.is_some());
+            }
+            return;
+        };
+        let accessibility = r.a11y.worker_panicked();
+        let vision = r.vision.as_ref().is_some_and(Vision::thread_panicked);
+        if !accessibility && !vision {
+            self.restarts.ended(true);
+            return;
+        }
+        // A restart would take them down, and the rest of a label would go to
+        // the app in front. The grab says it from the hotkey on, before the
+        // engine has heard of the press. The next minute does it.
+        if r.engine.is_showing() || r.grab.is_grabbed() {
+            return;
+        }
+        match self.restarts.panicked(Instant::now()) {
+            Next::Restart => {
+                tracing::error!(
+                    accessibility,
+                    vision,
+                    "a worker panicked, as exits.jsonl says; restarting the hints"
+                );
+                self.restart();
+                self.restarts.ended(self.running.is_some());
+            }
+            Next::Show => {
+                if !r.worker_panicked {
+                    tracing::error!(
+                        accessibility,
+                        vision,
+                        "a worker panicked again soon after a restart, so the next one waits"
+                    );
+                }
+                // The next tick shows it.
+                r.worker_panicked = true;
+            }
+        }
+    }
+
     /// Once a minute: the walk summary, the tap's and vision's numbers, that
-    /// this run is still alive, and the power signals read again, in case a
-    /// notification was missed.
+    /// this run is still alive, whether the workers are, and the power signals
+    /// read again, in case a notification was missed.
     fn minute(&mut self) {
         self.set_power(power::now());
         self.log_walks();
@@ -1086,6 +1157,7 @@ impl App {
         {
             tracing::warn!("can't update run.json: {e}");
         }
+        self.check_workers();
     }
 
     fn log_walks(&mut self) {
@@ -1343,6 +1415,7 @@ pub fn run(measure: bool) -> ExitCode {
         secure_input: secure_input(),
         failed: false,
         bad_config,
+        worker_panicked: false,
         showing: false,
         needs_recording: false,
     };
@@ -1403,6 +1476,7 @@ pub fn run(measure: bool) -> ExitCode {
         stopping: Vec::new(),
         caps_guard: None,
         instance_held,
+        restarts: Restarts::default(),
     };
     APP.with(|a| *a.borrow_mut() = Some(app));
 

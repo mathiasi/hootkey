@@ -13,7 +13,8 @@ pub mod mac;
 #[cfg(target_os = "macos")]
 mod window;
 
-use hootkey_core::{Point, Rect};
+use hootkey_core::space::Image;
+use hootkey_core::{Point, Rect, Scale};
 use hootkey_tilecache::TileGrid;
 
 use crate::report::percentile;
@@ -31,7 +32,7 @@ pub struct Frames {
 }
 
 impl Frames {
-    pub fn add(&mut self, dirty: &[Rect], late_ms: f64) {
+    pub fn add(&mut self, dirty: &[Rect<Image>], late_ms: f64) {
         self.frames += 1;
         self.rects += dirty.len() as u64;
         self.dirty_px += dirty.iter().map(Rect::area).sum::<u64>();
@@ -66,12 +67,18 @@ pub fn times(ms: &[f64]) -> String {
 }
 
 /// The `n` tiles of an image of `size` whose centres are nearest `to`, as
-/// the vision worker asks for them.
-pub fn nearest_tiles(size: (u32, u32), to: Point, n: usize) -> Result<Vec<Rect>, String> {
+/// the vision worker asks for them. The image is at the Mac's points, which
+/// are logical pixels.
+pub fn nearest_tiles(
+    size: (u32, u32),
+    to: Point<Image>,
+    n: usize,
+) -> Result<Vec<Rect<Image>>, String> {
+    let at_points = Scale::new(1.0);
     let grid = TileGrid::new(size, TileGrid::DEFAULT_TILE, TileGrid::DEFAULT_OVERLAP)
         .map_err(|e| e.to_string())?;
-    let mut tiles: Vec<Rect> = grid.tiles().collect();
-    let away = |r: &Rect| {
+    let mut tiles: Vec<_> = grid.tiles().map(|t| t.to_pixels(at_points)).collect();
+    let away = |r: &Rect<Image>| {
         let c = r.center();
         let (dx, dy) = (i64::from(c.x - to.x), i64::from(c.y - to.y));
         dx * dx + dy * dy
@@ -102,8 +109,8 @@ mod tests {
     #[test]
     fn frames_are_summed_up_by_the_minute() {
         let mut f = Frames::default();
-        f.add(&[Rect::new(0, 0, 10, 10), Rect::new(0, 0, 10, 10)], 4.0);
-        f.add(&[Rect::new(0, 0, 20, 10)], 8.0);
+        f.add(&[Rect::at(0, 0, 10, 10), Rect::at(0, 0, 10, 10)], 4.0);
+        f.add(&[Rect::at(0, 0, 20, 10)], 8.0);
         assert_eq!(
             f.row(30.0, (100, 100)),
             "4 | 6 | 1.5 | 2.00% | 4.00 / 8.00 / 8.00"
@@ -112,8 +119,8 @@ mod tests {
 
     #[test]
     fn the_nearest_tiles_come_first_and_lie_together() {
-        let tiles = nearest_tiles((1680, 1050), Point::new(128, 128), 4).unwrap();
-        assert_eq!(tiles[0], Rect::new(0, 0, 256, 256));
+        let tiles = nearest_tiles((1680, 1050), Point::at(128, 128), 4).unwrap();
+        assert_eq!(tiles[0], Rect::at(0, 0, 256, 256));
         assert_eq!(tiles.len(), 4);
         assert!(tiles.iter().all(|t| t.x <= 448 && t.y <= 448));
     }

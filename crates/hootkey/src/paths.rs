@@ -29,6 +29,8 @@ impl Paths {
         })
     }
 
+    /// A line for each invoke. `jsonl` keeps an older file beside it, as
+    /// beside `exits`.
     pub fn invokes(&self) -> PathBuf {
         self.logs.join("invokes.jsonl")
     }
