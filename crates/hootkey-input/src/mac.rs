@@ -1829,7 +1829,7 @@ mod tests {
 
     /// Calls the keyboard tap's callback with an event of the test's own, as
     /// macOS would. True if it passes the event on.
-    fn key(ctx: &TapContext, code: u16, down: bool) -> bool {
+    fn passes(ctx: &TapContext, code: u16, down: bool) -> bool {
         let kind = if down {
             CGEventType::KeyDown
         } else {
@@ -1878,15 +1878,32 @@ mod tests {
         let grabbed = Arc::new(AtomicBool::new(false));
         let panics = Arc::new(AtomicBool::new(true));
         let (ctx, reported) = tap(PhysicalKey::CapsLock, &grabbed, &panics);
-        assert!(!key(&ctx, macremap::KVK_F18, true));
+        assert!(!passes(&ctx, macremap::KVK_F18, true));
         assert!(ctx.panicked.get() && !grabbed.load(Ordering::Acquire));
-        assert!(!key(&ctx, macremap::KVK_F18, false), "its key-up");
+        assert!(!passes(&ctx, macremap::KVK_F18, false), "its key-up");
         assert_eq!(reported.try_iter().count(), 1);
         // Once nothing panics any more, it's the hotkey again.
         panics.store(false, Ordering::Relaxed);
-        assert!(!key(&ctx, macremap::KVK_F18, true));
+        assert!(!passes(&ctx, macremap::KVK_F18, true));
         assert!(matches!(reported.try_recv(), Ok(HookEvent::Hotkey { .. })));
         assert!(grabbed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_panic_after_caps_lock_got_its_key_back_gives_no_app_an_f18() {
+        let (mut ctx, _reported) = tap(PhysicalKey::CapsLock, &Arc::default(), &Arc::default());
+        // The mapping is lifted during the press, and then the callback panics.
+        let mapped = ctx.caps_mapped.clone();
+        ctx.waker = Some(Arc::new(move || {
+            mapped.store(false, Ordering::Release);
+            panic!("forced by a test");
+        }));
+        assert!(!passes(&ctx, macremap::KVK_F18, true));
+        assert!(ctx.panicked.get() && !ctx.caps_mapped.load(Ordering::Acquire));
+        assert!(!passes(&ctx, macremap::KVK_F18, false), "its key-up");
+        // From then on F18 is another key's.
+        assert!(passes(&ctx, macremap::KVK_F18, true));
+        assert!(passes(&ctx, macremap::KVK_F18, false));
     }
 
     #[test]
@@ -1895,28 +1912,28 @@ mod tests {
         let panics = Arc::new(AtomicBool::new(false));
         let (ctx, reported) = tap(PhysicalKey::Space, &grabbed, &panics);
         let a = mackeys::code_of(PhysicalKey::KeyA, KeyboardKind::Ansi).unwrap();
-        assert!(!key(&ctx, mackeys::SPACE, true), "the hotkey");
-        assert!(!key(&ctx, mackeys::SPACE, false));
-        assert!(!key(&ctx, a, true), "a label's key");
-        assert!(!key(&ctx, a, false));
+        assert!(!passes(&ctx, mackeys::SPACE, true), "the hotkey");
+        assert!(!passes(&ctx, mackeys::SPACE, false));
+        assert!(!passes(&ctx, a, true), "a label's key");
+        assert!(!passes(&ctx, a, false));
         assert!(grabbed.load(Ordering::Acquire) && !ctx.panicked.get());
 
         panics.store(true, Ordering::Relaxed);
-        assert!(key(&ctx, a, true), "the key it panicked on");
+        assert!(passes(&ctx, a, true), "the key it panicked on");
         assert!(!grabbed.load(Ordering::Acquire));
         assert!(ctx.panicked.get());
         // The rest of that key, and the next ones, reach the app too.
-        assert!(key(&ctx, a, false));
-        assert!(key(&ctx, a, true) && key(&ctx, a, false));
+        assert!(passes(&ctx, a, false));
+        assert!(passes(&ctx, a, true) && passes(&ctx, a, false));
         // Again, at the hotkey itself.
-        assert!(key(&ctx, mackeys::SPACE, true));
+        assert!(passes(&ctx, mackeys::SPACE, true));
         assert!(!grabbed.load(Ordering::Acquire));
-        assert!(key(&ctx, mackeys::SPACE, false));
+        assert!(passes(&ctx, mackeys::SPACE, false));
 
         // Once nothing panics any more, the hotkey works again.
         panics.store(false, Ordering::Relaxed);
         reported.try_iter().count();
-        assert!(!key(&ctx, mackeys::SPACE, true));
+        assert!(!passes(&ctx, mackeys::SPACE, true));
         assert!(matches!(reported.try_recv(), Ok(HookEvent::Hotkey { .. })));
     }
 
@@ -1981,13 +1998,7 @@ mod tests {
 
     /// Hands `ctx` a key event with left Shift down or not. True if the tap
     /// swallows it.
-    fn key_event(
-        ctx: &TapContext,
-        kind: CGEventType,
-        code: u16,
-        shift: bool,
-        repeat: bool,
-    ) -> bool {
+    fn key(ctx: &TapContext, kind: CGEventType, code: u16, shift: bool, repeat: bool) -> bool {
         let e = CGEvent::new_keyboard_event(None, code, kind != CGEventType::KeyUp).unwrap();
         let left_shift = mackeys::modifier(SHIFT).unwrap();
         let flags = if shift {
@@ -2005,29 +2016,17 @@ mod tests {
     fn caps_lock_is_the_hotkey_again_after_a_switch_whose_key_up_was_lost() {
         let (ctx, reported, switches) = caps_tap();
         let f18 = macremap::KVK_F18;
-        assert!(!key_event(
-            &ctx,
-            CGEventType::FlagsChanged,
-            SHIFT,
-            true,
-            false
-        ));
-        assert!(key_event(&ctx, CGEventType::KeyDown, f18, true, false));
+        assert!(!key(&ctx, CGEventType::FlagsChanged, SHIFT, true, false));
+        assert!(key(&ctx, CGEventType::KeyDown, f18, true, false));
         assert_eq!(switches.try_iter().count(), 1, "Shift + Caps Lock");
-        assert!(!key_event(
-            &ctx,
-            CGEventType::FlagsChanged,
-            SHIFT,
-            false,
-            false
-        ));
+        assert!(!key(&ctx, CGEventType::FlagsChanged, SHIFT, false, false));
         // Held on past Shift, it's neither the hotkey nor another switch.
-        assert!(key_event(&ctx, CGEventType::KeyDown, f18, false, true));
+        assert!(key(&ctx, CGEventType::KeyDown, f18, false, true));
         assert_eq!(reported.try_iter().count(), 0);
         // The key-up never comes, and then Caps Lock is pressed.
-        assert!(key_event(&ctx, CGEventType::KeyDown, f18, false, false));
+        assert!(key(&ctx, CGEventType::KeyDown, f18, false, false));
         assert!(matches!(reported.try_recv(), Ok(HookEvent::Hotkey { .. })));
-        assert!(key_event(&ctx, CGEventType::KeyUp, f18, false, false));
+        assert!(key(&ctx, CGEventType::KeyUp, f18, false, false));
         assert_eq!(reported.try_iter().count(), 0);
         assert_eq!(switches.try_iter().count(), 0);
     }
