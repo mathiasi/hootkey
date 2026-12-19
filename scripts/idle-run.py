@@ -26,8 +26,11 @@ so in a slice with some, the time before it isn't checked for that.
 The share of a core comes from the process's cycle counter
 (`proc_pid_rusage`), at a busy thread's pace, as `live quiet` counts it.
 CPU time reads higher on the Mac's efficiency cores, so it is shown beside
-cycles, not instead. Wakeups are the process's package-idle and interrupt
-wakeups. Threads have CPU time only: the kernel keeps no cycles per thread.
+cycles, not instead. Wakeups are the process's interrupt and package-idle
+wakeups, added up. A timer's wake is always one interrupt wakeup. It is a
+package-idle one too only if the whole chip was idle then, so the two are
+also shown apart. Threads have CPU time only: the kernel keeps no cycles per
+thread.
 Processes of other users, such as WindowServer, can't be read that way
 without root, so `--also` gives their CPU time from `ps`: WindowServer and
 `replayd` are what an open stream costs beside Hootkey itself (D-050).
@@ -115,6 +118,7 @@ def rusage(pid):
     return {
         "cpu_s": (v[RU_USER] + v[RU_SYSTEM]) * TICK_NS / 1e9,
         "wakeups": v[RU_IDLE_WAKEUPS] + v[RU_INTERRUPT_WAKEUPS],
+        "idle_wakeups": v[RU_IDLE_WAKEUPS],
         "footprint": v[RU_FOOTPRINT],
         "instructions": v[RU_INSTRUCTIONS],
         "cycles": v[RU_CYCLES],
@@ -194,11 +198,20 @@ def busy_hz():
     return best
 
 
+def parent(pid):
+    out = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True, text=True).stdout
+    return int(out) if out.strip() else None
+
+
 def one(name):
+    """The process with this name. One that it started itself doesn't count:
+    with Caps Lock as the hotkey, Hootkey's guard (D-072) has the same name."""
     out = subprocess.run(["pgrep", "-x", name], capture_output=True, text=True).stdout.split()
-    if len(out) != 1:
-        sys.exit(f"{len(out)} processes are named {name}; need one.")
-    return int(out[0])
+    pids = [int(p) for p in out]
+    pids = [p for p in pids if parent(p) not in pids]
+    if len(pids) != 1:
+        sys.exit(f"{len(pids)} processes are named {name}; need one.")
+    return pids[0]
 
 
 def sample(pid, also):
@@ -298,6 +311,13 @@ def burst_in(minutes, a, b):
     return f"burst of {notices}: {', '.join(apps) or '?'}"
 
 
+def wakeups_a_second(wakeups, idle, seconds):
+    return (
+        f"{wakeups / seconds:.1f} wakeups a second "
+        f"({(wakeups - idle) / seconds:.1f} interrupt, {idle / seconds:.1f} package-idle)"
+    )
+
+
 def pct(seconds_of_work, seconds):
     return 100.0 * seconds_of_work / seconds if seconds > 0 else 0.0
 
@@ -353,6 +373,7 @@ def main():
                 "cycles": now["ru"]["cycles"] - prev["ru"]["cycles"],
                 "cpu_s": now["ru"]["cpu_s"] - prev["ru"]["cpu_s"],
                 "wakeups": now["ru"]["wakeups"] - prev["ru"]["wakeups"],
+                "idle_wakeups": now["ru"]["idle_wakeups"] - prev["ru"]["idle_wakeups"],
                 "input": now["idle_s"] is None or now["idle_s"] < took,
                 "idle_s": now["idle_s"] or 0.0,
                 "locked": prev["locked"] or now["locked"],
@@ -386,6 +407,7 @@ def main():
     instructions = last["ru"]["instructions"] - first["ru"]["instructions"]
     cpu_s = last["ru"]["cpu_s"] - first["ru"]["cpu_s"]
     wakeups = last["ru"]["wakeups"] - first["ru"]["wakeups"]
+    idle_wakeups = last["ru"]["idle_wakeups"] - first["ru"]["idle_wakeups"]
 
     def mark(s):
         if s["locked"]:
@@ -402,7 +424,7 @@ def main():
         f"{datetime.now():%Y-%m-%d %H:%M}: {args.name} (pid {pid}), {pid_path(pid)}",
         f"{seconds:.1f} s: {pct(cycles / hz, seconds):.3f}% of a core by cycles "
         f"({cycles / 1e6:.1f} M cycles, {instructions / 1e6:.1f} M instructions, at {hz / 1e9:.2f} GHz); "
-        f"{pct(cpu_s, seconds):.3f}% by CPU time; {wakeups / seconds:.1f} wakeups a second; "
+        f"{pct(cpu_s, seconds):.3f}% by CPU time; {wakeups_a_second(wakeups, idle_wakeups, seconds)}; "
         f"{last['ru']['footprint'] / 2**20:.0f} MB footprint; {len(last['threads'])} threads, "
         f"{started_during} of them started during the run",
     ]
@@ -412,7 +434,9 @@ def main():
             f"Still slices: {len(still)} of {len(slices)}, {still_s:.0f} s: "
             f"{pct(still_cycles / hz, still_s):.3f}% of a core by cycles, "
             f"{pct(sum(s['cpu_s'] for s in still), still_s):.3f}% by CPU time, "
-            f"{sum(s['wakeups'] for s in still) / still_s:.1f} wakeups a second"
+            + wakeups_a_second(
+                sum(s["wakeups"] for s in still), sum(s["idle_wakeups"] for s in still), still_s
+            )
         )
     else:
         lines.append("No slice was still: each had input, a lock, a burst, or capture open.")
