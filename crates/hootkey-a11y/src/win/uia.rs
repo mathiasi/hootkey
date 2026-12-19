@@ -5,8 +5,8 @@
 //! A walk is the control elements among them, as from the flat
 //! `FindAllBuildCache` of the M1 plan and Spike C. The tree also says what
 //! holds each one, which a tiny target needs ([`clickable::grow_tiny`]),
-//! and Chromium answers it in about half the time (docs/plans/M3.md, step
-//! 6).
+//! and Chromium answers it in under two thirds of the time
+//! (docs/plans/M3.md, step 6).
 
 #![allow(
     unsafe_code,
@@ -173,8 +173,9 @@ struct Read {
     /// A control element on screen, so one of the walk's. The others only
     /// hold those.
     walked: bool,
-    /// A page, or something that scrolls. UI Automation gives what is
-    /// inside one its whole frame, also the part that is scrolled away.
+    /// A page, or something with the scroll pattern, which Chromium also
+    /// gives a box that hides what doesn't fit. UI Automation gives what is
+    /// inside one its whole frame, also the part that is out of sight.
     cuts: bool,
     /// The nearest element above it with an area, by index.
     parent: Option<usize>,

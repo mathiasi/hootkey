@@ -330,7 +330,8 @@ pub struct Place {
     pub parent: Option<usize>,
     /// Its own frame, before clipping, is tiny ([`is_tiny`]).
     pub tiny: bool,
-    /// It cuts off what is inside it: a page, or something that scrolls.
+    /// It cuts off what is inside it: a page, or something that scrolls or
+    /// hides what doesn't fit.
     pub cuts: bool,
 }
 
@@ -363,6 +364,14 @@ fn is_below(places: &[Place], i: usize, holder: usize) -> bool {
         up = places.get(above).and_then(|p| p.parent);
     }
     up == Some(holder)
+}
+
+/// Whether `other` is about as small as `tiny`: at most twice its longer side
+/// on each side. Of inputs hidden the same way, rounding can leave some under
+/// the limit for tiny and others over it.
+fn as_small(other: &ScreenRect, tiny: &ScreenRect) -> bool {
+    let most = 2 * tiny.width().max(tiny.height());
+    other.width() <= most && other.height() <= most
 }
 
 /// `r` holds the centre of `tiny`, give or take [`SAME_EDGE_PX`] or the
@@ -403,9 +412,10 @@ fn is_cut(raw: &[RawElement], places: &[Place], i: usize) -> bool {
 /// label beside it, and the box holding both is the one to click (M3 step
 /// 6). A tiny element without such a box keeps its own, and so does one
 /// - whose box isn't its alone: another control ([`rivals`]) has its centre
-///   there, or is a tiny one inside the same element. Each in a list of
-///   hidden inputs can sit just outside the box they share. Elements on
-///   the way up and those holding the box don't count as others.
+///   there, or is inside the same element and as small ([`as_small`]).
+///   Each in a list of hidden inputs can sit just outside the box they
+///   share. Elements on the way up and those holding the box don't count
+///   as others.
 /// - whose box is cut off, or cuts off others ([`is_cut`]).
 /// - whose box would be a quarter of `window` or more: that is mostly a
 ///   page's or a canvas's, not a control's.
@@ -436,11 +446,11 @@ pub fn grow_tiny(raw: &mut [RawElement], places: &[Place], window: ScreenRect) {
             }
             let rival = raw.iter().enumerate().any(|(j, o)| {
                 let (x, y) = o.bounds.center();
+                let small = places.get(j).is_some_and(|p| p.tiny) || as_small(&o.bounds, &e.bounds);
                 rivals(o)
                     && !chain.contains(&j)
                     && !inside(&held, &o.bounds)
-                    && (held.contains(x, y)
-                        || (places.get(j).is_some_and(|p| p.tiny) && is_below(places, j, a)))
+                    && (held.contains(x, y) || (small && is_below(places, j, a)))
             });
             if !rival && held.area() < quarter && !is_cut(raw, places, a) {
                 grown.push((i, held));
@@ -1066,6 +1076,27 @@ mod tests {
             raw[input] = wrapper;
         }
         let before = raw.clone();
+        grow_tiny(&mut raw, &places, WINDOW);
+        assert_eq!(raw, before);
+    }
+
+    #[test]
+    fn an_input_just_over_the_limit_shares_the_box_too() {
+        // A list on a page zoomed to 300%: rounding makes the first input
+        // 3×3 and the second 3×4, both left of the box.
+        let mut raw = [
+            el(ct::GROUP, 120, 300, 420, 434),
+            el(ct::CHECK_BOX, 117, 297, 120, 300),
+            el(ct::CHECK_BOX, 117, 364, 120, 368),
+        ];
+        let tiny = |i: usize| is_tiny(&raw[i].bounds, 1.0);
+        assert!(tiny(1) && !tiny(2));
+        let places = [
+            place(None, false),
+            place(Some(0), tiny(1)),
+            place(Some(0), tiny(2)),
+        ];
+        let before = raw;
         grow_tiny(&mut raw, &places, WINDOW);
         assert_eq!(raw, before);
     }
