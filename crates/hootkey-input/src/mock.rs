@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use hootkey_core::{GlobalPoint, Modifiers, PhysicalKey, Timestamp};
 
@@ -21,21 +21,30 @@ pub enum InputCall {
 /// Shared view of what a [`MockInjector`] did, readable after the injector
 /// has moved into the engine.
 #[derive(Clone, Debug, Default)]
-pub struct InputLog(Arc<Mutex<Vec<InputCall>>>);
+pub struct InputLog(Arc<Mutex<InputState>>);
+
+#[derive(Debug, Default)]
+struct InputState {
+    calls: Vec<InputCall>,
+    out_of_reach: Option<GlobalPoint>,
+}
 
 impl InputLog {
     pub fn calls(&self) -> Vec<InputCall> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.lock().calls.clone()
+    }
+
+    /// From now, the cursor doesn't get to `point`: a move there fails.
+    pub fn set_out_of_reach(&self, point: GlobalPoint) {
+        self.lock().out_of_reach = Some(point);
     }
 
     fn push(&self, call: InputCall) {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(call);
+        self.lock().calls.push(call);
+    }
+
+    fn lock(&self) -> MutexGuard<'_, InputState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -64,8 +73,11 @@ impl InputInjector for MockInjector {
     }
 
     fn move_to(&mut self, to: GlobalPoint) -> Result<(), InputError> {
-        self.cursor = to;
         self.log.push(InputCall::MoveTo(to));
+        if self.log.lock().out_of_reach == Some(to) {
+            return Err(InputError::CursorNotThere);
+        }
+        self.cursor = to;
         Ok(())
     }
 

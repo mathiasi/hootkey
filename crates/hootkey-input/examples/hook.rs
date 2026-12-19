@@ -20,7 +20,11 @@
 //! On the Mac, built as an app with `scripts/mac-build.sh --bundle` and
 //! allowed under Accessibility:
 //!
-//!   hook [seconds]   (default 30, at most 55)
+//!   hook [seconds] [panic]   (default 30, at most 55)
+//!
+//! With `panic`, the tap's callback panics at every key it reports, the
+//! hotkey included: each key is then let through, and the grab ends at once
+//! (#93). Caps Lock reaches the app in front as F18 then.
 //!
 //! The same, without tones; Caps Lock is F18 while it runs (D-072), and is
 //! put back when it ends. A guard, this example started again in a process
@@ -81,7 +85,13 @@ fn main() {
         return;
     }
 
-    let mut keyboard = match MacKeyboard::new() {
+    // The waker runs in the tap's callback.
+    let keyboard = if args.get(2).is_some_and(|a| a == "panic") {
+        MacKeyboard::with_waker(|| panic!("forced, to try what the tap does"))
+    } else {
+        MacKeyboard::new()
+    };
+    let mut keyboard = match keyboard {
         Ok(k) => k,
         Err(e) => {
             eprintln!("{e}");

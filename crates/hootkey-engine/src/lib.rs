@@ -838,6 +838,7 @@ where
         let back = (self.config.actions.restore_cursor && action != Action::Move)
             .then(|| self.parts.injector.cursor().ok())
             .flatten();
+        // A move that fails gives no click, which could land anywhere.
         self.parts.injector.move_to(at)?;
         match action {
             Action::Click => self.parts.injector.click(MouseButton::Left, 1)?,
@@ -845,8 +846,11 @@ where
             Action::DoubleClick => self.parts.injector.click(MouseButton::Left, 2)?,
             Action::Move => {}
         }
-        if let Some(back) = back {
-            self.parts.injector.move_to(back)?;
+        // The action is done, wherever the cursor is now.
+        if let Some(back) = back
+            && let Err(e) = self.parts.injector.move_to(back)
+        {
+            tracing::warn!("the cursor wasn't put back after the click: {e}");
         }
         Ok(Outcome::Clicked {
             at,

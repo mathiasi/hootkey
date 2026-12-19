@@ -116,6 +116,17 @@ impl GrabState {
         self.repeats_within = within.max(REPEATS_WITHIN);
     }
 
+    /// Ends the grab and forgets the swallowed keys, for a hook that failed
+    /// on an event and lets it through. The key it was for may be one of
+    /// them, and its release then has to reach the app too. A release of
+    /// another that reaches an app, with no key-down before it, does nothing
+    /// there.
+    pub fn let_go(&mut self) {
+        self.grabbed.store(false, Ordering::Release);
+        self.held.clear();
+        self.disguise.clear();
+    }
+
     /// Whether a key-down at `now` can be the repeat of a key that last went
     /// down at `last`.
     fn may_repeat(&self, last: Timestamp, now: Timestamp) -> bool {
@@ -769,6 +780,25 @@ mod tests {
         assert_eq!(*asked.borrow(), []);
         s.on_key(key(CAPS, true), ask);
         assert_eq!(*asked.borrow(), [ModifierKey::LeftShift]);
+    }
+
+    #[test]
+    fn a_hook_that_lets_go_keeps_no_key_from_the_apps() {
+        let mut s = state();
+        down(&mut s, CTRL);
+        down(&mut s, ALT);
+        down(&mut s, SPACE);
+        down(&mut s, SHIFT);
+        // The hook failed on this one, and let it through.
+        assert!(reported_key(down(&mut s, A)).is_some());
+        s.let_go();
+        assert!(!s.is_grabbed());
+        for held in [A, SHIFT, SPACE, ALT, CTRL] {
+            assert_eq!(up(&mut s, held), Decision::Pass, "{held:#x}");
+        }
+        assert_eq!(down(&mut s, A), Decision::Pass);
+        // The next hotkey grabs again.
+        assert!(is_hotkey(hotkey(&mut s)));
     }
 
     #[test]

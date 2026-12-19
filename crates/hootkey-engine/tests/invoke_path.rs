@@ -14,11 +14,11 @@ use hootkey_core::{
     Element, GlobalPoint, Modifiers, Monitor, MonitorId, PhysicalKey, Point, Rect, Role, Source,
     StackedWindow, Timestamp, WindowStack,
 };
-use hootkey_engine::{Action, Actions, ChosenBy, Config, Engine, Outcome, Parts};
+use hootkey_engine::{Action, Actions, ChosenBy, Config, Engine, EngineError, Outcome, Parts};
 use hootkey_gaze::mock::MockGaze;
 use hootkey_gaze::{GazeEstimate, MonitorOrder};
 use hootkey_input::mock::{InputCall, InputLog, MockInjector, MockKeyboard, QwertyLayout};
-use hootkey_input::{HookEvent, Hotkey, KeyboardGrab, MouseButton};
+use hootkey_input::{HookEvent, Hotkey, InputError, KeyboardGrab, MouseButton};
 use hootkey_overlay::Presented;
 use hootkey_overlay::mock::{MockOverlay, OverlayCall, OverlayLog};
 use hootkey_vision::{Refresh, VisionSnapshot};
@@ -700,6 +700,58 @@ fn restore_cursor_moves_back_after_a_click_but_not_after_a_move() {
     };
     moving.press_with(PhysicalKey::KeyA, alt);
     assert_eq!(moving.input.calls(), vec![InputCall::MoveTo(at)]);
+}
+
+#[test]
+fn a_move_that_does_not_arrive_gives_no_click_and_releases_everything() {
+    let mut rig = rig(3, 0, None);
+    let at = GlobalPoint::new(140.0, 115.0);
+    rig.input.set_out_of_reach(at);
+    rig.hotkey();
+    assert!(rig.keyboard.press(PhysicalKey::KeyA, Modifiers::NONE));
+    let label = rig.events.try_recv().unwrap();
+    let result = rig.engine.handle(label);
+    assert!(
+        matches!(result, Err(EngineError::Input(InputError::CursorNotThere))),
+        "{result:?}"
+    );
+    assert_eq!(rig.input.calls(), vec![InputCall::MoveTo(at)]);
+    assert!(!rig.engine.is_showing() && !rig.keyboard.is_grabbed());
+    assert_eq!(rig.overlay.calls().last(), Some(&OverlayCall::HideAll));
+    // The next hotkey works as usual.
+    assert!(matches!(rig.hotkey(), Some(Outcome::Shown { .. })));
+}
+
+#[test]
+fn a_click_whose_cursor_was_not_put_back_is_still_a_click() {
+    let config = Config {
+        actions: Actions {
+            restore_cursor: true,
+            ..Actions::default()
+        },
+        ..Config::default()
+    };
+    let start = GlobalPoint::new(200.0, 200.0);
+    let at = GlobalPoint::new(140.0, 115.0);
+    let mut rig = rig_full(3, 0, None, start, config);
+    rig.input.set_out_of_reach(start);
+    rig.hotkey();
+    assert_eq!(
+        rig.press(PhysicalKey::KeyA),
+        Some(Outcome::Clicked {
+            at,
+            action: Action::Click,
+            source: Source::Accessibility,
+        })
+    );
+    assert_eq!(
+        rig.input.calls(),
+        vec![
+            InputCall::MoveTo(at),
+            InputCall::Click(MouseButton::Left, 1),
+            InputCall::MoveTo(start)
+        ]
+    );
 }
 
 #[test]

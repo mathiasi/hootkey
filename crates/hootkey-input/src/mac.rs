@@ -24,6 +24,8 @@
 //!   release would leave ⌘ stuck.
 //! - When macOS switches the tap off, for a slow callback or for user input,
 //!   it is switched on again at once, and counted for the log.
+//! - A panic in a callback ends there ([`let_through_on_panic`]): the event
+//!   is passed on, and the keyboard's tap ends its grab.
 //! - The tap counts its events, its own time, how old events are when it
 //!   gets them, and its hotkeys, for the app's minute line
 //!   ([`MacKeyboard::take_stats`]).
@@ -64,6 +66,7 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::ffi::c_void;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
@@ -492,7 +495,10 @@ impl StopSignal {
     }
 }
 
-/// The stop source's callback, on the run loop's thread.
+/// The stop source's callback, on the run loop's thread. Unlike the taps'
+/// callbacks, it catches no panic. Its two calls go straight to Core
+/// Foundation and can't panic, and a caught one would leave the run loop
+/// asleep, with whoever stops the tap waiting for its thread for good.
 unsafe extern "C-unwind" fn on_stop(_: *mut c_void) {
     if let Some(run_loop) = CFRunLoop::current() {
         run_loop.stop();
@@ -537,6 +543,8 @@ struct TapContext {
     caps_lifts: Arc<AtomicU64>,
     /// For the age of events.
     timebase: (u32, u32),
+    /// Whether the callback has panicked, which is logged once.
+    panicked: Cell<bool>,
 }
 
 /// The global keyboard hook on macOS: an event tap on a thread of its own.
@@ -826,6 +834,7 @@ impl MacKeyboard {
                     caps_mapped,
                     caps_lifts,
                     timebase: timebase(),
+                    panicked: Cell::new(false),
                 };
                 run_tap(&ctx, &ready_tx);
             })
@@ -1075,6 +1084,31 @@ fn run_tap(ctx: &TapContext, ready: &Sender<Result<StopSignal, InputError>>) {
     }
 }
 
+/// Runs a tap callback's `body` on `event`. A panic in it ends here: past
+/// the callback it would unwind through CoreGraphics' own frames. The event
+/// is passed on then, after `let_go`, and the first panic is logged. What
+/// panicked and where, each time, is for the process's panic hook to say.
+fn let_through_on_panic(
+    tap: &str,
+    event: NonNull<CGEvent>,
+    panicked: &Cell<bool>,
+    let_go: impl FnOnce(),
+    body: impl FnOnce() -> *mut CGEvent,
+) -> *mut CGEvent {
+    // What the body was changing when it panicked is whole, if not up to
+    // date: cells and channels, and the grab, which `let_go` sets back.
+    catch_unwind(AssertUnwindSafe(body)).unwrap_or_else(|_| {
+        let_go();
+        if !panicked.replace(true) {
+            tracing::error!(
+                tap,
+                "a tap's callback panicked; its event was passed on. Further panics of its aren't logged"
+            );
+        }
+        event.as_ptr()
+    })
+}
+
 unsafe extern "C-unwind" fn callback(
     _proxy: CGEventTapProxy,
     kind: CGEventType,
@@ -1084,6 +1118,27 @@ unsafe extern "C-unwind" fn callback(
     // SAFETY: `info` is the TapContext the tap was made with. It is alive
     // until the tap is gone, and only this thread uses it.
     let ctx = unsafe { &*info.cast::<TapContext>() };
+    let_through_on_panic(
+        "keyboard",
+        event,
+        &ctx.panicked,
+        || ctx.let_go(),
+        // SAFETY: the event is valid for the length of the call.
+        || unsafe { on_key_event(ctx, kind, event) },
+    )
+}
+
+/// The keyboard tap's callback: gives the event to pass it on, or null to
+/// swallow it.
+///
+/// # Safety
+/// `event` is valid for the length of the call, unless `kind` says that the
+/// tap was switched off.
+unsafe fn on_key_event(
+    ctx: &TapContext,
+    kind: CGEventType,
+    event: NonNull<CGEvent>,
+) -> *mut CGEvent {
     let pass = event.as_ptr();
     let timeout = kind == CGEventType::TapDisabledByTimeout;
     if timeout || kind == CGEventType::TapDisabledByUserInput {
@@ -1112,6 +1167,15 @@ unsafe extern "C-unwind" fn callback(
 }
 
 impl TapContext {
+    /// After a panic: the keyboard is let go of, so keys reach the apps
+    /// until the next hotkey.
+    fn let_go(&self) {
+        // Not borrowed: the panic has unwound past whoever had it.
+        if let Ok(mut grab) = self.grab.try_borrow_mut() {
+            grab.let_go();
+        }
+    }
+
     /// How long ago the event happened, by its own timestamp.
     fn age(&self, e: &CGEvent) -> Option<Duration> {
         let ts = CGEvent::timestamp(Some(e));
@@ -1392,8 +1456,8 @@ impl Drop for MacLayout {
 /// enigo clicks wherever it reads the cursor to be, and right after a move
 /// the window server may not have moved it yet: one click of three went to
 /// the click before's place, 79 points away (2026-12-03, seen by
-/// [`ClickWatch`]). So a move isn't done until the cursor is there, for up
-/// to [`MOVE_WAIT`].
+/// [`ClickWatch`]). So a move isn't done until the cursor is there. If it
+/// isn't within [`MOVE_WAIT`], the move fails, so that nothing is clicked.
 pub struct MacInjector {
     enigo: Enigo,
     /// Where the newest click went, in whole points.
@@ -1429,19 +1493,18 @@ fn new_enigo() -> Result<Enigo, InputError> {
 pub const MOVE_WAIT: Duration = Duration::from_millis(50);
 
 /// Reads the cursor until it is within a point of `to`, for up to `wait`.
-/// True if it got there.
 fn wait_until_at(
     to: (i32, i32),
     wait: Duration,
     mut read: impl FnMut() -> Option<(i32, i32)>,
-) -> bool {
+) -> Result<(), InputError> {
     let start = Instant::now();
     loop {
         if read().is_some_and(|(x, y)| (x - to.0).abs() <= 1 && (y - to.1).abs() <= 1) {
-            return true;
+            return Ok(());
         }
         if start.elapsed() >= wait {
-            return false;
+            return Err(InputError::CursorNotThere);
         }
         thread::sleep(Duration::from_micros(250));
     }
@@ -1472,8 +1535,7 @@ impl InputInjector for MacInjector {
             .move_mouse(x, y, Coordinate::Abs)
             .map_err(input_error)?;
         let enigo = &self.enigo;
-        wait_until_at((x, y), MOVE_WAIT, || enigo.location().ok());
-        Ok(())
+        wait_until_at((x, y), MOVE_WAIT, || enigo.location().ok())
     }
 
     fn click(&mut self, button: MouseButton, count: u8) -> Result<(), InputError> {
@@ -1536,6 +1598,8 @@ struct WatchContext {
     user: Option<MouseReport>,
     me: i64,
     port: OnceCell<CFRetained<CFMachPort>>,
+    /// Whether the callback has panicked, which is logged once.
+    panicked: Cell<bool>,
 }
 
 impl ClickWatch {
@@ -1554,6 +1618,7 @@ impl ClickWatch {
                     user,
                     me: i64::from(std::process::id()),
                     port: OnceCell::new(),
+                    panicked: Cell::new(false),
                 };
                 run_watch(&ctx, &ready_tx);
             })
@@ -1645,6 +1710,27 @@ unsafe extern "C-unwind" fn watch_callback(
     // SAFETY: `info` is the WatchContext the tap was made with. It is alive
     // until the tap is gone, and only this thread uses it.
     let ctx = unsafe { &*info.cast::<WatchContext>() };
+    let_through_on_panic(
+        "mouse",
+        event,
+        &ctx.panicked,
+        // It holds nothing back.
+        || {},
+        // SAFETY: the event is valid for the length of the call.
+        || unsafe { on_mouse_event(ctx, kind, event) },
+    )
+}
+
+/// The click watch's callback. It always passes the event on.
+///
+/// # Safety
+/// `event` is valid for the length of the call, unless `kind` says that the
+/// tap was switched off.
+unsafe fn on_mouse_event(
+    ctx: &WatchContext,
+    kind: CGEventType,
+    event: NonNull<CGEvent>,
+) -> *mut CGEvent {
     let at = Timestamp::now();
     let pass = event.as_ptr();
     if kind == CGEventType::TapDisabledByTimeout || kind == CGEventType::TapDisabledByUserInput {
@@ -1711,7 +1797,116 @@ fn scroll_moves(deltas: [i64; 4]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use objc2_core_foundation::CGPoint;
+    use objc2_core_graphics::{CGEventFlags, CGMouseButton};
+
     use super::*;
+
+    /// A waker that panics while `on`, as code in a tap's callback might.
+    fn panics_while(on: &Arc<AtomicBool>) -> Waker {
+        let on = on.clone();
+        Arc::new(move || assert!(!on.load(Ordering::Relaxed), "forced by a test"))
+    }
+
+    /// Calls the keyboard tap's callback with an event of the test's own, as
+    /// macOS would. True if it passes the event on.
+    fn key(ctx: &TapContext, code: u16, down: bool) -> bool {
+        let kind = if down {
+            CGEventType::KeyDown
+        } else {
+            CGEventType::KeyUp
+        };
+        let e = CGEvent::new_keyboard_event(None, code, down).unwrap();
+        CGEvent::set_flags(Some(&e), CGEventFlags(0));
+        let info = ptr::from_ref(ctx).cast_mut().cast::<c_void>();
+        // SAFETY: the event and the context both outlive the call.
+        let out = unsafe { callback(ptr::null_mut(), kind, CFRetained::as_ptr(&e), info) };
+        assert!(out.is_null() || out == CFRetained::as_ptr(&e).as_ptr());
+        !out.is_null()
+    }
+
+    #[test]
+    fn a_panic_in_the_keyboard_taps_callback_lets_go_of_the_keyboard() {
+        let grabbed = Arc::new(AtomicBool::new(false));
+        let (events, reported) = channel();
+        let panics = Arc::new(AtomicBool::new(false));
+        let space = Hotkey {
+            modifiers: hootkey_core::Modifiers::NONE,
+            key: PhysicalKey::Space,
+        };
+        let ctx = TapContext {
+            grab: RefCell::new(GrabState::new(space, grabbed.clone())),
+            events,
+            waker: Some(panics_while(&panics)),
+            kinds: Arc::new(KindTable::new(|_| KeyboardKind::Ansi)),
+            status: Arc::new(Status::new()),
+            port: OnceCell::new(),
+            caps_toggle: None,
+            caps_switching: Cell::new(false),
+            caps_held: Cell::new(false),
+            caps_mapped: Arc::default(),
+            caps_lifts: Arc::default(),
+            timebase: timebase(),
+            panicked: Cell::new(false),
+        };
+        let a = mackeys::code_of(PhysicalKey::KeyA, KeyboardKind::Ansi).unwrap();
+        assert!(!key(&ctx, mackeys::SPACE, true), "the hotkey");
+        assert!(!key(&ctx, mackeys::SPACE, false));
+        assert!(!key(&ctx, a, true), "a label's key");
+        assert!(!key(&ctx, a, false));
+        assert!(grabbed.load(Ordering::Acquire) && !ctx.panicked.get());
+
+        panics.store(true, Ordering::Relaxed);
+        assert!(key(&ctx, a, true), "the key it panicked on");
+        assert!(!grabbed.load(Ordering::Acquire));
+        assert!(ctx.panicked.get());
+        // The rest of that key, and the next ones, reach the app too.
+        assert!(key(&ctx, a, false));
+        assert!(key(&ctx, a, true) && key(&ctx, a, false));
+        // Again, at the hotkey itself.
+        assert!(key(&ctx, mackeys::SPACE, true));
+        assert!(!grabbed.load(Ordering::Acquire));
+        assert!(key(&ctx, mackeys::SPACE, false));
+
+        // Once nothing panics any more, the hotkey works again.
+        panics.store(false, Ordering::Relaxed);
+        reported.try_iter().count();
+        assert!(!key(&ctx, mackeys::SPACE, true));
+        assert!(matches!(reported.try_recv(), Ok(HookEvent::Hotkey { .. })));
+    }
+
+    #[test]
+    fn a_panic_in_the_click_watchs_callback_passes_the_click_on() {
+        let panics = Arc::new(AtomicBool::new(true));
+        let (events, reported) = channel();
+        let (seen, _clicks) = channel();
+        let ctx = WatchContext {
+            seen,
+            user: Some(MouseReport {
+                grab: GrabRelease(Arc::new(AtomicBool::new(true))),
+                events,
+                waker: Some(panics_while(&panics)),
+            }),
+            // None of the test's own events, so they count as the user's.
+            me: -1,
+            port: OnceCell::new(),
+            panicked: Cell::new(false),
+        };
+        let down = CGEventType::LeftMouseDown;
+        let at = CGPoint { x: 1.0, y: 1.0 };
+        let e = CGEvent::new_mouse_event(None, down, at, CGMouseButton::Left).unwrap();
+        let info = ptr::from_ref(&ctx).cast_mut().cast::<c_void>();
+        for panicking in [true, false] {
+            panics.store(panicking, Ordering::Relaxed);
+            ctx.panicked.set(false);
+            // SAFETY: the event and the context both outlive the call.
+            let out =
+                unsafe { watch_callback(ptr::null_mut(), down, CFRetained::as_ptr(&e), info) };
+            assert_eq!(out, CFRetained::as_ptr(&e).as_ptr());
+            assert_eq!(ctx.panicked.get(), panicking);
+            assert!(matches!(reported.try_recv(), Ok(HookEvent::Mouse { .. })));
+        }
+    }
 
     /// Runs `body` with a stop signal on a thread of its own, and gives the
     /// signal and what `body` returns, once it does.
@@ -1858,15 +2053,17 @@ mod tests {
     #[test]
     fn a_move_waits_until_the_cursor_is_there() {
         let mut reads = [(10, 10), (10, 10), (99, 51)].into_iter();
-        assert!(wait_until_at((100, 50), MOVE_WAIT, || reads.next()));
+        let there = wait_until_at((100, 50), MOVE_WAIT, || reads.next());
+        assert_eq!(there, Ok(()));
         assert_eq!(reads.next(), None, "read until it got there, and no more");
     }
 
     #[test]
-    fn a_move_that_never_gets_there_gives_up() {
+    fn a_move_that_never_gets_there_fails() {
         let start = Instant::now();
         let wait = Duration::from_millis(5);
-        assert!(!wait_until_at((100, 50), wait, || Some((10, 10))));
+        let there = wait_until_at((100, 50), wait, || Some((10, 10)));
+        assert_eq!(there, Err(InputError::CursorNotThere));
         assert!(start.elapsed() >= wait);
     }
 }
