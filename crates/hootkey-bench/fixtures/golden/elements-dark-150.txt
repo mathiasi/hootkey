@@ -1,5 +1,5 @@
 # elements-dark-150.png at 1.50: 24 tiles; threshold 0.50
-# targets 71 found 69 detections 93 extras 0 words 131 hints 0 hint_extras 0 hint_found 0
+# targets 71 found 69 detections 93 extras 8 words 131 hints 0 hint_extras 0 hint_found 0
 # kind confidence x y w h, logical px
 E 0.85 935 9 221 29
 E 0.60 1241 16 14 14

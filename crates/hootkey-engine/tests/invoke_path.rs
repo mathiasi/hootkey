@@ -1059,7 +1059,12 @@ fn a_press_with_nothing_to_hint_records_why() {
 
 #[test]
 fn an_invokes_first_frame_is_its_own_and_a_press_with_nothing_has_none() {
-    let frame = |monitor, at, show| Presented { monitor, at, show };
+    let frame = |monitor, at, show| Presented {
+        monitor,
+        at,
+        drawn: true,
+        show,
+    };
     let later = |t: Timestamp, ms| t.saturating_add(Duration::from_millis(ms));
 
     let mut shown = rig(3, 2, None);
@@ -1076,12 +1081,21 @@ fn an_invokes_first_frame_is_its_own_and_a_press_with_nothing_has_none() {
     assert_eq!(s.first_frame(&presented), Some(first));
     assert_eq!(s.first_frame(&presented[..2]), None);
 
+    // One that couldn't be drawn is no frame, and is this invoke's only if
+    // it came after the hints were ready.
+    let undrawn = |p: Presented| Presented { drawn: false, ..p };
+    let failed = presented.map(undrawn);
+    assert_eq!(s.first_frame(&failed), None);
+    assert_eq!(s.undrawn(&failed[..2]), [LEFT]);
+    assert_eq!(s.undrawn(&presented), []);
+
     // The last invoke's frame, drawn only after the press with nothing.
     let mut nothing = rig(0, 0, None);
     assert_eq!(nothing.hotkey(), Some(Outcome::NothingToHint));
     let s = nothing.engine.last_invoke().unwrap();
     let late = frame(s.target, later(s.marked, 5), 1);
     assert_eq!(s.first_frame(&[late]), None);
+    assert_eq!(s.undrawn(&[undrawn(late)]), []);
 }
 
 #[test]
@@ -1152,7 +1166,7 @@ fn an_invoke_records_what_chose_its_monitor_and_what_gaze_said() {
     );
     let c = rig.engine.last_invoke().unwrap().choice;
     assert_eq!((c.by, c.gaze_unused()), (ChosenBy::Cursor, Some("unsure")));
-    assert_eq!(c.gaze.newest.map(|e| e.yaw_deg), Some(20.0));
+    assert_eq!(c.gaze.newest.any().map(|e| e.yaw_deg), Some(20.0));
     rig.press(PhysicalKey::Escape);
 
     // Sure, but of a monitor the engine doesn't have.

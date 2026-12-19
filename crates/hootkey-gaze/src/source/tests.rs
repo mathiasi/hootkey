@@ -794,6 +794,78 @@ fn without_a_calibration_for_this_setup_the_camera_stays_closed() {
     until("tracking", || tracking(&gaze));
 }
 
+/// Keeps the calibration file from being read until dropped, as antivirus
+/// may: it is open without sharing.
+#[cfg(windows)]
+fn unreadable(file: &File) -> impl Sized + use<> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true).share_mode(0).open(&file.0).unwrap()
+}
+
+/// Keeps the calibration file from being read until dropped: a link to
+/// itself is in its place. Both come by a rename, so there is never no file.
+#[cfg(unix)]
+fn unreadable(file: &File) -> impl Sized + use<> {
+    struct Aside(PathBuf, PathBuf);
+    impl Drop for Aside {
+        fn drop(&mut self) {
+            std::fs::rename(&self.1, &self.0).unwrap();
+        }
+    }
+    let (aside, link) = (
+        file.0.with_extension("aside"),
+        file.0.with_extension("link"),
+    );
+    std::fs::copy(&file.0, &aside).unwrap();
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&file.0, &link).unwrap();
+    std::fs::rename(&link, &file.0).unwrap();
+    Aside(file.0.clone(), aside)
+}
+
+#[test]
+fn a_calibration_that_cant_be_read_just_now_is_tried_again() {
+    let (gaze, control, world, file) = start("unreadable");
+    let held = unreadable(&file);
+    control.set_on(true);
+    until("lost", || gaze.status() == GazeStatus::Lost);
+    // Over several tries, the camera stays closed.
+    sleep(4 * TIMING.retry_first);
+    assert_eq!(gaze.status(), GazeStatus::Lost);
+    assert_eq!(world.opens.load(Ordering::SeqCst), 0);
+    // Nothing tells the thread that it can be read again.
+    drop(held);
+    until("tracking", || tracking(&gaze));
+}
+
+#[test]
+fn a_calibration_that_cant_be_read_after_a_change_is_tried_again() {
+    let (gaze, control, world, file) = start("unreadable-later");
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    let held = unreadable(&file);
+    control.reload_calibration();
+    until("lost", || gaze.status() == GazeStatus::Lost);
+    until("closed", || !world.open_now.load(Ordering::SeqCst));
+    assert_eq!(gaze.current(), None);
+    drop(held);
+    until("tracking", || tracking(&gaze));
+}
+
+#[test]
+fn a_calibration_that_cant_be_used_is_uncalibrated_until_a_change() {
+    let (gaze, control, world, file) = start("unusable");
+    // Half a file, and one that isn't text: reading either again is no help.
+    for bytes in [&b"{"[..], b"\xff"] {
+        std::fs::write(&file.0, bytes).unwrap();
+        control.set_on(true);
+        until("uncalibrated", || gaze.status() == GazeStatus::Uncalibrated);
+        assert_eq!(world.opens.load(Ordering::SeqCst), 0);
+        control.set_on(false);
+    }
+}
+
 #[test]
 fn the_same_monitors_under_new_numbers_keep_the_calibration() {
     let (gaze, control, _world, _file) = start("renumbered");
@@ -876,6 +948,137 @@ fn a_faster_camera_runs_the_models_5_times_a_second() {
     assert!(c.take(ms(1166.7)));
     // A zero period keeps them all.
     assert_eq!(kept(&mut Cadence::new(Duration::ZERO), &thirty), 300);
+}
+
+/// When the models run, of frames read at these times: ms from any start.
+fn runs(mut cadence: Cadence, frames: &[f64]) -> Vec<f64> {
+    let t = Instant::now();
+    let read = |ms: f64| t + Duration::from_secs_f64(ms / 1000.0);
+    let taken = frames.iter().filter(|&&ms| cadence.take(read(ms)));
+    taken.copied().collect()
+}
+
+/// 10 s of frames at `fps`, from 1 s on, each up to `jitter` ms early or
+/// late. `seed` changes which.
+fn ten_seconds(fps: f64, jitter: f64, seed: u32) -> Vec<f64> {
+    let late = |i: u32| jitter * (f64::from(i) * 2.3 + f64::from(seed)).sin();
+    (0..)
+        .map(|i| (i, 1000.0 + f64::from(i) * 1000.0 / fps))
+        .take_while(|(_, ms)| *ms < 10_999.0)
+        .map(|(i, ms)| ms + late(i))
+        .collect()
+}
+
+/// 5 runs a second within 5% over 10 s, and no gap over 300 ms, after
+/// which an estimate is too old to use (`GazeEstimate::MAX_AGE`).
+fn assert_5_a_second(ran: &[f64], what: &str) {
+    assert!((48..=52).contains(&ran.len()), "{what}: {} runs", ran.len());
+    let longest = ran.windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max);
+    assert!(longest <= 300.0, "{what}: a gap of {longest} ms");
+}
+
+const FASTER_THAN_5: [f64; 4] = [7.5, 10.0, 15.0, 30.0];
+const EVERY: Duration = Duration::from_millis(200);
+
+#[test]
+fn a_camera_at_7_5_fps_runs_the_models_5_times_a_second_too() {
+    // A due time halfway between two frames, every other time: one frame
+    // is skipped, then two are taken.
+    let ran = runs(
+        Cadence::for_camera(EVERY, Some(7.5)),
+        &ten_seconds(7.5, 0.0, 0),
+    );
+    let gaps: Vec<f64> = ran.windows(2).map(|w| (w[1] - w[0]).round()).collect();
+    for pair in gaps.windows(2) {
+        assert!(pair == [133.0, 267.0] || pair == [267.0, 133.0], "{gaps:?}");
+    }
+    for fps in FASTER_THAN_5 {
+        // Even frames, then frames up to 15 ms early or late.
+        for (jitter, seed) in [(0.0, 0), (15.0, 0), (15.0, 1), (15.0, 2), (15.0, 3)] {
+            let frames = ten_seconds(fps, jitter, seed);
+            // Also for a camera that doesn't tell its rate.
+            for set in [Some(fps), None] {
+                let ran = runs(Cadence::for_camera(EVERY, set), &frames);
+                assert_5_a_second(&ran, &format!("{fps} fps, {jitter} ms, {seed}, {set:?}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_camera_slower_than_it_is_set_to_runs_the_models_5_times_a_second() {
+    // In dim light a camera may give fewer frames than it is set to.
+    for fps in [5.0, 7.5, 10.0, 15.0] {
+        for seed in 0..4 {
+            let ran = runs(
+                Cadence::for_camera(EVERY, Some(30.0)),
+                &ten_seconds(fps, 15.0, seed),
+            );
+            assert_5_a_second(&ran, &format!("30 fps giving {fps}, {seed}"));
+        }
+    }
+}
+
+#[test]
+fn a_long_gap_between_frames_is_followed_by_no_burst() {
+    for fps in FASTER_THAN_5 {
+        for seed in 0..4 {
+            // 10 s of frames, 1.07 s without any, and 10 s more.
+            let before = ten_seconds(fps, 15.0, seed);
+            let resumed = before[before.len() - 1] + 1070.0;
+            let after = ten_seconds(fps, 15.0, seed + 4);
+            let after: Vec<f64> = after.iter().map(|ms| ms - after[0] + resumed).collect();
+            let frames = [before, after.clone()].concat();
+            let ran = runs(Cadence::for_camera(EVERY, Some(fps)), &frames);
+            let ran: Vec<f64> = ran.into_iter().filter(|ms| *ms >= resumed).collect();
+            let what = format!("{fps} fps, {seed}");
+            // The first frame after it is taken, and the schedule goes on
+            // from that one.
+            assert_eq!(ran[0], resumed, "{what}");
+            assert_5_a_second(&ran, &what);
+            let first_second = ran.iter().filter(|ms| **ms < resumed + 1000.0);
+            assert!(first_second.count() <= 6, "{what}: {ran:?}");
+        }
+    }
+}
+
+#[test]
+fn a_frame_up_to_half_a_frames_time_early_is_taken() {
+    // At 7.5 fps that is 67 ms, more than the quarter period.
+    let early = [0.0, 140.0];
+    assert_eq!(runs(Cadence::for_camera(EVERY, Some(7.5)), &early), early);
+    assert_eq!(runs(Cadence::for_camera(EVERY, Some(10.0)), &early), [0.0]);
+    // At 6 fps the quarter period alone gives about 4 runs a second. One
+    // frame in six is skipped, so a gap of 333 ms can't be avoided.
+    for seed in 0..4 {
+        let ran = runs(
+            Cadence::for_camera(EVERY, Some(6.0)),
+            &ten_seconds(6.0, 15.0, seed),
+        );
+        assert!((48..=52).contains(&ran.len()), "{seed}: {} runs", ran.len());
+    }
+}
+
+#[test]
+fn a_late_first_frame_doesnt_keep_the_schedule_between_two_frames() {
+    // At 10 fps a schedule half a frame off would have jitter pick the
+    // frame before or after each due time, with gaps of 100 to 300 ms.
+    for late in [30.0, 40.0, 50.0, 60.0, 70.0] {
+        for seed in 0..4 {
+            let mut frames = ten_seconds(10.0, 15.0, seed);
+            frames[0] += late;
+            let ran = runs(Cadence::for_camera(EVERY, Some(10.0)), &frames);
+            let gaps: Vec<f64> = ran.windows(2).map(|w| w[1] - w[0]).collect();
+            // The late frames among them move the schedule onto the frames,
+            // so they are few: half of all gaps if it stayed.
+            let uneven = gaps.iter().filter(|g| (**g - 200.0).abs() > 50.0);
+            let uneven = uneven.count();
+            assert!(
+                uneven * 4 <= gaps.len(),
+                "{late} ms late, {seed}: {uneven} in {gaps:.0?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1432,14 +1635,14 @@ fn a_read_keeps_an_estimate_too_old_to_use_and_says_why() {
     control.set_on(true);
     until("tracking", || tracking(&gaze));
     let r = gaze.read();
-    assert!(r.usable && r.estimate().is_some(), "{r:?}");
+    assert!(r.estimate().is_some(), "{r:?}");
     assert_eq!(r.why_none(), None);
     // Reads stop: the last estimate stays, too old to use.
     world.hang.store(true, Ordering::SeqCst);
     until("stale", || {
         gaze.read().why_none() == Some(crate::NoEstimate::Stale)
     });
-    assert!(gaze.read().newest.is_some());
+    assert!(gaze.read().newest.any().is_some());
     assert_eq!(gaze.current(), None);
     world.hang.store(false, Ordering::SeqCst);
 }
@@ -1462,14 +1665,14 @@ fn a_read_keeps_an_estimate_too_unsure_to_use() {
     let seen = std::cell::RefCell::new(None);
     until("an estimate while tracking", || {
         let r = gaze.read();
-        let both = r.status == GazeStatus::Tracking && r.newest.is_some();
+        let both = r.status == GazeStatus::Tracking && r.newest.any().is_some();
         *seen.borrow_mut() = Some(r);
         both
     });
     let r = seen.into_inner().unwrap();
-    assert_eq!((r.usable, r.estimate()), (false, None));
+    assert_eq!(r.estimate(), None);
     assert_eq!(r.why_none(), Some(crate::NoEstimate::Unsure));
-    assert_eq!(r.newest.map(|e| e.monitor), Some(MonitorId(6)));
+    assert_eq!(r.newest.any().map(|e| e.monitor), Some(MonitorId(6)));
     assert_eq!(gaze.current(), None);
 }
 
@@ -1533,7 +1736,7 @@ fn an_estimate_is_used_only_while_the_status_says_tracking() {
     let r = s.read();
     assert_eq!(
         (r.status, r.newest, r.estimate()),
-        (GazeStatus::NoFace, Some(e), None)
+        (GazeStatus::NoFace, crate::Newest::Refused(e), None)
     );
     assert_eq!(r.why_none(), Some(crate::NoEstimate::NoFace));
     assert_eq!(s.current(), None);
@@ -1643,9 +1846,11 @@ fn calibrating_reads_the_camera_without_a_calibration() {
 #[test]
 fn calibrating_goes_through_the_trays_pause_but_not_the_lock() {
     let (gaze, control, world, _file) = start("calibrate-pause");
-    control.set_on(true);
+    // Paused before it is switched on: the other way round, the gaze thread
+    // may run in between and open the camera, once more than counted below.
     control.set_paused(true);
     control.set_input_idle(Duration::from_secs(600));
+    control.set_on(true);
     let (tx, rx) = channel();
     control.calibrate(tx);
     events(&rx, 2);

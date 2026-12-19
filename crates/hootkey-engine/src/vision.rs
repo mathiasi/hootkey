@@ -417,8 +417,11 @@ struct Demand {
     /// nearest the cursor first.
     waiting: Option<(Ask, Vec<TileId>)>,
     current: Option<Answer>,
-    /// [`Options::raise_worker`], until the worker is told to stop.
+    /// [`Options::raise_worker`], until the worker is told to stop or
+    /// panicked.
     raise: Option<RaiseWorker>,
+    /// The worker ended, so no answer comes any more.
+    ended: bool,
 }
 
 struct Answer {
@@ -570,7 +573,7 @@ impl Shared {
                 done: 0,
                 reading: 0,
                 begun: false,
-                finished: false,
+                finished: d.ended,
                 taken: false,
                 // Before the one it replaces goes, and its raise with it.
                 raised: d.raise.as_ref().map(|raise| raise()),
@@ -578,6 +581,22 @@ impl Shared {
             d.waiting = Some((ask, ids));
         }
         self.wake_by(Timestamp::now());
+    }
+
+    /// The worker's thread is ending, by a panic if it wasn't told to stop: no
+    /// hotkey waits for it from now on, and none raises it.
+    fn worker_ended(&self) {
+        let mut d = lock(&self.demand);
+        d.ended = true;
+        d.raise = None;
+        d.waiting = None;
+        if let Some(a) = &mut d.current {
+            a.raised = None;
+            if !a.finished {
+                a.finished = true;
+                a.refresh.ended = Timestamp::now().duration_since(a.ask.at);
+            }
+        }
     }
 
     /// Waits for the refresh of monitor `i`, if one is under way, until it
@@ -791,6 +810,7 @@ impl Vision {
         let handle = thread::Builder::new()
             .name("hootkey-vision".into())
             .spawn(move || {
+                let _ending = Ending(worker.shared.clone());
                 if let Some(f) = on_start {
                     f();
                 }
@@ -891,6 +911,16 @@ impl Vision {
         })
     }
 
+    /// Whether the worker's thread or a capture thread has ended, which
+    /// before this is dropped only a panic does. From then on nothing is
+    /// read, or nothing new is seen of that thread's monitor: the hotkey gets
+    /// what was found before, without a wait. Only another [`Vision::start`]
+    /// mends it.
+    pub fn thread_panicked(&self) -> bool {
+        self.worker.as_ref().is_some_and(JoinHandle::is_finished)
+            || self.threads.iter().any(CaptureThread::has_ended)
+    }
+
     /// What the loop did since the last call.
     pub fn take_stats(&self) -> Stats {
         std::mem::take(&mut *self.shared.stats())
@@ -922,6 +952,15 @@ impl Vision {
 impl Drop for Vision {
     fn drop(&mut self) {
         self.shut_down();
+    }
+}
+
+/// Held by the worker's thread, so that its end is told however it ends.
+struct Ending(Arc<Shared>);
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        self.0.worker_ended();
     }
 }
 

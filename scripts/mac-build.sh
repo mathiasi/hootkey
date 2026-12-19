@@ -58,9 +58,10 @@ if [[ ! -x "$ld64" ]]; then
     exit 1
 fi
 
-# rustc and clang both read SDKROOT. Rust's minimum for this target is 11.0.
+# rustc and clang both read SDKROOT. 14.0 is Hootkey's minimum (D-qtxyx), as
+# in mac-bundle.sh and the release workflow.
 export SDKROOT="$sdk"
-export MACOSX_DEPLOYMENT_TARGET=11.0
+export MACOSX_DEPLOYMENT_TARGET=14.0
 export CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER="clang-$llvm"
 # -fuse-ld=lld plus --ld-path, not -fuse-ld=<path>: the linker is named
 # ld64.lld-23, and given a path with that name clang doesn't recognise it as

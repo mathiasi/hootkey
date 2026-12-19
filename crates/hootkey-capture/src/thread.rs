@@ -93,6 +93,13 @@ impl CaptureThread {
     pub fn stop(&self) {
         self.switch.stop();
     }
+
+    /// Whether the thread has ended, which before [`CaptureThread::stop`]
+    /// only a panic does, in the stream or the sink. No frame comes from
+    /// then on.
+    pub fn has_ended(&self) -> bool {
+        self.handle.as_ref().is_some_and(JoinHandle::is_finished)
+    }
 }
 
 impl Drop for CaptureThread {

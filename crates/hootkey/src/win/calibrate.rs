@@ -69,6 +69,9 @@ pub struct Dots {
     /// [`DISPLAY_MESSAGES`] at the start: a display change since, even one
     /// undone before Hootkey looked, means nothing is saved.
     displays: u64,
+    /// The overlays' [`WinOverlay::losses`](hootkey_overlay::win::WinOverlay::losses)
+    /// at the start: another since means a dot went, and the dots stop.
+    losses: u64,
 }
 
 /// The monitor a note goes on: the primary, or the first.
@@ -197,6 +200,10 @@ impl App {
             events,
             sent: None,
             displays: DISPLAY_MESSAGES.load(Ordering::SeqCst),
+            losses: self
+                .running
+                .as_ref()
+                .map_or(0, |r| r.engine.parts().overlay.losses()),
         })));
         self.calibration_tick();
         self.show_state();
@@ -214,6 +221,14 @@ impl App {
         // then is seen, as the overlay times a draw under the lock it is
         // read under, so a dot drawn in time isn't timed out.
         let now = Timestamp::now();
+        // The dot went with a lost GPU device, though the overlay may have
+        // drawn it again since: samples in between would be for a dot that
+        // wasn't there. Seen here before the dots can end, as they do only
+        // some time after the last sample.
+        if r.engine.parts().overlay.losses() != dots.losses {
+            self.fail_calibration("the graphics card was reset during it");
+            return;
+        }
         // Whether the dot is up yet, before the frames read since: those
         // read after it was drawn then count for it.
         if let Some(View::Dot { monitor, at, .. }) = &dots.sent

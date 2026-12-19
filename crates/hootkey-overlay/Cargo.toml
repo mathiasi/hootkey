@@ -9,10 +9,17 @@ publish.workspace = true
 
 [features]
 mock = []
+# A test switch for a lost GPU device (#83), on Windows:
+# `WinOverlay::lose_devices`. Never in a build for use.
+device-loss = [
+    "windows/Win32_Graphics_Direct3D11on12",
+    "windows/Win32_Graphics_Direct3D12",
+]
 
 [dependencies]
 hootkey-core.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-numerics.workspace = true

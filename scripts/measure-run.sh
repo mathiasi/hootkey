@@ -166,7 +166,13 @@ fi
 "$hootkey" quit >/dev/null || true
 started=false
 
-tail -c +"$((from + 1))" "$invokes" >"$results/invokes.jsonl"
+# A full log is renamed to invokes.1.jsonl, and the next line starts a new one.
+if (($(wc -c <"$invokes") < from)); then
+    tail -c +"$((from + 1))" "${invokes%.jsonl}.1.jsonl"
+    cat "$invokes"
+else
+    tail -c +"$((from + 1))" "$invokes"
+fi >"$results/invokes.jsonl"
 "$hootkey" report "$results/invokes.jsonl" | tee "$results/report.txt"
 
 # Hootkey's own lines for its keyboard tap: each minute's numbers, and each

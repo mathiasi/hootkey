@@ -300,6 +300,7 @@ mod live {
         let frame = presented
             .recv_timeout(Duration::from_millis(500))
             .ok()
+            .filter(|p| p.drawn)
             .map(|p| p.at.duration_since(at));
         println!(
             "hotkey: {hints} hints, cursor on monitor {}; engine done after {:.1} ms, \
@@ -1544,6 +1545,7 @@ mod live {
         let frame = presented
             .recv_timeout(Duration::from_millis(500))
             .ok()
+            .filter(|p| p.drawn)
             .map(|p| p.at.duration_since(at));
         println!(
             "hotkey: {hints} hints, cursor on monitor {}; engine done after {:.1} ms, \

@@ -65,6 +65,9 @@ const WM_APP_BEAT: u32 = WM_APP + 3;
 /// Sent by `hootkey stall`, with the `stall` feature.
 #[cfg(feature = "stall")]
 const WM_APP_STALL: u32 = WM_APP + 4;
+/// Sent by `hootkey lose-device`, with the `device-loss` feature.
+#[cfg(feature = "device-loss")]
+const WM_APP_LOSE_DEVICE: u32 = WM_APP + 5;
 const CLASS: PCWSTR = w!("HootkeyApp");
 
 /// What the app window is told. [`super::on_message`] handles it.
@@ -79,6 +82,10 @@ pub enum Message {
     /// From `hootkey stall`, with the `stall` feature: hold the main thread.
     #[cfg(feature = "stall")]
     Stall,
+    /// From `hootkey lose-device`, with the `device-loss` feature: lose the
+    /// overlays' GPU devices.
+    #[cfg(feature = "device-loss")]
+    LoseDevice,
     Timer(usize),
     /// The displays or their scale changed.
     Displays,
@@ -112,9 +119,11 @@ unsafe fn battery_saver(lparam: LPARAM) -> Option<bool> {
     if header.PowerSetting != GUID_POWER_SAVING_STATUS || header.DataLength < 4 {
         return None;
     }
-    // SAFETY: `Data` holds `DataLength` bytes, at least 4 here, and may not
-    // be aligned for a u32.
-    let on = unsafe { header.Data.as_ptr().cast::<u32>().read_unaligned() };
+    // SAFETY: the setting is valid for this call, as the caller promises, with
+    // `DataLength` bytes from `Data` on, at least 4 here. The pointer comes
+    // from `setting`, as one from `header` may reach only `Data`'s declared
+    // byte. It may not be aligned for a u32.
+    let on = unsafe { (&raw const (*setting).Data).cast::<u32>().read_unaligned() };
     Some(on != 0)
 }
 
@@ -141,6 +150,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_APP_BEAT => Message::Beat,
         #[cfg(feature = "stall")]
         WM_APP_STALL => Message::Stall,
+        #[cfg(feature = "device-loss")]
+        WM_APP_LOSE_DEVICE => Message::LoseDevice,
         WM_TIMER => Message::Timer(wparam.0),
         WM_DISPLAYCHANGE | WM_DPICHANGED => Message::Displays,
         WM_ENDSESSION => Message::EndSession(wparam.0 != 0),
@@ -261,10 +272,19 @@ impl AppWindow {
         self.post(WM_APP_STALL)
     }
 
+    /// Posts a [`Message::LoseDevice`], as [`AppWindow::quit`] posts its
+    /// message.
+    #[cfg(feature = "device-loss")]
+    pub fn lose_device(self) -> Result<(), String> {
+        self.post(WM_APP_LOSE_DEVICE)
+    }
+
     /// Lets `hootkey quit` through from a lower integrity level (UIPI), for
     /// a Hootkey that runs above medium: with `uiAccess` (D-048), or as
-    /// administrator. With the `stall` feature, `hootkey stall` too.
+    /// administrator. The test features' messages too, in a build with them.
     pub fn let_quit_through(self) -> Result<(), String> {
+        #[cfg(feature = "device-loss")]
+        let_through(self.0, WM_APP_LOSE_DEVICE)?;
         #[cfg(feature = "stall")]
         let_through(self.0, WM_APP_STALL)?;
         let_through(self.0, WM_APP_QUIT)
@@ -723,5 +743,32 @@ mod tests {
         // WTS_SESSIONSTATE_UNKNOWN is 0xFFFFFFFF.
         assert_eq!(lock_state(-1), None);
         assert_eq!(lock_state(2), None);
+    }
+
+    /// A `POWERBROADCAST_SETTING` as Windows sends battery saver's: its value
+    /// is a u32, longer than the one byte `Data` is declared with.
+    #[repr(C)]
+    struct Setting {
+        about: windows::core::GUID,
+        len: u32,
+        value: u32,
+    }
+
+    #[test]
+    fn battery_saver_is_read_from_its_own_whole_setting_only() {
+        let read = |about, len, value| {
+            let setting = Setting { about, len, value };
+            // SAFETY: laid out as the message's, and alive for the call.
+            unsafe { battery_saver(LPARAM(&raw const setting as isize)) }
+        };
+        let ours = GUID_POWER_SAVING_STATUS;
+        assert_eq!(read(ours, 4, 0), Some(false));
+        assert_eq!(read(ours, 4, 1), Some(true));
+        // Beyond the first byte, so all four are read.
+        assert_eq!(read(ours, 4, 0x0100_0000), Some(true));
+        assert_eq!(read(ours, 1, 1), None, "too short");
+        assert_eq!(read(windows::core::GUID::zeroed(), 4, 1), None, "another");
+        // SAFETY: null is checked.
+        assert_eq!(unsafe { battery_saver(LPARAM(0)) }, None);
     }
 }
