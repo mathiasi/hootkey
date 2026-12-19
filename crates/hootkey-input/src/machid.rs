@@ -399,7 +399,8 @@ fn read_saved(path: &Path) -> Result<Option<Vec<u8>>, String> {
 }
 
 /// Saves where Caps Lock went before, to disk and synced, before anything
-/// changes. The file is whole or absent.
+/// changes. The file is whole or absent. Its name has this run's process ID,
+/// so a `.part` that a crash in here leaves stays: nothing reads it.
 fn save(path: &Path, before: Option<i64>) -> Result<(), String> {
     let at = |p: &Path, e: io::Error| format!("{}: {e}", p.display());
     if let Some(dir) = path.parent() {

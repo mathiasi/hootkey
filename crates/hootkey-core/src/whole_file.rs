@@ -10,8 +10,9 @@
 //! - **A staging file is cleaned up.** One whose write or rename fails is
 //!   removed at once. One left by a Hootkey stopped between the two is
 //!   removed by the next write of the same file, once it is [`ABANDONED`]
-//!   old. A caller whose files are each written once finds those with
-//!   [`staged_for`].
+//!   old. A file that is written only once has no next write, so its caller
+//!   finds those with [`staged_for`], as for saved hints, or leaves them, as
+//!   for the Mac's Caps Lock remap, where they are a few bytes and rare.
 //!
 //! It is here because the crates that write files so, the app, gaze and
 //! input, share no other crate.

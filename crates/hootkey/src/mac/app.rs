@@ -1014,7 +1014,13 @@ impl App {
             }
             return;
         }
-        tracing::info!(displays = now.len(), "the displays changed; starting again");
+        let displays = now.len();
+        if drawn_on.is_some() {
+            tracing::info!(displays, "the displays changed; starting again");
+        } else {
+            // Nothing to compare with, so they may be the same.
+            tracing::info!(displays, "the hints weren't running; trying them again");
+        }
         self.restart();
     }
 

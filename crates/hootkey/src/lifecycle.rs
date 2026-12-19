@@ -139,8 +139,9 @@ impl<T> Lifecycle<T> {
         self.finish(outcome, Timestamp::now(), Target::default())
     }
 
-    /// [`Self::take_down`] before the app drops `engine`, for a pause, a
-    /// reload, a display change or a quit: hints up then are a cancel (#90).
+    /// [`Self::take_down`] before the app drops `engine`, for whatever
+    /// reason: hints still up then are a cancel (#90). None are for a choice
+    /// in the tray or menu bar, whose click ended them first.
     pub fn stop<A, I, O: OverlayRenderer, K: KeyboardGrab, G, L>(
         &mut self,
         engine: &mut Engine<A, I, O, K, G, L>,

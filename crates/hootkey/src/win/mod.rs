@@ -156,7 +156,7 @@ fn pending(stats: InvokeStats, r: &Running, front: Option<i64>, now: Timestamp) 
             occluded: Some(c.occluded),
             unwalked: c.unwalked,
         }),
-        vision: r.vision.is_some(),
+        vision: r.vision.as_ref().is_some_and(Vision::hotkey),
         kept: Kept {
             choice: stats.choice,
             front,
@@ -830,10 +830,13 @@ impl App {
         if !displays::starts_again(drawn_on, &now, !self.paused && !self.locked) {
             return;
         }
-        tracing::info!(
-            monitors = now.len(),
-            "the displays changed; restarting hints"
-        );
+        let monitors = now.len();
+        if drawn_on.is_some() {
+            tracing::info!(monitors, "the displays changed; restarting hints");
+        } else {
+            // Nothing to compare with, so they may be the same.
+            tracing::info!(monitors, "the hints weren't running; trying them again");
+        }
         self.stop();
         self.start();
     }

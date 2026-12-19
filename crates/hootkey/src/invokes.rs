@@ -89,8 +89,10 @@ pub struct InvokeRecord {
     /// hints down), `app` or `space` (another app or Space came to the
     /// front), and `stale` (a label typed, but its window had changed, so
     /// nothing was clicked); since D-077, `nothing` (no hints to show).
-    /// `cancel` is also Hootkey stopping with the hints up, as for a pause,
-    /// a reload or a quit: on Windows since #90, which wrote no line before.
+    /// `cancel` is also Hootkey stopping with the hints up, as for a display
+    /// change or `hootkey quit`: on Windows since #90, which wrote no line
+    /// before. Pause, Reload and Quit in the tray or menu bar are `mouse`:
+    /// the click that opens the menu ends the hints first.
     pub outcome: String,
     /// Where the hint acted on came from: `a11y` or `vision`.
     #[serde(skip_serializing_if = "Option::is_none")]
