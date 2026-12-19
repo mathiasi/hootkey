@@ -24,9 +24,9 @@
 //! what is known.
 //!
 //! Each decides from what one walk already caches: bounds, kind, enabled
-//! and the actions. "Inside" is by bounds, since a walk on Windows is one
-//! flat `FindAll`, without parents, so none of it costs a UI Automation
-//! call. The Mac's walk has parents, but is judged the same way.
+//! and the actions, so none of it costs a UI Automation call. "Inside" is
+//! by bounds on both systems, as when a walk on Windows was one flat
+//! `FindAll`, without parents.
 
 use crate::clickable::{Kind, RawElement};
 use crate::geom::ScreenRect;

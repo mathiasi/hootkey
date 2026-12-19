@@ -316,7 +316,8 @@ pub fn clickable(raw: &[RawElement], window: ScreenRect) -> Vec<Item> {
 /// An element whose own frame is smaller than this on both sides stands
 /// in for a control drawn elsewhere. Web pages hide a checkbox's input
 /// and draw their own; Chrome gives the hidden one a 1×1 frame at the
-/// drawn box's corner, and a click there misses it (M3 step 6).
+/// drawn box's corner, and a click there misses it (M3 step 6). In points
+/// on the Mac, and in pixels at 100% on Windows ([`is_tiny`]).
 pub const TINY: i32 = 4;
 /// How many elements up a tiny element's box may come from.
 pub const TINY_CLIMB: usize = 3;
@@ -324,10 +325,24 @@ pub const TINY_CLIMB: usize = 3;
 /// Where a walked element sits, beside its [`RawElement`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Place {
-    /// The nearest element above it in the walk with an area, by index.
+    /// The nearest element above it with an area, by index. On Windows
+    /// that can be one the walk leaves out, as no control element.
     pub parent: Option<usize>,
-    /// Its own frame, before clipping, is under [`TINY`] on both sides.
+    /// Its own frame, before clipping, is tiny ([`is_tiny`]).
     pub tiny: bool,
+    /// It cuts off what is inside it: a page, or something that scrolls. On
+    /// Windows also what hides the part that doesn't fit.
+    pub cuts: bool,
+}
+
+/// Whether an element's own frame is under [`TINY`] on both sides, at
+/// `scale` units of the frame to one at 100%: the display's scale on
+/// Windows, whose frames are in pixels, and 1 on the Mac. At 250% a hidden
+/// 1×1 input is up to 4 pixels a side. One without an area isn't tiny: it
+/// isn't drawn at all.
+pub fn is_tiny(frame: &ScreenRect, scale: f64) -> bool {
+    let limit = f64::from(TINY) * scale;
+    !frame.is_empty() && (frame.width() as f64) < limit && (frame.height() as f64) < limit
 }
 
 fn counts(e: &RawElement) -> bool {
@@ -335,34 +350,88 @@ fn counts(e: &RawElement) -> bool {
 }
 
 /// A control of its own that a tiny element mustn't take the place of:
-/// one with a role, not a group that only has an action, such as a label.
+/// one with a role and an area, disabled or not, but not a group that only
+/// has an action, such as a label.
 fn rivals(e: &RawElement) -> bool {
-    e.enabled && e.kind.role().is_some_and(|r| r != Role::Other)
+    !e.bounds.is_empty() && e.kind.role().is_some_and(|r| r != Role::Other)
 }
 
-/// `r` holds the point, give or take [`SAME_EDGE_PX`]: a page's hidden
-/// input can sit a point outside what holds it.
-fn holds(r: &ScreenRect, (x, y): (i32, i32)) -> bool {
-    let e = SAME_EDGE_PX;
-    ScreenRect::new(r.left - e, r.top - e, r.right + e, r.bottom + e).contains(x, y)
+/// Whether the element at `i` is somewhere inside the one at `holder`. An
+/// element's parent comes before it.
+fn is_below(places: &[Place], i: usize, holder: usize) -> bool {
+    let mut up = places.get(i).and_then(|p| p.parent);
+    while let Some(above) = up.filter(|&above| above > holder) {
+        up = places.get(above).and_then(|p| p.parent);
+    }
+    up == Some(holder)
+}
+
+/// Whether `other` is about as small as `tiny`: at most twice its longer side
+/// on each side. Of inputs hidden the same way, rounding can leave some under
+/// the limit for tiny and others over it.
+fn as_small(other: &ScreenRect, tiny: &ScreenRect) -> bool {
+    let most = 2 * tiny.width().max(tiny.height());
+    other.width() <= most && other.height() <= most
+}
+
+/// `r` holds the centre of `tiny`, give or take [`SAME_EDGE_PX`] or the
+/// tiny one's own size: a page's hidden input can sit just outside what
+/// holds it, by as much as it is large.
+fn holds(r: &ScreenRect, tiny: &ScreenRect) -> bool {
+    let size = i32::try_from(tiny.width().max(tiny.height())).unwrap_or(i32::MAX);
+    let e = SAME_EDGE_PX.max(size);
+    let (x, y) = tiny.center();
+    ScreenRect::new(
+        r.left.saturating_sub(e),
+        r.top.saturating_sub(e),
+        r.right.saturating_add(e),
+        r.bottom.saturating_add(e),
+    )
+    .contains(x, y)
+}
+
+/// Whether the box of the element at `i` is no control's, going by what
+/// scrolls: the element cuts off what is inside it, or its box runs past
+/// one above it that does. Then others inside it may be out of sight, and
+/// so missing from `raw`, and its centre may be off the page.
+fn is_cut(raw: &[RawElement], places: &[Place], i: usize) -> bool {
+    let mut at = Some(i);
+    while let Some((e, place)) = at.and_then(|at| raw.get(at).zip(places.get(at))) {
+        if place.cuts && (at == Some(i) || !inside(&raw[i].bounds, &e.bounds)) {
+            return true;
+        }
+        at = place.parent;
+    }
+    false
 }
 
 /// Gives each tiny clickable element the box of the nearest element above
 /// it, at most [`TINY_CLIMB`] up, that isn't tiny itself and holds the
-/// tiny one's centre, if that box holds no other control's centre
-/// ([`rivals`]). Elements on the way up and those holding the box don't
-/// count as others. The hint and the click then go to what the page drew:
-/// a page that hides a checkbox's input usually draws the box in the
+/// tiny one's centre. The hint and the click then go to what the page
+/// drew: a page that hides a checkbox's input usually draws the box in the
 /// label beside it, and the box holding both is the one to click (M3 step
-/// 6). A tiny element without such a box keeps its own. `places` matches
-/// `raw`, index for index.
-pub fn grow_tiny(raw: &mut [RawElement], places: &[Place]) {
+/// 6). A tiny element without such a box keeps its own, and so does one
+/// - whose box isn't its alone: another control ([`rivals`]) has its centre
+///   there, or is inside the same element and as small ([`as_small`]).
+///   Each in a list of hidden inputs can sit just outside the box they
+///   share. Elements on the way up and those holding the box don't count
+///   as others.
+/// - whose box is cut off, or cuts off others ([`is_cut`]).
+/// - whose box would be a quarter of `window` or more: that is mostly a
+///   page's or a canvas's, not a control's.
+/// - that is a text field, a text or a document: those are known at any
+///   size ([`crate::known`]). An app drawn on a canvas catches its keys in
+///   a hidden text field, and grown to the canvas it would keep vision off
+///   all of it.
+///
+/// `places` matches `raw`, index for index.
+pub fn grow_tiny(raw: &mut [RawElement], places: &[Place], window: ScreenRect) {
+    let quarter = window.area() / 4;
     let mut grown = Vec::new();
     for (i, (e, place)) in raw.iter().zip(places).enumerate() {
-        if !place.tiny || !counts(e) {
+        if !place.tiny || !counts(e) || matches!(e.kind, Kind::Edit | Kind::Text | Kind::Document) {
             continue;
         }
-        let centre = e.bounds.center();
         let mut chain = vec![i];
         let mut up = place.parent;
         for _ in 0..TINY_CLIMB {
@@ -372,16 +441,18 @@ pub fn grow_tiny(raw: &mut [RawElement], places: &[Place]) {
             chain.push(a);
             up = places.get(a).and_then(|p| p.parent);
             let held = raw[a].bounds;
-            if places.get(a).is_some_and(|p| p.tiny) || !holds(&held, centre) {
+            if places.get(a).is_some_and(|p| p.tiny) || !holds(&held, &e.bounds) {
                 continue;
             }
             let rival = raw.iter().enumerate().any(|(j, o)| {
+                let (x, y) = o.bounds.center();
                 rivals(o)
                     && !chain.contains(&j)
                     && !inside(&held, &o.bounds)
-                    && held.contains(o.bounds.center().0, o.bounds.center().1)
+                    && (held.contains(x, y)
+                        || (as_small(&o.bounds, &e.bounds) && is_below(places, j, a)))
             });
-            if !rival {
+            if !rival && held.area() < quarter && !is_cut(raw, places, a) {
                 grown.push((i, held));
             }
             break;
@@ -776,7 +847,37 @@ mod tests {
     }
 
     fn place(parent: Option<usize>, tiny: bool) -> Place {
-        Place { parent, tiny }
+        Place {
+            parent,
+            tiny,
+            cuts: false,
+        }
+    }
+
+    fn cutting(parent: Option<usize>) -> Place {
+        Place {
+            cuts: true,
+            ..place(parent, false)
+        }
+    }
+
+    #[test]
+    fn only_a_small_frame_with_an_area_is_tiny() {
+        assert!(is_tiny(&ScreenRect::new(40, 185, 41, 187), 1.0));
+        assert!(is_tiny(&ScreenRect::new(0, 0, 3, 3), 1.0));
+        assert!(!is_tiny(&ScreenRect::new(0, 0, 4, 3), 1.0));
+        assert!(!is_tiny(&ScreenRect::new(0, 0, 3, 4), 1.0));
+        assert!(!is_tiny(&ScreenRect::new(5, 5, 5, 5), 1.0));
+    }
+
+    #[test]
+    fn what_is_tiny_grows_with_the_displays_scale() {
+        // Chrome's hidden inputs at 250% and 400%.
+        assert!(is_tiny(&ScreenRect::new(0, 0, 3, 4), 2.5));
+        assert!(is_tiny(&ScreenRect::new(0, 0, 4, 5), 4.0));
+        assert!(!is_tiny(&ScreenRect::new(0, 0, 10, 10), 2.5));
+        assert!(!is_tiny(&ScreenRect::new(0, 0, 6, 6), 1.5));
+        assert!(!is_tiny(&ScreenRect::new(5, 5, 5, 5), 2.5));
     }
 
     #[test]
@@ -795,7 +896,7 @@ mod tests {
             place(Some(1), true),
             place(Some(1), false),
         ];
-        grow_tiny(&mut raw, &places);
+        grow_tiny(&mut raw, &places, WINDOW);
         assert_eq!(raw[2].bounds, ScreenRect::new(100, 10, 160, 30));
         let items = clickable(&raw, WINDOW);
         assert_eq!(items.len(), 1);
@@ -821,7 +922,7 @@ mod tests {
             place(Some(1), false),
             place(Some(0), true),
         ];
-        grow_tiny(&mut raw, &places);
+        grow_tiny(&mut raw, &places, WINDOW);
         assert_eq!(raw[2].bounds, ScreenRect::new(1446, 476, 1468, 498));
         let items = clickable(&raw, ScreenRect::new(0, 0, 3000, 2000));
         let roles: Vec<Role> = items.iter().map(|i| i.role).collect();
@@ -834,7 +935,11 @@ mod tests {
             with_action(el(ct::GROUP, 100, 10, 160, 30)),
             el(ct::CHECK_BOX, 100, 10, 101, 11),
         ];
-        grow_tiny(&mut raw, &[place(None, false), place(Some(0), true)]);
+        grow_tiny(
+            &mut raw,
+            &[place(None, false), place(Some(0), true)],
+            WINDOW,
+        );
         let items = clickable(&raw, WINDOW);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].role, Role::CheckBox);
@@ -854,7 +959,7 @@ mod tests {
             place(Some(1), true),
             place(Some(2), true),
         ];
-        grow_tiny(&mut raw, &places);
+        grow_tiny(&mut raw, &places, WINDOW);
         assert_eq!(raw[3].bounds, ScreenRect::new(0, 0, 50, 50));
     }
 
@@ -874,7 +979,7 @@ mod tests {
             place(Some(0), true),
         ];
         let before = raw;
-        grow_tiny(&mut raw, &places);
+        grow_tiny(&mut raw, &places, WINDOW);
         assert_eq!(raw, before);
     }
 
@@ -894,8 +999,257 @@ mod tests {
             place(Some(2), true),
             place(Some(3), true),
         ];
-        grow_tiny(&mut raw, &places);
+        grow_tiny(&mut raw, &places, WINDOW);
         assert_eq!(raw[4].bounds, ScreenRect::new(0, 0, 1, 1));
+    }
+
+    #[test]
+    fn a_hidden_text_field_leaves_the_canvas_around_it_to_vision() {
+        for kind in [ct::EDIT, ct::TEXT, ct::DOCUMENT] {
+            // Under a quarter of the window, so its size doesn't stop it.
+            let mut raw = [
+                el(ct::GROUP, 100, 100, 500, 500),
+                with_action(el(kind, 100, 100, 101, 101)),
+            ];
+            let places = [place(None, false), place(Some(0), true)];
+            grow_tiny(&mut raw, &places, WINDOW);
+            assert_eq!(
+                crate::known::known(&raw, WINDOW),
+                [ScreenRect::new(100, 100, 101, 101)],
+                "{kind}"
+            );
+        }
+    }
+
+    /// Hidden inputs directly in one box, each followed by its label, which
+    /// is no control. The input sits a pixel up and left of the label.
+    fn inputs_in_one_box(labels: &[ScreenRect]) -> (Vec<RawElement>, Vec<Place>) {
+        let mut raw = vec![el(ct::GROUP, 41, 186, 341, 286)];
+        let mut places = vec![place(None, false)];
+        for l in labels {
+            raw.push(el(
+                ct::RADIO_BUTTON,
+                l.left - 1,
+                l.top - 1,
+                l.left,
+                l.top + 1,
+            ));
+            places.push(place(Some(0), true));
+            raw.push(el(ct::GROUP, l.left, l.top, l.right, l.bottom));
+            places.push(place(Some(0), false));
+        }
+        (raw, places)
+    }
+
+    #[test]
+    fn hidden_inputs_at_the_edge_of_the_box_they_share_keep_their_own() {
+        // A list, and two side by side, of which the first is outside the
+        // box and the second in it. None has padding around it.
+        let list = [186, 211, 236, 261].map(|top| ScreenRect::new(41, top, 341, top + 25));
+        let pair = [
+            ScreenRect::new(41, 186, 241, 286),
+            ScreenRect::new(241, 186, 341, 286),
+        ];
+        for labels in [&list[..], &pair[..]] {
+            let (mut raw, places) = inputs_in_one_box(labels);
+            let before = raw.clone();
+            grow_tiny(&mut raw, &places, WINDOW);
+            assert_eq!(raw, before);
+        }
+    }
+
+    #[test]
+    fn inputs_in_wrappers_of_their_own_size_share_the_box_too() {
+        let (mut raw, mut places) =
+            inputs_in_one_box(&[186, 236].map(|top| ScreenRect::new(41, top, 341, top + 50)));
+        // Each input in a tiny wrapper, between it and the box.
+        for input in [1, 3] {
+            let wrapper = RawElement {
+                kind: Kind::Other,
+                ..raw[input]
+            };
+            let at = raw.len();
+            raw.push(wrapper);
+            places.push(place(Some(0), true));
+            raw.push(raw[input]);
+            places.push(place(Some(at), true));
+            raw[input] = wrapper;
+        }
+        let before = raw.clone();
+        grow_tiny(&mut raw, &places, WINDOW);
+        assert_eq!(raw, before);
+    }
+
+    #[test]
+    fn an_input_just_over_the_limit_shares_the_box_too() {
+        // A list on a zoomed page: rounding makes the first input 3×3 and
+        // the second 3×4, both left of the box.
+        let mut raw = [
+            el(ct::GROUP, 120, 300, 420, 434),
+            el(ct::CHECK_BOX, 117, 297, 120, 300),
+            el(ct::CHECK_BOX, 117, 364, 120, 368),
+        ];
+        let tiny = |i: usize| is_tiny(&raw[i].bounds, 1.0);
+        assert!(tiny(1) && !tiny(2));
+        let places = [
+            place(None, false),
+            place(Some(0), tiny(1)),
+            place(Some(0), tiny(2)),
+        ];
+        let before = raw;
+        grow_tiny(&mut raw, &places, WINDOW);
+        assert_eq!(raw, before);
+    }
+
+    #[test]
+    fn links_that_hang_out_of_the_box_do_not_share_it() {
+        // An open menu: a hidden checkbox, its label, and links placed
+        // below the box that holds all of them.
+        let mut raw = [
+            el(ct::GROUP, 100, 10, 140, 50),
+            el(ct::CHECK_BOX, 99, 9, 100, 10),
+            el(ct::HYPERLINK, 100, 60, 300, 90),
+        ];
+        let places = [
+            place(None, false),
+            place(Some(0), true),
+            place(Some(0), false),
+        ];
+        grow_tiny(&mut raw, &places, WINDOW);
+        assert_eq!(raw[1].bounds, raw[0].bounds);
+    }
+
+    #[test]
+    fn a_box_that_is_scrolled_partly_away_is_nobodys() {
+        // The last of a list's inputs, the others being off the page and
+        // so not here. The page starts at 100, the list above it.
+        let list = |top, bottom| {
+            [
+                el(ct::DOCUMENT, 0, 100, 1000, 800),
+                el(ct::GROUP, 41, top, 341, bottom),
+                el(ct::GROUP, 41, 105, 341, 130),
+                el(ct::CHECK_BOX, 40, 104, 41, 105),
+            ]
+        };
+        let places = [
+            cutting(None),
+            place(Some(0), false),
+            place(Some(1), false),
+            place(Some(1), true),
+        ];
+        let mut raw = list(-70, 130);
+        let before = raw;
+        grow_tiny(&mut raw, &places, WINDOW);
+        assert_eq!(raw, before);
+        // The same box on the page.
+        let mut raw = list(104, 130);
+        grow_tiny(&mut raw, &places, WINDOW);
+        assert_eq!(raw[3].bounds, raw[1].bounds);
+        // A panel that scrolls holds the input itself.
+        let scrolls = [places[0], cutting(Some(0)), places[2], places[3]];
+        let mut raw = list(104, 130);
+        let before = raw;
+        grow_tiny(&mut raw, &scrolls, WINDOW);
+        assert_eq!(raw, before);
+    }
+
+    #[test]
+    fn an_input_may_sit_its_own_size_outside_its_box() {
+        // At 500%, where a page's pixel is five.
+        let mut raw = [
+            el(ct::GROUP, 100, 100, 210, 210),
+            el(ct::CHECK_BOX, 95, 95, 100, 100),
+        ];
+        let places = [place(None, false), place(Some(0), true)];
+        grow_tiny(&mut raw, &places, WINDOW);
+        assert_eq!(raw[1].bounds, raw[0].bounds);
+        // But no further.
+        raw[1].bounds = ScreenRect::new(92, 95, 97, 100);
+        let before = raw;
+        grow_tiny(&mut raw, &places, WINDOW);
+        assert_eq!(raw, before);
+    }
+
+    #[test]
+    fn a_disabled_input_still_shares_the_box() {
+        let labels = [186, 236].map(|top| ScreenRect::new(61, top, 341, top + 50));
+        let (mut raw, places) = inputs_in_one_box(&labels);
+        raw[1].enabled = false;
+        let before = raw.clone();
+        grow_tiny(&mut raw, &places, WINDOW);
+        assert_eq!(raw, before);
+    }
+
+    #[test]
+    fn rows_that_touch_do_not_stop_each_other() {
+        // Each input in a box of its own, the second's input a pixel up and
+        // left of its box, so beside the first box's last row.
+        let mut raw = [
+            el(ct::GROUP, 0, 0, 1000, 800),
+            el(ct::GROUP, 41, 186, 63, 209),
+            el(ct::CHECK_BOX, 40, 185, 41, 187),
+            el(ct::GROUP, 41, 209, 63, 232),
+            el(ct::CHECK_BOX, 40, 208, 41, 210),
+        ];
+        let places = [
+            place(None, false),
+            place(Some(0), false),
+            place(Some(1), true),
+            place(Some(0), false),
+            place(Some(3), true),
+        ];
+        grow_tiny(&mut raw, &places, WINDOW);
+        assert_eq!(raw[2].bounds, raw[1].bounds);
+        assert_eq!(raw[4].bounds, raw[3].bounds);
+    }
+
+    #[test]
+    fn a_hidden_link_in_a_page_sized_box_leaves_the_page_to_vision() {
+        // A page drawn on a canvas, with a hidden link to skip to it.
+        let mut raw = [
+            el(ct::DOCUMENT, 0, 50, 1000, 800),
+            el(ct::GROUP, 0, 50, 1000, 800),
+            el(ct::HYPERLINK, 0, 50, 1, 51),
+        ];
+        let places = [
+            place(None, false),
+            place(Some(0), false),
+            place(Some(1), true),
+        ];
+        let before = raw;
+        grow_tiny(&mut raw, &places, WINDOW);
+        assert_eq!(raw, before);
+        assert_eq!(
+            crate::known::known(&raw, WINDOW),
+            [ScreenRect::new(0, 50, 1, 51)]
+        );
+        // A quarter of the window is too much, and a pixel row less isn't.
+        for (height, grows) in [(400, false), (399, true)] {
+            let holder = ScreenRect::new(0, 0, 500, height);
+            let mut raw = [
+                el(ct::GROUP, 0, 0, 500, height),
+                el(ct::CHECK_BOX, 0, 0, 1, 1),
+            ];
+            let places = [place(None, false), place(Some(0), true)];
+            grow_tiny(&mut raw, &places, WINDOW);
+            assert_eq!(raw[1].bounds == holder, grows, "{height}");
+        }
+    }
+
+    #[test]
+    fn a_control_without_an_area_is_no_rival() {
+        let mut raw = [
+            el(ct::GROUP, 41, 186, 63, 209),
+            el(ct::CHECK_BOX, 40, 185, 41, 187),
+            el(ct::HYPERLINK, 50, 190, 50, 190),
+        ];
+        let places = [
+            place(None, false),
+            place(Some(0), true),
+            place(Some(0), false),
+        ];
+        grow_tiny(&mut raw, &places, WINDOW);
+        assert_eq!(raw[1].bounds, ScreenRect::new(41, 186, 63, 209));
     }
 
     #[test]
@@ -911,7 +1265,7 @@ mod tests {
             place(Some(0), false),
         ];
         let before = raw;
-        grow_tiny(&mut raw, &places);
+        grow_tiny(&mut raw, &places, WINDOW);
         assert_eq!(raw, before);
     }
 }

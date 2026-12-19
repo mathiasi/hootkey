@@ -451,7 +451,7 @@ impl Worker {
         };
 
         lock(&self.shared.state).walking = Some(k);
-        let result = self.query.walk(desk::hwnd(k));
+        let result = self.query.walk(desk::hwnd(k), rect);
         let gone = matches!(result, Err(WalkError::Failed(_))) && !desk::exists(k);
 
         let mut state = lock(&self.shared.state);
