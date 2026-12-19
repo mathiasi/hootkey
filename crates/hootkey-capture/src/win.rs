@@ -146,12 +146,6 @@ impl ReadDevice {
     }
 }
 
-/// Where a monitor's top-left corner is on the desktop, which its output is
-/// found by.
-fn origin(m: &Monitor) -> (i32, i32) {
-    (m.origin.x as i32, m.origin.y as i32)
-}
-
 struct Target {
     monitor: Monitor,
     output: d3d::Output,
@@ -176,15 +170,15 @@ impl std::fmt::Debug for WinCapture {
 }
 
 impl WinCapture {
-    /// Finds each monitor's output by where it is on the desktop.
+    /// Finds each monitor's output by its name and where it is on the desktop.
     pub fn new(monitors: &[Monitor]) -> Result<Self, CaptureError> {
         let mut outputs = d3d::outputs().map_err(os("listing outputs"))?;
         let mut targets = Vec::new();
         for m in monitors {
-            let at = origin(m);
+            let spot = d3d::Spot::of(m);
             let i = outputs
                 .iter()
-                .position(|o| o.is_at(at))
+                .position(|o| o.spot == spot)
                 .ok_or(CaptureError::UnknownMonitor(m.id))?;
             targets.push(Target {
                 monitor: m.clone(),
@@ -335,14 +329,14 @@ fn needs(e: &windows::core::Error, lost: bool, current: bool) -> Needs {
 }
 
 /// A monitor as a try to open its duplication needs it.
-struct Desktop {
+struct Desktop<'a> {
     monitor: MonitorId,
-    origin: (i32, i32),
+    spot: &'a d3d::Spot,
     /// For the shadow.
     size: (u32, u32),
 }
 
-impl reopen::Source for Desktop {
+impl reopen::Source for Desktop<'_> {
     type Place = d3d::Output;
     type Device = Dev;
     type Duplication = IDXGIOutputDuplication;
@@ -352,7 +346,7 @@ impl reopen::Source for Desktop {
         d3d::outputs()
             .map_err(os("listing outputs"))?
             .into_iter()
-            .find(|o| o.is_at(self.origin))
+            .find(|o| o.spot == *self.spot)
             .ok_or(CaptureError::UnknownMonitor(self.monitor))
     }
 
@@ -380,7 +374,8 @@ impl reopen::Source for Desktop {
 /// One monitor's Desktop Duplication and its shadow.
 pub struct WinStream {
     monitor: MonitorId,
-    origin: (i32, i32),
+    /// What its output is found by.
+    spot: d3d::Spot,
     /// The monitor's adapter and output, as last looked up.
     place: d3d::Output,
     /// `None` while parked, and after a loss until a new one can be made.
@@ -436,7 +431,7 @@ impl WinStream {
         };
         let mut s = Self {
             monitor: monitor.id,
-            origin: origin(monitor),
+            spot: d3d::Spot::of(monitor),
             place,
             dev: Some(dev),
             size: monitor.size_px,
@@ -497,7 +492,7 @@ impl WinStream {
         }
         let desktop = Desktop {
             monitor: self.monitor,
-            origin: self.origin,
+            spot: &self.spot,
             size: self.size,
         };
         let device = |dev: &Option<Dev>| dev.as_ref().map(|d| d.gpu.device.clone());
@@ -915,11 +910,40 @@ mod tests {
         }
     }
 
+    fn monitor(name: &str, x: f64) -> Monitor {
+        Monitor {
+            id: MonitorId(7),
+            name: name.into(),
+            size_px: (8, 8),
+            scale: 1.0,
+            origin: hootkey_core::GlobalPoint::new(x, 0.0),
+            px_per_global: 1.0,
+            primary: false,
+        }
+    }
+
+    #[test]
+    fn another_monitor_at_the_same_corner_is_not_it() {
+        let spot = |name, x| d3d::Spot::of(&monitor(name, x));
+        let one = spot(r"\\.\DISPLAY1", 0.0);
+        assert_eq!(one, spot(r"\\.\DISPLAY1", 0.0));
+        assert_ne!(one, spot(r"\\.\DISPLAY2", 0.0), "mirrored, or in its place");
+        assert_ne!(one, spot(r"\\.\DISPLAY1", 8.0), "moved");
+    }
+
+    /// Both crates list the outputs, so both must name and place them alike.
+    #[test]
+    fn every_monitor_the_overlay_lists_is_found() {
+        let monitors = hootkey_overlay::win::monitors().unwrap();
+        let capture = WinCapture::new(&monitors).unwrap();
+        assert_eq!(capture.monitors().unwrap(), monitors);
+    }
+
     #[test]
     fn a_monitor_that_is_not_there_is_not_found() {
         let desktop = Desktop {
             monitor: MonitorId(7),
-            origin: (-20_000, -20_000),
+            spot: &d3d::Spot::of(&monitor("gone", -20_000.0)),
             size: (8, 8),
         };
         let found = desktop.find().map(|o| o.adapter_index);
