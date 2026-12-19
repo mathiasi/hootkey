@@ -93,7 +93,7 @@ use objc2_core_graphics::{
 use crate::grab::{Decision, GrabState, RawKey};
 use crate::machid::{self, CapsRemap};
 use crate::mackeys::{self, KeyboardKind, KindTable};
-use crate::macremap;
+use crate::macremap::{self, CapsPress, F18};
 use crate::scancode::ModifierKey;
 use crate::{
     HookEvent, Hotkey, InputError, InputInjector, KeyboardGrab, KeyboardLayout, MouseButton,
@@ -528,14 +528,8 @@ struct TapContext {
     /// take asks for caps lock to be switched, with the remap's lift count
     /// ([`CapsRemap::asked_now`]).
     caps_toggle: Option<Sender<u64>>,
-    /// A press of the remapped Caps Lock that switched caps lock is down:
-    /// its repeats and its release are swallowed with it, whatever the
-    /// modifiers do meanwhile, rather than going to `grab.rs`.
-    caps_switching: Cell<bool>,
-    /// A press of the remapped Caps Lock is down, whatever was done with
-    /// it: its release is Caps Lock to `grab.rs` too, even if the mapping
-    /// was lifted meanwhile, or `grab.rs` would keep Caps Lock held.
-    caps_held: Cell<bool>,
+    /// The press of the remapped Caps Lock that is down, if one is.
+    caps_press: Cell<CapsPress>,
     /// Whether Caps Lock is F18 now ([`CapsRemap::mapped`]): not while
     /// secure input has lifted it, or a reapply was refused, when an F18 is
     /// some other key's.
@@ -830,8 +824,7 @@ impl MacKeyboard {
                     status,
                     port: OnceCell::new(),
                     caps_toggle,
-                    caps_switching: Cell::new(false),
-                    caps_held: Cell::new(false),
+                    caps_press: Cell::default(),
                     caps_mapped,
                     caps_lifts,
                     timebase: timebase(),
@@ -1191,10 +1184,14 @@ impl TapContext {
     /// Whether an event with this key code is Caps Lock's, while it's F18
     /// (D-072), or the rest of a press that began then.
     fn is_remapped_caps(&self, kind: CGEventType, code: u16) -> bool {
-        self.caps_toggle.is_some()
-            && kind != CGEventType::FlagsChanged
-            && code == macremap::KVK_F18
-            && (self.caps_mapped.load(Ordering::Acquire) || self.caps_held.get())
+        self.is_f18(kind, code)
+            && (self.caps_mapped.load(Ordering::Acquire) || self.caps_press.get() != CapsPress::Up)
+    }
+
+    /// Whether an event with this key code is an F18 that could be Caps
+    /// Lock's.
+    fn is_f18(&self, kind: CGEventType, code: u16) -> bool {
+        self.caps_toggle.is_some() && kind != CGEventType::FlagsChanged && code == macremap::KVK_F18
     }
 
     /// How long ago the event happened, by its own timestamp.
@@ -1220,27 +1217,32 @@ impl TapContext {
         }
         let flags = CGEvent::flags(Some(e)).0;
         let code = key_code(e);
+        // Caps Lock's, or another key's: `on_f18` says which.
+        let is_f18 = self.is_f18(kind, code);
+        let repeat = is_f18
+            && CGEvent::integer_value_field(Some(e), CGEventField::KeyboardEventAutorepeat) != 0;
         // Before `caps_mapped`: a lift clears that, then counts.
         let lifts = self.caps_lifts.load(Ordering::Acquire);
-        let remapped_caps = self.is_remapped_caps(kind, code);
-        if remapped_caps {
-            if kind == CGEventType::KeyDown {
-                self.caps_held.set(true);
-            } else if kind == CGEventType::KeyUp {
-                self.caps_held.set(false);
-            }
-        }
+        // Caps Lock, while it's F18 (D-072), and the rest of a press that
+        // began then.
+        let f18 = if is_f18 {
+            let mapped = self.caps_mapped.load(Ordering::Acquire);
+            let mut press = self.caps_press.get();
+            let f18 = press.on_f18(kind == CGEventType::KeyDown, repeat, mapped);
+            self.caps_press.set(press);
+            f18
+        } else {
+            F18::Itself
+        };
         let keyboard_type =
             CGEvent::integer_value_field(Some(e), CGEventField::KeyboardEventKeyboardType);
         self.status
             .keyboard_type
             .store(keyboard_type, Ordering::Relaxed);
-        if remapped_caps && self.caps_switching.get() {
-            if kind == CGEventType::KeyUp {
-                self.caps_switching.set(false);
-            }
+        if f18 == F18::Rest {
             return true;
         }
+        let remapped_caps = f18 == F18::CapsLock;
         let key = if kind == CGEventType::FlagsChanged {
             // Only the eight modifiers. Caps Lock and fn change the flags
             // too, and pass: macOS toggles caps lock whatever a tap does.
@@ -1303,12 +1305,10 @@ impl TapContext {
             Decision::Pass | Decision::DisguiseRelease => false,
         };
         if remapped_caps {
-            let repeat =
-                CGEvent::integer_value_field(Some(e), CGEventField::KeyboardEventAutorepeat) != 0;
             if macremap::toggles_caps_lock(swallow, kind == CGEventType::KeyDown, repeat)
                 && let Some(toggle) = &self.caps_toggle
             {
-                self.caps_switching.set(true);
+                self.caps_press.set(CapsPress::Switched);
                 // A closed channel means the keyboard is stopping.
                 let _ = toggle.send(lifts);
             }
@@ -1864,8 +1864,7 @@ mod tests {
             status: Arc::new(Status::new()),
             port: OnceCell::new(),
             caps_toggle: Some(channel().0),
-            caps_switching: Cell::new(false),
-            caps_held: Cell::new(false),
+            caps_press: Cell::default(),
             caps_mapped: Arc::new(AtomicBool::new(true)),
             caps_lifts: Arc::default(),
             timebase: timebase(),
@@ -1952,6 +1951,85 @@ mod tests {
             assert_eq!(ctx.panicked.get(), panicking);
             assert!(matches!(reported.try_recv(), Ok(HookEvent::Mouse { .. })));
         }
+    }
+
+    /// A tap's context with Caps Lock as the hotkey, mapped to F18, and what
+    /// it reports and which switches of caps lock it asks for. No tap is
+    /// made: the tests hand it events of their own, which go nowhere else.
+    fn caps_tap() -> (TapContext, Receiver<HookEvent>, Receiver<u64>) {
+        let (events, reported) = channel();
+        let (toggle, switches) = channel();
+        let ctx = TapContext {
+            grab: RefCell::new(GrabState::new(Hotkey::CAPS_LOCK, Arc::default())),
+            events,
+            waker: None,
+            kinds: Arc::new(KindTable::new(|_| KeyboardKind::Ansi)),
+            status: Arc::new(Status::new()),
+            port: OnceCell::new(),
+            caps_toggle: Some(toggle),
+            caps_press: Cell::default(),
+            caps_mapped: Arc::new(AtomicBool::new(true)),
+            caps_lifts: Arc::default(),
+            timebase: timebase(),
+            panicked: Cell::new(false),
+        };
+        (ctx, reported, switches)
+    }
+
+    /// `kVK_Shift`.
+    const SHIFT: u16 = 0x38;
+
+    /// Hands `ctx` a key event with left Shift down or not. True if the tap
+    /// swallows it.
+    fn key_event(
+        ctx: &TapContext,
+        kind: CGEventType,
+        code: u16,
+        shift: bool,
+        repeat: bool,
+    ) -> bool {
+        let e = CGEvent::new_keyboard_event(None, code, kind != CGEventType::KeyUp).unwrap();
+        let left_shift = mackeys::modifier(SHIFT).unwrap();
+        let flags = if shift {
+            left_shift.generic_flag | left_shift.device_flag
+        } else {
+            0
+        };
+        CGEvent::set_flags(Some(&e), CGEventFlags(flags));
+        let field = CGEventField::KeyboardEventAutorepeat;
+        CGEvent::set_integer_value_field(Some(&e), field, i64::from(repeat));
+        ctx.swallow(kind, &e)
+    }
+
+    #[test]
+    fn caps_lock_is_the_hotkey_again_after_a_switch_whose_key_up_was_lost() {
+        let (ctx, reported, switches) = caps_tap();
+        let f18 = macremap::KVK_F18;
+        assert!(!key_event(
+            &ctx,
+            CGEventType::FlagsChanged,
+            SHIFT,
+            true,
+            false
+        ));
+        assert!(key_event(&ctx, CGEventType::KeyDown, f18, true, false));
+        assert_eq!(switches.try_iter().count(), 1, "Shift + Caps Lock");
+        assert!(!key_event(
+            &ctx,
+            CGEventType::FlagsChanged,
+            SHIFT,
+            false,
+            false
+        ));
+        // Held on past Shift, it's neither the hotkey nor another switch.
+        assert!(key_event(&ctx, CGEventType::KeyDown, f18, false, true));
+        assert_eq!(reported.try_iter().count(), 0);
+        // The key-up never comes, and then Caps Lock is pressed.
+        assert!(key_event(&ctx, CGEventType::KeyDown, f18, false, false));
+        assert!(matches!(reported.try_recv(), Ok(HookEvent::Hotkey { .. })));
+        assert!(key_event(&ctx, CGEventType::KeyUp, f18, false, false));
+        assert_eq!(reported.try_iter().count(), 0);
+        assert_eq!(switches.try_iter().count(), 0);
     }
 
     /// Runs `body` with a stop signal on a thread of its own, and gives the

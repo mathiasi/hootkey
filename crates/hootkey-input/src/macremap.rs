@@ -273,6 +273,62 @@ pub fn toggles_caps_lock(swallowed: bool, down: bool, repeat: bool) -> bool {
     !swallowed && down && !repeat
 }
 
+/// What the tap takes an F18 for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum F18 {
+    /// Some other key's: it stays F18.
+    Itself,
+    /// Caps Lock: `grab.rs` decides.
+    CapsLock,
+    /// The rest of a press that switched caps lock: swallowed with it.
+    Rest,
+}
+
+/// The press of a remapped Caps Lock that is down, as the tap follows it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CapsPress {
+    /// None is.
+    #[default]
+    Up,
+    /// One that went to `grab.rs`. Its release goes there as Caps Lock too,
+    /// even if the mapping was lifted meanwhile, or `grab.rs` would keep
+    /// Caps Lock held.
+    Held,
+    /// One that switched caps lock ([`toggles_caps_lock`]). Its repeats and
+    /// its release are swallowed with it, whatever the modifiers do
+    /// meanwhile, rather than going to `grab.rs`.
+    Switched,
+}
+
+impl CapsPress {
+    /// Follows an F18 going down or up. `mapped` is whether Caps Lock is F18
+    /// now.
+    ///
+    /// The key-up can get lost: to secure input, say, or while macOS has the
+    /// tap switched off. A key-down that isn't a repeat is a new press all
+    /// the same, so it ends the one before it, and is Caps Lock's only if
+    /// Caps Lock is F18 now.
+    pub fn on_f18(&mut self, down: bool, repeat: bool, mapped: bool) -> F18 {
+        if down && !repeat {
+            *self = Self::Up;
+        }
+        let before = *self;
+        if before == Self::Up && !mapped {
+            return F18::Itself;
+        }
+        if !down {
+            *self = Self::Up;
+        } else if before == Self::Up {
+            *self = Self::Held;
+        }
+        if before == Self::Switched {
+            F18::Rest
+        } else {
+            F18::CapsLock
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use hootkey_core::Modifiers;
@@ -494,5 +550,78 @@ mod tests {
         assert!(!toggles_caps_lock(false, true, true));
         assert!(!toggles_caps_lock(false, false, false));
         assert!(!toggles_caps_lock(true, false, false));
+    }
+
+    /// An F18's press, a repeat of it and its release, as `on_f18` takes
+    /// them.
+    const PRESS: (bool, bool) = (true, false);
+    const REPEAT: (bool, bool) = (true, true);
+    const RELEASE: (bool, bool) = (false, false);
+
+    /// What each of `events` is taken for, with Caps Lock `mapped` or not.
+    fn follow(press: &mut CapsPress, mapped: bool, events: &[(bool, bool)]) -> Vec<F18> {
+        events
+            .iter()
+            .map(|&(down, repeat)| press.on_f18(down, repeat, mapped))
+            .collect()
+    }
+
+    /// After Shift + Caps Lock switched caps lock, with the key still down.
+    fn switched() -> CapsPress {
+        let mut press = CapsPress::default();
+        assert_eq!(follow(&mut press, true, &[PRESS]), [F18::CapsLock]);
+        assert_eq!(press, CapsPress::Held);
+        CapsPress::Switched
+    }
+
+    #[test]
+    fn the_rest_of_a_press_that_switched_caps_lock_is_swallowed() {
+        let mut press = switched();
+        assert_eq!(
+            follow(&mut press, true, &[REPEAT, REPEAT, RELEASE]),
+            [F18::Rest; 3]
+        );
+        assert_eq!(
+            follow(&mut press, true, &[PRESS, REPEAT, RELEASE]),
+            [F18::CapsLock; 3],
+            "the next press"
+        );
+        // A lift while it's down: the rest of it is still swallowed.
+        let mut press = switched();
+        assert_eq!(
+            follow(&mut press, false, &[REPEAT, RELEASE, PRESS]),
+            [F18::Rest, F18::Rest, F18::Itself]
+        );
+    }
+
+    #[test]
+    fn a_lost_key_up_does_not_swallow_the_press_after_a_switch() {
+        let mut press = switched();
+        assert_eq!(
+            follow(&mut press, true, &[REPEAT, PRESS, REPEAT, RELEASE]),
+            [F18::Rest, F18::CapsLock, F18::CapsLock, F18::CapsLock]
+        );
+        assert_eq!(press, CapsPress::Up);
+    }
+
+    #[test]
+    fn a_press_that_began_as_caps_lock_stays_caps_lock_through_a_lift() {
+        let mut press = CapsPress::default();
+        follow(&mut press, true, &[PRESS]);
+        assert_eq!(
+            follow(&mut press, false, &[REPEAT, RELEASE]),
+            [F18::CapsLock; 2]
+        );
+    }
+
+    #[test]
+    fn a_lost_key_up_does_not_make_another_keys_f18_caps_lock() {
+        // The key-up was lost to secure input, which lifted the mapping too.
+        for mut press in [CapsPress::Held, CapsPress::Switched] {
+            assert_eq!(
+                follow(&mut press, false, &[PRESS, REPEAT, RELEASE]),
+                [F18::Itself; 3]
+            );
+        }
     }
 }
