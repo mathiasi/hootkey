@@ -30,7 +30,8 @@ pub const ABANDONED: Duration = Duration::from_secs(60);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Flush {
     /// Before the rename, which waits for the disk. Then the file is whole
-    /// even if the computer loses power right after.
+    /// even if the computer loses power right after, but it may be the old
+    /// one, or none if there was none: the rename itself isn't waited for.
     BeforeRename,
     /// When the OS gets to it. The file is whole if Hootkey is killed, but
     /// may not be if the computer loses power.
@@ -44,6 +45,8 @@ pub fn write(path: &Path, bytes: &[u8], flush: Flush) -> io::Result<()> {
 
 /// A file written beside its place, for a caller with something to check
 /// before it takes it. Dropped without [`Staged::commit`], it is removed.
+/// Not to be kept: once it is [`ABANDONED`] old, another write of the same
+/// file takes it for one left behind, and the commit fails.
 #[derive(Debug)]
 pub struct Staged<'a> {
     path: &'a Path,
