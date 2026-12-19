@@ -332,17 +332,37 @@ impl Drop for Locked<'_> {
     }
 }
 
+/// A canvas's device, to ask from any thread whether it was lost.
+#[derive(Clone)]
+pub struct Device {
+    d3d: ID3D11Device,
+    /// For tests: answers as a device does that was removed.
+    #[cfg(test)]
+    pretend_lost: bool,
+}
+
+impl Device {
+    /// Why the device was lost, if it was. Takes no drawing to know.
+    pub fn lost(&self) -> Option<HRESULT> {
+        #[cfg(test)]
+        if self.pretend_lost {
+            return Some(DXGI_ERROR_DEVICE_REMOVED);
+        }
+        // SAFETY: plain query on a live device, whose own methods any thread
+        // may call.
+        let reason = unsafe { self.d3d.GetDeviceRemovedReason() };
+        reason.err().map(|e| e.code())
+    }
+}
+
 /// What one overlay window shows.
 pub struct Canvas {
     swap: IDXGISwapChain1,
     dc: ID2D1DeviceContext,
-    device: ID3D11Device,
+    device: Device,
     lock: ID2D1Multithread,
     /// Whether others may use the device too.
     shared: bool,
-    /// For tests: answers as a canvas does whose device was removed.
-    #[cfg(test)]
-    pretend_lost: bool,
     _composition: Composition,
     _one_thread: OneThread,
 }
@@ -393,11 +413,13 @@ impl Canvas {
         Ok(Self {
             swap,
             dc,
-            device,
+            device: Device {
+                d3d: device,
+                #[cfg(test)]
+                pretend_lost: false,
+            },
             lock,
             shared,
-            #[cfg(test)]
-            pretend_lost: false,
             _composition: composition,
             _one_thread: PhantomData,
         })
@@ -406,20 +428,13 @@ impl Canvas {
     /// The device and its lock, if it was made to be shared.
     pub fn shared(&self) -> Option<OverlayDevice> {
         self.shared.then(|| OverlayDevice {
-            device: self.device.clone(),
+            device: self.device.d3d.clone(),
             lock: self.lock.clone(),
         })
     }
 
-    /// Why the device was lost, if it was. Takes no drawing to know.
-    pub fn lost(&self) -> Option<HRESULT> {
-        #[cfg(test)]
-        if self.pretend_lost {
-            return Some(DXGI_ERROR_DEVICE_REMOVED);
-        }
-        // SAFETY: plain query on a live device.
-        let reason = unsafe { self.device.GetDeviceRemovedReason() };
-        reason.err().map(|e| e.code())
+    pub fn device(&self) -> &Device {
+        &self.device
     }
 
     /// A brush of the given straight (not premultiplied) RGBA.
@@ -433,7 +448,7 @@ impl Canvas {
     /// Draws one frame, on nothing, and presents it without waiting.
     pub fn frame(&self, draw: impl FnOnce(&Frame<'_>)) -> Result<(), GpuError> {
         #[cfg(test)]
-        if self.pretend_lost {
+        if self.device.pretend_lost {
             return Err(GpuError {
                 call: "EndDraw",
                 code: D2DERR_RECREATE_TARGET,
@@ -467,7 +482,7 @@ impl Canvas {
         shared: bool,
     ) -> Result<Self, GpuError> {
         let mut canvas = Self::new(window, adapter, size, shared)?;
-        canvas.pretend_lost = true;
+        canvas.device.pretend_lost = true;
         Ok(canvas)
     }
 }

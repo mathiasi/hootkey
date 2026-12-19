@@ -208,6 +208,23 @@ struct Drew {
 
 type Drawn = Arc<Mutex<Option<Drew>>>;
 
+/// How often a render thread let a lost device go, and the device it has
+/// now, if any.
+#[derive(Default)]
+struct Devices {
+    let_go: u64,
+    now: Option<gpu::Device>,
+}
+
+type Losses = Arc<Mutex<Devices>>;
+
+/// One more for each loss, from the loss on: the render thread needn't have
+/// noticed it yet.
+fn count_losses(losses: &Losses) -> u64 {
+    let d = losses.lock().unwrap_or_else(PoisonError::into_inner);
+    d.let_go + u64::from(d.now.as_ref().is_some_and(|d| d.lost().is_some()))
+}
+
 /// A monitor's [`OverlayDevice`] as it is now: after a GPU reset the overlay
 /// makes another, and one kept from before can only fail.
 #[derive(Clone, Debug)]
@@ -238,6 +255,7 @@ struct OverlayThread {
     handle: JoinHandle<()>,
     device: Option<CurrentDevice>,
     drawn: Drawn,
+    losses: Losses,
     /// Calibration's dot (at its point) or note (None) last sent to this
     /// monitor, and its number: only a draw of that number says it was
     /// drawn. A new caption for the same dot keeps the dot's number.
@@ -390,6 +408,14 @@ impl WinOverlay {
         }
     }
 
+    /// A number that grows when any overlay loses its device, and with it
+    /// what was on screen. A render thread notices that only at its next
+    /// frame, and then draws the same again: compare this before and after
+    /// to know that a dot stayed up in between.
+    pub fn losses(&self) -> u64 {
+        self.threads.iter().map(|t| count_losses(&t.losses)).sum()
+    }
+
     /// Loses every overlay's device, as a GPU reset would, and nothing
     /// outside this program: to see them come back.
     #[cfg(feature = "device-loss")]
@@ -443,12 +469,13 @@ impl OverlayRenderer for WinOverlay {
             let (ready_tx, ready_rx) = channel();
             let (monitor, style, presented) = (m.clone(), self.style, self.presented.clone());
             let (warm_up, marker) = (self.warm_up.clone(), self.marker);
-            let drawn = Drawn::default();
+            let (drawn, losses) = (Drawn::default(), Losses::default());
             let options = Options {
                 style,
                 marker,
                 readable: self.readable,
                 drawn: Arc::clone(&drawn),
+                losses: Arc::clone(&losses),
             };
             let handle = thread::Builder::new()
                 .name(format!("hootkey-overlay-{}", m.id.0))
@@ -476,6 +503,7 @@ impl OverlayRenderer for WinOverlay {
                 handle,
                 device,
                 drawn,
+                losses,
                 sent: None,
             });
         }
@@ -584,12 +612,14 @@ struct Solid {
     ink: Brush,
 }
 
-/// How a render thread draws, and where it says which dot it drew.
+/// How a render thread draws, and where it says which dot it drew and which
+/// device it has.
 struct Options {
     style: Style,
     marker: bool,
     readable: bool,
     drawn: Drawn,
+    losses: Losses,
 }
 
 /// The thread's id, and its device if the overlay is readable.
@@ -712,6 +742,7 @@ struct Renderer {
     /// The dot on screen and when it first was, for
     /// [`OverlayRenderer::target_drawn`].
     drawn: Drawn,
+    losses: Losses,
     shown: bool,
     suspended: bool,
     /// Shows so far, for the marker's colour and [`Presented::show`].
@@ -730,10 +761,12 @@ impl Renderer {
             marker,
             readable,
             drawn,
+            losses,
         } = options;
         let (size, scale) = (m.size_px, m.scale);
         let window = Window::new(m)?;
         let canvas = Canvas::new(&window, adapter, size, readable)?;
+        losses.lock().unwrap_or_else(PoisonError::into_inner).now = Some(canvas.device().clone());
         Ok(Self {
             shared: canvas.shared().map(CurrentDevice::new),
             drawing: Ok(Drawing::new(canvas, &style, marker)?),
@@ -754,6 +787,7 @@ impl Renderer {
             target: None,
             request: 0,
             drawn,
+            losses,
             shown: false,
             suspended: false,
             shows: 0,
@@ -763,7 +797,7 @@ impl Renderer {
     /// Why the device was lost, if it was, or why there has been none since.
     fn lost(&self) -> Option<HRESULT> {
         match &self.drawing {
-            Ok(d) => d.canvas.lost(),
+            Ok(d) => d.canvas.device().lost(),
             Err(e) => Some(e.code),
         }
     }
@@ -820,13 +854,23 @@ impl Renderer {
             code: HRESULT(0),
         });
         self.clear_drawn();
+        {
+            let mut devices = self.losses.lock().unwrap_or_else(PoisonError::into_inner);
+            devices.let_go += 1;
+            devices.now = None;
+        }
         let made = (self.find_adapter)(self.origin)
             .and_then(|a| canvas(&self.window, &a, self.size, self.shared.is_some()))
             .and_then(|c| Drawing::new(c, &self.style, self.marker));
-        if let (Ok(d), Some(shared)) = (&made, &self.shared)
-            && let Some(device) = d.canvas.shared()
-        {
-            shared.set(device);
+        if let Ok(d) = &made {
+            let now = Some(d.canvas.device().clone());
+            self.losses
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .now = now;
+            if let (Some(shared), Some(device)) = (&self.shared, d.canvas.shared()) {
+                shared.set(device);
+            }
         }
         let result = made.as_ref().map(|_| ()).map_err(|e| *e);
         self.drawing = made;
@@ -1286,6 +1330,7 @@ mod tests {
             handle: thread::spawn(|| {}),
             device: None,
             drawn: Drawn::default(),
+            losses: Losses::default(),
             sent: None,
         });
         (overlay, rx)
@@ -1337,6 +1382,7 @@ mod tests {
             marker: true,
             readable: true,
             drawn: Drawn::default(),
+            losses: Losses::default(),
         };
         Renderer::new(&monitor, &gpu::software(), software, options).unwrap()
     }
@@ -1391,6 +1437,29 @@ mod tests {
         };
         assert!(target(Some(Point::new(50, 20)), 1));
         assert!(target(None, 2));
+    }
+
+    #[test]
+    fn a_loss_counts_once_from_when_it_happens_and_a_new_device_changes_nothing() {
+        let mut r = renderer();
+        let losses = Arc::clone(&r.losses);
+        let dot = |n| Command::Target(Some(Point::new(50, 20)), "Look here".into(), n);
+        apply(&mut r, dot(1));
+        assert_eq!(count_losses(&losses), 0);
+
+        // One for the device `lose` lets go, and one for the lost one it
+        // makes, which nothing has drawn on.
+        lose(&mut r);
+        assert_eq!(count_losses(&losses), 2);
+        apply(&mut r, dot(2));
+        assert_eq!((r.lost(), count_losses(&losses)), (None, 2));
+
+        // Without a GPU to make another on, it counts too.
+        lose(&mut r);
+        (r.find_adapter, r.rebuilds) = (no_gpu, Rebuilds::default());
+        apply(&mut r, dot(3));
+        assert!(r.lost().is_some());
+        assert_eq!(count_losses(&losses), 4);
     }
 
     #[test]
