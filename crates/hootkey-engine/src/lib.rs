@@ -310,9 +310,19 @@ impl InvokeStats {
         }
         presented
             .iter()
-            .filter(|p| p.monitor == self.target && p.at >= self.labelled)
+            .filter(|p| p.drawn && p.monitor == self.target && p.at >= self.labelled)
             .min_by_key(|p| p.at)
             .copied()
+    }
+
+    /// The monitors whose overlay couldn't draw this invoke's hints, of those
+    /// that sent what became of the show in `presented`.
+    pub fn undrawn(&self, presented: &[Presented]) -> Vec<MonitorId> {
+        presented
+            .iter()
+            .filter(|p| !p.drawn && self.hints > 0 && p.at >= self.labelled)
+            .map(|p| p.monitor)
+            .collect()
     }
 }
 
@@ -362,16 +372,21 @@ pub enum Outcome {
     },
 }
 
+/// A hint that is up.
+struct ShownHint {
+    label: Label,
+    element: Element,
+    /// What was on top at `element`'s click point once the hints showed;
+    /// `None` if the provider can't tell.
+    under: Option<Under>,
+}
+
 enum State {
     Idle,
     Showing {
-        /// `labels[i]` points at `elements[i]`, best-ranked first.
-        labels: Vec<Label>,
-        elements: Vec<Element>,
+        /// Best-ranked first.
+        hints: Vec<ShownHint>,
         typed: Vec<PhysicalKey>,
-        /// What was on top at `elements[i]`'s click point once the hints
-        /// showed; `None` if the provider can't tell.
-        under: Option<Vec<Under>>,
         /// What each alphabet key printed when they were drawn.
         printed: Vec<(PhysicalKey, char)>,
     },
@@ -475,24 +490,21 @@ where
     /// hints are on, which the user asks for.
     pub fn hints_up(&self) -> Vec<(String, Element)> {
         let State::Showing {
-            labels,
-            elements,
+            hints,
             typed,
             printed,
-            ..
         } = &self.state
         else {
             return Vec::new();
         };
-        labels
+        hints
             .iter()
-            .zip(elements)
-            .filter(|(label, _)| label.keys().starts_with(typed))
-            .map(|(label, e)| {
-                let text = glyphs(label, printed)[..label.keys().len()]
+            .filter(|h| h.label.starts_with(typed))
+            .map(|h| {
+                let text = glyphs(&h.label, printed)[..h.label.keys().len()]
                     .iter()
                     .collect();
-                (text, *e)
+                (text, h.element)
             })
             .collect()
     }
@@ -661,11 +673,17 @@ where
         }
 
         // Best-ranked first, so they get the shortest labels.
-        let elements: Vec<Element> = rank::rank(&found, &self.monitors, ranked.as_slice(), cursor)
+        let ranking = rank::rank(&found, &self.monitors, ranked.as_slice(), cursor);
+        let labels = labels::assign(ranking.len(), &self.config.alphabet)?;
+        let mut shown_hints: Vec<ShownHint> = labels
             .into_iter()
-            .map(|i| found[i])
+            .zip(ranking)
+            .map(|(label, i)| ShownHint {
+                label,
+                element: found[i],
+                under: None,
+            })
             .collect();
-        let labels = labels::assign(elements.len(), &self.config.alphabet)?;
 
         // What each alphabet key prints right now, upper-cased for drawing.
         self.parts.layout.refresh();
@@ -682,15 +700,14 @@ where
 
         self.vision.hints_shown();
         for &id in &order {
-            let hints: Vec<Hint> = labels
+            let hints: Vec<Hint> = shown_hints
                 .iter()
-                .zip(&elements)
-                .filter(|(_, e)| e.monitor == id)
-                .map(|(label, e)| Hint {
-                    label: *label,
-                    glyphs: glyphs(label, &printed),
-                    anchor: Point::new(e.bounds.x, e.bounds.y),
-                    target: e.bounds,
+                .filter(|h| h.element.monitor == id)
+                .map(|h| Hint {
+                    label: h.label,
+                    glyphs: glyphs(&h.label, &printed),
+                    anchor: Point::new(h.element.bounds.x, h.element.bounds.y),
+                    target: h.element.bounds,
                 })
                 .collect();
             if !hints.is_empty() {
@@ -698,25 +715,25 @@ where
             }
         }
 
-        let hints = elements.len();
-        let vision_hints = elements
+        let hints = shown_hints.len();
+        let vision_hints = shown_hints
             .iter()
-            .filter(|e| e.source == Source::Vision)
+            .filter(|h| h.element.source == Source::Vision)
             .count();
         let shown = Timestamp::now();
         // After the show, so it doesn't hold the hints back.
-        let under = elements
+        let under = shown_hints
             .iter()
-            .map(|e| self.click_at(e).ok())
+            .map(|h| self.click_at(&h.element).ok())
             .collect::<Option<Vec<GlobalPoint>>>()
-            .and_then(|points| self.parts.a11y.under(&points))
-            .filter(|u| u.len() == elements.len());
+            .and_then(|points| self.parts.a11y.under(&points));
+        for (hint, under) in shown_hints.iter_mut().zip(under.into_iter().flatten()) {
+            hint.under = Some(under);
+        }
         let marked = Timestamp::now();
         self.state = State::Showing {
-            labels,
-            elements,
+            hints: shown_hints,
             typed: Vec::new(),
-            under,
             printed,
         };
         stats.labelled = labelled;
@@ -751,14 +768,7 @@ where
     }
 
     fn key(&mut self, key: PhysicalKey, modifiers: Modifiers) -> Result<Outcome, EngineError> {
-        let State::Showing {
-            labels,
-            elements,
-            typed,
-            under,
-            ..
-        } = &mut self.state
-        else {
+        let State::Showing { hints, typed, .. } = &mut self.state else {
             return Ok(Outcome::Ignored);
         };
 
@@ -779,12 +789,11 @@ where
             _ => typed.push(key),
         }
 
-        let remaining = match labels::narrow(labels, typed) {
+        let remaining = match labels::narrow(hints.iter().map(|h| &h.label), typed) {
             Narrowed::Exact(i) => {
-                let element = elements[i];
-                let then = under.as_ref().and_then(|u| u.get(i).copied());
+                let ShownHint { element, under, .. } = hints[i];
                 let action = self.config.actions.pick(modifiers);
-                return self.act(element, action, then);
+                return self.act(element, action, under);
             }
             Narrowed::Nothing => {
                 // Drop the key; what was typed before still matches.
@@ -887,7 +896,7 @@ impl<A, I, O, K, G, L> fmt::Debug for Engine<A, I, O, K, G, L> {
 
 #[cfg(test)]
 mod tests {
-    use hootkey_gaze::{GazeEstimate, GazeStatus};
+    use hootkey_gaze::{GazeEstimate, GazeStatus, Newest};
 
     use super::*;
 
@@ -911,18 +920,22 @@ mod tests {
 
     fn read(order: &[u32], usable: bool) -> GazeRead {
         let at = Timestamp::now();
+        let e = GazeEstimate {
+            monitor: MonitorId(order[0]),
+            confidence: 0.9,
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            at,
+            order: MonitorOrder::new(ids(order)),
+        };
         GazeRead {
             at,
             status: GazeStatus::Tracking,
-            newest: order.first().map(|&m| GazeEstimate {
-                monitor: MonitorId(m),
-                confidence: 0.9,
-                yaw_deg: 0.0,
-                pitch_deg: 0.0,
-                at,
-                order: MonitorOrder::new(ids(order)),
-            }),
-            usable,
+            newest: if usable {
+                Newest::Usable(e)
+            } else {
+                Newest::Refused(e)
+            },
         }
     }
 

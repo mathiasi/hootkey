@@ -1,5 +1,5 @@
 # elements-light-100.png at 1.00: 24 tiles; threshold 0.50
-# targets 71 found 69 detections 89 extras 0 words 100 hints 0 hint_extras 0 hint_found 0
+# targets 71 found 69 detections 89 extras 4 words 100 hints 0 hint_extras 0 hint_found 0
 # kind confidence x y w h, logical px
 E 0.85 934 8 222 30
 E 0.50 15 16 131 17

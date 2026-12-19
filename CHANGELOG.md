@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.4.0](https://github.com/mathiasi/hootkey/compare/v0.3.0...v0.4.0) (2026-12-19)
+
+
+### Features
+
+* **mac:** ask for Screen Recording, once and as optional ([#112](https://github.com/mathiasi/hootkey/issues/112)) ([9f60eef](https://github.com/mathiasi/hootkey/commit/9f60eef27888ed9f07135d70aee0bd1f7161b552))
+* **mac:** show vision's hints in the Mac app ([#110](https://github.com/mathiasi/hootkey/issues/110)) ([289470a](https://github.com/mathiasi/hootkey/commit/289470ae917b25a31dd7706efb1b35cc40d5cf5b))
+* **mac:** vision follows power, a lock, sleep and full-screen apps ([#111](https://github.com/mathiasi/hootkey/issues/111)) ([e84ad77](https://github.com/mathiasi/hootkey/commit/e84ad778c63e508fc86ab00446ea8cc65214652e))
+
+
+### Bug Fixes
+
+* **mac:** a stuck menu bar icon, Screen Recording checks that hang or loop, and macOS 14 as the minimum (D-u5hvd, D-qtxyx) ([#128](https://github.com/mathiasi/hootkey/issues/128)) ([f5c4641](https://github.com/mathiasi/hootkey/commit/f5c46418b82d31f3b9c69a56501859f0bd66bde1))
+
 ## [0.3.0](https://github.com/mathiasi/hootkey/compare/v0.2.1...v0.3.0) (2026-12-17)
 
 

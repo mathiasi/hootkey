@@ -148,6 +148,9 @@ finally {
 }
 
 $run = Join-Path $env:TEMP 'hootkey-measure-run.jsonl'
-Get-Content $invokes | Select-Object -Skip $before | Set-Content $run
+$lines = @(Get-Content $invokes)
+# A full log is renamed to invokes.1.jsonl, and the next line starts a new one.
+if ($lines.Count -lt $before) { $lines = @(Get-Content ([IO.Path]::ChangeExtension($invokes, '1.jsonl'))) + $lines }
+$lines | Select-Object -Skip $before | Set-Content $run
 & $Exe report $run | Out-String
 Remove-Item $run

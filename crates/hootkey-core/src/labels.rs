@@ -145,11 +145,15 @@ pub enum Narrowed {
     Nothing,
 }
 
-pub fn narrow(labels: &[Label], typed: &[PhysicalKey]) -> Narrowed {
-    if let Some(i) = labels.iter().position(|l| l.keys() == typed) {
-        return Narrowed::Exact(i);
+pub fn narrow<'a>(labels: impl IntoIterator<Item = &'a Label>, typed: &[PhysicalKey]) -> Narrowed {
+    let mut candidates = 0;
+    for (i, label) in labels.into_iter().enumerate() {
+        if label.keys() == typed {
+            return Narrowed::Exact(i);
+        }
+        candidates += usize::from(label.starts_with(typed));
     }
-    match labels.iter().filter(|l| l.starts_with(typed)).count() {
+    match candidates {
         0 => Narrowed::Nothing,
         n => Narrowed::Candidates(n),
     }

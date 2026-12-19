@@ -519,3 +519,43 @@ pub fn counter() -> (i64, i64) {
     let _ = unsafe { QueryPerformanceCounter(&mut count) };
     (count, per_second)
 }
+
+/// For tests: Windows' software renderer, which every computer has.
+#[cfg(test)]
+pub fn software() -> IDXGIAdapter1 {
+    use windows::Win32::Graphics::Dxgi::IDXGIFactory4;
+
+    // SAFETY: plain creation call.
+    let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory1() }.unwrap();
+    // SAFETY: plain query on a live factory.
+    unsafe { factory.EnumWarpAdapter() }.unwrap()
+}
+
+/// For tests: a device as the overlay's is, with the lock of a Direct2D
+/// factory that draws on it.
+#[cfg(test)]
+pub fn drawn_device(adapter: &IDXGIAdapter1) -> (ID3D11Device, ID2D1Multithread) {
+    use windows::Win32::Graphics::Direct2D::{
+        D2D1_FACTORY_TYPE_MULTI_THREADED, D2D1CreateFactory, ID2D1Factory1,
+    };
+
+    let gpu = device(adapter).unwrap();
+    protect(&gpu.ctx).unwrap();
+    // SAFETY: plain creation call.
+    let factory: ID2D1Factory1 =
+        unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None) }.unwrap();
+    (gpu.device, factory.cast().unwrap())
+}
+
+/// For tests: puts `byte` everywhere in a shadow, as a captured frame would.
+#[cfg(test)]
+pub fn fill(ctx: &ID3D11DeviceContext, shadow: &SharedTexture, byte: u8) {
+    let (w, h) = shadow.size;
+    let pixels = vec![byte; (w * h * 4) as usize];
+    assert!(acquire_sync(&shadow.keyed, 0, 500).unwrap());
+    // SAFETY: a texture of ctx's device, held through its keyed mutex, and
+    // pixels for all of it with rows of `w * 4` bytes.
+    unsafe { ctx.UpdateSubresource(&shadow.texture, 0, None, pixels.as_ptr().cast(), w * 4, 0) };
+    release_sync(&shadow.keyed, 0);
+    flush(ctx);
+}

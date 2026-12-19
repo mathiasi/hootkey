@@ -12,6 +12,9 @@
 //!   for once a second, for [`LOOK_FOR`] after the user was sent to the switch
 //!   or a stream was refused. Never before that: an app that macOS doesn't
 //!   list yet makes it ask the user.
+//! - **A stream counts for more than a look.** If one is refused within
+//!   [`DOUBTED_FOR`] of a look's yes, looking again would only turn capture on
+//!   and off without end, so that waits for the window's button (D-u5hvd).
 
 #![forbid(unsafe_code)]
 
@@ -21,6 +24,9 @@ use std::time::{Duration, Instant};
 /// How long to look for the switch. After that the window's button starts it
 /// again, and so does Hootkey's next start.
 pub const LOOK_FOR: Duration = Duration::from_secs(10 * 60);
+/// A stream refused this soon after a look said yes means that the look was
+/// wrong. Longer than capture takes to open, with macOS's slowest answers.
+pub const DOUBTED_FOR: Duration = Duration::from_secs(60);
 
 /// Whether vision may record the screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,24 +34,41 @@ pub struct Recording {
     on: bool,
     /// The switch may come on until then, and macOS lists Hootkey by now.
     until: Option<Instant>,
+    /// When a look found it on, if one did.
+    found: Option<Instant>,
 }
 
 impl Recording {
     pub fn new(on: bool) -> Self {
-        Self { on, until: None }
+        Self {
+            on,
+            until: None,
+            found: None,
+        }
     }
 
     pub fn on(self) -> bool {
         self.on
     }
 
-    /// The newest answer. Off after on means that a stream was refused.
+    /// The newest answer. On after off is a look's, since no stream starts
+    /// while it's off. Off after on means that a stream was refused.
     pub fn told(self, on: bool, now: Instant) -> Self {
         match (self.on, on) {
-            (_, true) => Self::new(true),
+            (false, true) => Self {
+                found: Some(now),
+                ..Self::new(true)
+            },
+            (true, false) if self.doubted(now) => Self::new(false),
             (true, false) => Self::new(false).sent(now),
-            (false, false) => self,
+            (true, true) | (false, false) => self,
         }
+    }
+
+    /// Whether a look said yes so lately that a refusal now contradicts it.
+    fn doubted(self, now: Instant) -> bool {
+        self.found
+            .is_some_and(|at| now.duration_since(at) < DOUBTED_FOR)
     }
 
     /// macOS was asked to list Hootkey, and the user sent to the switch.
@@ -170,7 +193,6 @@ mod tests {
         let start = Instant::now();
         let on = Recording::new(false).sent(start).told(true, start + SECOND);
         assert!(on.on() && !on.look(start + SECOND));
-        assert_eq!(on, Recording::new(true));
     }
 
     #[test]
@@ -179,6 +201,35 @@ mod tests {
         let refused = Recording::new(true).told(false, start);
         assert!(!refused.on() && refused.look(start + SECOND));
         assert!(refused.told(true, start + SECOND).on());
+    }
+
+    /// Else capture would go on and off every two seconds without end.
+    #[test]
+    fn a_stream_refused_after_a_looks_yes_ends_the_looking() {
+        let start = Instant::now();
+        let found = Recording::new(true)
+            .told(false, start)
+            .told(true, start + SECOND);
+        // The same yes, every second.
+        let found = found.told(true, start + 2 * SECOND);
+        let refused = found.told(false, start + 3 * SECOND);
+        assert!(!refused.on() && !refused.look(start + 4 * SECOND));
+        // The window's button has it look again, and ends the same way.
+        let sent = refused.sent(start + 5 * SECOND);
+        assert!(sent.look(start + 6 * SECOND));
+        let again = sent
+            .told(true, start + 6 * SECOND)
+            .told(false, start + 7 * SECOND);
+        assert!(!again.on() && !again.look(start + 8 * SECOND));
+    }
+
+    #[test]
+    fn a_looks_yes_that_held_is_not_doubted() {
+        let start = Instant::now();
+        let found = Recording::new(false).sent(start).told(true, start);
+        assert!(!found.told(false, start + DOUBTED_FOR - SECOND).look(start));
+        let later = start + DOUBTED_FOR;
+        assert!(found.told(false, later).look(later + SECOND));
     }
 
     #[test]

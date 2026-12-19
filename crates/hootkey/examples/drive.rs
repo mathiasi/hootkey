@@ -717,15 +717,35 @@ mod mac {
         fs::metadata(invokes_path()).map_or(0, |m| m.len())
     }
 
-    fn log_since(offset: u64) -> Vec<Value> {
-        let Ok(mut f) = fs::File::open(invokes_path()) else {
-            return Vec::new();
-        };
+    /// Whether the log has got a line since it was `from` long. A full one
+    /// is renamed to `invokes.1.jsonl`, and the line starts a new, shorter
+    /// one.
+    fn log_changed(from: u64) -> bool {
+        let len = log_len();
+        len > 0 && len != from
+    }
+
+    fn read_from(path: &Path, offset: u64) -> Option<String> {
+        let mut f = fs::File::open(path).ok()?;
         let mut text = String::new();
-        if f.seek(SeekFrom::Start(offset)).is_err() || f.read_to_string(&mut text).is_err() {
-            return Vec::new();
-        }
-        text.lines()
+        f.seek(SeekFrom::Start(offset)).ok()?;
+        f.read_to_string(&mut text).ok()?;
+        Some(text)
+    }
+
+    /// The lines since the log was `offset` long, also when it has been
+    /// renamed since.
+    fn log_since(offset: u64) -> Vec<Value> {
+        let path = invokes_path();
+        let text = if log_len() < offset {
+            read_from(&path.with_extension("1.jsonl"), offset)
+                .zip(read_from(&path, 0))
+                .map(|(older, new)| older + &new)
+        } else {
+            read_from(&path, offset)
+        };
+        text.unwrap_or_default()
+            .lines()
             .filter_map(|l| serde_json::from_str(l.trim()).ok())
             .collect()
     }
@@ -1000,12 +1020,12 @@ mod mac {
             keys += 1;
             acted = wait_for(ms(250), || {
                 let (x, y) = cursor();
-                ((x - start.0).abs() > 0.5 || (y - start.1).abs() > 0.5 || log_len() > from)
+                ((x - start.0).abs() > 0.5 || (y - start.1).abs() > 0.5 || log_changed(from))
                     .then_some(())
             })
             .is_some();
         }
-        if !acted && log_len() == from {
+        if !acted && !log_changed(from) {
             // The hotkey again cancels; Esc could reach the app in front.
             hotkey();
         }

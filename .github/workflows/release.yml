@@ -89,7 +89,7 @@ jobs:
         shell: bash
         env:
           # The Mac's minimum, as in scripts/mac-build.sh; Windows ignores it.
-          MACOSX_DEPLOYMENT_TARGET: "11.0"
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
         run: cargo build --release --locked -p hootkey
 
       - name: Zip for Windows

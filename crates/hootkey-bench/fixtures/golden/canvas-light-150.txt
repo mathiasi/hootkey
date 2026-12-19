@@ -1,5 +1,5 @@
 # canvas-light-150.png at 1.50: 24 tiles; threshold 0.50
-# targets 100 found 100 detections 123 extras 0 words 192 hints 123 hint_extras 0 hint_found 100
+# targets 100 found 100 detections 123 extras 11 words 192 hints 123 hint_extras 11 hint_found 100
 # kind confidence x y w h, logical px
 W 0.30 19 18 52 13
 E 0.50 19 18 123 17

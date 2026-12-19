@@ -198,13 +198,20 @@ public static class Driver {
         try { using (var fs = new FileStream(invokes, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) return fs.Length; }
         catch { return 0; }
     }
+    // Whether it has got a line since it was `from` long. A full one is renamed
+    // to invokes.1.jsonl, and the next line starts a new, shorter one.
+    static bool Changed(long from) { long n = LogLength(); return n > 0 && n != from; }
+    static string ReadFrom(string path, long from) {
+        using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
+            fs.Seek(from, SeekOrigin.Begin);
+            return new StreamReader(fs).ReadToEnd();
+        }
+    }
     static List<Line> LinesSince(long from) {
         var lines = new List<Line>();
-        using (var fs = new FileStream(invokes, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
-            fs.Seek(from, SeekOrigin.Begin);
-            var text = new StreamReader(fs).ReadToEnd();
-            foreach (var s in text.Split('\n')) if (s.Trim().Length > 0) lines.Add(Parse(s));
-        }
+        var text = LogLength() >= from ? ReadFrom(invokes, from)
+            : ReadFrom(Path.ChangeExtension(invokes, "1.jsonl"), from) + ReadFrom(invokes, 0);
+        foreach (var s in text.Split('\n')) if (s.Trim().Length > 0) lines.Add(Parse(s));
         return lines;
     }
     static Line Parse(string s) {
@@ -240,7 +247,7 @@ public static class Driver {
             if (mod != null) Key(mod, false);
             Press(KA);
             if (mod != null) Key(mod, true);
-            if (WaitUntil(300, () => LogLength() > from)) return k;
+            if (WaitUntil(300, () => Changed(from))) return k;
         }
         return -1;
     }
@@ -359,7 +366,7 @@ public static class Driver {
             // Another window in front ends them (app).
             from = Hints(Near(t.Ab[0]));
             t.Do(t.ShowB);
-            WaitUntil(1500, () => LogLength() > from);
+            WaitUntil(1500, () => Changed(from));
             Thread.Sleep(200);
             ls = LinesSince(from);
             var hB = t.Handle(t.B);

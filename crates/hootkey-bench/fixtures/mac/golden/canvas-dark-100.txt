@@ -1,5 +1,5 @@
 # canvas-dark-100.png at 1.00: 24 tiles; threshold 0.50
-# targets 100 found 100 detections 113 extras 0 words 157 hints 113 hint_extras 0 hint_found 100
+# targets 100 found 100 detections 113 extras 2 words 157 hints 113 hint_extras 2 hint_found 100
 # kind confidence x y w h, logical px
 E 0.50 19 17 133 19
 W 0.30 19 17 133 19
