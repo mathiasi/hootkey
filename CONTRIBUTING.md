@@ -146,6 +146,7 @@ bash scripts/check-spdx.sh
 
 ## Pull requests
 
+- **Review the change before you open the pull request,** and review every fix too, before or after it is open. In Claude Code, run [`/pre-pr-review`](.claude/skills/pre-pr-review/SKILL.md); without it, go through the questions in that file yourself. Fix what the review finds, or say in the description why not. Pull requests from release-please and Dependabot don't need it.
 - **The title is a [Conventional Commit](https://www.conventionalcommits.org/),** such as `feat: hints on the taskbar's previews` or `fix(a11y): a restart while vision holds the provider (D-059)`. Pull requests are squash-merged, so the title becomes the commit on main, and release-please builds the changelog and the next version from it. The PR title check fails a title without a type.
   - `feat` (a new feature), `fix` (a bug fix) and `perf` (faster) go in the changelog.
   - `docs`, `refactor`, `test`, `build`, `ci`, `chore`, `style` and `revert` don't.

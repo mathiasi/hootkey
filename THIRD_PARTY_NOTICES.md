@@ -3,8 +3,9 @@
 Hootkey itself is licensed under GPL-3.0-or-later (see `LICENSE`). The app
 draws its hint labels in Nunito, a font built into it, under the SIL Open Font
 License. The agent skills in `.claude/skills/` are copies of other projects'
-work, installed with `npx skills` and recorded in `skills-lock.json`. Each one
-keeps its own license, given below with its copyright notice.
+work, installed with `npx skills` and recorded in `skills-lock.json`, except
+`pre-pr-review`, which is Hootkey's own. Each copy keeps its own license, given
+below with its copyright notice.
 
 ## Nunito
 
