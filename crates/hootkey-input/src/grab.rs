@@ -30,9 +30,10 @@
 //!   a UAC prompt, an administrator's window in front, or a hook Windows
 //!   skipped for being slow. The OS can't say whether the key is still down,
 //!   as it never saw it go down. But a held key repeats, so a key-down that
-//!   comes later than a repeat could ([`REPEATS_WITHIN`]) is a new press. A
-//!   swallowed modifier that has been quiet that long no longer counts for
-//!   the hotkey once the grab has ended.
+//!   comes later than a repeat could ([`REPEATS_WITHIN`]) is a new press.
+//!   That goes for the key's own next press only. A swallowed modifier that
+//!   is quiet still counts for the hotkey: it stops repeating once another
+//!   key goes down, so it may well be held.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -161,18 +162,11 @@ impl GrabState {
         }
     }
 
-    /// Forgets modifiers that went up where the hook didn't see it. A
-    /// swallowed one stays in `held`, so its key-up is still swallowed if it
-    /// was down all along.
-    fn forget_released(&mut self, now: Timestamp, is_down: impl Fn(ModifierKey) -> bool) {
-        let mut modifiers = std::mem::take(&mut self.modifiers_down);
-        modifiers.retain(|&m| {
-            self.held
-                .get(&scancode_of(m))
-                .is_some_and(|&last| self.is_grabbed() || self.may_repeat(last, now))
-                || is_down(m)
-        });
-        self.modifiers_down = modifiers;
+    /// Forgets modifiers that went up where the hook didn't see it.
+    fn forget_released(&mut self, is_down: impl Fn(ModifierKey) -> bool) {
+        let held = &self.held;
+        self.modifiers_down
+            .retain(|&m| held.contains_key(&scancode_of(m)) || is_down(m));
     }
 
     /// `is_down` asks the OS whether a modifier is down. It is called only
@@ -212,7 +206,7 @@ impl GrabState {
         let key = scancode::to_physical(k.scan);
         let hotkey_key = k.down && modifier.is_none() && key == self.hotkey.key;
         if hotkey_key {
-            self.forget_released(k.at, is_down);
+            self.forget_released(is_down);
         }
         if hotkey_key && self.all_modifiers() == self.hotkey.modifiers {
             self.grabbed.store(true, Ordering::Release);
@@ -511,6 +505,24 @@ mod tests {
     }
 
     #[test]
+    fn a_press_is_new_just_after_the_latest_a_repeat_can_come() {
+        let held_past_the_grab = || {
+            let mut s = state();
+            hotkey(&mut s);
+            down(&mut s, S);
+            s.grabbed.store(false, Ordering::Release);
+            s
+        };
+        // 1 s to the first repeat, and the hook got it 1 s late.
+        let late = Duration::from_secs(2);
+        let d = key_at(&mut held_past_the_grab(), S, true, late);
+        assert_eq!(d, Decision::SWALLOW);
+        let after = Duration::from_millis(3001);
+        let d = key_at(&mut held_past_the_grab(), S, true, after);
+        assert_eq!(d, Decision::PASS);
+    }
+
+    #[test]
     fn a_lost_key_up_does_not_swallow_the_next_hotkey() {
         let mut s = caps_state();
         assert!(down(&mut s, CAPS).report.is_some());
@@ -555,9 +567,11 @@ mod tests {
         hotkey(&mut s);
         down(&mut s, S);
         s.grabbed.store(false, Ordering::Release);
-        let repeat = Duration::from_secs(10);
-        assert_eq!(key_at(&mut s, S, true, repeat), Decision::SWALLOW);
-        assert_eq!(key_at(&mut s, S, true, MINUTE), Decision::PASS);
+        // The hook got this one 1 s late. The next press is measured from it.
+        let late = Duration::from_secs(11);
+        assert_eq!(key_at(&mut s, S, true, late), Decision::SWALLOW);
+        let after = late + Duration::from_millis(12_001);
+        assert_eq!(key_at(&mut s, S, true, after), Decision::PASS);
         // Faster than usual changes nothing.
         s.set_slowest_repeat(Duration::ZERO);
         assert_eq!(s.repeats_within, REPEATS_WITHIN);
@@ -576,16 +590,47 @@ mod tests {
     }
 
     #[test]
-    fn a_swallowed_modifiers_lost_key_up_does_not_block_the_hotkey() {
+    fn a_swallowed_modifiers_lost_key_up_does_not_swallow_its_next_press() {
         let mut s = caps_state();
         down(&mut s, CAPS);
         up(&mut s, CAPS);
         down(&mut s, SHIFT); // Shift + a label, and Shift goes up unseen
         s.grabbed.store(false, Ordering::Release);
+        assert_eq!(key_at(&mut s, SHIFT, true, MINUTE), Decision::PASS);
+        assert_eq!(key_at(&mut s, SHIFT, false, MINUTE), Decision::PASS);
         let d = key_at(&mut s, CAPS, true, MINUTE);
         assert!(d.swallow && matches!(d.report, Some(HookEvent::Hotkey { .. })));
-        // If it was down all along, the app still doesn't see it go up.
+    }
+
+    #[test]
+    fn shift_held_long_after_the_grab_still_toggles_caps_lock() {
+        // D-014. Shift + a label, and Shift stays down: it's quiet, as the
+        // label's key went down after it.
+        let mut s = caps_state();
+        down(&mut s, CAPS);
+        up(&mut s, CAPS);
+        down(&mut s, SHIFT);
+        down(&mut s, S);
+        up(&mut s, S);
+        s.grabbed.store(false, Ordering::Release);
+        assert_eq!(key_at(&mut s, CAPS, true, MINUTE), Decision::PASS);
+        assert_eq!(key_at(&mut s, CAPS, false, MINUTE), Decision::PASS);
         assert_eq!(key_at(&mut s, SHIFT, false, MINUTE), Decision::SWALLOW);
+    }
+
+    #[test]
+    fn the_hotkeys_modifiers_held_long_after_the_grab_still_count() {
+        // Ctrl + Alt + Space ends the hints too, and Ctrl and Alt stay down
+        // until Space is pressed again.
+        let mut s = state();
+        hotkey(&mut s);
+        down(&mut s, CTRL);
+        down(&mut s, ALT);
+        down(&mut s, SPACE);
+        up(&mut s, SPACE);
+        s.grabbed.store(false, Ordering::Release);
+        let d = key_at(&mut s, SPACE, true, MINUTE);
+        assert!(d.swallow && matches!(d.report, Some(HookEvent::Hotkey { .. })));
     }
 
     #[test]
