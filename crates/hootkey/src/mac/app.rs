@@ -420,10 +420,16 @@ impl App {
     fn look_at_recording(&mut self) {
         self.follow_indicator();
         let (on, now) = (capture::allowed(), Instant::now());
-        if on != self.recording.on() {
+        let changed = on != self.recording.on();
+        if changed {
             tracing::info!(on, "Screen Recording");
         }
         self.recording = self.recording.told(on, now);
+        if changed && !on && !self.recording.look(now) {
+            tracing::warn!(
+                "macOS said that the screen can be captured, then refused a stream; vision stays off until the menu's Screen Recording line is used, or Hootkey restarts"
+            );
+        }
         if self.recording.look(now) && self.wants_recording() {
             // The answer is there by the next second.
             capture::look();
@@ -1058,6 +1064,9 @@ impl App {
     /// macOS, full-screen apps and vision's power. Once a minute the walks,
     /// the tap's and vision's numbers and the run record.
     fn tick(&mut self) {
+        // Before the state is copied: taking hints down changes it.
+        self.released();
+        self.tap_switched_off();
         let mut now = State {
             trusted: accessibility_trusted(),
             secure_input: secure_input(),
@@ -1075,8 +1084,6 @@ impl App {
             .running
             .as_ref()
             .is_some_and(|r| r.engine.parts().keyboard.state() == TapState::LostAccess);
-        self.released();
-        self.tap_switched_off();
         self.set_state(now);
         if lost || !now.trusted {
             if self.running.is_some() {
