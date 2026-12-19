@@ -25,6 +25,8 @@ pub mod mac;
 pub mod mock;
 mod pixels;
 pub mod rects;
+#[cfg(any(test, windows))]
+mod reopen;
 mod retry;
 mod switch;
 mod thread;

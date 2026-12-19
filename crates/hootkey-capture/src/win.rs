@@ -18,6 +18,10 @@
 //!   every 20 ms for half a second and then every 250 ms ([`crate::Retry`]),
 //!   through `E_ACCESSDENIED`. After an open, the first frame has no image,
 //!   and the first image is copied whole and reported all dirty.
+//! - **Device lost** (a GPU reset, a new driver), or the monitor is on another
+//!   adapter: the same tries make a new device and shadow. Each time a device
+//!   is made, the adapter and the output are looked up again, since a new
+//!   driver makes those known before it stale ([`crate::reopen`]).
 //! - **Closed** with the stream's [`crate::Switch`]: the duplication goes and
 //!   the device stays. **Parked**, the device and the shadow go too, and
 //!   readers have nothing to read until it opens again with a new device.
@@ -36,9 +40,11 @@ use hootkey_core::space::Image;
 use hootkey_core::{Monitor, MonitorId, Rect, Timestamp};
 use windows::Win32::Graphics::Direct2D::ID2D1Multithread;
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
-use windows::Win32::Graphics::Dxgi::{IDXGIAdapter1, IDXGIOutput, IDXGIOutputDuplication};
+use windows::Win32::Graphics::Dxgi::{IDXGIAdapter1, IDXGIOutputDuplication};
+use windows::core::HRESULT;
 
 use crate::rects::{Move, changed, clip, whole_image_pays};
+use crate::reopen::{self, Needs};
 use crate::{
     Capture, CaptureError, Frame, MonitorStream, PixelBuffer, PixelReader, Retry, ScreenCapture,
     Switch,
@@ -54,6 +60,10 @@ const MAP_WAIT: Duration = Duration::from_secs(1);
 
 fn os(what: &'static str) -> impl Fn(windows::core::Error) -> CaptureError {
     move |e| CaptureError::Os(format!("{what}: {e}"))
+}
+
+fn hex(code: HRESULT) -> String {
+    format!("{:#010x}", code.0)
 }
 
 /// A device Direct2D draws on as its owner has it now, and its lock.
@@ -136,6 +146,12 @@ impl ReadDevice {
     }
 }
 
+/// Where a monitor's top-left corner is on the desktop, which its output is
+/// found by.
+fn origin(m: &Monitor) -> (i32, i32) {
+    (m.origin.x as i32, m.origin.y as i32)
+}
+
 struct Target {
     monitor: Monitor,
     output: d3d::Output,
@@ -165,10 +181,10 @@ impl WinCapture {
         let mut outputs = d3d::outputs().map_err(os("listing outputs"))?;
         let mut targets = Vec::new();
         for m in monitors {
-            let at = (m.origin.x as i32, m.origin.y as i32);
+            let at = origin(m);
             let i = outputs
                 .iter()
-                .position(|o| (o.desktop.left, o.desktop.top) == at)
+                .position(|o| o.is_at(at))
                 .ok_or(CaptureError::UnknownMonitor(m.id))?;
             targets.push(Target {
                 monitor: m.clone(),
@@ -220,12 +236,7 @@ impl WinCapture {
     /// A stream of `monitor`, with a capture device of its own.
     pub fn open_stream(&self, monitor: MonitorId) -> Result<WinStream, CaptureError> {
         let t = self.target(monitor)?;
-        WinStream::new(
-            &t.monitor,
-            &t.output.adapter,
-            &t.output.output,
-            self.read_device(monitor)?,
-        )
+        WinStream::new(&t.monitor, t.output.clone(), self.read_device(monitor)?)
     }
 }
 
@@ -311,12 +322,68 @@ impl Dev {
     }
 }
 
+/// What a duplication that gave `e` needs to open, on a device that was
+/// `lost` or not, for an output whose listing is `current` or not.
+fn needs(e: &windows::core::Error, lost: bool, current: bool) -> Needs {
+    if lost {
+        Needs::Device
+    } else if current && d3d::passes(e) {
+        Needs::Time
+    } else {
+        Needs::Lookup
+    }
+}
+
+/// A monitor as a try to open its duplication needs it.
+struct Desktop {
+    monitor: MonitorId,
+    origin: (i32, i32),
+    /// For the shadow.
+    size: (u32, u32),
+}
+
+impl reopen::Source for Desktop {
+    type Place = d3d::Output;
+    type Device = Dev;
+    type Duplication = IDXGIOutputDuplication;
+    type Error = CaptureError;
+
+    fn find(&self) -> Result<d3d::Output, CaptureError> {
+        d3d::outputs()
+            .map_err(os("listing outputs"))?
+            .into_iter()
+            .find(|o| o.is_at(self.origin))
+            .ok_or(CaptureError::UnknownMonitor(self.monitor))
+    }
+
+    fn same_gpu(&self, a: &d3d::Output, b: &d3d::Output) -> bool {
+        a.shares_adapter(b)
+    }
+
+    fn device(&self, at: &d3d::Output) -> Result<Dev, CaptureError> {
+        Dev::new(&at.adapter, self.size)
+    }
+
+    fn duplicate(
+        &self,
+        at: &d3d::Output,
+        on: &Dev,
+    ) -> Result<IDXGIOutputDuplication, (CaptureError, Needs)> {
+        let device = &on.gpu.device;
+        d3d::duplicate(&at.output, device).map_err(|e| {
+            let needs = needs(&e, d3d::removed(device).is_some(), at.is_current());
+            (os("DuplicateOutput")(e), needs)
+        })
+    }
+}
+
 /// One monitor's Desktop Duplication and its shadow.
 pub struct WinStream {
     monitor: MonitorId,
-    adapter: IDXGIAdapter1,
-    output: IDXGIOutput,
-    /// `None` while parked.
+    origin: (i32, i32),
+    /// The monitor's adapter and output, as last looked up.
+    place: d3d::Output,
+    /// `None` while parked, and after a loss until a new one can be made.
     dev: Option<Dev>,
     /// The shadow's size: the newest image's.
     size: (u32, u32),
@@ -324,10 +391,13 @@ pub struct WinStream {
     image_at: Arc<AtomicU64>,
     published: Arc<ShadowState>,
     dup: Option<IDXGIOutputDuplication>,
-    /// While there is no duplication but should be.
+    /// While there is no duplication but should be, and until a new one has
+    /// given a frame or said that none came.
     retry: Option<Retry>,
     /// Whether access was lost, for the log line when it comes back.
     lost: bool,
+    /// Devices made in these tries, for the log.
+    made: u32,
     /// The next image is copied whole and reported all dirty.
     whole: bool,
     switch: Switch,
@@ -353,22 +423,21 @@ impl std::fmt::Debug for WinStream {
 impl WinStream {
     fn new(
         monitor: &Monitor,
-        adapter: &IDXGIAdapter1,
-        output: &IDXGIOutput,
+        place: d3d::Output,
         read_on: ReadDevice,
     ) -> Result<Self, CaptureError> {
-        let dev = Dev::new(adapter, monitor.size_px)?;
+        let dev = Dev::new(&place.adapter, monitor.size_px)?;
         // Opened once here, so an output that can't be duplicated at all
         // fails now rather than going quiet.
-        let (dup, retry) = match d3d::duplicate(output, &dev.gpu.device) {
+        let (dup, retry) = match d3d::duplicate(&place.output, &dev.gpu.device) {
             Ok(d) => (Some(d), None),
             Err(e) if d3d::passes(&e) => (None, Some(Retry::new(Instant::now()))),
             Err(e) => return Err(os("DuplicateOutput")(e)),
         };
         let mut s = Self {
             monitor: monitor.id,
-            adapter: adapter.clone(),
-            output: output.clone(),
+            origin: origin(monitor),
+            place,
             dev: Some(dev),
             size: monitor.size_px,
             generation: 0,
@@ -377,6 +446,7 @@ impl WinStream {
             dup,
             retry,
             lost: false,
+            made: 0,
             whole: true,
             switch: Switch::new(),
             read_on,
@@ -417,90 +487,114 @@ impl WinStream {
         }
     }
 
-    /// Opens the duplication if a try is due. True if it is open.
+    /// Opens the duplication if a try is due. True if it is open. Whether it
+    /// lasts, the first wait for a frame says ([`WinStream::answered`]).
     fn reopen(&mut self, now: Instant) -> bool {
         let mut retry = self.retry.unwrap_or_else(|| Retry::new(now));
         if !retry.due(now) {
             self.retry = Some(retry);
             return false;
         }
-        if self.dev.is_none() {
-            let start = Instant::now();
-            if let Err(e) = self.renew_device() {
-                tracing::warn!(monitor = self.monitor.0, "capture: {e}");
-                retry.failed(now);
-                self.retry = Some(retry);
-                return false;
-            }
-            tracing::info!(
-                monitor = self.monitor.0,
-                ms = start.elapsed().as_millis() as u64,
-                "capture made its device again"
-            );
-        }
-        let Some(dev) = &self.dev else {
-            return false;
+        let desktop = Desktop {
+            monitor: self.monitor,
+            origin: self.origin,
+            size: self.size,
         };
-        match d3d::duplicate(&self.output, &dev.gpu.device) {
+        let device = |dev: &Option<Dev>| dev.as_ref().map(|d| d.gpu.device.clone());
+        let before = device(&self.dev);
+        let opened = reopen::open(&desktop, &mut self.place, &mut self.dev);
+        let end = Instant::now();
+        if device(&self.dev) != before {
+            self.device_changed(before);
+        }
+        match opened {
             Ok(d) => {
-                if self.lost {
-                    tracing::info!(
-                        monitor = self.monitor.0,
-                        after_ms = retry.lost_for(now).as_millis() as u64,
-                        tries = retry.tries() + 1,
-                        "capture has access again"
-                    );
-                }
                 self.dup = Some(d);
-                self.retry = None;
-                self.lost = false;
+                self.retry = Some(retry);
                 self.whole = true;
                 true
             }
             Err(e) => {
-                if retry.tries() == 0 {
+                retry.failed(end);
+                if retry.gets_line(end) {
                     tracing::info!(
                         monitor = self.monitor.0,
-                        code = format!("{:#010x}", e.code().0),
-                        "capture can't open yet; trying again"
+                        tries = retry.tries(),
+                        device = self.dev.is_some(),
+                        "capture can't open yet, trying again: {e}"
                     );
                 }
-                if let Some(why) = self.dev.as_ref().and_then(|d| d3d::removed(&d.gpu.device)) {
-                    tracing::warn!(
-                        monitor = self.monitor.0,
-                        code = format!("{:#010x}", why.code().0),
-                        "the capture device was lost; making a new one"
-                    );
-                    if let Err(e) = self.renew_device() {
-                        tracing::warn!(monitor = self.monitor.0, "capture: {e}");
-                    }
-                }
-                retry.failed(now);
                 self.retry = Some(retry);
                 false
             }
         }
     }
 
-    fn renew_device(&mut self) -> Result<(), CaptureError> {
-        self.dev = Some(Dev::new(&self.adapter, self.size)?);
+    /// The duplication answered the wait that began at `asked`, with a frame
+    /// or with none: if it was just opened, the tries are over.
+    fn answered(&mut self, asked: Instant) {
+        let Some(retry) = self.retry.take() else {
+            return;
+        };
+        let after_ms = retry.lost_for(asked).as_millis() as u64;
+        if self.made > 0 {
+            tracing::info!(
+                monitor = self.monitor.0,
+                devices = self.made,
+                after_ms,
+                "capture made its device again"
+            );
+        }
+        if self.lost {
+            tracing::info!(
+                monitor = self.monitor.0,
+                after_ms,
+                tries = retry.tries() + 1,
+                "capture has access again"
+            );
+        }
+        self.lost = false;
+        self.made = 0;
+    }
+
+    /// A try let the device go that was there `before`, or made another, or
+    /// both: readers get the new shadow, if there is one.
+    fn device_changed(&mut self, before: Option<ID3D11Device>) {
+        // Once while the tries go on: a device can be lost again at each.
+        if self.made == 0
+            && let Some(why) = before.as_ref().and_then(d3d::removed)
+        {
+            tracing::warn!(
+                monitor = self.monitor.0,
+                code = hex(why.code()),
+                "the capture device was lost"
+            );
+        }
+        self.made += u32::from(self.dev.is_some());
         self.whole = true;
         self.publish();
-        Ok(())
     }
 
     /// Access is gone: drop the duplication and open it again.
     fn lose(&mut self, e: &windows::core::Error, now: Instant) {
         self.dup = None;
+        let mut retry = Retry::after_loss(self.retry.take(), now);
         if !self.lost {
             tracing::info!(
                 monitor = self.monitor.0,
-                code = format!("{:#010x}", e.code().0),
+                code = hex(e.code()),
                 "capture lost access; opening again"
+            );
+        } else if retry.gets_line(now) {
+            tracing::info!(
+                monitor = self.monitor.0,
+                code = hex(e.code()),
+                tries = retry.tries(),
+                "capture lost access again as soon as it opened"
             );
         }
         self.lost = true;
-        self.retry = Some(Retry::new(now));
+        self.retry = Some(retry);
     }
 
     /// Copies a held frame's changes into the shadow, and leaves them in
@@ -596,6 +690,7 @@ impl MonitorStream for WinStream {
                 }
                 self.retry = None;
                 self.lost = false;
+                self.made = 0;
                 if !self.switch.wait_change(capture, left) {
                     return Ok(None);
                 }
@@ -605,6 +700,9 @@ impl MonitorStream for WinStream {
                 if self.reopen(now) {
                     continue;
                 }
+                // The try may have taken long.
+                let now = Instant::now();
+                let left = deadline.saturating_duration_since(now);
                 if left.is_zero() {
                     return Ok(None);
                 }
@@ -617,12 +715,15 @@ impl MonitorStream for WinStream {
             // capture was closed.
             let ms = u32::try_from(left.min(crate::WAIT).as_millis()).unwrap_or(u32::MAX);
             let held = match d3d::acquire(&dup, ms) {
-                Ok(Some(h)) => h,
-                Ok(None) => return Ok(None),
+                Ok(h) => h,
                 Err(e) => {
-                    self.lose(&e, now);
+                    self.lose(&e, Instant::now());
                     continue;
                 }
+            };
+            self.answered(now);
+            let Some(held) = held else {
+                return Ok(None);
             };
             let taken = self.take(&held);
             // Released at once: the shadow has what it needs.
@@ -782,7 +883,51 @@ impl WinReader {
 
 #[cfg(test)]
 mod tests {
+    use windows::Win32::Foundation::{E_ACCESSDENIED, E_INVALIDARG};
+    use windows::Win32::Graphics::Dxgi::{
+        DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_UNSUPPORTED,
+    };
+
     use super::*;
+    use crate::reopen::Source;
+
+    #[test]
+    fn only_a_passing_failure_with_the_same_adapters_needs_no_lookup() {
+        let needs = |code: HRESULT, lost, current| needs(&code.into(), lost, current);
+        for code in [E_ACCESSDENIED, DXGI_ERROR_ACCESS_LOST] {
+            assert_eq!(needs(code, false, true), Needs::Time);
+            assert_eq!(needs(code, false, false), Needs::Lookup);
+        }
+        // A device on another adapter than the output's, a mode that can't
+        // be duplicated, and one nobody expects.
+        for code in [
+            E_INVALIDARG,
+            DXGI_ERROR_UNSUPPORTED,
+            DXGI_ERROR_DEVICE_REMOVED,
+        ] {
+            assert_eq!(needs(code, false, true), Needs::Lookup);
+        }
+        // A lock can hide a loss.
+        for code in [E_ACCESSDENIED, DXGI_ERROR_DEVICE_REMOVED] {
+            for current in [true, false] {
+                assert_eq!(needs(code, true, current), Needs::Device);
+            }
+        }
+    }
+
+    #[test]
+    fn a_monitor_that_is_not_there_is_not_found() {
+        let desktop = Desktop {
+            monitor: MonitorId(7),
+            origin: (-20_000, -20_000),
+            size: (8, 8),
+        };
+        let found = desktop.find().map(|o| o.adapter_index);
+        assert!(matches!(
+            found,
+            Err(CaptureError::UnknownMonitor(MonitorId(7)))
+        ));
+    }
 
     /// On the software adapter, so no screen is read: a reader of a shadow
     /// that holds `colour`s the test puts in it.

@@ -8,7 +8,7 @@
 )]
 
 use windows::Win32::Foundation::{
-    E_ACCESSDENIED, E_POINTER, HANDLE, HMODULE, RECT, WAIT_ABANDONED, WAIT_TIMEOUT,
+    E_ACCESSDENIED, E_POINTER, HANDLE, HMODULE, LUID, RECT, WAIT_ABANDONED, WAIT_TIMEOUT,
 };
 use windows::Win32::Graphics::Direct2D::ID2D1Multithread;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
@@ -34,12 +34,36 @@ use hootkey_core::{Point, Rect};
 
 use crate::rects::Move;
 
-/// An output attached to the desktop.
+/// An output attached to the desktop, as it was when listed. When the
+/// adapters change, as with a new driver, it has to be listed again.
+#[derive(Clone)]
 pub struct Output {
     pub adapter_index: u32,
     pub adapter: IDXGIAdapter1,
     pub output: IDXGIOutput,
     pub desktop: RECT,
+    /// The adapter's, if it told: no other adapter has it at the same time.
+    luid: Option<LUID>,
+    /// What listed it.
+    factory: IDXGIFactory1,
+}
+
+impl Output {
+    /// Whether its top-left corner is at `origin` on the desktop.
+    pub fn is_at(&self, origin: (i32, i32)) -> bool {
+        (self.desktop.left, self.desktop.top) == origin
+    }
+
+    /// Whether both are on the same adapter. False if one didn't tell.
+    pub fn shares_adapter(&self, other: &Self) -> bool {
+        self.luid.is_some() && self.luid == other.luid
+    }
+
+    /// Whether the adapters are still those it was listed with.
+    pub fn is_current(&self) -> bool {
+        // SAFETY: plain query on a live factory.
+        unsafe { self.factory.IsCurrent() }.as_bool()
+    }
 }
 
 /// The outputs attached to the desktop, on every adapter.
@@ -50,6 +74,8 @@ pub fn outputs() -> Result<Vec<Output>> {
     let mut a = 0;
     // SAFETY: plain enumeration; it fails past the last adapter.
     while let Ok(adapter) = unsafe { factory.EnumAdapters1(a) } {
+        // SAFETY: plain query.
+        let luid = unsafe { adapter.GetDesc1() }.ok().map(|d| d.AdapterLuid);
         let mut o = 0;
         // SAFETY: plain enumeration; it fails past the last output.
         while let Ok(output) = unsafe { adapter.EnumOutputs(o) } {
@@ -62,6 +88,8 @@ pub fn outputs() -> Result<Vec<Output>> {
                     adapter: adapter.clone(),
                     output,
                     desktop: desc.DesktopCoordinates,
+                    luid,
+                    factory: factory.clone(),
                 });
             }
             o += 1;
