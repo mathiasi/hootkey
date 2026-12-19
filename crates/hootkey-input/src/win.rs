@@ -41,7 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Owned, PCWSTR};
 
-use crate::grab::{GrabState, RawKey};
+use crate::grab::{Decision, GrabState, RawKey};
 use crate::scancode::{self, EXTENDED, ModifierKey};
 use crate::{
     HookEvent, Hotkey, InputError, InputInjector, KeyboardGrab, KeyboardLayout, MouseButton,
@@ -379,7 +379,7 @@ fn handle(k: &KBDLLHOOKSTRUCT) -> bool {
         return false;
     };
     let decision = ctx.state.on_key(RawKey { scan, down, at }, is_down);
-    if let Some(event) = decision.report {
+    if let Decision::Swallow(Some(event)) = decision {
         if matches!(event, HookEvent::Hotkey { .. }) {
             // The hotkey grabbed the keyboard: the mouse hook goes in once
             // this returns. Asked before the engine hears of it, so that its
@@ -393,10 +393,14 @@ fn handle(k: &KBDLLHOOKSTRUCT) -> bool {
         }
     }
     drop(hook);
-    if decision.disguise_release {
-        disguised_release(k);
+    match decision {
+        Decision::Pass => false,
+        Decision::Swallow(_) => true,
+        Decision::DisguiseRelease => {
+            disguised_release(k);
+            true
+        }
     }
-    decision.swallow
 }
 
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
