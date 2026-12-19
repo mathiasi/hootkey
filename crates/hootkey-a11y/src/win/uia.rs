@@ -113,6 +113,7 @@ impl Query {
             UIProperty::IsEnabled,
             UIProperty::IsControlElement,
             UIProperty::IsOffscreen,
+            UIProperty::IsScrollPatternAvailable,
         ]
         .into_iter()
         .chain(PATTERNS)
@@ -172,6 +173,9 @@ struct Read {
     /// A control element on screen, so one of the walk's. The others only
     /// hold those.
     walked: bool,
+    /// A page, or something that scrolls. UI Automation gives what is
+    /// inside one its whole frame, also the part that is scrolled away.
+    cuts: bool,
     /// The nearest element above it with an area, by index.
     parent: Option<usize>,
 }
@@ -193,6 +197,7 @@ impl Read {
             raw,
             control_type,
             walked,
+            cuts: control_type == control_type::DOCUMENT,
             parent,
         }
     }
@@ -234,6 +239,7 @@ fn settle(found: &[Read], window: ScreenRect, scale: f64) -> Vec<(RawElement, i3
         .map(|r| Place {
             parent: r.parent,
             tiny: clickable::is_tiny(&r.raw.bounds, scale),
+            cuts: r.cuts,
         })
         .collect();
     clickable::grow_tiny(&mut raw, &places, window);
@@ -275,7 +281,9 @@ fn read(el: &UIElement, parent: Option<usize>) -> Option<Read> {
         // the double hints (D-040).
         has_action: PATTERNS.iter().any(|&p| cached_bool(el, p)),
     };
-    Some(Read::new(raw, control_type, walked, parent))
+    let mut read = Read::new(raw, control_type, walked, parent);
+    read.cuts |= cached_bool(el, UIProperty::IsScrollPatternAvailable);
+    Some(read)
 }
 
 #[cfg(test)]
@@ -356,6 +364,20 @@ mod tests {
         assert_eq!(at(2.5), ScreenRect::new(84, 470, 139, 526));
         // Four pixels at 100% are four of the page's.
         assert_eq!(at(1.0), ScreenRect::new(81, 467, 84, 471));
+    }
+
+    #[test]
+    fn a_list_scrolled_partly_off_its_page_lends_no_box() {
+        use control_type::{CHECK_BOX, DOCUMENT, GROUP};
+        // As Chrome gives a list of eight with all but the last scrolled
+        // away: whole, from above the page.
+        let found = [
+            el(DOCUMENT, (21, 97, 978, 802), None),
+            only_holds(el(GROUP, (500, -73, 150, 200), Some(0))),
+            acts(el(CHECK_BOX, (499, 101, 1, 1), Some(1))),
+        ];
+        let walk = settle(&found, WINDOW, 1.0);
+        assert_eq!(walk[1].0.bounds, found[2].raw.bounds);
     }
 
     #[test]
