@@ -155,7 +155,7 @@ fn gate_cmd(mut args: Args) -> Result<ExitCode, String> {
         fixtures,
         turns,
         tolerance,
-    })?;
+    });
     println!("{}", out.summary);
     Ok(if out.pass {
         ExitCode::SUCCESS

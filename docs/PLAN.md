@@ -158,7 +158,8 @@ In `hootkey-core`, with unit tests.
 - **The CI gate** is the brief's 20%, but measured by building the base commit too and running both in turns on the same runner. Shared runners differ too much from one run to the next to compare with a stored number. Recall and extras on the fixtures are exact, and any drop in recall fails. Since 2026-12-18:
   - The base and this commit take turns to go first.
   - The time of a whole monitor is gated at 100% and at 150% on their own too, and a tile's search at p95 as well as p50. The p50 over both scales was always a 100% image's time.
-  - A gated time missing from either report fails, and so does a bench that fails. The gate is skipped only for a base whose report has another version.
+  - **Not the full 20%:** a search slower at one scale alone. The report has no search time per scale, and the p95 over both catches that only from about 30%.
+  - A gated time missing from either report fails, and so does a bench that fails. The gate is skipped only for a base whose report has another version. A fixture the base can't run goes in a pull request after the one that fixes it.
 
 ## Trait changes
 

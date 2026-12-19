@@ -10,8 +10,13 @@ use crate::pipeline::Times;
 use crate::score::Score;
 
 /// The JSON's version. The gate skips a base whose report has another, and
-/// fails on one it can't read or that lacks a gated time. So a change that
-/// renames a gated stage, or a field the gate reads, raises this.
+/// fails on one it can't read or that lacks a gated time.
+///
+/// So raise it in a change that renames a gated stage, or that renames any
+/// field of the report, gives it another type, or adds one without a
+/// `#[serde(default)]`: the gate reads the whole report, also what it
+/// doesn't use. A field added with a default needs no new version, and
+/// keeps the gate running on that change, if that change doesn't gate it too.
 pub const VERSION: u32 = 1;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

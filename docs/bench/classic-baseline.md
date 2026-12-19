@@ -27,7 +27,7 @@ Status, 2026-12-01: M2's step 3 is built and measured, looked at by eye in Bambu
 - **`hootkey-a11y::win::inspect`:** the provider's own window list and walk, public, so `collect` uses Hootkey's query instead of a copy.
 - **`hootkey-bench`:**
   - `run` puts every image of the fixtures or the corpus through what Hootkey will do (per tile: downscale, hash, search; then seams and merge), times each stage, and scores it. `--draw` writes pictures and each image's hints (positions and rules only); for the corpus they go into the git-ignored `corpus/local/`.
-  - `gate`, for CI: the base commit's bench and this one, built on the same runner and run in turns (5 each). It fails if searching a tile, or all tiles of a monitor, is more than 20% slower at p50, or if one target fewer is found.
+  - `gate`, for CI: the base commit's bench and this one, built on the same runner and run in turns (5 each). It fails if searching a tile, or all tiles of a monitor, is more than 20% slower at p50, or if one target fewer is found. That is how it was built; since 2026-12-18 it checks more ([PLAN.md](../PLAN.md), "Bench and fixtures").
   - `collect`, moved here from Spike F's tool with its rules (A, B, C and "clickable" flags per box): only when you run it, into `corpus/local/`, which has its own `.gitignore`. It never commits pixels.
   - `fixtures`, which turns the fixture pages' own truth into COCO with the same rules.
 - **Fixtures**, committed: two pages of our own, light and dark, at 100% and 150%, rendered in headless Chrome by `scripts/fixtures.ps1`: 8 images, 0.9 MB.

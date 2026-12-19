@@ -12,7 +12,11 @@
 //! the merge's hints. Recall on the fixtures is exact, so any drop counts.
 //!
 //! A base whose report has another [`report::VERSION`] can't be compared,
-//! and skips the gate. Any other failure of either bench fails it.
+//! and skips the gate. Any other failure of either bench fails it. That
+//! includes a base that can't run this commit's fixtures, which no version
+//! helps: a change that fixes the bench or the detector for a new fixture,
+//! or that renames a field of `annotations.json`, fails here however right
+//! it is. So the fix goes in first, and the fixture in a change after it.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -38,6 +42,16 @@ pub struct Options {
 pub struct Outcome {
     pub pass: bool,
     pub summary: String,
+}
+
+impl Outcome {
+    /// The reason goes in the summary: CI's job summary has nothing else.
+    fn failed(why: &str) -> Self {
+        Self {
+            pass: false,
+            summary: format!("Gate failed: {why}\n"),
+        }
+    }
 }
 
 /// Why a bench gave no report to compare.
@@ -92,7 +106,7 @@ fn parse(json: &[u8]) -> Result<Report, NoReport> {
     serde_json::from_slice(json).map_err(failed)
 }
 
-pub fn gate(o: &Options) -> Result<Outcome, String> {
+pub fn gate(o: &Options) -> Outcome {
     run(
         o.turns,
         o.tolerance,
@@ -107,28 +121,31 @@ fn run(
     tolerance: f64,
     mut base: impl FnMut() -> Result<Report, NoReport>,
     mut head: impl FnMut() -> Result<Report, NoReport>,
-) -> Result<Outcome, String> {
+) -> Outcome {
     let (mut bases, mut heads) = (Vec::new(), Vec::new());
     for turn in 0..turns.max(1).next_multiple_of(2) {
         let base_first = turn % 2 == 0;
         for is_base in [base_first, !base_first] {
             if !is_base {
-                heads.push(head().map_err(|e| e.message("head"))?);
+                match head() {
+                    Ok(r) => heads.push(r),
+                    Err(e) => return Outcome::failed(&e.message("head")),
+                }
                 continue;
             }
             match base() {
                 Ok(r) => bases.push(r),
                 Err(e @ NoReport::OtherVersion(_)) => {
-                    return Ok(Outcome {
+                    return Outcome {
                         pass: true,
                         summary: format!("Gate skipped: {}.\n", e.message("base")),
-                    });
+                    };
                 }
-                Err(e) => return Err(e.message("base")),
+                Err(e) => return Outcome::failed(&e.message("base")),
             }
         }
     }
-    Ok(compare(&bases, &heads, tolerance))
+    compare(&bases, &heads, tolerance)
 }
 
 /// The median over the turns, or none if a turn has no such time. One of
@@ -218,10 +235,7 @@ fn rows(base: &[Report], head: &[Report]) -> Vec<Row> {
 /// The verdict from both sides' reports, one per turn.
 pub fn compare(base: &[Report], head: &[Report], tolerance: f64) -> Outcome {
     let (Some(b), Some(h)) = (base.first(), head.first()) else {
-        return Outcome {
-            pass: false,
-            summary: "Gate failed: no reports.\n".into(),
-        };
+        return Outcome::failed("no reports.");
     };
     let mut s = String::new();
     let mut pass = true;
@@ -393,28 +407,37 @@ mod tests {
 
     #[test]
     fn a_base_bench_that_fails_fails_the_gate() {
+        // The summary says which bench failed, and why.
         let failed = || Err(NoReport::Failed("exit code: 1".into()));
-        assert!(run(2, 0.2, failed, || Ok(usual())).is_err());
-        assert!(run(2, 0.2, || Ok(usual()), failed).is_err());
+        let fails = |o: Outcome, why: &str| {
+            assert!(!o.pass && o.summary.starts_with(why), "{o:?}");
+        };
+        fails(
+            run(2, 0.2, failed, || Ok(usual())),
+            "Gate failed: the base commit's bench failed: exit code: 1",
+        );
+        fails(
+            run(2, 0.2, || Ok(usual()), failed),
+            "Gate failed: the head commit's bench failed: exit code: 1",
+        );
 
         let nowhere = std::env::temp_dir().join("hootkey-bench-no-such-program");
-        let err = gate(&Options {
+        let o = gate(&Options {
             base: nowhere.clone(),
             head: nowhere.clone(),
             fixtures: nowhere,
             turns: 2,
             tolerance: 0.2,
-        })
-        .unwrap_err();
-        assert!(err.contains("base commit's bench failed"), "{err}");
+        });
+        fails(o, "Gate failed: the base commit's bench failed: ");
     }
 
     #[test]
     fn only_a_base_of_another_version_skips_the_gate() {
         let old = || Err(NoReport::OtherVersion(0));
-        let o = run(2, 0.2, old, || Ok(usual())).unwrap();
+        let o = run(2, 0.2, old, || Ok(usual()));
         assert!(o.pass && o.summary.starts_with("Gate skipped"), "{o:?}");
-        assert!(run(2, 0.2, || Ok(usual()), old).is_err());
+        assert!(!run(2, 0.2, || Ok(usual()), old).pass);
     }
 
     #[test]
@@ -455,7 +478,7 @@ mod tests {
             o.push(side);
             Ok(report([slow * warm; 2], 8))
         };
-        let gate = |head: f64| run(5, 0.2, || bench('b', 1.0), || bench('h', head)).unwrap();
+        let gate = |head: f64| run(5, 0.2, || bench('b', 1.0), || bench('h', head));
         assert!(!gate(1.3).pass);
         // 5 turns are made 6, so each side goes first 3 times.
         assert_eq!(order.take(), "bhhbbhhbbhhb");
