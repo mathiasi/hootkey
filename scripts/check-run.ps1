@@ -300,12 +300,23 @@ function Log-Length {
         try { $fs.Length } finally { $fs.Dispose() }
     } catch { [long]0 }
 }
-function Log-Since([long]$offset) {
-    $fs = [IO.File]::Open($invokes, 'Open', 'Read', 'ReadWrite')
+function Read-From([string]$path, [long]$offset) {
+    $fs = [IO.File]::Open($path, 'Open', 'Read', 'ReadWrite')
     try {
         [void]$fs.Seek($offset, 'Begin')
         ([IO.StreamReader]::new($fs)).ReadToEnd()
     } finally { $fs.Dispose() }
+}
+# The lines since the log was $offset long. A full one is renamed to
+# invokes.1.jsonl, and the next line starts a new, shorter one.
+function Log-Since([long]$offset) {
+    if ((Log-Length) -ge $offset) { return Read-From $invokes $offset }
+    (Read-From ([IO.Path]::ChangeExtension($invokes, '1.jsonl')) $offset) + (Read-From $invokes 0)
+}
+# Whether it has got a line since it was $from long.
+function Log-Changed([long]$from) {
+    $length = Log-Length
+    $length -gt 0 -and $length -ne $from
 }
 
 # One invoke and its action on a target centred at (cx, cy), w × h physical
@@ -329,10 +340,10 @@ function Invoke-Action([double]$cx, [double]$cy, [double]$w, [double]$h, [string
         Press $KEY_A
         if ($mod) { Key $mod $true }
         $keys++
-        $acted = [bool](Wait-Until 200 { $c = Cursor; $c.X -ne $sx -or $c.Y -ne $sy -or (Log-Length) -gt $from })
+        $acted = [bool](Wait-Until 200 { $c = Cursor; $c.X -ne $sx -or $c.Y -ne $sy -or (Log-Changed $from) })
     }
     if (-not $acted) { Press $ESC }
-    [void](Wait-Until 1500 { (Log-Length) -gt $from })
+    [void](Wait-Until 1500 { Log-Changed $from })
     $line = @((Log-Since $from) -split "`n" | Where-Object { $_.Trim() }) | Select-Object -Last 1
     $landed = Cursor
     [pscustomobject]@{

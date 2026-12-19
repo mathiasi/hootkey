@@ -6,7 +6,8 @@
 //!                            (t2), watching a marker with Desktop
 //!                            Duplication, or ScreenCaptureKit on the Mac
 //!   hootkey report [file]    p50, p95 and max of each invoke step, from
-//!                            invokes.jsonl in the log folder by default
+//!                            invokes.1.jsonl and invokes.jsonl in the log
+//!                            folder, or from the given file alone
 //!   hootkey quit             asks the running Hootkey to quit
 //!
 //! On the Mac, `hootkey caps-lock-guard <file>` is the process the app
@@ -38,6 +39,8 @@ mod icons;
 mod instance;
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 mod invokes;
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+mod jsonl;
 #[cfg(any(windows, target_os = "macos"))]
 mod logging;
 #[cfg(target_os = "macos")]
@@ -68,7 +71,9 @@ const USAGE: &str = "\
 usage:
   hootkey                  run in the tray
   hootkey --measure        also log when hints are on screen (t2)
-  hootkey report [file]    p50, p95 and max of each invoke step
+  hootkey report [file]    p50, p95 and max of each invoke step, from
+                           invokes.1.jsonl (the older lines) and invokes.jsonl
+                           in the log folder, or from the given file alone
   hootkey quit             ask the running Hootkey to quit";
 
 /// Prints to the terminal Hootkey was started from, if there is one.
@@ -81,22 +86,24 @@ fn out(text: &str) {
 }
 
 fn report(file: Option<&String>) -> ExitCode {
-    let path = match (file, Paths::new()) {
-        (Some(f), _) => PathBuf::from(f),
-        (None, Some(p)) => p.invokes(),
+    let files = match (file, Paths::new()) {
+        (Some(f), _) => vec![PathBuf::from(f)],
+        (None, Some(p)) => vec![jsonl::older(&p.invokes()), p.invokes()],
         (None, None) => {
             out("no home folder, so no log folder; give the file");
             return ExitCode::FAILURE;
         }
     };
-    match std::fs::read_to_string(&path) {
-        Ok(text) => {
-            out(&format!("{}\n", path.display()));
-            out(&invokes::report(&text));
+    match jsonl::read(&files) {
+        Ok((found, text)) => {
+            for path in found {
+                out(&path.display().to_string());
+            }
+            out(&format!("\n{}", invokes::report(&text)));
             ExitCode::SUCCESS
         }
         Err(e) => {
-            out(&format!("{}: {e}", path.display()));
+            out(&e);
             ExitCode::FAILURE
         }
     }
