@@ -27,7 +27,7 @@ Status, 2026-12-01: M2's step 3 is built and measured, looked at by eye in Bambu
 - **`hootkey-a11y::win::inspect`:** the provider's own window list and walk, public, so `collect` uses Hootkey's query instead of a copy.
 - **`hootkey-bench`:**
   - `run` puts every image of the fixtures or the corpus through what Hootkey will do (per tile: downscale, hash, search; then seams and merge), times each stage, and scores it. `--draw` writes pictures and each image's hints (positions and rules only); for the corpus they go into the git-ignored `corpus/local/`.
-  - `gate`, for CI: the base commit's bench and this one, built on the same runner and run in turns (5 each). It fails if searching a tile, or all tiles of a monitor, is more than 20% slower at p50, or if one target fewer is found.
+  - `gate`, for CI: the base commit's bench and this one, built on the same runner and run in turns (5 each). It fails if searching a tile, or all tiles of a monitor, is more than 20% slower at p50, or if one target fewer is found. That is how it was built; since 2026-12-18 it checks more ([PLAN.md](../PLAN.md), "Bench and fixtures").
   - `collect`, moved here from Spike F's tool with its rules (A, B, C and "clickable" flags per box): only when you run it, into `corpus/local/`, which has its own `.gitignore`. It never commits pixels.
   - `fixtures`, which turns the fixture pages' own truth into COCO with the same rules.
 - **Fixtures**, committed: two pages of our own, light and dark, at 100% and 150%, rendered in headless Chrome by `scripts/fixtures.ps1`: 8 images, 0.9 MB.
@@ -40,6 +40,8 @@ Status, 2026-12-01: M2's step 3 is built and measured, looked at by eye in Bambu
 ## How it is scored
 
 From the plan: **recall** is the share of accessibility's targets with a detection's click point inside, and **extras** are detections whose click point is in no element. A target is an element M1 hints, smaller than a quarter of its window, at least half of it showing, and at least 6 logical px each way. An element is a target, or anything rule C counts as known. The threshold for showing a hint is 0.5.
+
+**Since 2026-12-18,** each detection after the first on the same element is an extra too. The numbers here are from before that. On the same detections, the 8 fixtures' 3 extras became 75, and the 3 among their hints in gaps became 43. Recall didn't change.
 
 Inside a gap, accessibility has no truth: rule C makes a gap of everything it knows nothing about. So the corpus gets two numbers per app:
 - **Recall as if blind:** the detector over whole windows, scored against what accessibility does report there. It says how much of an app's drawn controls these rules find, not what they find in its gaps.

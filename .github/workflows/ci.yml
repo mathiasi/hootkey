@@ -57,7 +57,7 @@ jobs:
       - name: Gate against the base commit
         if: github.event_name == 'pull_request'
         shell: bash
-        run: target/release/hootkey-bench gate --base ../base-target/release/hootkey-bench --turns 5 | tee -a "$GITHUB_STEP_SUMMARY"
+        run: target/release/hootkey-bench gate --base ../base-target/release/hootkey-bench --turns 6 | tee -a "$GITHUB_STEP_SUMMARY"
 
   deny:
     runs-on: ubuntu-24.04
