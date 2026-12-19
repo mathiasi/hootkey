@@ -1129,8 +1129,7 @@ impl TapContext {
         let flags = CGEvent::flags(Some(e)).0;
         let code = CGEvent::integer_value_field(Some(e), CGEventField::KeyboardEventKeycode);
         let code = u16::try_from(code).unwrap_or(u16::MAX);
-        // Caps Lock, while it's F18 (D-072), and the rest of a press that
-        // began then.
+        // Caps Lock's, or another key's: `on_f18` says which.
         let is_f18 = self.caps_toggle.is_some()
             && kind != CGEventType::FlagsChanged
             && code == macremap::KVK_F18;
@@ -1138,6 +1137,8 @@ impl TapContext {
             && CGEvent::integer_value_field(Some(e), CGEventField::KeyboardEventAutorepeat) != 0;
         // Before `caps_mapped`: a lift clears that, then counts.
         let lifts = self.caps_lifts.load(Ordering::Acquire);
+        // Caps Lock, while it's F18 (D-072), and the rest of a press that
+        // began then.
         let f18 = if is_f18 {
             let mapped = self.caps_mapped.load(Ordering::Acquire);
             let mut press = self.caps_press.get();
@@ -1736,8 +1737,12 @@ mod tests {
     /// swallows it.
     fn key(ctx: &TapContext, kind: CGEventType, code: u16, shift: bool, repeat: bool) -> bool {
         let e = CGEvent::new_keyboard_event(None, code, kind != CGEventType::KeyUp).unwrap();
-        let left_shift = mackeys::modifier(SHIFT).unwrap().device_flag;
-        let flags = if shift { left_shift } else { 0 };
+        let left_shift = mackeys::modifier(SHIFT).unwrap();
+        let flags = if shift {
+            left_shift.generic_flag | left_shift.device_flag
+        } else {
+            0
+        };
         CGEvent::set_flags(Some(&e), CGEventFlags(flags));
         let field = CGEventField::KeyboardEventAutorepeat;
         CGEvent::set_integer_value_field(Some(&e), field, i64::from(repeat));
