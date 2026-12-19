@@ -566,7 +566,9 @@ mod tests {
             let deadline = Timestamp::now().saturating_add(Duration::from_millis(20));
             let snapshot = a11y.snapshot(monitor.id, deadline);
             assert!(snapshot.is_ok(), "walking {walking}: {snapshot:?}");
-            assert!(start.elapsed() < Duration::from_secs(10));
+            // With room for a slow machine.
+            let took = start.elapsed();
+            assert!(took < Duration::from_secs(1), "walking {walking}: {took:?}");
         }
     }
 }

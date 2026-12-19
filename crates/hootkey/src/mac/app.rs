@@ -17,9 +17,10 @@
 //! watched at the busy pace at once.
 //!
 //! The accessibility worker is kept when the engine starts again after a
-//! reload or a display change, since a new one walks every window again
-//! and wakes Chrome's trees. Pausing, losing Accessibility and quitting end
-//! it, on a thread of its own: it takes up to the messaging timeout.
+//! reload, a display change or a panic of vision's, since a new one walks
+//! every window again and wakes Chrome's trees. Pausing, losing
+//! Accessibility, its own panic and quitting end it, on a thread of its own:
+//! it takes up to the messaging timeout.
 //!
 //! Vision needs Screen Recording, which is asked for once, and looked for
 //! while it may come on ([`recording`]). Without it the streams stay
@@ -1110,15 +1111,23 @@ impl App {
         }
     }
 
-    /// Restarts the hints if accessibility's worker or vision's panicked, or
-    /// has the menu bar say so ([`crate::workers`]).
+    /// Restarts the hints if accessibility's worker or a thread of vision's
+    /// panicked, or has the menu bar say so, and tries again after such a
+    /// restart failed ([`crate::workers`]).
     fn check_workers(&mut self) {
         let Some(r) = &mut self.running else {
+            let wanted = !self.state.paused && self.state.trusted;
+            if wanted && self.restarts.again(Instant::now()) {
+                tracing::info!("the restart after a worker's panic failed; trying again");
+                self.start(None);
+                self.restarts.ended(self.running.is_some());
+            }
             return;
         };
         let accessibility = r.a11y.worker_panicked();
-        let vision = r.vision.as_ref().is_some_and(Vision::worker_panicked);
+        let vision = r.vision.as_ref().is_some_and(Vision::thread_panicked);
         if !accessibility && !vision {
+            self.restarts.ended(true);
             return;
         }
         // A restart would take them down, and the rest of a label would go to
@@ -1135,6 +1144,7 @@ impl App {
                     "a worker panicked, as exits.jsonl says; restarting the hints"
                 );
                 self.restart();
+                self.restarts.ended(self.running.is_some());
             }
             Next::Show => {
                 if !r.worker_panicked {

@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! What an app does once accessibility's worker or vision's panicked. That
-//! ends the worker's thread alone: the hotkey still works, on what was found
-//! before, so hints go missing or end up out of place, and nothing says so.
+//! What an app does once accessibility's worker or a thread of vision's
+//! panicked. That ends the one thread alone: the hotkey still works, on what
+//! was found before, so hints go missing or end up out of place, and nothing
+//! says so.
 //!
 //! Each app looks for it once a minute and restarts the hints, as after a
 //! display change. A worker that panics each time would have them restart
 //! every minute, so within [`RESTART_GAP`] of such a restart the tray says it
 //! instead, and the next restart waits for the gap to pass.
+//!
+//! A restart can fail, and then there are no hints at all, where old ones
+//! still worked before it. Nobody asked for it, so it is tried again, as
+//! often as a worker that panics each time.
 
 #![forbid(unsafe_code)]
 
@@ -27,6 +32,8 @@ pub enum Next {
 #[derive(Debug, Default)]
 pub struct Restarts {
     last: Option<Instant>,
+    /// The last one failed, and nothing else has started the hints since.
+    failed: bool,
 }
 
 impl Restarts {
@@ -40,6 +47,18 @@ impl Restarts {
         }
         self.last = Some(now);
         Next::Restart
+    }
+
+    /// Whether the hints run, after a restart or at a later look.
+    pub fn ended(&mut self, running: bool) {
+        self.failed = !running;
+    }
+
+    /// The hints are off at `now`, though nothing keeps them off: whether to
+    /// start them again, as the restart for a panic failed and the gap since
+    /// has passed.
+    pub fn again(&mut self, now: Instant) -> bool {
+        self.failed && self.panicked(now) == Next::Restart
     }
 }
 
@@ -64,5 +83,23 @@ mod tests {
         let start = Instant::now();
         assert_eq!(restarts.panicked(start), Next::Restart);
         assert_eq!(restarts.panicked(start + RESTART_GAP), Next::Restart);
+    }
+
+    #[test]
+    fn a_restart_that_failed_is_tried_again_once_a_gap_until_the_hints_run() {
+        let mut restarts = Restarts::default();
+        let start = Instant::now();
+        let at = |m: u64| start + Duration::from_secs(60 * m);
+        assert!(!restarts.again(at(0)), "nothing panicked");
+        assert_eq!(restarts.panicked(at(0)), Next::Restart);
+        restarts.ended(false);
+        let mut tried = Vec::new();
+        for m in 1..60 {
+            if restarts.again(at(m)) {
+                tried.push(m);
+                restarts.ended(m == 30);
+            }
+        }
+        assert_eq!(tried, [10, 20, 30]);
     }
 }

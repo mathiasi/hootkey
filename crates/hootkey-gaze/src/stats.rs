@@ -17,7 +17,8 @@ pub struct Minute {
     pub faces: u32,
     /// Frames YuNet ran on.
     pub detections: u32,
-    /// Times the camera was lost, or a model failed on a frame.
+    /// Times the camera was lost, the models couldn't load, `gaze.json`
+    /// couldn't be read, or a model failed on a frame.
     pub errors: u32,
     /// Each frame's time on the gaze thread, ms: from the read's return to
     /// the estimate's publishing, models included.

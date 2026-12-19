@@ -532,6 +532,7 @@ impl App {
         self.watched.set(None);
         if let Some(mut r) = self.running.take() {
             let vision = r.vision.take();
+            let a11y = r.a11y.clone();
             drop(r);
             // The hook is gone. What it sent and wasn't handled yet belongs
             // to the engine just stopped, not to the next start's.
@@ -542,13 +543,18 @@ impl App {
             // Its capture threads take up to a second to end, which the main
             // thread shouldn't wait for. Its loop holds the accessibility
             // provider until then, so a start right after this runs beside
-            // the old provider for that long (D-059).
+            // the old provider for that long (D-059). A loop that panicked
+            // holds it no more, so it goes with it here: its end waits for
+            // its worker's UI Automation call.
             if let Some(v) = vision {
                 self.stopping.retain(|h| !h.is_finished());
                 let spawned = thread::Builder::new()
                     .name("hootkey-vision-stop".into())
-                    .spawn(move || drop(v));
-                // If it couldn't spawn, `v` was dropped here instead.
+                    .spawn(move || {
+                        drop(a11y);
+                        drop(v);
+                    });
+                // If it couldn't spawn, both were dropped here instead.
                 if let Ok(h) = spawned {
                     self.stopping.push(h);
                 }
@@ -895,15 +901,22 @@ impl App {
         vision::log_minute(v, g.composed, g.time);
     }
 
-    /// Restarts the hints if accessibility's worker or vision's panicked, or
-    /// has the tray say so ([`crate::workers`]).
+    /// Restarts the hints if accessibility's worker or a thread of vision's
+    /// panicked, or has the tray say so, and tries again after such a restart
+    /// failed ([`crate::workers`]).
     fn check_workers(&mut self) {
         let Some(r) = &mut self.running else {
+            if !self.paused && !self.locked && self.restarts.again(Instant::now()) {
+                tracing::info!("the restart after a worker's panic failed; trying again");
+                self.start();
+                self.restarts.ended(self.running.is_some());
+            }
             return;
         };
         let accessibility = r.a11y.worker_panicked();
-        let vision = r.vision.as_ref().is_some_and(Vision::worker_panicked);
+        let vision = r.vision.as_ref().is_some_and(Vision::thread_panicked);
         if !accessibility && !vision {
+            self.restarts.ended(true);
             return;
         }
         // A restart would take them down, and the rest of a label would go to
@@ -922,6 +935,7 @@ impl App {
                 );
                 self.stop();
                 self.start();
+                self.restarts.ended(self.running.is_some());
             }
             Next::Show => {
                 if !r.worker_panicked {

@@ -105,6 +105,8 @@ enum Feed {
     /// It ends by itself, as the Mac's may (`HeldStream`): its image goes,
     /// it tells its switch, and it waits on.
     End,
+    /// The capture thread panics.
+    Panic,
 }
 
 type Image = Arc<Mutex<Option<(Vec<u8>, Timestamp)>>>;
@@ -162,10 +164,14 @@ impl MonitorStream for FakeStream {
             return Ok(None);
         };
         let at = Timestamp::now();
-        let Feed::Frame { dirty, image } = feed else {
-            *lock(&self.image) = None;
-            self.switch.report_lost(at);
-            return Ok(None);
+        let (dirty, image) = match feed {
+            Feed::Frame { dirty, image } => (dirty, image),
+            Feed::End => {
+                *lock(&self.image) = None;
+                self.switch.report_lost(at);
+                return Ok(None);
+            }
+            Feed::Panic => panic!("the test's panic"),
         };
         if let Some(image) = image {
             *lock(&self.image) = Some((image, at));
@@ -1737,7 +1743,7 @@ fn after_the_worker_panicked_the_hotkey_gets_what_was_found_before_without_a_wai
     rig.frames(&mut frames, 1);
     let before = rig.hotkey();
     assert_eq!(before.boxes.len(), 24);
-    assert!(!rig.vision.worker_panicked());
+    assert!(!rig.vision.thread_panicked());
 
     // In the middle of the hotkey's answer, then before the next one. Either
     // would wait for `LONG`.
@@ -1751,7 +1757,7 @@ fn after_the_worker_panicked_the_hotkey_gets_what_was_found_before_without_a_wai
         assert_eq!(after.boxes, before.boxes);
         let r = after.refresh.unwrap();
         assert_eq!((r.wanted, r.late), (24, 24), "{r:?}");
-        assert!(until(|| rig.vision.worker_panicked()));
+        assert!(until(|| rig.vision.thread_panicked()));
     }
     assert!(
         start.elapsed() < LONG / 2,
@@ -1759,4 +1765,20 @@ fn after_the_worker_panicked_the_hotkey_gets_what_was_found_before_without_a_wai
     );
     // The second didn't raise it.
     assert_eq!(raises.counts(), (2, 2));
+}
+
+#[test]
+fn a_capture_thread_that_panicked_is_told_and_the_hotkey_still_answers() {
+    let rig = Rig::new(&[1, 2], false, MockA11y::new());
+    let mut frames = 0;
+    rig.first_image(1);
+    rig.first_image(2);
+    rig.frames(&mut frames, 2);
+    let before = rig.hotkey();
+    assert_eq!(before.boxes.len(), 24);
+    assert!(!rig.vision.thread_panicked());
+
+    rig.feeds[&MonitorId(1)].send(Feed::Panic).unwrap();
+    assert!(until(|| rig.vision.thread_panicked()));
+    assert_eq!(rig.hotkey().boxes, before.boxes);
 }

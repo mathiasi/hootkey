@@ -930,12 +930,14 @@ impl Vision {
         })
     }
 
-    /// Whether the worker's thread has ended, which before this is dropped
-    /// only a panic does. Nothing is read from then on: the hotkey gets what
-    /// was found before, without a wait. Only another [`Vision::start`]
-    /// reads again.
-    pub fn worker_panicked(&self) -> bool {
+    /// Whether the worker's thread or a capture thread has ended, which
+    /// before this is dropped only a panic does. From then on nothing is
+    /// read, or nothing new is seen of that thread's monitor: the hotkey gets
+    /// what was found before, without a wait. Only another [`Vision::start`]
+    /// mends it.
+    pub fn thread_panicked(&self) -> bool {
         self.worker.as_ref().is_some_and(JoinHandle::is_finished)
+            || self.threads.iter().any(CaptureThread::has_ended)
     }
 
     /// What the loop did since the last call.
