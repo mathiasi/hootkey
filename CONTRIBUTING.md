@@ -161,7 +161,7 @@ bash scripts/check-spdx.sh
 Releases are made by [release-please](https://github.com/googleapis/release-please) and [.github/workflows/release.yml](.github/workflows/release.yml) ([D-060](docs/decisions/2026-12-09-D-060.md)):
 
 1. Each merge to main updates a release PR, `chore(main): release <version>`, with the next version in `Cargo.toml` and `Cargo.lock` and its entry in `CHANGELOG.md`. Only `feat`, `fix` and `perf` changes start one. Before 1.0, `feat` bumps the minor version, and so does a breaking change.
-2. Merging the release PR tags `v<version>` and publishes the GitHub Release.
+2. Merging the release PR tags `v<version>` and publishes the GitHub Release. Before you do, check that [CodeQL](https://github.com/mathiasi/hootkey/actions/workflows/codeql.yml) has passed on main's newest commit, and that [code scanning](https://github.com/mathiasi/hootkey/security/code-scanning) has no open alerts. Pull requests don't get its Rust scan ([D-dv6q3](docs/decisions/2026-12-19-D-dv6q3.md)), and a run passes even when it finds something, so look at both.
 3. The workflow then builds and attaches:
    - `hootkey-<version>-windows-x64.zip`: `hootkey.exe`, unsigned.
    - `hootkey-<version>-macos-arm64.zip`: `Hootkey.app`, signed with the release certificate.
