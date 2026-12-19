@@ -66,6 +66,8 @@ impl Walker {
     /// clickable one has the box around it instead, where it can
     /// ([`crate::clickable::grow_tiny`]).
     pub fn walk(&self, key: isize) -> Result<Vec<(RawElement, i32)>, WalkError> {
-        self.0.walk_typed(desk::hwnd(key))
+        let window =
+            desk::window_rect(key).ok_or_else(|| WalkError::Failed("the window is gone".into()))?;
+        self.0.walk_typed(desk::hwnd(key), window)
     }
 }

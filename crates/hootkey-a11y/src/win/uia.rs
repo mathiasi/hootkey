@@ -28,6 +28,7 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::core::Interface;
 
+use super::desk;
 use crate::clickable::{self, Kind, Place, RawElement, control_type};
 use crate::geom::ScreenRect;
 
@@ -132,12 +133,21 @@ impl Query {
     /// Every on-screen control element of the window, as plain data, in
     /// tree order: each before those inside it. A tiny clickable one has
     /// the box around it instead, where it can ([`clickable::grow_tiny`]).
-    pub fn walk(&self, hwnd: HWND) -> Result<Vec<RawElement>, WalkError> {
-        Ok(self.walk_typed(hwnd)?.into_iter().map(|(e, _)| e).collect())
+    /// `window` is its frame, as `known` gets it.
+    pub fn walk(&self, hwnd: HWND, window: ScreenRect) -> Result<Vec<RawElement>, WalkError> {
+        Ok(self
+            .walk_typed(hwnd, window)?
+            .into_iter()
+            .map(|(e, _)| e)
+            .collect())
     }
 
     /// The same, each with its control type ID, for tools that record it.
-    pub fn walk_typed(&self, hwnd: HWND) -> Result<Vec<(RawElement, i32)>, WalkError> {
+    pub fn walk_typed(
+        &self,
+        hwnd: HWND,
+        window: ScreenRect,
+    ) -> Result<Vec<(RawElement, i32)>, WalkError> {
         let fail = |e: uiautomation::Error| {
             if e.code() == UIA_E_TIMEOUT as i32 {
                 WalkError::Timeout
@@ -151,7 +161,7 @@ impl Query {
             .map_err(fail)?;
         let root = root.build_updated_cache(&self.cache).map_err(fail)?;
         let found = flatten(root, read, cached_children).map_err(fail)?;
-        Ok(settle(&found))
+        Ok(settle(&found, window, desk::scale(hwnd)))
     }
 }
 
@@ -216,17 +226,14 @@ fn flatten<E>(
 }
 
 /// The walk: the elements that belong to it, the tiny ones among them
-/// grown to what holds them. The first is the window itself.
-fn settle(found: &[Read]) -> Vec<(RawElement, i32)> {
-    let window = found
-        .first()
-        .map_or_else(ScreenRect::default, |r| r.raw.bounds);
+/// grown to what holds them, in `window` on a display at `scale`.
+fn settle(found: &[Read], window: ScreenRect, scale: f64) -> Vec<(RawElement, i32)> {
     let mut raw: Vec<RawElement> = found.iter().map(|r| r.raw).collect();
     let places: Vec<Place> = found
         .iter()
         .map(|r| Place {
             parent: r.parent,
-            tiny: clickable::is_tiny(&r.raw.bounds),
+            tiny: clickable::is_tiny(&r.raw.bounds, scale),
         })
         .collect();
     clickable::grow_tiny(&mut raw, &places, window);
@@ -277,6 +284,8 @@ mod tests {
 
     use super::*;
 
+    const WINDOW: ScreenRect = ScreenRect::new(0, 0, 2500, 2250);
+
     fn el(
         control_type: i32,
         (left, top, w, h): (i32, i32, i32, i32),
@@ -317,7 +326,7 @@ mod tests {
 
     #[test]
     fn a_hidden_checkbox_takes_the_box_that_is_no_control_element() {
-        let walk = settle(&row());
+        let walk = settle(&row(), WINDOW, 1.0);
         let types: Vec<i32> = walk.iter().map(|(_, t)| *t).collect();
         assert_eq!(
             types,
@@ -336,11 +345,25 @@ mod tests {
     }
 
     #[test]
+    fn a_hidden_checkbox_on_a_250_percent_display_takes_its_box_too() {
+        use control_type::{CHECK_BOX, GROUP, PANE};
+        let found = [
+            el(PANE, (0, 0, 2500, 2250), None),
+            only_holds(el(GROUP, (84, 470, 55, 56), Some(0))),
+            acts(el(CHECK_BOX, (81, 467, 3, 4), Some(1))),
+        ];
+        let at = |scale| settle(&found, WINDOW, scale)[1].0.bounds;
+        assert_eq!(at(2.5), ScreenRect::new(84, 470, 139, 526));
+        // Four pixels at 100% are four of the page's.
+        assert_eq!(at(1.0), ScreenRect::new(81, 467, 84, 471));
+    }
+
+    #[test]
     fn a_button_that_is_no_control_element_is_no_rival() {
         let mut found = row();
         // Beside the checkbox, in its box, with an action.
         found[3] = only_holds(acts(el(control_type::BUTTON, (41, 186, 20, 23), Some(1))));
-        let walk = settle(&found);
+        let walk = settle(&found, WINDOW, 1.0);
         assert_eq!(walk.len(), 3);
         assert_eq!(walk[1].0.bounds, ScreenRect::new(41, 186, 63, 209));
     }
@@ -398,7 +421,7 @@ mod tests {
         let mut found = row();
         found[2].raw.bounds = ScreenRect::new(41, 186, 41, 186);
         assert_eq!(
-            settle(&found)[1].0.bounds,
+            settle(&found, WINDOW, 1.0)[1].0.bounds,
             ScreenRect::new(41, 186, 41, 186)
         );
     }
@@ -411,7 +434,10 @@ mod tests {
             acts(el(RADIO_BUTTON, (60, 673, 1, 2), Some(0))),
             acts(el(RADIO_BUTTON, (140, 673, 1, 2), Some(0))),
         ];
-        let bounds: Vec<ScreenRect> = settle(&found).iter().map(|(e, _)| e.bounds).collect();
+        let bounds: Vec<ScreenRect> = settle(&found, WINDOW, 1.0)
+            .iter()
+            .map(|(e, _)| e.bounds)
+            .collect();
         assert_eq!(bounds, [found[1].raw.bounds, found[2].raw.bounds]);
     }
 }

@@ -316,7 +316,8 @@ pub fn clickable(raw: &[RawElement], window: ScreenRect) -> Vec<Item> {
 /// An element whose own frame is smaller than this on both sides stands
 /// in for a control drawn elsewhere. Web pages hide a checkbox's input
 /// and draw their own; Chrome gives the hidden one a 1×1 frame at the
-/// drawn box's corner, and a click there misses it (M3 step 6).
+/// drawn box's corner, and a click there misses it (M3 step 6). In points
+/// on the Mac, and in pixels at 100% on Windows ([`is_tiny`]).
 pub const TINY: i32 = 4;
 /// How many elements up a tiny element's box may come from.
 pub const TINY_CLIMB: usize = 3;
@@ -331,10 +332,14 @@ pub struct Place {
     pub tiny: bool,
 }
 
-/// Whether an element's own frame is under [`TINY`] on both sides. One
-/// without an area isn't tiny: it isn't drawn at all.
-pub fn is_tiny(frame: &ScreenRect) -> bool {
-    !frame.is_empty() && frame.width() < i64::from(TINY) && frame.height() < i64::from(TINY)
+/// Whether an element's own frame is under [`TINY`] on both sides, at
+/// `scale` units of the frame to one at 100%: the display's scale on
+/// Windows, whose frames are in pixels, and 1 on the Mac. At 250% a hidden
+/// 1×1 input is up to 4 pixels a side. One without an area isn't tiny: it
+/// isn't drawn at all.
+pub fn is_tiny(frame: &ScreenRect, scale: f64) -> bool {
+    let limit = f64::from(TINY) * scale;
+    !frame.is_empty() && (frame.width() as f64) < limit && (frame.height() as f64) < limit
 }
 
 fn counts(e: &RawElement) -> bool {
@@ -342,10 +347,20 @@ fn counts(e: &RawElement) -> bool {
 }
 
 /// A control of its own that a tiny element mustn't take the place of:
-/// one with a role and an area, not a group that only has an action, such
-/// as a label.
+/// one with a role and an area, disabled or not, but not a group that only
+/// has an action, such as a label.
 fn rivals(e: &RawElement) -> bool {
-    e.enabled && !e.bounds.is_empty() && e.kind.role().is_some_and(|r| r != Role::Other)
+    !e.bounds.is_empty() && e.kind.role().is_some_and(|r| r != Role::Other)
+}
+
+/// Whether the element at `i` is somewhere inside the one at `holder`. An
+/// element's parent comes before it.
+fn is_below(places: &[Place], i: usize, holder: usize) -> bool {
+    let mut up = places.get(i).and_then(|p| p.parent);
+    while let Some(above) = up.filter(|&above| above > holder) {
+        up = places.get(above).and_then(|p| p.parent);
+    }
+    up == Some(holder)
 }
 
 /// `r` holds the point, give or take [`SAME_EDGE_PX`]: a page's hidden
@@ -357,15 +372,16 @@ fn holds(r: &ScreenRect, (x, y): (i32, i32)) -> bool {
 
 /// Gives each tiny clickable element the box of the nearest element above
 /// it, at most [`TINY_CLIMB`] up, that isn't tiny itself and holds the
-/// tiny one's centre, if that box holds no other control's centre
-/// ([`rivals`]). Elements on the way up and those holding the box don't
-/// count as others. The hint and the click then go to what the page drew:
+/// tiny one's centre, if no other control ([`rivals`]) is inside that
+/// element or has its centre in the box. The first matters for a list of
+/// hidden inputs: each can sit a point outside the box they share.
+/// Elements on the way up and those holding the box don't count as others. The hint and the click then go to what the page drew:
 /// a page that hides a checkbox's input usually draws the box in the
 /// label beside it, and the box holding both is the one to click (M3 step
 /// 6). A tiny element without such a box keeps its own.
 ///
-/// So does one whose box would be a quarter of `window` or more, which is
-/// no control's, but a page's or a canvas's. And so does a text field, a
+/// So does one whose box would be a quarter of `window` or more: that is
+/// mostly a page's or a canvas's, not a control's. And so does a text field, a
 /// text or a document: those are known at any size ([`crate::known`]). An
 /// app drawn on a canvas catches its keys in a hidden text field, and grown
 /// to the canvas it would keep vision off all of it.
@@ -392,10 +408,11 @@ pub fn grow_tiny(raw: &mut [RawElement], places: &[Place], window: ScreenRect) {
                 continue;
             }
             let rival = raw.iter().enumerate().any(|(j, o)| {
+                let (x, y) = o.bounds.center();
                 rivals(o)
                     && !chain.contains(&j)
                     && !inside(&held, &o.bounds)
-                    && held.contains(o.bounds.center().0, o.bounds.center().1)
+                    && (held.contains(x, y) || is_below(places, j, a))
             });
             if !rival && held.area() < quarter {
                 grown.push((i, held));
@@ -797,11 +814,21 @@ mod tests {
 
     #[test]
     fn only_a_small_frame_with_an_area_is_tiny() {
-        assert!(is_tiny(&ScreenRect::new(40, 185, 41, 187)));
-        assert!(is_tiny(&ScreenRect::new(0, 0, 3, 3)));
-        assert!(!is_tiny(&ScreenRect::new(0, 0, 4, 3)));
-        assert!(!is_tiny(&ScreenRect::new(0, 0, 3, 4)));
-        assert!(!is_tiny(&ScreenRect::new(5, 5, 5, 5)));
+        assert!(is_tiny(&ScreenRect::new(40, 185, 41, 187), 1.0));
+        assert!(is_tiny(&ScreenRect::new(0, 0, 3, 3), 1.0));
+        assert!(!is_tiny(&ScreenRect::new(0, 0, 4, 3), 1.0));
+        assert!(!is_tiny(&ScreenRect::new(0, 0, 3, 4), 1.0));
+        assert!(!is_tiny(&ScreenRect::new(5, 5, 5, 5), 1.0));
+    }
+
+    #[test]
+    fn what_is_tiny_grows_with_the_displays_scale() {
+        // Chrome's hidden inputs at 250% and 400%.
+        assert!(is_tiny(&ScreenRect::new(0, 0, 3, 4), 2.5));
+        assert!(is_tiny(&ScreenRect::new(0, 0, 4, 5), 4.0));
+        assert!(!is_tiny(&ScreenRect::new(0, 0, 10, 10), 2.5));
+        assert!(!is_tiny(&ScreenRect::new(0, 0, 6, 6), 1.5));
+        assert!(!is_tiny(&ScreenRect::new(5, 5, 5, 5), 2.5));
     }
 
     #[test]
@@ -930,21 +957,89 @@ mod tests {
     #[test]
     fn a_hidden_text_field_leaves_the_canvas_around_it_to_vision() {
         for kind in [ct::EDIT, ct::TEXT, ct::DOCUMENT] {
+            // Under a quarter of the window, so its size doesn't stop it.
             let mut raw = [
-                el(ct::GROUP, 100, 100, 900, 700),
+                el(ct::GROUP, 100, 100, 500, 500),
                 with_action(el(kind, 100, 100, 101, 101)),
             ];
-            grow_tiny(
-                &mut raw,
-                &[place(None, false), place(Some(0), true)],
-                WINDOW,
-            );
+            let places = [place(None, false), place(Some(0), true)];
+            grow_tiny(&mut raw, &places, WINDOW);
             assert_eq!(
                 crate::known::known(&raw, WINDOW),
                 [ScreenRect::new(100, 100, 101, 101)],
                 "{kind}"
             );
         }
+    }
+
+    /// Hidden inputs directly in one box, each followed by its label, which
+    /// is no control. The input sits a pixel up and left of the label.
+    fn inputs_in_one_box(labels: &[ScreenRect]) -> (Vec<RawElement>, Vec<Place>) {
+        let mut raw = vec![el(ct::GROUP, 41, 186, 341, 286)];
+        let mut places = vec![place(None, false)];
+        for l in labels {
+            raw.push(el(
+                ct::RADIO_BUTTON,
+                l.left - 1,
+                l.top - 1,
+                l.left,
+                l.top + 1,
+            ));
+            places.push(place(Some(0), true));
+            raw.push(el(ct::GROUP, l.left, l.top, l.right, l.bottom));
+            places.push(place(Some(0), false));
+        }
+        (raw, places)
+    }
+
+    #[test]
+    fn hidden_inputs_at_the_edge_of_the_box_they_share_keep_their_own() {
+        // A list, and two side by side, of which the first is outside the
+        // box and the second in it. None has padding around it.
+        let list = [186, 211, 236, 261].map(|top| ScreenRect::new(41, top, 341, top + 25));
+        let pair = [
+            ScreenRect::new(41, 186, 241, 286),
+            ScreenRect::new(241, 186, 341, 286),
+        ];
+        for labels in [&list[..], &pair[..]] {
+            let (mut raw, places) = inputs_in_one_box(labels);
+            let before = raw.clone();
+            grow_tiny(&mut raw, &places, WINDOW);
+            assert_eq!(raw, before);
+        }
+    }
+
+    #[test]
+    fn a_disabled_input_still_shares_the_box() {
+        let labels = [186, 236].map(|top| ScreenRect::new(61, top, 341, top + 50));
+        let (mut raw, places) = inputs_in_one_box(&labels);
+        raw[1].enabled = false;
+        let before = raw.clone();
+        grow_tiny(&mut raw, &places, WINDOW);
+        assert_eq!(raw, before);
+    }
+
+    #[test]
+    fn rows_that_touch_do_not_stop_each_other() {
+        // Each input in a box of its own, the second's input a pixel up and
+        // left of its box, so beside the first box's last row.
+        let mut raw = [
+            el(ct::GROUP, 0, 0, 1000, 800),
+            el(ct::GROUP, 41, 186, 63, 209),
+            el(ct::CHECK_BOX, 40, 185, 41, 187),
+            el(ct::GROUP, 41, 209, 63, 232),
+            el(ct::CHECK_BOX, 40, 208, 41, 210),
+        ];
+        let places = [
+            place(None, false),
+            place(Some(0), false),
+            place(Some(1), true),
+            place(Some(0), false),
+            place(Some(3), true),
+        ];
+        grow_tiny(&mut raw, &places, WINDOW);
+        assert_eq!(raw[2].bounds, raw[1].bounds);
+        assert_eq!(raw[4].bounds, raw[3].bounds);
     }
 
     #[test]

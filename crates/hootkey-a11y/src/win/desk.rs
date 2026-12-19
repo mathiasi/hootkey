@@ -12,10 +12,12 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetForegroundWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
-    IsWindow, IsWindowVisible, WS_EX_LAYERED, WS_EX_TRANSPARENT, WindowFromPoint,
+    IsWindow, IsWindowVisible, USER_DEFAULT_SCREEN_DPI, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+    WindowFromPoint,
 };
 use windows::core::{BOOL, Owned, PWSTR};
 
@@ -27,6 +29,16 @@ pub type Key = isize;
 
 pub fn hwnd(k: Key) -> HWND {
     HWND(k as *mut c_void)
+}
+
+/// The scale of the display a window is on, as the window sees it: 1.5 at
+/// 150%. 1 for one that has just gone.
+pub fn scale(window: HWND) -> f64 {
+    // SAFETY: a query by handle, 0 for one that isn't a window.
+    match unsafe { GetDpiForWindow(window) } {
+        0 => 1.0,
+        dpi => f64::from(dpi) / f64::from(USER_DEFAULT_SCREEN_DPI),
+    }
 }
 
 pub fn key(h: HWND) -> Key {
