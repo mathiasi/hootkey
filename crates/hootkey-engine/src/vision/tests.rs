@@ -1542,7 +1542,7 @@ fn at_points_gaps_are_in_the_monitors_pixels() {
 }
 
 #[test]
-fn at_points_a_copy_of_the_whole_image_says_nothing_of_what_tiles_cost() {
+fn at_points_a_copy_of_the_whole_image_or_an_opening_says_nothing_of_what_tiles_cost() {
     let rig = Rig::at_points(MockA11y::new());
     let start = Learned::new(Costs::default());
     // A worker of its own, told what its reads took.
@@ -1562,9 +1562,12 @@ fn at_points_a_copy_of_the_whole_image_says_nothing_of_what_tiles_cost() {
         found: Vec::new(),
     };
     let areas = nearest_first();
-    let mut learns = |n: usize| {
+    let mut learns = |n: usize, opened_first: bool| {
         worker.learned[0] = start;
         worker.buf.clear();
+        if opened_first {
+            worker.buf.set_opened_first();
+        }
         for a in &areas[..n] {
             worker.buf.push(*a);
         }
@@ -1572,8 +1575,10 @@ fn at_points_a_copy_of_the_whole_image_says_nothing_of_what_tiles_cost() {
         worker.learned[0] != start
     };
     // From 12 tiles on, three quarters of the image, a read copies all of it.
-    assert!(learns(11));
-    assert!(!learns(12));
+    assert!(learns(11, false));
+    assert!(!learns(12, false));
+    // Nor does a read that made a device first.
+    assert!(!learns(11, true));
 }
 
 #[test]

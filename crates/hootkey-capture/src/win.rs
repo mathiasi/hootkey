@@ -19,14 +19,17 @@
 //!   `AcquireNextFrame` gives: the duplication is dropped and opened again,
 //!   every 20 ms for half a second and then every 250 ms ([`crate::Retry`]),
 //!   through `E_ACCESSDENIED`. After an open, the first frame has no image,
-//!   and the first image is copied whole and reported all dirty.
+//!   and the first image is copied whole and reported all dirty. After the
+//!   half second the monitor is looked up again at each try, in case the
+//!   output has gone stale without saying so.
 //! - **Device lost** (a GPU reset, a new driver), or the monitor is on another
 //!   adapter: the same tries make a new device and shadow. Each time a device
 //!   is made, the adapter and the output are looked up again, since a new
 //!   driver makes those known before it stale ([`crate::reopen`]).
 //! - **Closed** with the stream's [`crate::Switch`]: the duplication goes and
-//!   the device stays. **Parked**, the device and the shadow go too, and
-//!   readers have nothing to read until it opens again with a new device.
+//!   the device stays. **Parked**, the device and the shadow go too, with
+//!   what its readers had open, and they have nothing to read until it opens
+//!   again with a new device.
 //!
 //! Not handled: rotated monitors, whose image comes unrotated.
 
@@ -34,7 +37,7 @@ mod d3d;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -63,6 +66,10 @@ const MAP_WAIT: Duration = Duration::from_secs(1);
 
 fn os(what: &'static str) -> impl Fn(windows::core::Error) -> CaptureError {
     move |e| CaptureError::Os(format!("{what}: {e}"))
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn hex(code: HRESULT) -> String {
@@ -277,23 +284,49 @@ struct Published {
 }
 
 #[derive(Default)]
-struct ShadowState(Mutex<Option<Published>>);
+struct ShadowState {
+    now: Mutex<Option<Published>>,
+    /// What each reader has open of it.
+    readers: Mutex<Vec<Weak<Mutex<Open>>>>,
+}
 
 impl ShadowState {
     fn get(&self) -> Option<Published> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        lock(&self.now).clone()
     }
 
     fn set(&self, p: Published) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(p);
+        *lock(&self.now) = Some(p);
     }
 
-    /// No shadow to read: the stream let its device go.
+    /// No shadow to read: the stream let its device go. What the readers have
+    /// open goes too, as nobody may read until capture opens again, and a
+    /// device of their own would keep the driver's thread awake (D-037).
     fn clear(&self) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        *lock(&self.now) = None;
+        // Only now, so a read that still found the shadow is waited for, and
+        // any later one finds none.
+        lock(&self.readers).retain(|r| {
+            let Some(open) = r.upgrade() else {
+                return false;
+            };
+            *lock(&open) = Open::default();
+            true
+        });
+    }
+
+    /// A reader of `monitor`'s shadow that is given `device`.
+    fn reader(self: &Arc<Self>, monitor: MonitorId, device: ReadDevice) -> WinReader {
+        let open = Arc::default();
+        lock(&self.readers).push(Arc::downgrade(&open));
+        WinReader {
+            monitor,
+            device,
+            published: self.clone(),
+            open,
+            told: false,
+            areas: Vec::new(),
+        }
     }
 }
 
@@ -335,13 +368,11 @@ impl Dev {
 }
 
 /// What a duplication that gave `e` needs to open, on a device that was
-/// `lost` or not, for an output whose listing is `current` or not. `lasting`
-/// tries have failed for long enough that a failure which should pass may be
-/// a stale output's, so a lookup makes sure.
-fn needs(e: &windows::core::Error, lost: bool, current: bool, lasting: bool) -> Needs {
+/// `lost` or not, for an output whose listing is `current` or not.
+fn needs(e: &windows::core::Error, lost: bool, current: bool) -> Needs {
     if lost {
         Needs::Device
-    } else if current && !lasting && d3d::passes(e) {
+    } else if current && d3d::passes(e) {
         Needs::Time
     } else {
         Needs::Lookup
@@ -354,8 +385,6 @@ struct Desktop<'a> {
     spot: &'a d3d::Spot,
     /// For the shadow.
     size: (u32, u32),
-    /// Whether the tries have failed for a while ([`needs`]).
-    lasting: bool,
 }
 
 impl reopen::Source for Desktop<'_> {
@@ -387,12 +416,7 @@ impl reopen::Source for Desktop<'_> {
     ) -> Result<IDXGIOutputDuplication, (CaptureError, Needs)> {
         let device = &on.gpu.device;
         d3d::duplicate(&at.output, device).map_err(|e| {
-            let needs = needs(
-                &e,
-                d3d::removed(device).is_some(),
-                at.is_current(),
-                self.lasting,
-            );
+            let needs = needs(&e, d3d::removed(device).is_some(), at.is_current());
             (os("DuplicateOutput")(e), needs)
         })
     }
@@ -503,13 +527,7 @@ impl WinStream {
     /// A reader on `device` rather than the stream's own choice: for
     /// measuring one device against another.
     pub fn reader_on(&self, device: ReadDevice) -> WinReader {
-        WinReader {
-            device,
-            stand_in: None,
-            published: self.published.clone(),
-            opened: None,
-            areas: Vec::new(),
-        }
+        self.published.reader(self.monitor, device)
     }
 
     /// Opens the duplication if a try is due. True if it is open. Whether it
@@ -524,11 +542,10 @@ impl WinStream {
             monitor: self.monitor,
             spot: &self.spot,
             size: self.size,
-            lasting: retry.lost_for(now) >= Retry::FAST_FOR,
         };
         let device = |dev: &Option<Dev>| dev.as_ref().map(|d| d.gpu.device.clone());
         let before = device(&self.dev);
-        let opened = reopen::open(&desktop, &mut self.place, &mut self.dev);
+        let opened = reopen::open(&desktop, &mut self.place, &mut self.dev, retry.lasting(now));
         let end = Instant::now();
         if device(&self.dev) != before {
             self.device_changed(before);
@@ -709,8 +726,8 @@ impl MonitorStream for WinStream {
                     tracing::debug!(monitor = self.monitor.0, "capture closed");
                 }
                 if capture == Capture::Parked && self.dev.take().is_some() {
-                    // Readers let their copy of the shadow go at their next
-                    // read, and the device goes with the last reference.
+                    // With what its readers have open, so that the device
+                    // goes with the last reference.
                     self.publish();
                     tracing::debug!(monitor = self.monitor.0, "capture let its device go");
                 }
@@ -785,73 +802,91 @@ struct Opened {
     image_at: Arc<AtomicU64>,
 }
 
+/// What a reader has open, which the stream lets go when it parks.
+#[derive(Default)]
+struct Open {
+    /// A device of the reader's own on the shadow's GPU, while the one it was
+    /// given doesn't serve there: after a new driver, the overlay can stay on
+    /// another GPU.
+    stand_in: Option<ReadDevice>,
+    shadow: Option<Opened>,
+}
+
+impl Open {
+    /// Has a device that serves for `p`: `given` if it does.
+    fn choose_device(&mut self, given: &ReadDevice, p: &Published) -> Result<(), CaptureError> {
+        if given.serves(p) {
+            self.stand_in = None;
+        } else if !self.stand_in.as_ref().is_some_and(|d| d.serves(p)) {
+            self.stand_in = None;
+            self.stand_in = Some(ReadDevice::own(&p.adapter)?);
+        }
+        Ok(())
+    }
+
+    /// The device to read on.
+    fn device<'a>(&'a self, given: &'a ReadDevice) -> &'a ReadDevice {
+        self.stand_in.as_ref().unwrap_or(given)
+    }
+}
+
 /// Reads one monitor's shadow on a [`ReadDevice`].
 pub struct WinReader {
+    monitor: MonitorId,
     /// The one it was given.
     device: ReadDevice,
-    /// One of its own on the shadow's GPU, while the given one doesn't serve
-    /// there: after a new driver, the overlay can stay on another GPU.
-    stand_in: Option<ReadDevice>,
     published: Arc<ShadowState>,
-    opened: Option<Opened>,
+    /// Locked for a whole read: the stream waits for it to let this go.
+    open: Arc<Mutex<Open>>,
+    /// Whether the log says that the given device is out of use.
+    told: bool,
     areas: Vec<Rect<Image>>,
 }
 
 impl std::fmt::Debug for WinReader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WinReader")
+            .field("monitor", &self.monitor)
             .field("device", &self.device)
-            .field("stand_in", &self.stand_in)
             .finish_non_exhaustive()
     }
 }
 
 impl WinReader {
-    /// The device it reads on now.
-    fn on(&self) -> &ReadDevice {
-        self.stand_in.as_ref().unwrap_or(&self.device)
-    }
-
-    /// Has a device that serves for `p`: the given one if it does.
-    fn choose_device(&mut self, p: &Published) -> Result<(), CaptureError> {
-        if self.device.serves(p) {
-            self.stand_in = None;
-        } else if !self.stand_in.as_ref().is_some_and(|d| d.serves(p)) {
-            self.stand_in = None;
-            self.stand_in = Some(ReadDevice::own(&p.adapter)?);
-            tracing::info!("the shadow is out of the reader's reach; reading on its own device");
-        }
-        Ok(())
-    }
-
     /// Opens the shadow as it is now on a device that can, if the shadow or
-    /// the given device is new.
-    fn open(&mut self) -> Result<(), CaptureError> {
+    /// the given device is new, or the last read failed.
+    fn open(&mut self, open: &mut Open, out: &mut PixelBuffer) -> Result<(), CaptureError> {
         if self.device.follow()? {
-            self.opened = None;
+            open.shadow = None;
         }
-        let Some(p) = self.published.get() else {
-            // The stream let its device go: so does this reader.
-            self.opened = None;
-            self.stand_in = None;
-            return Err(CaptureError::NoImage);
-        };
-        if self.opened.as_ref().map(|o| o.generation) != Some(p.generation) {
-            self.opened = None;
-            self.choose_device(&p)?;
-            let device = &self.on().gpu.device;
-            let (texture, keyed) =
-                d3d::open_shared(device, p.handle).map_err(os("opening the shadow"))?;
-            let staging = d3d::staging(device, p.size).map_err(os("the staging texture"))?;
-            self.opened = Some(Opened {
-                generation: p.generation,
-                texture,
-                keyed,
-                staging,
-                size: p.size,
-                image_at: p.image_at,
-            });
+        // `None` if the stream let its device go, and what was open with it.
+        let p = self.published.get().ok_or(CaptureError::NoImage)?;
+        if open.shadow.as_ref().map(|o| o.generation) == Some(p.generation) {
+            return Ok(());
         }
+        open.shadow = None;
+        out.set_opened_first();
+        open.choose_device(&self.device, &p)?;
+        let device = &open.device(&self.device).gpu.device;
+        let (texture, keyed) =
+            d3d::open_shared(device, p.handle).map_err(os("opening the shadow"))?;
+        let staging = d3d::staging(device, p.size).map_err(os("the staging texture"))?;
+        open.shadow = Some(Opened {
+            generation: p.generation,
+            texture,
+            keyed,
+            staging,
+            size: p.size,
+            image_at: p.image_at,
+        });
+        let own = open.stand_in.is_some();
+        if own && !self.told {
+            tracing::info!(
+                monitor = self.monitor.0,
+                "the shadow is out of reach of the reader's device; reading on one of its own"
+            );
+        }
+        self.told = own;
         Ok(())
     }
 }
@@ -863,9 +898,16 @@ impl PixelReader for WinReader {
         out: &mut PixelBuffer,
     ) -> Result<Timestamp, CaptureError> {
         out.clear();
+        let open = self.open.clone();
+        let mut open = lock(&open);
         let mut wanted = std::mem::take(&mut self.areas);
-        let result = self.read_into(areas, &mut wanted, out);
+        let result = self.read_into(&mut open, areas, &mut wanted, out);
         self.areas = wanted;
+        if matches!(result, Err(CaptureError::Os(_))) {
+            // Perhaps its device was lost, while the shadow's was not: the
+            // next read chooses again.
+            open.shadow = None;
+        }
         result
     }
 }
@@ -873,16 +915,17 @@ impl PixelReader for WinReader {
 impl WinReader {
     fn read_into(
         &mut self,
+        open: &mut Open,
         areas: &[Rect<Image>],
         wanted: &mut Vec<Rect<Image>>,
         out: &mut PixelBuffer,
     ) -> Result<Timestamp, CaptureError> {
-        self.open()?;
-        let o = self.opened.as_ref().ok_or(CaptureError::NoImage)?;
+        self.open(open, out)?;
+        let o = open.shadow.as_ref().ok_or(CaptureError::NoImage)?;
         wanted.clear();
         wanted.extend(areas.iter().filter_map(|a| clip(a, o.size)));
         let whole = whole_image_pays(wanted, o.size);
-        let on = self.on();
+        let on = open.device(&self.device);
         let (ctx, lock) = (&on.gpu.ctx, &on.lock);
         let at = {
             let _held = lock.enter();
@@ -944,7 +987,7 @@ mod tests {
 
     #[test]
     fn only_a_passing_failure_with_the_same_adapters_needs_no_lookup() {
-        let needs = |code: HRESULT, lost, current| needs(&code.into(), lost, current, false);
+        let needs = |code: HRESULT, lost, current| needs(&code.into(), lost, current);
         for code in [E_ACCESSDENIED, DXGI_ERROR_ACCESS_LOST] {
             assert_eq!(needs(code, false, true), Needs::Time);
             assert_eq!(needs(code, false, false), Needs::Lookup);
@@ -963,16 +1006,6 @@ mod tests {
             for current in [true, false] {
                 assert_eq!(needs(code, true, current), Needs::Device);
             }
-        }
-    }
-
-    /// A stale output could answer as a locked one does, for good.
-    #[test]
-    fn a_passing_failure_that_lasts_needs_a_lookup() {
-        for lasting in [false, true] {
-            let needs = |lost| needs(&E_ACCESSDENIED.into(), lost, true, lasting);
-            let expected = if lasting { Needs::Lookup } else { Needs::Time };
-            assert_eq!((needs(false), needs(true)), (expected, Needs::Device));
         }
     }
 
@@ -1020,7 +1053,6 @@ mod tests {
                 monitor: m.id,
                 spot: &d3d::Spot::of(m),
                 size: m.size_px,
-                lasting: false,
             };
             (
                 desktop.find().is_ok(),
@@ -1043,7 +1075,6 @@ mod tests {
             monitor: MonitorId(7),
             spot: &d3d::Spot::of(&monitor("gone", -20_000.0)),
             size: (8, 8),
-            lasting: false,
         };
         let found = desktop.find().map(|o| o.adapter_index);
         assert!(matches!(
@@ -1072,13 +1103,7 @@ mod tests {
             let rig = Self {
                 capture: Dev::new(&adapter, (8, 8)).unwrap(),
                 overlay,
-                reader: WinReader {
-                    device,
-                    stand_in: None,
-                    published: Arc::default(),
-                    opened: None,
-                    areas: Vec::new(),
-                },
+                reader: Arc::<ShadowState>::default().reader(MonitorId(7), device),
             };
             rig.publish(1, d3d::luid(&rig.capture.gpu.device));
             rig
@@ -1100,6 +1125,16 @@ mod tests {
             self.overlay.lock().unwrap().0.clone()
         }
 
+        /// The adapter's LUID, and one that is another's.
+        fn luids(&self) -> (Option<LUID>, Option<LUID>) {
+            let here = d3d::luid(&self.capture.gpu.device).unwrap();
+            let elsewhere = LUID {
+                LowPart: here.LowPart.wrapping_add(1),
+                ..here
+            };
+            (Some(here), Some(elsewhere))
+        }
+
         /// Whether a read gives what the shadow holds now, and the device it
         /// was read on.
         fn read(&mut self, colour: u8) -> (bool, ID3D11Device) {
@@ -1108,7 +1143,8 @@ mod tests {
             let areas = [Rect::at(2, 2, 3, 3)];
             self.reader.read(&areas, &mut out).unwrap();
             let same = out.get(0).unwrap().bgra.iter().all(|&b| b == colour);
-            (same, self.reader.on().gpu.device.clone())
+            let open = lock(&self.reader.open);
+            (same, open.device(&self.reader.device).gpu.device.clone())
         }
     }
 
@@ -1128,12 +1164,7 @@ mod tests {
     #[test]
     fn a_shadow_on_another_gpu_is_read_on_a_device_of_the_readers_own() {
         let mut rig = Rig::new();
-        let here = d3d::luid(&rig.capture.gpu.device);
-        let elsewhere = here.map(|l| LUID {
-            LowPart: l.LowPart.wrapping_add(1),
-            ..l
-        });
-        assert!(elsewhere.is_some() && here != elsewhere);
+        let (here, elsewhere) = rig.luids();
         let overlays = rig.overlays();
         assert!(rig.read(10) == (true, overlays.clone()));
 
@@ -1144,13 +1175,50 @@ mod tests {
 
         rig.publish(3, here);
         assert!(rig.read(40) == (true, overlays), "back on the overlay's");
-        assert!(rig.reader.stand_in.is_none());
+        assert!(lock(&rig.reader.open).stand_in.is_none());
+    }
 
-        rig.publish(4, elsewhere);
-        rig.read(50);
-        rig.reader.published.clear();
-        let read = rig.reader.read(&[], &mut PixelBuffer::default());
+    /// Nothing reads while it is parked, so it can't wait for a read.
+    #[test]
+    fn parking_lets_go_what_every_reader_has_open() {
+        let mut rig = Rig::new();
+        let shadow = rig.reader.published.clone();
+        let mut second = shadow.reader(MonitorId(7), rig.reader.device.clone());
+        drop(shadow.reader(MonitorId(7), rig.reader.device.clone()));
+        rig.publish(2, rig.luids().1);
+        rig.read(10);
+        second.read(&[], &mut PixelBuffer::default()).unwrap();
+        let open = [rig.reader.open.clone(), second.open.clone()];
+        let all = |f: fn(&Open) -> bool| open.iter().all(|o| f(&lock(o)));
+        assert!(all(|o| o.stand_in.is_some() && o.shadow.is_some()));
+
+        shadow.clear();
+        assert!(all(|o| o.stand_in.is_none() && o.shadow.is_none()));
+        assert_eq!(lock(&shadow.readers).len(), 2, "the dropped one is gone");
+        let read = second.read(&[], &mut PixelBuffer::default());
         assert!(matches!(read, Err(CaptureError::NoImage)));
-        assert!(rig.reader.stand_in.is_none(), "parked, it goes too");
+
+        rig.publish(3, rig.luids().0);
+        assert!(rig.read(20) == (true, rig.overlays()));
+    }
+
+    #[test]
+    fn a_failed_read_opens_the_shadow_again_and_says_so() {
+        let mut rig = Rig::new();
+        let areas = [Rect::at(2, 2, 3, 3)];
+        let mut out = PixelBuffer::default();
+        for opens in [true, false] {
+            rig.reader.read(&areas, &mut out).unwrap();
+            assert_eq!(out.opened_first(), opens);
+        }
+        // One that the CPU can't read.
+        if let Some(o) = &mut lock(&rig.reader.open).shadow {
+            o.staging = o.texture.clone();
+        }
+        let failed = rig.reader.read(&areas, &mut out);
+        assert!(matches!(failed, Err(CaptureError::Os(_))), "{failed:?}");
+        rig.reader.read(&areas, &mut out).unwrap();
+        assert!(out.opened_first());
+        assert!(rig.read(30) == (true, rig.overlays()));
     }
 }

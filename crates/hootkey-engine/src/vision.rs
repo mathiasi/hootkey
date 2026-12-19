@@ -1333,9 +1333,10 @@ impl Worker {
     }
 
     /// A read of `areas` on monitor `i` took `took`. One that copied the
-    /// whole image doesn't count: its time doesn't follow the tiles in it.
+    /// whole image doesn't count, as its time doesn't follow the tiles in it,
+    /// nor does one that opened the image first.
     fn timed(&mut self, i: usize, areas: &[Rect<Image>], took: Duration) {
-        if !whole_image_pays(areas, self.shared.monitors[i].image) {
+        if !self.buf.opened_first() && !whole_image_pays(areas, self.shared.monitors[i].image) {
             self.learned[i].read(self.buf.len(), took);
         }
     }

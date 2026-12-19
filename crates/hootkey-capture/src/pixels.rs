@@ -12,6 +12,7 @@ use hootkey_core::space::Image;
 pub struct PixelBuffer {
     bytes: Vec<u8>,
     parts: Vec<Part>,
+    opened_first: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -33,6 +34,7 @@ impl PixelBuffer {
     pub fn clear(&mut self) {
         self.bytes.clear();
         self.parts.clear();
+        self.opened_first = false;
     }
 
     pub fn len(&self) -> usize {
@@ -79,6 +81,17 @@ impl PixelBuffer {
         self.bytes.get_mut(at..at + stride)
     }
 
+    /// For backends: this read had to open the image before it could copy.
+    pub fn set_opened_first(&mut self) {
+        self.opened_first = true;
+    }
+
+    /// Whether the read opened the image first, perhaps on a new device. Its
+    /// time then says nothing of what the next one takes.
+    pub fn opened_first(&self) -> bool {
+        self.opened_first
+    }
+
     /// Bytes held, for the log.
     pub fn bytes(&self) -> usize {
         self.bytes.len()
@@ -119,7 +132,9 @@ mod tests {
     fn clearing_keeps_nothing() {
         let mut buf = PixelBuffer::default();
         buf.push(Rect::at(0, 0, 3, 3));
+        buf.set_opened_first();
         buf.clear();
+        assert!(!buf.opened_first());
         assert!(buf.is_empty());
         assert!(buf.get(0).is_none());
         assert_eq!(buf.bytes(), 0);
