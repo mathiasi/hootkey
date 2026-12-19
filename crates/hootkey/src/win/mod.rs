@@ -152,7 +152,7 @@ struct Running {
 struct VisionDown {
     tries: VisionTries,
     /// The try under way, on a thread of its own. It belongs to these hints:
-    /// [`App::stop`] has it end aside, so it never reaches the next ones.
+    /// [`App::stop`] lets it go, so it never reaches the next ones.
     trying: Option<JoinHandle<Result<Vision, String>>>,
 }
 
@@ -599,9 +599,8 @@ impl App {
             // provider until then, so a start right after this runs beside
             // the old provider for that long (D-059). A loop that panicked
             // holds it no more, so it goes with it here: its end waits for
-            // its worker's UI Automation call. A try to start vision that is
-            // under way holds the provider too, and what it comes to isn't
-            // the next start's.
+            // its worker's UI Automation call. A try to start vision holds the
+            // provider too, until it is done.
             if vision.is_some() || trying.is_some() {
                 self.stopping.retain(|h| !h.is_finished());
                 let spawned = thread::Builder::new()
@@ -609,7 +608,10 @@ impl App {
                     .spawn(move || {
                         drop(a11y);
                         drop(vision);
-                        drop(trying.map(JoinHandle::join));
+                        // Not joined: a GPU driver may keep it for long, and
+                        // quitting waits for this thread. One under way drops
+                        // what it comes to itself.
+                        drop(trying);
                     });
                 // If it couldn't spawn, they were dropped here instead.
                 if let Ok(h) = spawned {
@@ -653,8 +655,9 @@ impl App {
             }),
             None if down.tries.begin(now, wanted) => {
                 let measure = self.measure.then_some(&self.seen_tx);
-                // Parked until it is taken over: vision may be paused by then.
-                let start = VisionStart::new(&r.engine, &r.a11y, Capture::Parked, measure);
+                // Closed until it is taken over, as vision may be paused by
+                // then. Parked would let the devices go that it just made.
+                let start = VisionStart::new(&r.engine, &r.a11y, Capture::Closed, measure);
                 let spawned = thread::Builder::new()
                     .name("hootkey-vision-start".into())
                     .spawn(move || start.start());

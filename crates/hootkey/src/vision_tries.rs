@@ -52,7 +52,8 @@ impl VisionTries {
         begin
     }
 
-    /// The displays changed, whether or not they are the same ones now.
+    /// The displays changed, though they may be the same ones now. The app says
+    /// it for light and dark mode too, which reach it the same way.
     pub fn displays_changed(&mut self, now: Instant) {
         self.changed = true;
         self.due = now;
@@ -106,8 +107,10 @@ mod tests {
     #[test]
     fn the_waits_double_up_to_ten_minutes() {
         let start = Instant::now();
-        let (made, _) = failing(&mut VisionTries::new(start), start, 2500);
+        let (made, lines) = failing(&mut VisionTries::new(start), start, 2500);
         assert_eq!(made, [5, 15, 35, 75, 155, 315, 635, 1235, 1835, 2435]);
+        // The start with the hints had a line, so the first minute has none.
+        assert_eq!(lines, made[3..]);
     }
 
     #[test]
