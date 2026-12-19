@@ -1643,9 +1643,11 @@ fn calibrating_reads_the_camera_without_a_calibration() {
 #[test]
 fn calibrating_goes_through_the_trays_pause_but_not_the_lock() {
     let (gaze, control, world, _file) = start("calibrate-pause");
-    control.set_on(true);
+    // Paused before it is switched on: the other way round, the gaze thread
+    // may run in between and open the camera, once more than counted below.
     control.set_paused(true);
     control.set_input_idle(Duration::from_secs(600));
+    control.set_on(true);
     let (tx, rx) = channel();
     control.calibrate(tx);
     events(&rx, 2);
