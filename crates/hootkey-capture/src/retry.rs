@@ -60,10 +60,10 @@ impl Retry {
     /// there, so slow tries leave gaps too.
     pub fn failed(&mut self, now: Instant) {
         self.tries += 1;
-        let gap = if now.saturating_duration_since(self.lost) < Self::FAST_FOR {
-            Self::FAST
-        } else {
+        let gap = if self.lasting(now) {
             Self::SLOW
+        } else {
+            Self::FAST
         };
         self.next = now + gap;
     }
@@ -84,6 +84,12 @@ impl Retry {
     /// Tries that failed so far.
     pub fn tries(&self) -> u32 {
         self.tries
+    }
+
+    /// Whether the tries have gone on for longer than a passing failure
+    /// mostly lasts.
+    pub fn lasting(&self, now: Instant) -> bool {
+        self.lost_for(now) >= Self::FAST_FOR
     }
 
     /// Since access was lost.
@@ -153,6 +159,8 @@ mod tests {
         }
         assert_eq!((opened, r.tries()), (31, 31));
         assert_eq!(r.lost_for(at), at.duration_since(t0));
+        assert!(r.lasting(t0 + Retry::FAST_FOR), "they count as one loss");
+        assert!(!r.lasting(t0 + Retry::FAST_FOR - Retry::FAST));
     }
 
     #[test]
