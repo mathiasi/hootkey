@@ -136,10 +136,11 @@ impl Timing {
 }
 
 /// Which frames the models run on: one every period, on a schedule, so a
-/// 30 fps camera averages 5 a second too. The frame nearest to when one is
-/// due is taken, and keeps the schedule: at 7.5 fps, 133 and 267 ms after
-/// the last by turns. A camera set to no more than one frame a period
-/// isn't scheduled: each of its frames is taken, whatever its jitter.
+/// 30 fps camera averages 5 a second too. The first frame within half a
+/// frame's time of when one is due is taken, or within a quarter period if
+/// that is longer: at 7.5 fps, 133 and 267 ms after the last by turns. A
+/// camera set to no more than one frame a period isn't scheduled: each of
+/// its frames is taken, whatever its jitter.
 #[derive(Debug)]
 struct Cadence {
     every: Duration,
@@ -186,15 +187,17 @@ impl Cadence {
         }
         // The next is due a period after this one was. The frame after one
         // just too early is as late as that one was early, and a quarter
-        // period more is for jitter. A frame later than that starts the
-        // schedule anew from itself, so the frames after it don't come in
-        // a burst.
+        // period more is for jitter. A frame that needs some of that moves
+        // the schedule along: if it stayed halfway between two frames,
+        // jitter would pick the one before or after each due time. A frame
+        // later still starts the schedule anew from itself, so the frames
+        // after it don't come in a burst.
         let late = self.early + self.every / 4;
-        let from = match self.due {
-            Some(due) if now <= due + late => due,
-            _ => now,
-        };
-        self.due = Some(from + self.every);
+        let next = now + self.every;
+        self.due = Some(match self.due {
+            Some(due) if now <= due + late => (due + self.every).max(next - self.early),
+            _ => next,
+        });
         true
     }
 }

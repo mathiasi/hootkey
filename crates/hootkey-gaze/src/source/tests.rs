@@ -971,6 +971,45 @@ fn a_long_gap_between_frames_is_followed_by_no_burst() {
 }
 
 #[test]
+fn a_frame_up_to_half_a_frames_time_early_is_taken() {
+    // At 7.5 fps that is 67 ms, more than the quarter period.
+    let early = [0.0, 140.0];
+    assert_eq!(runs(Cadence::for_camera(EVERY, Some(7.5)), &early), early);
+    assert_eq!(runs(Cadence::for_camera(EVERY, Some(10.0)), &early), [0.0]);
+    // At 6 fps the quarter period alone gives about 4 runs a second. One
+    // frame in six is skipped, so a gap of 333 ms can't be avoided.
+    for seed in 0..4 {
+        let ran = runs(
+            Cadence::for_camera(EVERY, Some(6.0)),
+            &ten_seconds(6.0, 15.0, seed),
+        );
+        assert!((48..=52).contains(&ran.len()), "{seed}: {} runs", ran.len());
+    }
+}
+
+#[test]
+fn a_late_first_frame_doesnt_keep_the_schedule_between_two_frames() {
+    // At 10 fps a schedule half a frame off would have jitter pick the
+    // frame before or after each due time, with gaps of 100 to 300 ms.
+    for late in [30.0, 40.0, 50.0, 60.0, 70.0] {
+        for seed in 0..4 {
+            let mut frames = ten_seconds(10.0, 15.0, seed);
+            frames[0] += late;
+            let ran = runs(Cadence::for_camera(EVERY, Some(10.0)), &frames);
+            let gaps: Vec<f64> = ran.windows(2).map(|w| w[1] - w[0]).collect();
+            // The late frames among them move the schedule onto the frames,
+            // so they are few: half of all gaps if it stayed.
+            let uneven = gaps.iter().filter(|g| (**g - 200.0).abs() > 50.0);
+            let uneven = uneven.count();
+            assert!(
+                uneven * 4 <= gaps.len(),
+                "{late} ms late, {seed}: {uneven} in {gaps:.0?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn an_unplugged_camera_is_lost_until_it_is_back() {
     let (gaze, control, world, _file) = start("unplugged");
     control.set_on(true);
