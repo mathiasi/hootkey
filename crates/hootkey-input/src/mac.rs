@@ -174,9 +174,9 @@ pub fn secure_input() -> bool {
     unsafe { IsSecureEventInputEnabled() != 0 }
 }
 
-/// The time since the last input of any kind; none if the system's answer
+/// The system's time since the last input of any kind; none if its answer
 /// makes no sense, so that the Mac counts as in use.
-fn input_idle() -> Duration {
+fn system_idle() -> Duration {
     /// `kCGAnyInputEventType`.
     const ANY_INPUT: u32 = !0;
     let seconds = CGEventSource::seconds_since_last_event_type(
@@ -184,6 +184,13 @@ fn input_idle() -> Duration {
         CGEventType(ANY_INPUT),
     );
     Duration::try_from_secs_f64(seconds).unwrap_or_default()
+}
+
+/// How long since the last input: the `system`'s time, or since the tap's
+/// last key if that is shorter. The system doesn't count the keys that the
+/// tap swallows, so capture's idle rule counts Hootkey's use as well.
+fn input_idle(system: Duration, last_key: Option<Timestamp>, now: Timestamp) -> Duration {
+    last_key.map_or(system, |t| system.min(now.duration_since(t)))
 }
 
 /// The Mac key codes the system counts as down, of the ones a keyboard has.
@@ -250,6 +257,9 @@ struct Status {
     reenabled_unix_ms: AtomicU64,
     /// The keyboard type of the newest key event, or -1 before the first.
     keyboard_type: AtomicI64,
+    /// When the tap got its newest key event ([`Timestamp`]), or 0 before
+    /// the first.
+    last_key: AtomicU64,
     counts: Counts,
 }
 
@@ -260,7 +270,21 @@ impl Status {
             reenabled: AtomicU64::new(0),
             reenabled_unix_ms: AtomicU64::new(0),
             keyboard_type: AtomicI64::new(-1),
+            last_key: AtomicU64::new(0),
             counts: Counts::default(),
+        }
+    }
+
+    /// The tap got a key event.
+    fn got_key(&self, at: Timestamp) {
+        self.last_key.store(at.0.max(1), Ordering::Relaxed);
+    }
+
+    /// When it last did.
+    fn last_key(&self) -> Option<Timestamp> {
+        match self.last_key.load(Ordering::Relaxed) {
+            0 => None,
+            at => Some(Timestamp(at)),
         }
     }
 
@@ -903,7 +927,8 @@ fn watch(
     let mut looks = Looks::default();
     let mut failed = None;
     loop {
-        let wait = Looks::every(lock(remap).is_some(), input_idle());
+        let idle = input_idle(system_idle(), status.last_key(), Timestamp::now());
+        let wait = Looks::every(lock(remap).is_some(), idle);
         let Err(RecvTimeoutError::Timeout) = quit.recv_timeout(wait) else {
             return;
         };
@@ -1103,6 +1128,7 @@ impl TapContext {
     /// Runs one key event through `grab.rs`; true if it is swallowed.
     fn swallow(&self, kind: CGEventType, e: &CGEvent) -> bool {
         let at = Timestamp::now();
+        self.status.got_key(at);
         let age = self.age(e);
         if let Some(age) = age {
             self.status.counts.age(age);
@@ -1752,6 +1778,24 @@ mod tests {
         assert_eq!(Looks::every(true, Duration::from_secs(60)), slow);
         assert_eq!(Looks::every(false, Duration::ZERO), slow);
         assert_eq!(Looks::every(false, Duration::from_secs(60)), slow);
+    }
+
+    #[test]
+    fn a_key_the_tap_got_counts_as_input_when_the_system_did_not_count_it() {
+        let status = Status::new();
+        let now = Timestamp(100_000_000_000);
+        let idle = |system| input_idle(system, status.last_key(), now);
+        let (minute, half) = (Duration::from_secs(62), Duration::from_millis(500));
+        assert_eq!(idle(minute), minute, "no key yet");
+        status.got_key(Timestamp(98_000_000_000));
+        assert_eq!(idle(minute), Duration::from_secs(2), "a swallowed key");
+        assert_eq!(idle(half), half, "the mouse since");
+        status.got_key(Timestamp(0));
+        assert_eq!(
+            status.last_key(),
+            Some(Timestamp(1)),
+            "at the clock's start"
+        );
     }
 
     #[test]
