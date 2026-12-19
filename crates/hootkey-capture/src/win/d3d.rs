@@ -8,7 +8,7 @@
 )]
 
 use windows::Win32::Foundation::{
-    E_ACCESSDENIED, E_POINTER, HANDLE, HMODULE, RECT, WAIT_ABANDONED, WAIT_TIMEOUT,
+    E_ACCESSDENIED, E_POINTER, HANDLE, HMODULE, LUID, RECT, WAIT_ABANDONED, WAIT_TIMEOUT,
 };
 use windows::Win32::Graphics::Direct2D::ID2D1Multithread;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
@@ -23,23 +23,69 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SA
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
     DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_ERROR_WAS_STILL_DRAWING,
-    DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT, IDXGIAdapter1, IDXGIFactory1, IDXGIKeyedMutex,
-    IDXGIOutput, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
+    DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT, DXGI_OUTPUT_DESC, IDXGIAdapter1,
+    IDXGIFactory1, IDXGIKeyedMutex, IDXGIOutput, IDXGIOutput1, IDXGIOutput5,
+    IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::core::{Error, Interface, Result};
 
 use hootkey_core::space::Image;
-use hootkey_core::{Point, Rect};
+use hootkey_core::{Monitor, Point, Rect};
 
 use crate::rects::Move;
 
-/// An output attached to the desktop.
+/// Which monitor an output is: its device name, and where its top-left corner
+/// is on the desktop. The corner alone isn't enough, as mirrored monitors
+/// share one, and while displays change another monitor can be there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Spot {
+    name: String,
+    corner: (i32, i32),
+}
+
+impl Spot {
+    pub fn of(m: &Monitor) -> Self {
+        Self {
+            name: m.name.clone(),
+            corner: (m.origin.x as i32, m.origin.y as i32),
+        }
+    }
+
+    fn listed(desc: &DXGI_OUTPUT_DESC) -> Self {
+        let name = desc.DeviceName.split(|&c| c == 0).next();
+        Self {
+            name: String::from_utf16_lossy(name.unwrap_or_default()),
+            corner: (desc.DesktopCoordinates.left, desc.DesktopCoordinates.top),
+        }
+    }
+}
+
+/// An output attached to the desktop, as it was when listed. When the
+/// adapters change, as with a new driver, it has to be listed again.
+#[derive(Clone)]
 pub struct Output {
     pub adapter_index: u32,
     pub adapter: IDXGIAdapter1,
     pub output: IDXGIOutput,
-    pub desktop: RECT,
+    pub spot: Spot,
+    /// The adapter's, if it told: no other adapter has it at the same time.
+    luid: Option<LUID>,
+    /// What listed it.
+    factory: IDXGIFactory1,
+}
+
+impl Output {
+    /// Whether both are on the same adapter. False if one didn't tell.
+    pub fn shares_adapter(&self, other: &Self) -> bool {
+        self.luid.is_some() && self.luid == other.luid
+    }
+
+    /// Whether the adapters are still those it was listed with.
+    pub fn is_current(&self) -> bool {
+        // SAFETY: plain query on a live factory.
+        unsafe { self.factory.IsCurrent() }.as_bool()
+    }
 }
 
 /// The outputs attached to the desktop, on every adapter.
@@ -50,6 +96,8 @@ pub fn outputs() -> Result<Vec<Output>> {
     let mut a = 0;
     // SAFETY: plain enumeration; it fails past the last adapter.
     while let Ok(adapter) = unsafe { factory.EnumAdapters1(a) } {
+        // SAFETY: plain query.
+        let luid = unsafe { adapter.GetDesc1() }.ok().map(|d| d.AdapterLuid);
         let mut o = 0;
         // SAFETY: plain enumeration; it fails past the last output.
         while let Ok(output) = unsafe { adapter.EnumOutputs(o) } {
@@ -61,7 +109,9 @@ pub fn outputs() -> Result<Vec<Output>> {
                     adapter_index: a,
                     adapter: adapter.clone(),
                     output,
-                    desktop: desc.DesktopCoordinates,
+                    spot: Spot::listed(&desc),
+                    luid,
+                    factory: factory.clone(),
                 });
             }
             o += 1;

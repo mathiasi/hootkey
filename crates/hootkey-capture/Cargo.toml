@@ -73,6 +73,7 @@ windows = { workspace = true, features = [
 ] }
 
 # `overlay_reads`, the open check of D-034: reads against the overlay's drawing.
+# `win`'s tests also check that both crates list the same monitors.
 [target.'cfg(windows)'.dev-dependencies]
 hootkey-overlay.workspace = true
 windows = { workspace = true, features = ["Win32_System_Power"] }
