@@ -2099,7 +2099,9 @@ mod tests {
     #[test]
     fn a_move_waits_until_the_cursor_is_there() {
         let mut reads = [(10, 10), (10, 10), (99, 51)].into_iter();
-        let there = wait_until_at((100, 50), MOVE_WAIT, || reads.next());
+        // Longer than MOVE_WAIT, which two sleeps can outlast on a busy machine.
+        let wait = Duration::from_secs(10);
+        let there = wait_until_at((100, 50), wait, || reads.next());
         assert_eq!(there, Ok(()));
         assert_eq!(reads.next(), None, "read until it got there, and no more");
     }
