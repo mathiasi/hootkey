@@ -39,7 +39,7 @@ Not in this plan:
 | Holds | Nearly all cut off about 0.5 s after the page began to move, by a fault in the trial | As long as the key was held, up to 8.1 s |
 | Your verdict | "difficult to control" | Easier to control |
 
-- **The second try was short:** 83 s, with 7 tilts that scrolled (33.5 s in all) and 19 presses of J or K (6 s). Three more holds of the key alone moved nothing: they were the key going down before J, K or Esc. It shows that the tilt can be controlled. It doesn't show that it's better than the keys, or that it's comfortable for a day.
+- **The second try was short:** 83 s, with 7 tilts that scrolled (33.5 s in all) and 19 presses of J or K (6 s). Three more holds of the key alone moved nothing: two came before J or Esc, and the third ended without moving. It shows that the tilt can be controlled. It doesn't show that it's better than the keys, or that it's comfortable for a day.
 - **You tapped J and K.** 16 of the 19 presses were under 0.15 s and moved only 16–208 points. So a tap should move a useful step, not only what its length gives.
 - **Reading moves the head as much as a tilt does.** In [Spike O](../spikes/O-mac-headpose.md)'s passes, looking from the Dell's top to its bottom moved the pitch by 16° at the median, and 5.5° on the MacBook's display. With the trial's curve, 16° scrolls at about 390 points a second. This is the idea's main risk.
 - **A still head keeps still.** Worked out from the same passes, with the trial's filter and a dead zone of 5°: a head looking at one dot leaves the zone in 0.8% of the frames.
@@ -68,11 +68,11 @@ Not in this plan:
   - A key held back from the app isn't held back for ever. After events may have been lost, a key-down that isn't a repeat is a new press, so the next J isn't swallowed while waiting for a key-up that never comes.
 - **On Windows** the plan is the same, with two things to find out first. Neither is tried.
   - **Zoom.** A wheel event there can't say "no modifiers": apps look at the keyboard, so right Ctrl and a wheel would zoom. If Hootkey keeps the scroll key's own key-down from Windows, apps shouldn't see it. But then that key does nothing else, not even as Ctrl.
-  - **Points.** A wheel there counts in steps of 120 a line, and many apps scroll only by whole lines. So the steps and speeds in points need a meaning there.
+  - **Points.** A wheel there counts 120 a notch, which Windows turns into 3 lines by default, and many apps scroll only by whole lines. So the steps and speeds in points need a meaning there.
 
 ### Part B, the head
 
-- **Where the head is when the key goes down is the middle.** Back there it stands still, and letting go stops it at once. The middle is the median of the last second. Between holds gaze reads 5 frames a second, so that is about four frames; the trial had seven, in 0.7 s at 10 fps, and the 0.8% above was worked out at 10. Step 5 checks how steady the middle is.
+- **Where the head is when the key goes down is the middle.** Back there it stands still, and letting go stops it at once. The middle is the median of the last second. Between holds gaze reads 5 frames a second, so with frames arriving 0.16 s old that is about four. The trial had 5–6 at each hold's start, over 0.7 s at 10 fps, and the 0.8% above was worked out at 10. Step 5 checks how steady the middle is.
 - **The curve is the trial's:** nothing within 5°, then slowly rising to 2,000 points a second at 30°. That gives 80 at 10°, 320 at 15° and 720 at 20°.
 - **After J or K, the head is out** until the key is let go, so the two never mix. With no face for 0.6 s, it stops.
 - **The head comes from M4's gaze thread,** with the scroll's own, calmer filter. While the key is held, the thread reads every frame, 10 a second. The rest of the time it reads every other one, as decided (D-m94gc), so there is nothing extra to pay then ([D-m94gc](../decisions/2026-12-20-D-m94gc.md)).
@@ -123,7 +123,7 @@ Each step ends in commits that compile and pass CI on all three OSes.
 
 **Part B,** after M4's step 12, when the Mac app has the camera:
 
-5. **The head, behind its setting,** on the Mac.
+5. **The head, behind its setting,** on the Mac. With two checks: how steady the middle is at 5 frames a second, and whether a tilt changes the display gaze picks.
 6. **The three checks.** Any one of them can end Part B, and Part A stays as it is.
    - **Check 1, reading.** 10 minutes of a long article, scrolled only with the head. You say whether the page moved when you didn't mean it to. Beside it, a measured part: hold the key and read from the display's top to its bottom without meaning to scroll, 10 times on each display. That says how far the page goes by itself.
    - **Check 2, daily use.** Two weeks with both on. The tilt stays if at least a quarter of the second week's scrolling time is by the head (open question 4). Only holds that moved the page count, so pressing the key before J, K or a shortcut isn't head time.

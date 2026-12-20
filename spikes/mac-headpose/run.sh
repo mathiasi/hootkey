@@ -104,20 +104,21 @@ keep() {
 
 # For `scroll`: after Ctrl-C or a closed terminal, the app goes on, since
 # it isn't this shell's child. So it's told to end as Command and Esc end it,
-# and its log is kept once it has.
+# also if `open` is only starting it, and its log is kept once it has. `open
+# -W` lasts as long as the app does.
 stop_trial() {
-    local pid
-    pid="$(pgrep -f "$app/Contents/MacOS/mac-headpose")" || true
-    if [[ -n "$pid" ]]; then
+    local pid left=50
+    while ((left-- > 0)); do
+        pid="$(pgrep -f "$app/Contents/MacOS/mac-headpose")" || true
+        if [[ -z "$pid" ]] && ! { [[ -n "${trial:-}" ]] && kill -0 "$trial" 2>/dev/null; }; then
+            keep
+            return
+        fi
         # shellcheck disable=SC2086 # one ID a line
-        kill -TERM $pid 2>/dev/null || true
-        for _ in {1..50}; do
-            # shellcheck disable=SC2086
-            kill -0 $pid 2>/dev/null || break
-            sleep 0.1
-        done
-    fi
-    keep
+        [[ -z "$pid" ]] || kill -TERM $pid 2>/dev/null || true
+        sleep 0.1
+    done
+    echo "mac-headpose didn't end within 5 s; its log stays in $out" >&2
 }
 
 # step TEXT: waits until Next is clicked; Stop ends the run.

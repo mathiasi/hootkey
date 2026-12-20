@@ -533,6 +533,9 @@ pub fn scroll(o: &Opts) -> Result<(), String> {
     sum(&holds, "tilt", "Head tilt");
     sum(&holds, "keys", "J and K");
     if let Some(c) = check {
+        if tap::told_to_end() {
+            return Err("the check was stopped before its end".into());
+        }
         let (quit, wrong) = (shared.keys().quit(), c.wrong);
         println!(
             "{} Command and Esc ends it",
