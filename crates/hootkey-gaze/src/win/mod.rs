@@ -15,7 +15,7 @@ use thiserror::Error;
 use crate::calibration::{Calibration, Change, Check, calibrated_monitors};
 use crate::camera::{CameraError, CameraInfo, pick_camera};
 use crate::files::{ModelFiles, NotFound, search_dirs};
-use crate::follow::ModelError;
+use crate::follow::{ByPoints, ModelError};
 use crate::source::{Gaze, GazeConfig, Platform, Timing};
 
 mod camera;
@@ -113,11 +113,11 @@ impl WinPlatform {
 
 impl Platform for WinPlatform {
     type Camera = MfCamera;
-    type Models = OrtModels;
+    type Reader = ByPoints<OrtModels>;
 
-    fn cameras(&mut self) -> Result<Vec<CameraInfo>, CameraError> {
+    fn camera(&mut self, choice: &str) -> Result<Option<CameraInfo>, CameraError> {
         self.com()?;
-        camera::cameras()
+        Ok(pick_camera(&camera::cameras()?, choice).cloned())
     }
 
     fn open(&mut self, camera: &CameraInfo) -> Result<MfCamera, CameraError> {
@@ -125,8 +125,8 @@ impl Platform for WinPlatform {
         MfCamera::open(camera)
     }
 
-    fn load_models(&mut self) -> Result<OrtModels, ModelError> {
-        OrtModels::load(&self.files)
+    fn load_reader(&mut self) -> Result<Self::Reader, ModelError> {
+        OrtModels::load(&self.files).map(ByPoints::new)
     }
 
     fn monitor_device(&mut self, monitor: &Monitor) -> Option<String> {
@@ -159,11 +159,11 @@ mod tests {
         let choice = std::env::var("HOOTKEY_CAMERA")
             .unwrap_or_else(|_| GazeConfig::DEFAULT_CAMERA.to_owned());
         let mut p = WinPlatform::new(ModelFiles::in_dir(Path::new(&dir)));
-        let cameras = p.cameras().expect("the cameras are listed");
+        let cameras = camera::cameras().expect("the cameras are listed");
         let names: Vec<&str> = cameras.iter().map(|c| c.name.as_str()).collect();
         println!("cameras: {names:?}");
         let info = pick_camera(&cameras, &choice).expect("the camera").clone();
-        let mut models = p.load_models().expect("the models load");
+        let mut models = OrtModels::load(&p.files).expect("the models load");
         let opened = Instant::now();
         let mut cam = p.open(&info).expect("the camera opens");
         let open_ms = opened.elapsed().as_millis();

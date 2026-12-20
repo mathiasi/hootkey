@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The gaze thread (M4, "How it works"). It owns the camera: it reads a
-//! frame at 5 fps, finds the face and fits it ([`Follower`]), solves the
-//! head's pose ([`HeadPose`]), picks the monitor ([`Tracker`]) and
-//! publishes the estimate in a lock-free slot ([`Slot`]). Each frame is
-//! dropped when the next comes.
+//! frame at 5 fps, has the system read the head's pose in it
+//! ([`HeadReader`]), picks the monitor ([`Tracker`]) and publishes the
+//! estimate in a lock-free slot ([`Slot`]). Each frame is dropped when the
+//! next comes.
 //!
-//! The camera and the models come through [`Platform`], so this file has
-//! no system calls and is tested everywhere with fakes. `win` gives the
-//! real ones.
+//! The camera and what reads the head come through [`Platform`], so this
+//! file has no system calls and is tested everywhere with fakes. `win`
+//! gives the real ones.
 //!
 //! - **Off,** the default: the camera is never opened, and the models are
 //!   let go.
@@ -49,12 +49,10 @@ use std::time::{Duration, Instant};
 use hootkey_core::{Monitor, MonitorId, Timestamp};
 
 use crate::calibration::{CalibratedMonitor, Calibration, FileError, calibrated_monitor};
-use crate::camera::{Camera, CameraError, CameraInfo, pick_camera};
-use crate::face::{FaceShape, HeadPose};
+use crate::camera::{Camera, CameraError, CameraInfo};
 use crate::flow::CalibrationEvent;
-use crate::follow::{FaceModels, Follower, ModelError};
-use crate::frame::Frame;
-use crate::pose;
+use crate::follow::ModelError;
+use crate::pose::Pose;
 use crate::slot::Slot;
 use crate::stats::{Every, Minute};
 use crate::track::{Tracker, Tuning};
@@ -67,18 +65,41 @@ pub const HFOV_DEG: f64 = 60.0;
 /// What the gaze thread needs from the system.
 pub trait Platform {
     type Camera: Camera;
-    type Models: FaceModels;
+    type Reader: HeadReader<Self::Camera>;
 
-    /// The cameras the system lists now.
-    fn cameras(&mut self) -> Result<Vec<CameraInfo>, CameraError>;
+    /// The camera `choice` names, of those the system lists now. None if
+    /// none does.
+    fn camera(&mut self, choice: &str) -> Result<Option<CameraInfo>, CameraError>;
 
-    /// Opens a camera, at the format [`crate::camera::pick_format`] picks.
+    /// Opens a camera, at the size and rate gaze reads.
     fn open(&mut self, camera: &CameraInfo) -> Result<Self::Camera, CameraError>;
 
-    fn load_models(&mut self) -> Result<Self::Models, ModelError>;
+    /// Loads what reads the head. It is kept while gaze is on, also while
+    /// the camera is closed.
+    fn load_reader(&mut self) -> Result<Self::Reader, ModelError>;
 
     /// The monitor's stable device ID (D-068), or None if it has none.
     fn monitor_device(&mut self, monitor: &Monitor) -> Option<String>;
+}
+
+/// Reads the head in a camera's frames: on Windows [`ByPoints`], from a
+/// face model's 68 points.
+///
+/// [`ByPoints`]: crate::follow::ByPoints
+pub trait HeadReader<C: Camera> {
+    /// Whether the frame is whole. One that isn't is never read.
+    fn usable(&self, frame: &C::Frame<'_>) -> bool;
+
+    /// The head's pose in `frame`, its angles and its place; None with no
+    /// usable face. It may follow the face from the last frame it read.
+    fn read(&mut self, frame: &C::Frame<'_>) -> Result<Option<Pose>, ModelError>;
+
+    /// Whether the last read looked for a face in the whole frame, even if
+    /// it then failed. For the log.
+    fn searched(&self) -> bool;
+
+    /// Forgets the face: the next read looks for one afresh.
+    fn reset(&mut self);
 }
 
 /// The source's settings. Step 7's config fills them.
@@ -950,7 +971,7 @@ struct Worker<P: Platform> {
     shared: Arc<Shared>,
     config: GazeConfig,
     timing: Timing,
-    models: Option<P::Models>,
+    reader: Option<P::Reader>,
     retry: Backoff,
     minute: Minute,
     every: Every,
@@ -972,7 +993,7 @@ impl<P: Platform> Worker<P> {
             shared,
             config,
             timing,
-            models: None,
+            reader: None,
             retry: Backoff::new(timing.retry_first, timing.retry_max),
             minute: Minute::default(),
             every: Every::new(timing.log_every, Instant::now()),
@@ -992,7 +1013,7 @@ impl<P: Platform> Worker<P> {
             }
             match snap.want {
                 Want::Off => {
-                    self.models = None;
+                    self.reader = None;
                     self.retry.reset();
                     self.say(GazeStatus::Off, "the camera is switched off".into());
                     self.sleep(GazeStatus::Off, snap.generation, None);
@@ -1184,13 +1205,13 @@ impl<P: Platform> Worker<P> {
         monitors: &[Monitor],
         calibrating: Option<u64>,
     ) -> Ended {
-        let cameras = match self.platform.cameras() {
-            Ok(c) => c,
+        let camera = match self.platform.camera(&self.config.camera) {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                let why = CameraError::NotFound(self.config.camera.clone()).to_string();
+                return self.lost(calibrating, why);
+            }
             Err(e) => return self.lost(calibrating, format!("the cameras can't be listed: {e}")),
-        };
-        let Some(camera) = pick_camera(&cameras, &self.config.camera).cloned() else {
-            let why = CameraError::NotFound(self.config.camera.clone()).to_string();
-            return self.lost(calibrating, why);
         };
         let sink = match calibrating {
             Some(c) => {
@@ -1204,10 +1225,10 @@ impl<P: Platform> Worker<P> {
         };
         self.set_status(GazeStatus::Starting);
         self.shared.progress();
-        let mut models = match self.models.take() {
-            Some(m) => m,
-            None => match self.platform.load_models() {
-                Ok(m) => m,
+        let mut reader = match self.reader.take() {
+            Some(r) => r,
+            None => match self.platform.load_reader() {
+                Ok(r) => r,
                 Err(e) => {
                     return self.lost(calibrating, format!("the face models didn't load: {e}"));
                 }
@@ -1216,7 +1237,7 @@ impl<P: Platform> Worker<P> {
         // Off, a pause or new monitors while the models loaded: this try is
         // stale, and the camera isn't opened for it.
         if self.shared.generation() != generation {
-            self.models = Some(models);
+            self.reader = Some(reader);
             return Ended::Changed;
         }
         // A retry after Lost logs nothing of its own: the warning that
@@ -1241,7 +1262,7 @@ impl<P: Platform> Worker<P> {
                 if !retrying {
                     tracing::info!(state = "starting", "gaze: opening {}{purpose}", camera.name);
                 }
-                let ended = self.read(&mut cam, &mut models, &camera, generation, sink, opened);
+                let ended = self.read(&mut cam, &mut reader, &camera, generation, sink, opened);
                 // The state from now, not once the camera has closed.
                 match &ended {
                     Ended::Lost(why) | Ended::ModelsFailed(why) => {
@@ -1275,7 +1296,7 @@ impl<P: Platform> Worker<P> {
         };
         // Models that failed on every frame are loaded afresh next time.
         if !matches!(ended, Ended::ModelsFailed(_)) {
-            self.models = Some(models);
+            self.reader = Some(reader);
         }
         ended
     }
@@ -1283,14 +1304,14 @@ impl<P: Platform> Worker<P> {
     fn read(
         &mut self,
         camera: &mut P::Camera,
-        models: &mut P::Models,
+        reader: &mut P::Reader,
         info: &CameraInfo,
         mut generation: u64,
         mut sink: Sink,
         opened: Instant,
     ) -> Ended {
-        let mut follower = Follower::new();
-        let mut head: Option<((usize, usize), HeadPose)> = None;
+        // Nothing is followed from before the camera was closed.
+        reader.reset();
         let mut cadence = Cadence::for_camera(self.timing.frame_gap, camera.frame_rate());
         let mut first = true;
         let mut model_error_said = false;
@@ -1357,9 +1378,9 @@ impl<P: Platform> Worker<P> {
             let (asked_generation, asked_activation) =
                 *asked_in.get_or_insert((generation, self.activation));
             let stale = asked_generation != generation;
-            let read = camera.read(timeout, &mut |frame: &Frame<'_>| {
+            let read = camera.read(timeout, &mut |frame| {
                 delivered = true;
-                if frame.check().is_err() {
+                if !reader.usable(frame) {
                     // Refused, before the schedule: no estimate from it, no
                     // sample for a calibration, and the next frame finds the
                     // face afresh.
@@ -1369,10 +1390,7 @@ impl<P: Platform> Worker<P> {
                     if stale {
                         return;
                     }
-                    follower.reset();
-                    if let Some((_, h)) = head.as_mut() {
-                        h.reset();
-                    }
+                    reader.reset();
                     slot.clear();
                     return;
                 }
@@ -1388,28 +1406,13 @@ impl<P: Platform> Worker<P> {
                 }
                 let at = Timestamp::now();
                 let mut o = Outcome::default();
-                let size = (frame.width, frame.height);
-                if head.as_ref().is_none_or(|(s, _)| *s != size) {
-                    let cam = pose::Camera::from_hfov(size.0 as f64, size.1 as f64, HFOV_DEG);
-                    head = Some((size, HeadPose::new(FaceShape::GENERIC, cam)));
-                }
-                let found = follower.next(frame, models);
-                // YuNet may have run before the 3DMM failed.
-                o.detected = follower.detected();
-                let pose = match (found, head.as_mut()) {
-                    (Ok(Some(face)), Some((_, h))) => h.solve(&face.landmarks, face.face_box),
-                    (Err(e), _) => {
-                        o.model_failed = true;
-                        model_error = Some(e);
-                        None
-                    }
-                    _ => None,
-                };
-                if pose.is_none()
-                    && let Some((_, h)) = head.as_mut()
-                {
-                    h.reset();
-                }
+                let pose = reader.read(frame).unwrap_or_else(|e| {
+                    o.model_failed = true;
+                    model_error = Some(e);
+                    None
+                });
+                // The search may have run before a model failed.
+                o.detected = reader.searched();
                 o.face = pose.is_some();
                 match &mut sink {
                     Sink::Track(tracker) => {

@@ -9,7 +9,7 @@ use std::fmt;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use crate::frame::{Frame, PixelFormat};
+use crate::frame::PixelFormat;
 
 /// The size gaze reads at (D-063).
 pub const WIDTH: u32 = 640;
@@ -137,7 +137,10 @@ impl fmt::Display for CameraError {
 }
 
 /// An open camera. Dropping it closes it and lets the device go.
-pub trait Camera {
+pub trait Camera: 'static {
+    /// What a read lends: on Windows the pixels, as [`crate::frame::Frame`].
+    type Frame<'a>;
+
     /// Waits up to `timeout` for the next frame and lends it to `f`. False
     /// if no frame came: the read gave none, the time ran out, or the
     /// camera's [`Camera::waker`] ended the wait. A frame still on its way
@@ -146,7 +149,7 @@ pub trait Camera {
     fn read(
         &mut self,
         timeout: Duration,
-        f: &mut dyn FnMut(&Frame<'_>),
+        f: &mut dyn FnMut(&Self::Frame<'_>),
     ) -> Result<bool, CameraError>;
 
     /// Ends a read's wait from another thread, or the next read's if none

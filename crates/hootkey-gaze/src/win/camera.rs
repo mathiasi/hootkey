@@ -358,6 +358,8 @@ impl MfCamera {
 }
 
 impl Camera for MfCamera {
+    type Frame<'a> = Frame<'a>;
+
     fn frame_rate(&self) -> Option<f64> {
         Some(self.format.fps)
     }

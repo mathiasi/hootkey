@@ -14,11 +14,11 @@ use hootkey_core::GlobalPoint;
 
 use super::*;
 use crate::calibration::{CalibrationPoint, HeadSample, PointKind};
-use crate::camera::{Mailbox, Waited, Wake};
+use crate::camera::{Mailbox, Waited, Wake, pick_camera};
 use crate::detect::Detection;
 use crate::face::FaceBox;
-use crate::follow::Landmarks;
-use crate::frame::PixelFormat;
+use crate::follow::{ByPoints, FaceModels, Landmarks};
+use crate::frame::{Frame, PixelFormat};
 use crate::pose::{Angles, Pose};
 use crate::testing::landmarks;
 
@@ -113,16 +113,17 @@ struct FakeModels(Arc<World>);
 
 impl Platform for FakePlatform {
     type Camera = FakeCamera;
-    type Models = FakeModels;
+    type Reader = ByPoints<FakeModels>;
 
-    fn cameras(&mut self) -> Result<Vec<CameraInfo>, CameraError> {
+    fn camera(&mut self, choice: &str) -> Result<Option<CameraInfo>, CameraError> {
         if self.0.unplugged.load(Ordering::SeqCst) {
-            return Ok(vec![]);
+            return Ok(None);
         }
-        Ok(vec![CameraInfo {
+        let listed = [CameraInfo {
             id: CAMERA.into(),
             name: "HD Pro Webcam C920".into(),
-        }])
+        }];
+        Ok(pick_camera(&listed, choice).cloned())
     }
 
     fn open(&mut self, _: &CameraInfo) -> Result<FakeCamera, CameraError> {
@@ -152,12 +153,12 @@ impl Platform for FakePlatform {
         })
     }
 
-    fn load_models(&mut self) -> Result<FakeModels, ModelError> {
+    fn load_reader(&mut self) -> Result<ByPoints<FakeModels>, ModelError> {
         self.0.loads.fetch_add(1, Ordering::SeqCst);
         while self.0.load_gate.load(Ordering::SeqCst) {
             sleep(Duration::from_millis(2));
         }
-        Ok(FakeModels(Arc::clone(&self.0)))
+        Ok(ByPoints::new(FakeModels(Arc::clone(&self.0))))
     }
 
     /// None for a monitor whose name says it's unknown.
@@ -167,6 +168,8 @@ impl Platform for FakePlatform {
 }
 
 impl Camera for FakeCamera {
+    type Frame<'a> = Frame<'a>;
+
     fn read(
         &mut self,
         timeout: Duration,
