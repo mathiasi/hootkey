@@ -9,13 +9,13 @@ The choice was between two, both from Apple's Vision. Calibrated as you sit:
 | A face in 95% of the frames at every dot | met: 100% | met: 100% |
 | Separation of 2 or more in every pass | **missed in pass 1:** 1.85, then 2.17 and 2.45 | **missed in pass 1:** 1.76, then 2.44 and 2.48 |
 | Across passes, 95% right at the middle column | met: 99.9% (lowest pair of passes 99.8) | met: 99.0% (lowest 96.8) |
-| At most 3% of a core at 5 fps, the camera included | **missed:** 3.13% | met: 1.84% |
+| At most 3% of a core at 5 fps, the camera included | **at the bar:** 2.96%, or 3.16% by the slowest clock (under Method) | met: 1.78% |
 
 - **The missed separation is mostly how far the head turned,** not the noise in Vision's readings (under Separation). Windows' pick also got 1.93 and 1.84 in its only pass.
-- **The camera should run at 10 fps, with every other frame read.** That costs 1.92% against 1.84% with the camera at 5, and the frames are 0.11 s fresher.
-- **During a call it should stay under the bar too:** 2.72% with the camera at 1280×720 and 30 fps, as Chrome sets it. No call was running in that run.
+- **The camera should run at 10 fps, with every other frame read.** That costs 1.90% against 1.78% with the camera at 5, and the frames are 0.11 s fresher.
+- **During a call it should stay under the bar too:** 2.54% with the camera at 1280×720 and 30 fps, as Chrome sets it. No call was running in that run.
 - **The camera should be opened through CoreMediaIO, not AVFoundation.** AVFoundation runs Apple's hand-gesture recognition in our process, at 5–11% of a core. CoreMediaIO gives the same frames for 0.2–0.3%.
-- **Chrome and Hootkey can use the camera at once,** in either order. But the size and the rate belong to the camera, not to each app: if Hootkey sets them during a call, the call freezes for up to 2.5 s and then gets half its frames.
+- **Chrome and Hootkey can use the camera at once,** in either order. But the size and the rate belong to the camera, not to each app: if Hootkey sets them during a call, the call freezes for up to 2.5 s and then gets half its frames. Putting the settings back froze it again, for 1.5 s.
 
 The tool is `spikes/mac-headpose`. Build it with `scripts/mac-dev.sh exec bash scripts/mac-build.sh --bundle --release --manifest-path spikes/mac-headpose/Cargo.toml`, then run `spikes/mac-headpose/run.sh`, which lists its commands. `spikes/headpose`'s `analyse` reads the passes' logs of both systems.
 
@@ -32,8 +32,8 @@ The tool is `spikes/mac-headpose`. Build it with `scripts/mac-dev.sh exec bash s
 - **The pose assumes a camera that sees 60° across,** as Spike N did. The StreamCam wasn't calibrated.
 - **A pass** is Spike N's ([N-headpose.md](N-headpose.md)), with two displays: five dots on each, as you sit, leaning back and leaning in. 1.5 s to settle and 3 s of samples a dot: 30 dots, about 2 min 40 s.
 - **The analysis** is Spike N's too, with Hootkey's rule for picking a display: calibrated on the centre and the left and right edges, tested on all five points, the nearest display by Mahalanobis distance.
-- **Cost** is the process's cycles, as a share of a performance core while it is busy (3.0–3.2 GHz).
-- **Privacy:** frames stay in memory, and each is dropped when the next comes. There is no preview. The logs, in `spikes/mac-headpose/logs/` (git-ignored), hold numbers only: the face's box, Vision's points in it, the angles, the times, the dots, and the displays' sizes.
+- **Cost** is the process's cycles, as a share of one performance core at 3.2 GHz, the fastest this M1's ran. The tool divides by a clock it reads once before each run, and that was 2.99–3.17 GHz for the 60 s runs and 2.41 for live trial 3. So the tables here are put on one clock, and the tool's own printouts differ from them. By the slowest clock of the 60 s runs, every cost would be 7% higher.
+- **Privacy:** frames stay in memory, and each is dropped when the next comes. There is no preview. The logs, in `spikes/mac-headpose/logs/` (git-ignored), hold numbers: the face's box, Vision's points in it, the angles, the times, the dots, and the displays' sizes. The only names in them are the camera's and those of Apple's camera processes.
 
 The machine: a MacBook Air M1 on macOS 27.3. The main display is a Dell U2720Q (3008×1692 points), with the StreamCam on top. The MacBook's own display (1680×1050) is to its right and lower.
 
@@ -60,7 +60,7 @@ Passes 1–3 read 1,603, 1,604 and 801 frames, and have 898, 897 and 449 in thei
 
 ## Faces found
 
-Every candidate found a face in 100% of the sample frames, at every dot of every pass (n = 15–30 frames a dot). `vision`, `vision-pnp` and `follow-found` had a usable pose in all of them too. `follow-2` fell to 93.3% at one dot leaning in, in pass 2 and again in pass 3, so it misses M4's 95% if a usable pose is what counts. No second face was seen.
+Every candidate found a face in 100% of the sample frames, at every dot of every pass (n = 29–30 frames a dot, and 14–16 in pass 3). `vision`, `vision-pnp` and `follow-found` had a usable pose in all of them too. `follow-2` fell to 93.3% at three dots, all on the MacBook's display and leaning in: 28 of 30 frames at one in pass 2, and 14 of 15 at two in pass 3. So it misses M4's 95% if a usable pose is what counts, by one frame each time. No second face was seen.
 
 ## Steadiness
 
@@ -108,32 +108,33 @@ The Mahalanobis separation between the two displays, calibrated as you sit / on 
 
 - **Windows' models** had 95.0–96.6% at the middle column and 73–75% at the sides, with three monitors.
 - **Our pose needs the hit.** With yaw and pitch alone, the lowest pair of passes is 90.1%. Most misses were at the MacBook's centre while leaning back: down to 20% right, when calibrated on pass 3 and tested on pass 1.
+- **The hit helps there, but doesn't cure it.** 26 of its 33 misses at the middle column are at that same place: the MacBook's centre, leaning back. It is right on 67% of the frames there in two of the six pairs of passes, and on 80% in a third. `vision` has 2 misses in all, both there too.
 - **The side edges miss on about a quarter of the frames,** mostly at the Dell's right edge, read as the MacBook: 92% of the side misses for `follow-found` with the hit, and 78% for `vision`. A target there is where the head alone will pick the wrong display, as on Windows.
 - **Calibrated on all three postures,** `follow-found` with the hit gets 100.0% (99.8) at the middle column, and `vision` 100.0% (100.0).
-- **Calibrated on the short try** it did worse: 93–99% for `follow-found` with the hit, and 95.0–99.6% for `vision`. The try had one posture, hours earlier, with the head turned further. So a calibration from another sitting may do worse than the table says.
+- **Calibrated on the short try** it did worse: 93–99% for `follow-found` with the hit, and 95.0–99.6% for `vision`. The try had one posture, hours earlier. Why it did worse isn't known. So a calibration from another sitting may do worse than the table says.
 
 ## Cost
 
 **The whole process, 60 s, one setup at a time,** with a face in view and you working as usual. Camera, Vision and pose are in it. One run each:
 
-| Setup | % of a core | Its six 10 s parts | Frames' age when read, p50 | UVCAssistant beside it |
+| Setup | % of a core | Its six 10 s parts | Frames' age when read, p50 | UVCAssistant, % of any core's time |
 | --- | --- | --- | --- | --- |
-| follow-found, 5 fps | **1.84** | 1.72–2.02 | 269 ms | 4.3% |
-| follow-found, 10 fps | 3.46 | 3.19–3.66 | 142 ms | 5.2% |
-| follow-found, 5 fps, the camera at 30 | 2.98 | 2.63–3.66 | 54 ms | 10.2% |
-| follow-found, 5 fps, the camera at 10 | **1.92** | 1.86–2.05 | 161 ms | 5.3% |
-| follow-found, 5 fps, the camera at 1280×720 and 30 | 2.72 | 2.55–2.94 | 55 ms | 10.8% |
-| vision, 5 fps | 3.13 | 2.99–3.25 | 271 ms | 4.8% |
+| follow-found, 5 fps | 1.78 | 1.66–1.95 | 269 ms | 4.3 |
+| follow-found, 10 fps | 3.36 | 3.10–3.56 | 142 ms | 5.2 |
+| follow-found, 5 fps, the camera at 30 | 2.86 | 2.52–3.51 | 54 ms | 10.2 |
+| follow-found, 5 fps, the camera at 10 | **1.90** | 1.84–2.03 | 161 ms | 5.3 |
+| follow-found, 5 fps, the camera at 1280×720 and 30 | 2.54 | 2.38–2.75 | 55 ms | 10.8 |
+| vision, 5 fps | 2.96 | 2.83–3.07 | 271 ms | 4.8 |
 
-- **UVCAssistant is Apple's own process** for USB cameras. It isn't in M4's bar, but the battery pays for it: its share doubles with the camera at 30 fps.
-- **A slow camera gives old frames.** At 5 fps a frame is about 0.27 s old when it arrives. At 10 it is 0.16 s, for 0.08 points more in our process and one more in UVCAssistant. That's less than the runs' own 10 s parts differ by.
-- **The larger picture costs no more than the small one at the same rate:** 2.72% against 2.98% at 30 fps, one run each. What costs is the frames that arrive and are thrown away.
-- **`follow-2` and `vision-pnp` had no run of their own.** By the cost per frame below, about 2.6% and 4.4% at 5 fps. An estimate.
-- **Live trial 3 said 2.78% for follow-found,** from 8 s. The 60 s run replaces it.
+- **UVCAssistant is Apple's own process** for USB cameras. It isn't in M4's bar, but the battery pays for it: it works twice as long with the camera at 30 fps. Its column is time on any core, not cycles, so it can't be added to ours.
+- **A slow camera gives old frames.** At 5 fps a frame is about 0.27 s old when it arrives. At 10 it is 0.16 s, for 0.12 points more in our process. That's less than the runs' own 10 s parts differ by.
+- **The larger picture costs no more than the small one at the same rate:** 2.54% against 2.86% at 30 fps, one run each. What costs is the frames that arrive and are thrown away.
+- **`follow-2` and `vision-pnp` had no run of their own.** By the cost per frame below, about 2.5% and 4.2% at 5 fps. An estimate.
+- **Live trial 3 printed 2.78% for follow-found,** from 8 s and by its slow clock: 2.1% at 3.2 GHz. The 60 s run replaces it.
 
-**Per frame in the passes,** mean ms of one core: `vision` 5.4–5.8, `vision-pnp` 7.8–8.3, `follow-found` 3.0–3.4, `follow-2` 4.4–4.7.
+**Per frame in the passes,** mean ms of one core: `vision` 5.4–5.6, `vision-pnp` 7.7–7.9, `follow-found` 2.9–3.2, `follow-2` 4.4–4.5.
 
-**Opening the camera alone,** 5 s runs at 640×480 and 5 fps:
+**Opening the camera alone,** 5 s runs at 640×480 and 5 fps. These logs lack the clock, so the shares are as printed, and any of them may be too high, as live trial 3's were:
 
 | Through | % of a core | Runs |
 | --- | --- | --- |
@@ -146,14 +147,14 @@ Nearly all of AVFoundation's share was hand-gesture recognition for macOS's vide
 
 | Way | % of a core |
 | --- | --- |
-| Search on every frame, then points (`vision-pnp`) | 4.4–4.6 |
-| The same on the CPU / the GPU | 20.4 / 5.8 |
-| Choosing the Neural Engine, the background hint, one handler, a lower priority | 4.4–4.5: no gain |
-| A picture half the size | 4.8: no gain |
-| Search on every 10th frame | 2.5–2.9 |
-| `follow-2` | 2.6–2.75 |
+| Search on every frame, then points (`vision-pnp`) | 4.3–4.5 |
+| The same on the CPU / the GPU | 20.0 / 5.7 |
+| Choosing the Neural Engine, the background hint, one handler, a lower priority | 4.3–4.4: no gain |
+| A picture half the size | 4.7: no gain |
+| Search on every 10th frame | 2.4–2.8 |
+| `follow-2` | 2.5–2.7 |
 | `follow-found` | 1.6–1.8 |
-| Giving Vision its last points back | 1.3, but the points then stop following the pitch |
+| Giving Vision its last points back | 1.2, but the points then stop following the pitch |
 
 Two traps: after one request on the CPU, later ones in the same process ran there too. And frames read back to back cost less than half as much each as frames 200 ms apart.
 
@@ -198,9 +199,10 @@ Chrome 159 asked for 1280×720 at 30 fps; Hootkey's part wants 640×480 at 5. Tw
 | Hootkey first, Chrome joins | 29.9 fps | 30 fps of 1280×720 | 1280×720 at 30 |
 | Chrome has left | – | 30 fps of 1280×720 | 1280×720 at 30 |
 | Chrome first, Hootkey joins and sets the camera | **a gap of 2.45 s, then 15 fps** | 4.9 fps | 640×480 at 5 |
+| Hootkey leaves, and puts the settings back | **a gap of 1.46 s, then 29.9 fps** | – | 1280×720 at 30 |
 | Chrome first, Hootkey joins and changes nothing | 29.9 fps, gap 68 ms | 5.0 fps of 1280×720, 55 ms old | 1280×720 at 30 |
 
-Chrome was back at 30 fps within about 2 s of Hootkey's part leaving and putting the settings back.
+The gaps are the longest of both rounds. Outside the changes themselves, Chrome's longest was 69 ms, except while Hootkey's part held the camera at 5 fps.
 
 ## What this means for Hootkey
 
@@ -208,7 +210,7 @@ Chrome was back at 30 fps within about 2 s of Hootkey's part leaving and putting
 2. **Always skip frames ourselves,** whatever rate the camera was opened with. When Chrome joined, the spike suddenly read 30 frames a second, not 5.
 3. **Take any frame size,** and let it change while reading.
 4. **Alone with the camera, set 640×480 at 10 fps and read every other frame.** Go back to that after a call: Chrome leaves the camera at 1280×720 and 30 fps.
-5. **When closing, put the old settings back only if nobody else uses the camera.** The spike always does, and that could spoil a call that joined later. Not tested.
+5. **When closing, put the old settings back only if nobody else uses the camera.** The spike always does, and it froze Chrome for 1.5 s. A call that joined later would also get a size and rate it didn't ask for. That order isn't tested.
 6. **Open it through CoreMediaIO.** M4.md says AVFoundation, so step 10 changes there.
 7. **The hit needs a place in the classifier.** Hootkey's calibration already saves the head's place.
 
