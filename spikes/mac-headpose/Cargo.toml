@@ -1,0 +1,60 @@
+[package]
+name = "mac-headpose"
+description = "Spike O: the camera and the head's angles on the Mac."
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+# A throwaway spike: its own workspace, not built in CI (DECISIONS.md D-003).
+[workspace]
+
+[dependencies]
+# The pose from landmarks, as Hootkey has it on Windows.
+hootkey-gaze = { path = "../../crates/hootkey-gaze" }
+serde_json = "=1.0.157"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "=0.6.2"
+dispatch2 = "=0.3.1"
+libc = "=0.2.191"
+objc2 = "=0.6.5"
+objc2-app-kit = "=0.3.2"
+objc2-av-foundation = { version = "=0.3.2", default-features = false, features = [
+    "std",
+    "AVCaptureDevice",
+    "AVCaptureInput",
+    "AVCaptureOutputBase",
+    "AVCaptureSession",
+    "AVCaptureSessionPreset",
+    "AVCaptureVideoDataOutput",
+    "AVMediaFormat",
+    "block2",
+    "dispatch2",
+    "objc2-core-foundation",
+    "objc2-core-media",
+] }
+objc2-core-foundation = "=0.3.2"
+objc2-core-graphics = "=0.3.2"
+objc2-core-ml = { version = "=0.3.2", default-features = false, features = [
+    "std",
+    "MLComputeDeviceProtocol",
+] }
+objc2-core-media = "=0.3.2"
+objc2-core-video = "=0.3.2"
+objc2-foundation = "=0.3.2"
+objc2-quartz-core = "=0.3.2"
+objc2-vision = { version = "=0.3.2", default-features = false, features = [
+    "std",
+    "VNDetectFaceLandmarksRequest",
+    "VNDetectFaceRectanglesRequest",
+    "VNFaceLandmarks",
+    "VNFaceObservationAccepting",
+    "VNObservation",
+    "VNRequest",
+    "VNRequestHandler",
+    "VNTypes",
+    "objc2-core-foundation",
+    "objc2-core-ml",
+    "objc2-core-video",
+] }
