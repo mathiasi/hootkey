@@ -48,7 +48,9 @@ use std::time::{Duration, Instant};
 
 use hootkey_core::{Monitor, MonitorId, Timestamp};
 
-use crate::calibration::{CalibratedMonitor, Calibration, FileError, calibrated_monitor};
+use crate::calibration::{
+    CalibratedMonitor, Calibration, FacePoints, FileError, calibrated_monitor,
+};
 use crate::camera::{Camera, CameraError, CameraInfo};
 use crate::flow::CalibrationEvent;
 use crate::follow::ModelError;
@@ -87,6 +89,10 @@ pub trait Platform {
 ///
 /// [`ByPoints`]: crate::follow::ByPoints
 pub trait HeadReader<C: Camera> {
+    /// Where its points on the face come from. Only a calibration made on
+    /// the same fits.
+    const FACE_POINTS: FacePoints;
+
     /// Whether the frame is whole. One that isn't is never read.
     fn usable(&self, frame: &C::Frame<'_>) -> bool;
 
@@ -1161,6 +1167,11 @@ impl<P: Platform> Worker<P> {
                 });
             }
         };
+        if calibration.face_points != <P::Reader as HeadReader<P::Camera>>::FACE_POINTS {
+            return Err(NoTracker::Uncalibrated(
+                "the calibration was made on other points of the face".to_owned(),
+            ));
+        }
         // Every monitor must be known: one left out could be one the
         // calibration never saw.
         let mut now: Vec<(MonitorId, CalibratedMonitor)> = Vec::with_capacity(monitors.len());
@@ -1416,7 +1427,7 @@ impl<P: Platform> Worker<P> {
                 o.face = pose.is_some();
                 match &mut sink {
                     Sink::Track(tracker) => {
-                        let estimate = pose.and_then(|p| tracker.update(at, p.angles()));
+                        let estimate = pose.and_then(|p| tracker.update_pose(at, &p));
                         o.sure = estimate.is_some_and(|e| e.confidence >= min_confidence);
                         slot.publish(estimate, tag);
                     }

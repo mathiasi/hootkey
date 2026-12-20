@@ -29,8 +29,8 @@ use hootkey_core::{Monitor, MonitorId, Point, Timestamp};
 use thiserror::Error;
 
 use crate::calibration::{
-    CalibratedMonitor, Calibration, CalibrationPoint, HeadSample, PointKind, Report, Verdict,
-    calibrated_monitor,
+    CalibratedMonitor, Calibration, CalibrationPoint, FacePoints, HeadSample, PointKind, Report,
+    Verdict, calibrated_monitor,
 };
 use crate::classify::FitError;
 use crate::pose::Pose;
@@ -136,6 +136,7 @@ pub struct Flow {
     timing: FlowTiming,
     created: Timestamp,
     camera: Option<String>,
+    face_points: FacePoints,
     /// The first frame's time: the samples' times count from here.
     first: Option<Timestamp>,
     /// When each dot before the one up now went up.
@@ -191,6 +192,7 @@ impl Flow {
             timing,
             created: now,
             camera: None,
+            face_points: FacePoints::default(),
             first: None,
             shown: Vec::new(),
             asked: now,
@@ -202,6 +204,15 @@ impl Flow {
             points,
             cued: 0,
         })
+    }
+
+    /// The same flow with poses from `face_points`, which the calibration then
+    /// keeps. Without this they are Windows'.
+    pub fn with_face_points(self, face_points: FacePoints) -> Self {
+        Self {
+            face_points,
+            ..self
+        }
     }
 
     /// The monitors, left to right, as the calibration lists them.
@@ -447,6 +458,7 @@ impl Flow {
         let calibration = Calibration {
             made_unix_ms,
             camera,
+            face_points: self.face_points,
             monitors: self.calibrated,
             points: self.points,
         };
@@ -881,6 +893,27 @@ mod tests {
         feed(&mut f, 1000, 7000, 25.0);
         assert_eq!(tick(&mut f, 1000 + 6100).sound, Some(Sound::End));
         assert_eq!(tick(&mut f, 1000 + 6200).sound, None);
+    }
+
+    #[test]
+    fn the_calibration_keeps_where_the_face_points_came_from() {
+        for face_points in [FacePoints::Facemap, FacePoints::Vision] {
+            let mut f = flow().with_face_points(face_points);
+            f.event(opened());
+            run(&mut f, 1000);
+            tick(&mut f, 1000 + 27_300);
+            let done = f.finish(1).unwrap();
+            assert_eq!(done.calibration.face_points, face_points);
+            // Each display is told apart by its own feature.
+            let report = done.report.unwrap();
+            assert!(report.points.iter().all(|p| p.right_share() == Some(1.0)));
+        }
+        let mut f = flow();
+        f.event(opened());
+        assert_eq!(
+            f.finish(1).unwrap().calibration.face_points,
+            FacePoints::Facemap
+        );
     }
 
     #[test]

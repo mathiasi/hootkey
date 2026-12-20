@@ -15,7 +15,8 @@ use hootkey_core::Timestamp;
 pub struct OneEuroParams {
     /// The cutoff while still, Hz.
     pub min_cutoff_hz: f64,
-    /// How much the cutoff rises per unit of speed: Hz per degree a second.
+    /// How much the cutoff rises per unit of speed: Hz per degree a second,
+    /// or per mm a second.
     pub beta: f64,
     /// The cutoff for the speed estimate, Hz.
     pub d_cutoff_hz: f64,
@@ -27,6 +28,15 @@ impl OneEuroParams {
     pub const SHORT: Self = Self {
         min_cutoff_hz: 1.0,
         beta: 0.3,
+        d_cutoff_hz: 1.0,
+    };
+
+    /// For the hit, in mm: 0.03 Hz more per mm/s. While the head turned, the
+    /// hit moved about 10 mm for each degree of yaw (Spike O's passes), so
+    /// this is [`Self::SHORT`] on the hit's scale.
+    pub const HIT: Self = Self {
+        min_cutoff_hz: 1.0,
+        beta: 0.03,
         d_cutoff_hz: 1.0,
     };
 }
@@ -81,8 +91,8 @@ impl OneEuro {
     }
 }
 
-/// Yaw and pitch, each through its own One Euro filter, started afresh
-/// after a gap without a face.
+/// Yaw and pitch, or the hit's x and y, each through its own One Euro
+/// filter, started afresh after a gap without a face.
 #[derive(Clone, Debug)]
 pub struct AngleFilter {
     yaw: OneEuro,

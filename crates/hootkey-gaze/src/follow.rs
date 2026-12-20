@@ -12,6 +12,7 @@
 
 use thiserror::Error;
 
+use crate::calibration::FacePoints;
 use crate::camera::Camera;
 use crate::detect::{Detection, largest};
 use crate::face::{FaceBox, FaceShape, HeadPose, LANDMARKS, plausible};
@@ -215,6 +216,8 @@ where
     M: FaceModels,
     C: for<'a> Camera<Frame<'a> = Frame<'a>>,
 {
+    const FACE_POINTS: FacePoints = FacePoints::Facemap;
+
     fn usable(&self, frame: &Frame<'_>) -> bool {
         frame.check().is_ok()
     }

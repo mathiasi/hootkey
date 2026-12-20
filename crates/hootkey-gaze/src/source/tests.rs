@@ -334,6 +334,7 @@ fn calibration(camera: &str) -> Calibration {
     Calibration {
         made_unix_ms: 1_797_000_000_000,
         camera: camera.into(),
+        face_points: FacePoints::Facemap,
         monitors: calibrated,
         points,
     }
@@ -867,6 +868,21 @@ fn a_calibration_that_cant_be_used_is_uncalibrated_until_a_change() {
         assert_eq!(world.opens.load(Ordering::SeqCst), 0);
         control.set_on(false);
     }
+}
+
+#[test]
+fn a_calibration_on_other_face_points_isnt_used() {
+    let (gaze, control, world, file) = start("other-points");
+    file.write(&Calibration {
+        face_points: FacePoints::Vision,
+        ..calibration(CAMERA)
+    });
+    control.set_on(true);
+    until("uncalibrated", || gaze.status() == GazeStatus::Uncalibrated);
+    assert_eq!(world.opens.load(Ordering::SeqCst), 0);
+    file.write(&calibration(CAMERA));
+    control.reload_calibration();
+    until("tracking", || tracking(&gaze));
 }
 
 #[test]
