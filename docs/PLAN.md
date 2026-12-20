@@ -107,7 +107,7 @@ In `hootkey-engine`, against the traits, so the mocks can test it.
 - **All tiles of one monitor that settled together share one read** (D-009).
 - **Cap:** 4 background passes a second.
 - **Gaps in the background** are composed again only after accessibility reports a change, at most once a second, and without the per-element `WindowFromPoint` check. At Spike C's 3.3 µs each, that is most of the 2.1 ms composing takes at p50. It is still made at the hotkey.
-- **Our own hints are on screen too**, and capture sees them. From the show until the frame after the hide, the loop holds back on that monitor. A hotkey that comes before that frame uses the cache. The frames in that time still dirty their tiles, but don't make them hot or put them behind a repeating tile's wait (D-049). (Hiding the overlay from capture with `WDA_EXCLUDEFROMCAPTURE` would be simpler, but then `--measure` and screenshots couldn't see hints either.)
+- **Our own hints are on screen too**, and capture sees them. From the show until the first frame that can't show the hints any more, or 250 ms after the hide if no such frame comes, the loop holds back on that monitor. On Windows that is a frame shown 20 ms or more after the hide, and on the Mac 150 ms or more ([D-n8e97](decisions/2026-12-19-D-n8e97.md)). A hotkey that comes before then uses the cache. The frames in that time still dirty their tiles, but don't make them hot or put them behind a repeating tile's wait (D-049). (Hiding the overlay from capture with `WDA_EXCLUDEFROMCAPTURE` would be simpler, but then `--measure` and screenshots couldn't see hints either.)
 
 | When | Background loop | At the hotkey |
 | --- | --- | --- |

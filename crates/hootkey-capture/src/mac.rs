@@ -9,8 +9,9 @@
 //!   for opening again are in `held.rs`, apart from ScreenCaptureKit.
 //! - **Dirty rects** are grown by a point: they miss a pixel at their edges,
 //!   where the window server's scaling spreads a change.
-//! - **Our own windows are left out,** so the images never hold our hints.
-//!   Showing and hiding them still sends a frame, dirty around all of them.
+//! - **Our own windows are in the images,** as on Windows, so the reader has
+//!   to know when they may show our hints. A filter that leaves them out
+//!   makes the hints later on the screen.
 //! - **Closed or parked,** the stream stops and is kept: its first image
 //!   comes 62–75 ms after it opens again, against 91–98 for a new one. While
 //!   it runs, macOS shows its recording indicator.
@@ -51,10 +52,10 @@ use objc2_core_video::{
 };
 use objc2_foundation::{NSArray, NSError, NSString};
 use objc2_screen_capture_kit::{
-    SCCaptureResolutionType, SCContentFilter, SCDisplay, SCFrameStatus, SCRunningApplication,
-    SCShareableContent, SCStream, SCStreamConfiguration, SCStreamDelegate, SCStreamErrorCode,
-    SCStreamErrorDomain, SCStreamFrameInfoDirtyRects, SCStreamFrameInfoDisplayTime,
-    SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType,
+    SCCaptureResolutionType, SCContentFilter, SCDisplay, SCFrameStatus, SCShareableContent,
+    SCStream, SCStreamConfiguration, SCStreamDelegate, SCStreamErrorCode, SCStreamErrorDomain,
+    SCStreamFrameInfoDirtyRects, SCStreamFrameInfoDisplayTime, SCStreamFrameInfoStatus,
+    SCStreamOutput, SCStreamOutputType,
 };
 
 use crate::held::{End, HeldStream, Image, Inbox, Rows, Run, Source};
@@ -297,34 +298,15 @@ fn content(switch: &Switch) -> Result<Retained<SCShareableContent>, End> {
     }
 }
 
-/// This app, as ScreenCaptureKit lists it while it has a window on screen.
-fn own_app(content: &SCShareableContent) -> Option<Retained<SCRunningApplication>> {
-    let me = i32::try_from(std::process::id()).ok()?;
-    // SAFETY: plain getters on content the caller keeps alive.
-    unsafe { content.applications().iter().find(|a| a.processID() == me) }
-}
-
-/// The whole of `display`, without `leave_out`'s windows.
-fn filter(
-    display: &SCDisplay,
-    leave_out: Option<&SCRunningApplication>,
-) -> Retained<SCContentFilter> {
-    let none = NSArray::new();
-    // SAFETY: initialisers with objects that outlive the call.
+/// The whole of `display`, with every window on it, ours too.
+fn filter(display: &SCDisplay) -> Retained<SCContentFilter> {
+    // SAFETY: an initialiser with objects that outlive the call.
     unsafe {
-        match leave_out {
-            Some(app) => SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(
-                SCContentFilter::alloc(),
-                display,
-                &NSArray::from_slice(&[app]),
-                &none,
-            ),
-            None => SCContentFilter::initWithDisplay_excludingWindows(
-                SCContentFilter::alloc(),
-                display,
-                &none,
-            ),
-        }
+        SCContentFilter::initWithDisplay_excludingWindows(
+            SCContentFilter::alloc(),
+            display,
+            &NSArray::new(),
+        )
     }
 }
 
@@ -380,16 +362,14 @@ impl DisplaySource {
                 size.0, size.1, self.size.0, self.size.1
             )));
         }
-        let us = own_app(&content);
         tracing::debug!(
             monitor = self.display,
             width = size.0,
             height = size.1,
-            own_windows_left_out = us.is_some(),
             content_ms = asked.elapsed().as_secs_f64() * 1e3,
             "a new capture stream"
         );
-        Stream::new(self, &filter(&display, us.as_deref()), us.is_some())
+        Stream::new(self, &filter(&display))
     }
 }
 
@@ -416,10 +396,7 @@ impl Source for DisplaySource {
 
     fn stop(&mut self) {
         autoreleasepool(|_| {
-            let kept = self.stream.take().filter(Stream::stop);
-            // Without us in macOS's list, the filter couldn't leave us out.
-            // The next stream's may.
-            self.stream = kept.filter(|s| s.leaves_us_out);
+            self.stream = self.stream.take().filter(Stream::stop);
         });
     }
 
@@ -440,7 +417,6 @@ struct Stream {
     _delegate: Retained<Delegate>,
     queue: DispatchRetained<DispatchQueue>,
     run: Arc<AtomicU64>,
-    leaves_us_out: bool,
 }
 
 // SAFETY: SCStream's methods may be called from any thread, and the output
@@ -451,7 +427,7 @@ unsafe impl Send for Stream {}
 unsafe impl Sync for Stream {}
 
 impl Stream {
-    fn new(of: &DisplaySource, filter: &SCContentFilter, leaves_us_out: bool) -> Result<Self, End> {
+    fn new(of: &DisplaySource, filter: &SCContentFilter) -> Result<Self, End> {
         let run = Arc::new(AtomicU64::new(0));
         let ivars = || Ivars {
             run: run.clone(),
@@ -486,7 +462,6 @@ impl Stream {
             _delegate: delegate,
             queue,
             run,
-            leaves_us_out,
         })
     }
 

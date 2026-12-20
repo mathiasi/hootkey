@@ -3,7 +3,7 @@
 Status, 2026-12-04: done. The decision is D-050, accepted by you the same day:
 - Vision's streams capture at the display's points, not its pixels.
 - A read uses the stream's newest complete frame, held, not a copy of our own or a screenshot. Tiles are read as their bounding box, row by row.
-- Hootkey's own windows are left out of vision's filter.
+- Hootkey's own windows are left out of vision's filter. [D-n8e97](../decisions/2026-12-19-D-n8e97.md) changed this on 2026-12-19.
 - Capture parks after 60 s without input by stopping its streams, not by slowing them.
 - It closes 2 s into a full-screen app, as D-038 does on Windows.
 - It stops on a lock and on display sleep. Display sleep ends a stream, so after it, it opens new ones.

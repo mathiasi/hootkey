@@ -51,6 +51,7 @@ mod mac {
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use hootkey_a11y::mac::screen_locked as locked;
+    use hootkey_core::PhysicalKey;
     use hootkey_input::mackeys;
     use objc2::MainThreadMarker;
     use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
@@ -65,7 +66,7 @@ mod mac {
     };
     use serde_json::{Value, json};
 
-    const USAGE: &str = "usage: drive check | tree APP [DEPTH] | run [--minutes M] [--apps finder,chrome,claude] [--displays 2,1] [--latency N] [--pages DIR] [--reporter FILE] [--out FILE] | ends [--out FILE] | place BUNDLE_ID DISPLAY";
+    const USAGE: &str = "usage: drive check | tree APP [DEPTH] | run [--minutes M] [--apps finder,chrome,claude,canvas] [--buttons N] [--displays 2,1] [--latency N] [--again MS,MS] [--pages DIR] [--reporter FILE] [--out FILE] | ends [--out FILE] | place BUNDLE_ID DISPLAY";
 
     pub fn main() -> ExitCode {
         let args: Vec<String> = std::env::args().skip(1).collect();
@@ -117,6 +118,17 @@ mod mac {
                 && self.y >= other.y - 0.5
                 && self.x + self.w <= other.x + other.w + 0.5
                 && self.y + self.h <= other.y + other.h + 0.5
+        }
+
+        /// The same frame, give or take a rounding.
+        fn same(&self, o: &Frame) -> bool {
+            [(self.x, o.x), (self.y, o.y), (self.w, o.w), (self.h, o.h)]
+                .iter()
+                .all(|(a, b)| (a - b).abs() <= 2.0)
+        }
+
+        fn holds(&self, (x, y): (f64, f64)) -> bool {
+            x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
         }
 
         fn json(&self) -> Value {
@@ -399,15 +411,31 @@ mod mac {
         ok.then_some(out)
     }
 
-    /// The process of the front app.
+    /// The process of the front app. macOS doesn't always answer for it: then
+    /// the apps with a window on screen are asked, the topmost first.
     fn front_pid() -> Option<i32> {
-        El::system().el("AXFocusedApplication")?.pid()
+        let told = El::system()
+            .el("AXFocusedApplication")
+            .and_then(|app| app.pid());
+        told.or_else(|| {
+            let mut asked = HashSet::new();
+            windows()
+                .iter()
+                .filter(|w| w.layer == 0)
+                .map(|w| w.pid)
+                .filter(|&pid| asked.insert(pid))
+                .find(|&pid| El::app(pid).boolean("AXFrontmost") == Some(true))
+        })
     }
 
     // --- The window list ----------------------------------------------------
 
     /// The layer of open menus, as `hootkey-a11y` has it.
     const MENU_LAYER: i64 = 101;
+    /// The layer of the Dock, whose window covers its display, see-through.
+    const DOCK_LAYER: i64 = 20;
+    /// The cursor's own window is above this layer.
+    const CURSOR_LAYER: i64 = 2_000_000_000;
 
     #[derive(Clone, Debug)]
     struct Listed {
@@ -477,6 +505,34 @@ mod mac {
             .collect()
     }
 
+    /// What is on top at a point.
+    #[derive(Debug)]
+    enum OnTop {
+        /// An app's own window.
+        App(Listed),
+        /// A window above the apps'.
+        Cover(Listed),
+        Nothing,
+    }
+
+    /// What is on top at `p`, but for what never hides a window there:
+    /// Hootkey's panels, the Dock's window and the cursor.
+    fn on_top(p: (f64, f64)) -> OnTop {
+        let hootkey = hootkey_pid();
+        let top = windows().into_iter().find(|w| {
+            w.alpha > 0.0
+                && w.frame.holds(p)
+                && Some(w.pid) != hootkey
+                && w.layer != DOCK_LAYER
+                && w.layer < CURSOR_LAYER
+        });
+        match top {
+            Some(w) if w.layer == 0 => OnTop::App(w),
+            Some(w) => OnTop::Cover(w),
+            None => OnTop::Nothing,
+        }
+    }
+
     /// Hootkey's keyboard tap (its active one; the click watch only
     /// listens), from the system's list: whether it is on, and the list's
     /// largest latency for it, in ms. That isn't the tap's own time: in
@@ -506,6 +562,34 @@ mod mac {
             .iter()
             .find(|w| w.layer == 1000 && exe(w.pid) == "hootkey")
             .map(|w| w.pid)
+    }
+
+    /// Hootkey's process, if the driver can work with it. It must run with
+    /// `--measure`, or its log doesn't say when hints are up, and have a
+    /// hotkey that the driver can press, and the keys that it types.
+    fn measured_hootkey() -> Result<i32, String> {
+        let pid = hootkey_pid().ok_or("Hootkey isn't running (no panels)")?;
+        if !hotkey_is_known() {
+            return Err(
+                "the driver can only press Caps Lock or Cmd+Shift+Space, and Hootkey's config has another hotkey"
+                    .into(),
+            );
+        }
+        if !keys_are_known() {
+            return Err(
+                "the driver needs A as the first label key, the default action modifiers and restore_cursor off, and Hootkey's config has something else"
+                    .into(),
+            );
+        }
+        let out = Command::new("/bin/ps")
+            .args(["-ww", "-o", "args=", "-p", &pid.to_string()])
+            .output()
+            .map_err(|e| e.to_string())?;
+        String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .any(|a| a == "--measure")
+            .then_some(pid)
+            .ok_or_else(|| "Hootkey must run with --measure".to_string())
     }
 
     // --- Injected input -----------------------------------------------------
@@ -604,23 +688,75 @@ mod mac {
     /// all the same.
     const F18: u16 = hootkey_input::macremap::KVK_F18;
 
-    /// Whether Hootkey's config has Caps Lock as the hotkey, its default
-    /// since D-072, rather than ⌘⇧Space, the default before. Read once.
+    /// Hootkey's config, read once. `None` for no file, or one that doesn't
+    /// parse: the app has its defaults then. It is the file, not what a
+    /// running Hootkey has loaded, so don't change it between Hootkey's start
+    /// and the run. `measure-run.sh` starts both.
+    fn config() -> Option<&'static toml::Table> {
+        static CONFIG: std::sync::OnceLock<Option<toml::Table>> = std::sync::OnceLock::new();
+        CONFIG
+            .get_or_init(|| {
+                let home = std::env::var_os("HOME").unwrap_or_default();
+                let path = Path::new(&home).join("Library/Application Support/Hootkey/config.toml");
+                // Read as the app reads it, so quotes and comments don't matter.
+                fs::read_to_string(path).ok()?.parse().ok()
+            })
+            .as_ref()
+    }
+
+    /// The hotkey in Hootkey's config. `None` if it has none: the default.
+    fn config_hotkey() -> Option<&'static str> {
+        config()?.get("hotkey")?.as_str()
+    }
+
+    /// Whether the config has the keys that the driver types: A as the first
+    /// label key ([`KEY_A`]), and the actions' default modifiers
+    /// ([`Action::held`]). With others, label a is another hint's, and a move
+    /// can be a click. And whether the cursor stays where it clicked, since
+    /// the driver looks there for where a click landed.
+    fn keys_are_known() -> bool {
+        let Some(config) = config() else {
+            return true;
+        };
+        let is = |v: Option<&toml::Value>, names: &[&str]| {
+            v.is_none_or(|v| {
+                v.as_str()
+                    .is_some_and(|v| names.iter().any(|n| v.trim().eq_ignore_ascii_case(n)))
+            })
+        };
+        let action = |name: &str| config.get("actions").and_then(|a| a.get(name));
+        config.get("alphabet").is_none_or(|a| {
+            let first = a.as_array().and_then(|a| a.first());
+            first.is_some() && is(first, &["KeyA"])
+        }) && is(action("right_click"), &["Shift"])
+            && is(action("double_click"), &["Ctrl", "Control"])
+            && is(action("move_only"), &["Option", "Opt", "Alt"])
+            && action("restore_cursor").and_then(toml::Value::as_bool) != Some(true)
+    }
+
+    /// Whether the hotkey is Caps Lock, the default since D-072, rather than
+    /// ⌘⇧Space, the default before.
     fn hotkey_is_caps_lock() -> bool {
-        static CAPS_LOCK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *CAPS_LOCK.get_or_init(|| {
-            let home = std::env::var_os("HOME").unwrap_or_default();
-            let config = Path::new(&home).join("Library/Application Support/Hootkey/config.toml");
-            let text = fs::read_to_string(config).unwrap_or_default();
-            // Read as the app reads it, so quotes and comments don't matter.
-            let hotkey = text
-                .parse::<toml::Table>()
-                .ok()
-                .and_then(|t| t.get("hotkey")?.as_str().map(str::to_owned));
-            // No file, no line, or a file that doesn't parse: the default,
-            // as the app falls back to it.
-            hotkey.is_none_or(|h| h.trim().eq_ignore_ascii_case("CapsLock"))
-        })
+        config_hotkey().is_none_or(|h| h.trim().eq_ignore_ascii_case("CapsLock"))
+    }
+
+    /// Whether [`hotkey`] presses the config's hotkey: it knows only those
+    /// two. ⌘⇧Space by the names the app takes.
+    fn hotkey_is_known() -> bool {
+        let command_shift_space = |h: &str| {
+            let Some((modifiers, key)) = h.rsplit_once('+') else {
+                return false;
+            };
+            let mut modifiers: Vec<String> = modifiers
+                .split('+')
+                .map(|m| m.trim().to_ascii_lowercase())
+                .collect();
+            modifiers.sort();
+            let modifiers: Vec<&str> = modifiers.iter().map(String::as_str).collect();
+            matches!(modifiers[..], ["cmd" | "command", "shift"])
+                && PhysicalKey::from_name(key.trim()) == Some(PhysicalKey::Space)
+        };
+        hotkey_is_caps_lock() || config_hotkey().is_some_and(command_shift_space)
     }
 
     /// Hootkey's hotkey: Caps Lock, as F18, or ⌘⇧Space, by its config.
@@ -725,6 +861,68 @@ mod mac {
         len > 0 && len != from
     }
 
+    /// What Hootkey's own log last said of its hints.
+    enum Hints {
+        /// They are up, and have had this many label keys.
+        Up(u32),
+        Down,
+    }
+
+    /// How many label keys the hints that are up have had; `None` if none are
+    /// up. From Hootkey's own log: with `--measure` it has a line when hints
+    /// come up and after each label key that leaves them up, and it has one as
+    /// each invoke ends, 0.3 s before a click's line in `invokes.jsonl`. Its
+    /// windows are always on screen, so they don't tell.
+    fn showing() -> Option<u32> {
+        let dir = invokes_path().parent()?.to_path_buf();
+        let mut files: Vec<(SystemTime, PathBuf)> = fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .filter(|f| {
+                let name = f.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("hootkey.") && name.ends_with(".log")
+            })
+            .filter_map(|f| Some((f.metadata().ok()?.modified().ok()?, f.path())))
+            .collect();
+        files.sort();
+        // A file a day, by UTC. A new one may not say yet. Once it is longer
+        // than what is read of it, the one before is too old to go by.
+        let young = files
+            .last()
+            .and_then(|(_, path)| fs::metadata(path).ok())
+            .is_some_and(|m| m.len() <= LOG_TAIL);
+        let last = files
+            .iter()
+            .rev()
+            .take(if young { 2 } else { 1 })
+            .find_map(|(_, path)| last_word(path));
+        match last {
+            Some(Hints::Up(keys)) => Some(keys),
+            Some(Hints::Down) | None => None,
+        }
+    }
+
+    /// How much of a log file's end is read for that, in bytes.
+    const LOG_TAIL: u64 = 64 * 1024;
+
+    /// What the end of one of Hootkey's log files says of its hints, if
+    /// anything.
+    fn last_word(path: &Path) -> Option<Hints> {
+        let mut file = fs::File::open(path).ok()?;
+        let len = file.metadata().ok()?.len();
+        file.seek(SeekFrom::Start(len.saturating_sub(LOG_TAIL)))
+            .ok()?;
+        let mut tail = Vec::new();
+        file.read_to_end(&mut tail).ok()?;
+        String::from_utf8_lossy(&tail).lines().rev().find_map(|l| {
+            if let Some((_, keys)) = l.split_once(": hints are up keys=") {
+                return keys.trim().parse().ok().map(Hints::Up);
+            }
+            (l.contains(": invoke ") || l.ends_with(": hints are ready")).then_some(Hints::Down)
+        })
+    }
+
     fn read_from(path: &Path, offset: u64) -> Option<String> {
         let mut f = fs::File::open(path).ok()?;
         let mut text = String::new();
@@ -777,6 +975,18 @@ mod mac {
         }
         if let Some(pid) = front_pid() {
             println!("front app: {}", exe(pid));
+        }
+        for d in displays()? {
+            let what = match on_top(d.frame.centre()) {
+                OnTop::App(w) => format!("a window of {}", exe(w.pid)),
+                OnTop::Cover(w) => format!(
+                    "{}'s window at layer {}, so a press there would be refused",
+                    exe(w.pid),
+                    w.layer
+                ),
+                OnTop::Nothing => "no window".into(),
+            };
+            println!("on top at the centre of display {}: {what}", d.id);
         }
         Ok(())
     }
@@ -862,6 +1072,9 @@ mod mac {
         Finder,
         Chrome,
         Claude,
+        /// The canvas page, in a Chrome of its own: only vision sees its
+        /// buttons (D-044).
+        Canvas,
     }
 
     impl App {
@@ -870,6 +1083,7 @@ mod mac {
                 App::Finder => "finder",
                 App::Chrome => "chrome",
                 App::Claude => "claude",
+                App::Canvas => "canvas",
             }
         }
     }
@@ -915,6 +1129,11 @@ mod mac {
         apps: Vec<App>,
         displays: Vec<u32>,
         latency: u32,
+        /// After each app's latency invokes, two invokes in a row for each of
+        /// these: the second this many ms after the first's hints went.
+        again: Vec<u64>,
+        /// How many of the canvas page's buttons to click on each display.
+        buttons: usize,
         pages: Option<PathBuf>,
         reporter: Option<PathBuf>,
         out: PathBuf,
@@ -929,6 +1148,8 @@ mod mac {
             apps: vec![App::Finder, App::Chrome, App::Claude],
             displays: Vec::new(),
             latency: 5,
+            again: Vec::new(),
+            buttons: 100,
             pages: None,
             reporter: None,
             out: std::env::temp_dir().join(format!("hootkey-drive-{stamp}.jsonl")),
@@ -939,6 +1160,19 @@ mod mac {
             match a.as_str() {
                 "--minutes" => o.minutes = value()?.parse().map_err(|_| "--minutes: a number")?,
                 "--latency" => o.latency = value()?.parse().map_err(|_| "--latency: a number")?,
+                "--again" => {
+                    o.again = value()?
+                        .split(',')
+                        .map(|s| s.parse().map_err(|_| format!("--again: bad wait {s}")))
+                        .collect::<Result<_, _>>()?;
+                }
+                "--buttons" => {
+                    o.buttons = value()?
+                        .parse()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or("--buttons: a number from 1")?;
+                }
                 "--apps" => {
                     o.apps = value()?
                         .split(',')
@@ -946,6 +1180,7 @@ mod mac {
                             "finder" => Ok(App::Finder),
                             "chrome" => Ok(App::Chrome),
                             "claude" => Ok(App::Claude),
+                            "canvas" => Ok(App::Canvas),
                             other => Err(format!("unknown app {other}")),
                         })
                         .collect::<Result<_, _>>()?;
@@ -973,8 +1208,74 @@ mod mac {
         record: Option<Value>,
         keys: u32,
         acted: bool,
+        /// No label was typed, as a window lay over the target.
+        covered: bool,
         /// Where the cursor ended.
         landed: (f64, f64),
+        /// Why the run can't go on, once this is recorded.
+        stop: Option<String>,
+    }
+
+    impl Invoked {
+        /// Ends the run if this must be its last press.
+        fn go_on(&self) -> Result<(), String> {
+            self.stop.clone().map_or(Ok(()), Err)
+        }
+    }
+
+    /// The window a target is in, and its app. What is pressed is meant for
+    /// them alone.
+    #[derive(Clone, Copy)]
+    struct Within<'a> {
+        pid: i32,
+        window: &'a El,
+    }
+
+    /// What is at a target, right before a key is pressed for it.
+    enum Ready {
+        /// Its window, with this frame, and its app in front.
+        Yes(Frame),
+        /// A window above the apps', or another one of the target's app.
+        Covered,
+    }
+
+    impl Within<'_> {
+        /// Whether our window is on top at `p`, with its app in front. If
+        /// another app has come up there, or in front, the run stops: label
+        /// a would act in that app, or its key be typed into it.
+        fn ready(&self, p: (f64, f64)) -> Result<Ready, String> {
+            // The question can fail for a moment. No answer is no yes.
+            let front =
+                wait_for(ms(500), front_pid).ok_or("can't tell which app is in front; stopping")?;
+            if front != self.pid {
+                return Err(format!(
+                    "{} is in front, not the target's {}; stopping",
+                    exe(front),
+                    exe(self.pid)
+                ));
+            }
+            let frame = self
+                .window
+                .frame()
+                .ok_or("the target's window has no frame; stopping")?;
+            match on_top(p) {
+                OnTop::App(w) if w.pid != self.pid => Err(format!(
+                    "a window of {} is over the target, in {}'s; stopping",
+                    exe(w.pid),
+                    exe(self.pid)
+                )),
+                OnTop::App(w) if w.frame.same(&frame) => Ok(Ready::Yes(frame)),
+                OnTop::App(w) | OnTop::Cover(w) => {
+                    println!(
+                        "  (a window of {} at layer {} lies over the target: not pressing)",
+                        exe(w.pid),
+                        w.layer
+                    );
+                    Ok(Ready::Covered)
+                }
+                OnTop::Nothing => Err("no window at the target; stopping".into()),
+            }
+        }
     }
 
     /// Hootkey must still be up, and the screen unlocked, before any key
@@ -993,21 +1294,37 @@ mod mac {
     /// the first label's key, with the action's modifier, until it acts.
     /// Label 0 goes to the element nearest the cursor: a, aa or aaa, by how
     /// many hints there are.
-    fn invoke(target: Frame, action: Action) -> Result<Invoked, String> {
+    ///
+    /// Hootkey gives no hint to what another window covers, and label 0 is
+    /// then on something else, maybe in the user's own windows. So what is
+    /// at the target is looked at before the cursor moves, before the hotkey
+    /// and before each key ([`Within::ready`]). What changes in the few ms
+    /// from the last look to the key isn't seen. If a press lands outside the
+    /// target's window, [`Invoked::stop`] says so, and the run ends once it
+    /// is recorded. Only a move that is a try goes on from there.
+    fn invoke(ours: Within<'_>, target: Frame, action: Action) -> Result<Invoked, String> {
+        let left_out = |record: Option<Value>, keys: u32| Invoked {
+            record,
+            keys,
+            acted: false,
+            covered: true,
+            landed: cursor(),
+            stop: None,
+        };
         safe_to_press()?;
-        let (cx, cy) = target.centre();
-        let start = (
-            (cx + (target.w / 4.0).floor().min(3.0)).round(),
-            (cy + (target.h / 4.0).floor().min(2.0)).round(),
-        );
+        let centre = target.centre();
+        if let Ready::Covered = ours.ready(centre)? {
+            return Ok(left_out(None, 0));
+        }
+        let start = near(target);
         move_cursor(start);
         sleep(ms(150));
-        let from = log_len();
-        hotkey();
-        sleep(ms(350));
+        let Ready::Yes(mut frame) = ours.ready(centre)? else {
+            return Ok(left_out(None, 0));
+        };
+        let from = show_hints(350)?;
         let mut keys = 0;
-        let mut acted = false;
-        while !acted && keys < 3 {
+        while keys < 3 {
             // A key Hootkey's tap doesn't see goes to the app in front.
             let pid = hootkey_pid().ok_or("Hootkey is no longer running")?;
             if wait_for(ms(500), || hootkey_tap(pid).filter(|t| t.0).map(|_| ())).is_none() {
@@ -1016,99 +1333,248 @@ mod mac {
                     "Hootkey's keyboard tap is off with hints up; not typing a label".into(),
                 );
             }
+            match ours.ready(centre) {
+                Ok(Ready::Yes(f)) => frame = f,
+                Ok(Ready::Covered) => return Ok(left_out(Some(cancel(from)?), keys)),
+                Err(e) => {
+                    return Err(match cancel(from) {
+                        Ok(_) => e,
+                        Err(then) => format!("{e}; and then: {then}"),
+                    });
+                }
+            }
+            // So does one typed with no hints up, or while the key before acts:
+            // Hootkey releases the keyboard first. So the next is typed only
+            // once Hootkey has said that the last one left the hints up.
+            if showing() != Some(keys) {
+                break;
+            }
             press(KEY_A, action.held());
+            wait_for(ms(2000), || (showing() != Some(keys)).then_some(()));
             keys += 1;
-            acted = wait_for(ms(250), || {
-                let (x, y) = cursor();
-                ((x - start.0).abs() > 0.5 || (y - start.1).abs() > 0.5 || log_changed(from))
-                    .then_some(())
-            })
-            .is_some();
+            if showing() != Some(keys) {
+                break;
+            }
         }
-        if !acted && !log_changed(from) {
-            // The hotkey again cancels; Esc could reach the app in front.
-            hotkey();
-        }
-        // Every invoke ends in a line. Without one, the hints may still be
-        // up and the keyboard grabbed, so the run stops there.
-        let line = line_after(from, !acted)?;
+        let line = cancel(from)?;
+        // What ended it: the label, our cancel, or something else.
+        let acted = !matches!(line["outcome"].as_str(), Some("cancel" | "nothing") | None);
+        let landed = cursor();
+        let stop = (acted && !frame.holds(landed)).then(|| {
+            format!(
+                "a {} landed outside the window it was meant for, {}'s, at {}, {}; stopping",
+                action.name(),
+                exe(ours.pid),
+                r1(landed.0),
+                r1(landed.1)
+            )
+        });
         Ok(Invoked {
             record: Some(line),
             keys,
             acted,
-            landed: cursor(),
+            covered: false,
+            landed,
+            stop,
         })
     }
 
-    /// An invoke that only shows the hints and cancels them, for t2. If it
-    /// has its line before the cancel, it had nothing to hint (D-077) or its
-    /// hints are gone, and the hotkey again would show new ones and leave
-    /// them up.
+    /// The hotkey, then at least `settle` ms, until the hints are up, or the
+    /// invoke is over, as with nothing to hint (D-077). The log's length
+    /// before it. If neither comes, the hotkey was missed or the invoke
+    /// failed, and the run stops: a label key would reach the app in front.
+    fn show_hints(settle: u64) -> Result<u64, String> {
+        // The hotkey would take these down instead. Right after an invoke,
+        // its end may take a moment to be logged.
+        wait_for(ms(500), || showing().is_none().then_some(()))
+            .ok_or("hints are up already; stopping")?;
+        let from = log_len();
+        hotkey();
+        sleep(ms(settle));
+        let told = wait_for(ms(1500), || {
+            (showing().is_some() || log_changed(from)).then_some(())
+        });
+        if told.is_none() {
+            // If they are up and not logged, the hotkey takes them down, which
+            // leaves a line. Without one the first hotkey was missed and this
+            // one showed them, so it is pressed once more. With the tap off,
+            // it would only reach the app in front.
+            for _ in 0..2 {
+                safe_to_press()?;
+                if !hootkey_pid()
+                    .and_then(hootkey_tap)
+                    .is_some_and(|(on, _)| on)
+                {
+                    break;
+                }
+                hotkey();
+                if wait_for(ms(1500), || log_changed(from).then_some(())).is_some() {
+                    break;
+                }
+            }
+            // The last of them may have been the first that wasn't missed.
+            take_down()?;
+            return Err(
+                "the hotkey brought up no hints, or Hootkey doesn't log them: it must be this version, with --measure and its log at info; stopping"
+                    .into(),
+            );
+        }
+        Ok(from)
+    }
+
+    /// Ends the invoke since `from`: takes its hints down if they are still
+    /// up, with the hotkey, as Esc could reach the app in front. Its line.
+    fn cancel(from: u64) -> Result<Value, String> {
+        let pressed = take_down()?;
+        // Every invoke ends in a line.
+        let mut line = wait_for(ms(1500), || log_since(from).into_iter().next())
+            .ok_or("an invoke left no line in invokes.jsonl")?;
+        // After a stall of some seconds, the hotkeys may have shown hints of
+        // their own. The line of those comes before a click's.
+        if pressed > 1 || (pressed > 0 && line["outcome"] != "cancel") {
+            sleep(ms(350));
+            line = log_since(from)
+                .into_iter()
+                .min_by_key(|l| l["unix_ms"].as_u64())
+                .unwrap_or(line);
+        }
+        // If the hints went by themselves just before the hotkey, it showed
+        // them again.
+        if pressed > 0 && line["outcome"] != "cancel" && wait_for(ms(1500), showing).is_some() {
+            take_down()?;
+        }
+        Ok(line)
+    }
+
+    /// The hotkey while hints are up, until they are down. How often it was
+    /// pressed.
+    fn take_down() -> Result<u32, String> {
+        for n in 0..3 {
+            if showing().is_none() {
+                return Ok(n);
+            }
+            if n > 0 {
+                AGAIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                println!("  (hints still up after a cancel: the hotkey again)");
+            }
+            safe_to_press()?;
+            hotkey();
+            wait_for(ms(1500), || showing().is_none().then_some(()));
+        }
+        if showing().is_some() {
+            return Err("the hints are still up after three hotkeys".into());
+        }
+        Ok(3)
+    }
+
+    /// An invoke that only shows the hints and cancels them, for t2. Nothing
+    /// is clicked or typed, so what is at `at` isn't looked at.
     fn show_and_cancel(at: (f64, f64)) -> Result<Value, String> {
         safe_to_press()?;
         move_cursor(at);
         sleep(ms(150));
-        let from = log_len();
-        hotkey();
-        sleep(ms(400));
-        if let Some(line) = log_since(from).pop() {
-            return Ok(line);
+        show_and_cancel_here()
+    }
+
+    /// As [`show_and_cancel`], with the cursor where it is.
+    fn show_and_cancel_here() -> Result<Value, String> {
+        safe_to_press()?;
+        let from = show_hints(400)?;
+        cancel(from)
+    }
+
+    /// Two invokes in a row, the second `wait` ms after the first's line is
+    /// written, which follows its hide. Capture's frames may still show the
+    /// first's hints then, and vision must not take them for things to click:
+    /// it should have no more boxes than just before. Its hints wouldn't show
+    /// it: most of our labels are on accessibility's elements, where the merge
+    /// drops a box of vision's. `left_out` says why a pair tells nothing.
+    ///
+    /// Until vision's wait after a hide is over, the second reads nothing, and
+    /// can't find our hints whatever the frames show: on a still screen, for
+    /// 250 ms (D-n8e97). `could_tell` is true if it read all that had changed
+    /// on the cursor's display, the one the hotkey reads, or came later with
+    /// nothing left to read there, as the background loop had read it. The
+    /// loop can do that sooner too, if something else on the display changed.
+    fn show_again(at: (f64, f64), wait: u64) -> Result<Value, String> {
+        let before = show_and_cancel(at)?;
+        if before["outcome"] != "cancel" {
+            return Ok(json!({
+                "wait_ms": wait,
+                "left_out": "the first invoke wasn't cancelled",
+            }));
         }
-        hotkey();
-        line_after(from, true)
+        sleep(ms(wait));
+        let after = show_and_cancel_here()?;
+        let num = |v: &Value, k: &str| v[k].as_f64().unwrap_or(0.0);
+        let gone = num(&before, "unix_ms") + num(&before, "total_ms");
+        let gap = num(&after, "unix_ms") - gone;
+        let left_out = if after["outcome"] != "cancel" {
+            Some("the second invoke wasn't cancelled")
+        } else if !before["vision_boxes"].is_u64() || !after["vision_boxes"].is_u64() {
+            Some("vision was off")
+        } else {
+            None
+        };
+        Ok(json!({
+            "wait_ms": wait,
+            "left_out": left_out,
+            // Which line of `invokes.jsonl` the second is.
+            "unix_ms": after["unix_ms"],
+            "gap_ms": r1(gap),
+            "could_tell": (num(&after, "tiles_read") > 0.0 && num(&after, "tiles_late") < 1.0)
+                || (gap >= 250.0 && num(&after, "tiles_wanted") < 1.0),
+            "boxes_before": before["vision_boxes"],
+            "boxes_after": after["vision_boxes"],
+            "vision_before": before["vision_hints"],
+            "vision_after": after["vision_hints"],
+            "tiles_read": after["tiles_read"],
+            "tiles_late": after["tiles_late"],
+            "hints_before": before["hints"],
+            "hints_after": after["hints"],
+        }))
     }
 
     /// The round under way, from 1, for each result.
     static ROUND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-    /// Hotkeys pressed again because a cancel left no line.
+    /// Hotkeys pressed again, as the hints were still up after a cancel.
     static AGAIN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-    fn unix_ms() -> f64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0.0, |d| d.as_secs_f64() * 1000.0)
-    }
-
-    /// The invoke's line, once it is written. If a cancel leaves none, the
-    /// hints are likely still up: the hotkey once more. Its line then
-    /// ends after that press; if it ended before, the line was only late,
-    /// and the press showed hints again, so they are cancelled too.
-    fn line_after(from: u64, cancelled: bool) -> Result<Value, String> {
-        let wait = || wait_for(ms(1500), || log_since(from).pop());
-        if let Some(line) = wait() {
-            return Ok(line);
-        }
-        if !cancelled {
-            return Err("an invoke left no line in invokes.jsonl".into());
-        }
-        AGAIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        println!("  (no line after a cancel: the hotkey again)");
-        safe_to_press()?;
-        let pressed = unix_ms();
-        hotkey();
-        let line = wait().ok_or("an invoke left no line in invokes.jsonl, twice")?;
-        let ended =
-            line["unix_ms"].as_f64().unwrap_or(0.0) + line["total_ms"].as_f64().unwrap_or(0.0);
-        if ended < pressed {
-            let more = log_len();
-            sleep(ms(400));
-            hotkey();
-            wait_for(ms(1500), || log_since(more).pop())
-                .ok_or("hints shown again were not cancelled")?;
-        }
-        Ok(line)
-    }
 
     // --- run: results -------------------------------------------------------
 
     struct Results {
         rows: Vec<Value>,
+        /// The invokes right after a hide ([`show_again`]).
+        again: Vec<Value>,
         file: fs::File,
     }
 
     impl Results {
-        fn add(&mut self, row: Value) {
+        fn add_again(&mut self, app: App, display: u32, mut row: Value) {
+            row["again"] = app.name().into();
+            row["display"] = display.into();
+            let _ = writeln!(self.file, "{row}");
+            match row["left_out"].as_str() {
+                Some(why) => println!(
+                    "  {:<7} display {display} again, left out: {why}",
+                    app.name()
+                ),
+                None => println!(
+                    "  {:<7} display {display} again after {} ms: vision's boxes {} then {}, {} tiles read, {} late",
+                    app.name(),
+                    row["gap_ms"],
+                    row["boxes_before"],
+                    row["boxes_after"],
+                    row["tiles_read"],
+                    row["tiles_late"],
+                ),
+            }
+            self.again.push(row);
+        }
+
+        /// Records an action. An error if the run must stop after it.
+        fn add(&mut self, row: Value) -> Result<(), String> {
             let _ = writeln!(self.file, "{row}");
             let ok = row["ok"].as_bool().unwrap_or(false);
             println!(
@@ -1123,12 +1589,52 @@ mod mac {
                 row["off"],
                 row["t2_ms"],
             );
+            let stop = row["stop"].as_str().map(String::from);
             self.rows.push(row);
+            stop.map_or(Ok(()), Err)
+        }
+
+        /// What was asked for and not tested, as all of it was left out.
+        /// Without this, such a run would end like a good one.
+        fn untested(&self, displays: &[Display], again: bool) -> Vec<String> {
+            let mut by: BTreeMap<(String, u64), bool> = BTreeMap::new();
+            for r in &self.rows {
+                let k = (
+                    r["app"].as_str().unwrap_or("").to_string(),
+                    r["display"].as_u64().unwrap_or(0),
+                );
+                *by.entry(k).or_default() |= r["covered"] != true;
+            }
+            let mut none: Vec<String> = by
+                .iter()
+                .filter(|(_, tested)| !**tested)
+                .map(|((app, display), _)| {
+                    format!("{app} on display {display}: every target was covered")
+                })
+                .collect();
+            for d in displays {
+                let of = |r: &&Value| r["display"].as_u64() == Some(u64::from(d.id));
+                if again
+                    && !self
+                        .again
+                        .iter()
+                        .filter(of)
+                        .any(|r| r["left_out"].is_null() && r["could_tell"] == true)
+                {
+                    none.push(format!(
+                        "--again on display {}: no pair in which vision had surely read all that had changed there",
+                        d.id
+                    ));
+                }
+            }
+            none
         }
     }
 
     /// A row for one action: what the driver aimed at, where it landed, what
-    /// Hootkey logged, and whether the app did what the action should.
+    /// Hootkey logged, and whether the app did what the action should. On the
+    /// canvas page, landing anywhere on the button is enough (D-044): the
+    /// click goes to the centre of vision's box, not the button's.
     #[allow(clippy::too_many_arguments, reason = "one row's facts")]
     fn row_for(
         app: App,
@@ -1149,14 +1655,14 @@ mod mac {
         let outcome = r["outcome"].as_str().unwrap_or("");
         let logged = outcome == action.name();
         let mut why = why.to_string();
-        let covered = !above_apps(aim).is_empty();
+        let covered = a.covered || !above_apps(aim).is_empty();
         if covered {
             why = "covered by a window above the apps".into();
         } else if !a.acted {
             why = "no action".into();
         } else if !logged && why.is_empty() {
             why = format!("logged as {outcome:?}");
-        } else if !within && why.is_empty() {
+        } else if !within && app != App::Canvas && why.is_empty() {
             why = "not within 1 pt".into();
         }
         json!({
@@ -1166,9 +1672,10 @@ mod mac {
             "display": d.id,
             "action": action.name(),
             "kind": kind,
-            "ok": a.acted && did && logged && within,
+            "ok": a.acted && did && logged && (within || app == App::Canvas),
             "did": did,
             "why": why,
+            "stop": a.stop,
             "within_1pt": within,
             "dx": r1(dx),
             "dy": r1(dy),
@@ -1185,6 +1692,10 @@ mod mac {
             "to": seen["to"],
             "monitor": r["monitor"],
             "hints": r["hints"],
+            "source": r["source"],
+            "vision_hints": r["vision_hints"],
+            "tiles_wanted": r["tiles_wanted"],
+            "tiles_late": r["tiles_late"],
             "t1_ms": r["t1_ms"],
             "t2_ms": r["t2_ms"],
         })
@@ -1205,6 +1716,18 @@ mod mac {
     const SETTLE_MS: u64 = 2000;
     /// After the windows are first put in place, for Hootkey's walks.
     const FIRST_SETTLE: Duration = Duration::from_secs(10);
+    /// The canvas page's size. Its viewport must be larger, or
+    /// accessibility counts the page as known and vision leaves it out.
+    const CANVAS_PAGE: (f64, f64) = (1280.0, 800.0);
+    /// On each display, before the canvas page's first click: for the
+    /// walks, the gaps and vision's background loop.
+    const CANVAS_SETTLE: Duration = Duration::from_secs(4);
+    /// How long Chrome may take to report a target's element, and how often
+    /// to look. Its first answer for a point can be the whole page, the
+    /// `AXWebArea`: on 2026-12-18 for a sidebar item, with the item itself
+    /// 0.1 s later. Looking once ended a run the day before.
+    const LOOK_LIMIT: Duration = Duration::from_secs(5);
+    const LOOK_EVERY: Duration = Duration::from_millis(100);
     /// How long a new Finder window's hints may take to match it.
     const FRESH_LIMIT: Duration = Duration::from_secs(60);
 
@@ -1424,7 +1947,10 @@ mod mac {
                 return Err("Finder opened our folder in a tab of another window".into());
             }
             window.set_frame(place(d, FINDER_SIZE));
-            self.list_view(&window, "c1")?;
+            if let Err(e) = self.list_view(&window, "c1") {
+                let _ = close_window(&window);
+                return Err(e);
+            }
             Ok(window)
         }
 
@@ -1439,11 +1965,17 @@ mod mac {
             limit: Duration,
         ) -> Result<(f64, usize, bool), String> {
             raise(&El::app(self.pid), window);
+            let ours = Within {
+                pid: self.pid,
+                window,
+            };
             let mut tries = 0;
             loop {
                 let row = Self::row(window, "r1").ok_or("no row r1")?;
                 let aim = Self::aim(&row).ok_or("no cell")?;
-                let a = invoke(aim, Action::Move)?;
+                // A move clicks nothing, so one that lands outside our window,
+                // by hints that don't match it yet, is only another try.
+                let a = invoke(ours, aim, Action::Move)?;
                 tries += 1;
                 let (cx, cy) = aim.centre();
                 let right = (a.landed.0 - cx).abs() <= 1.0 && (a.landed.1 - cy).abs() <= 1.0;
@@ -1486,13 +2018,17 @@ mod mac {
             window.set_frame(place(d, FINDER_SIZE));
             raise(&app, window);
             sleep(ms(SETTLE_MS));
+            let ours = Within {
+                pid: self.pid,
+                window,
+            };
 
             // Right click: a menu. Finder rings the row for it, and doesn't
             // select it.
             let name = format!("r{i}");
             let row = Self::row(window, &name).ok_or("no row r")?;
             let aim = Self::aim(&row).ok_or("no cell")?;
-            let a = invoke(aim, Action::RightClick)?;
+            let a = invoke(ours, aim, Action::RightClick)?;
             let did = menu_seen_and_closed(self.pid);
             let why = if did { "" } else { "no menu" };
             results.add(row_for(
@@ -1504,14 +2040,14 @@ mod mac {
                 &a,
                 did,
                 why,
-            ));
+            ))?;
             sleep(ms(400));
 
             // Click: the row selected, the one before not.
             let before = row;
             let row = Self::row(window, &format!("c{i}")).ok_or("no row c")?;
             let aim = Self::aim(&row).ok_or("no cell")?;
-            let a = invoke(aim, Action::Click)?;
+            let a = invoke(ours, aim, Action::Click)?;
             let did = wait_for(ms(1500), || Self::selected(&row).then_some(())).is_some()
                 && !Self::selected(&before);
             results.add(row_for(
@@ -1523,16 +2059,19 @@ mod mac {
                 &a,
                 did,
                 if did { "" } else { "not selected" },
-            ));
+            ))?;
             sleep(ms(400));
 
-            // Move: nothing selected changes, no menu.
+            // Move: nothing selected changes, no menu. If the click before it
+            // was left out, its row isn't selected.
             let chosen = row;
+            let was = Self::selected(&chosen);
             let row = Self::row(window, &format!("m{i}")).ok_or("no row m")?;
             let aim = Self::aim(&row).ok_or("no cell")?;
-            let a = invoke(aim, Action::Move)?;
+            let a = invoke(ours, aim, Action::Move)?;
             sleep(ms(500));
-            let did = Self::selected(&chosen) && !Self::selected(&row) && !menu_open(self.pid);
+            let did =
+                Self::selected(&chosen) == was && !Self::selected(&row) && !menu_open(self.pid);
             results.add(row_for(
                 App::Finder,
                 d,
@@ -1542,22 +2081,20 @@ mod mac {
                 &a,
                 did,
                 if did { "" } else { "the selection changed" },
-            ));
+            ))?;
             sleep(ms(400));
 
             // Double click: the folder opens in our window.
             let into = format!("d{i}");
             let row = Self::row(window, &into).ok_or("no row d")?;
             let aim = Self::aim(&row).ok_or("no cell")?;
-            let a = invoke(aim, Action::DoubleClick)?;
+            let a = invoke(ours, aim, Action::DoubleClick)?;
             let did = wait_for(ms(3000), || {
                 (window.string("AXTitle").as_deref() == Some(into.as_str())).then_some(())
             })
             .is_some();
-            if did {
-                self.back(window)?;
-            }
-            results.add(row_for(
+            let back = if did { self.back(window) } else { Ok(()) };
+            let r = row_for(
                 App::Finder,
                 d,
                 Action::DoubleClick,
@@ -1566,9 +2103,12 @@ mod mac {
                 &a,
                 did,
                 if did { "" } else { "not opened" },
-            ));
+            );
+            let covered = r["covered"] == true;
+            results.add(r)?;
+            back?;
             sleep(ms(400));
-            if !did {
+            if !did && !covered {
                 return Err("our Finder window didn't open the folder; stopping".into());
             }
             Ok(())
@@ -1612,7 +2152,22 @@ mod mac {
             .ok()
     }
 
-    // --- run: Chrome and the elements page ----------------------------------
+    // --- run: Chrome, with the elements page and the canvas page ------------
+
+    /// The Chrome started on `profile`, by its command line. Its helpers can
+    /// have the profile in theirs too, but another executable.
+    fn chrome_on(profile: &Path) -> Option<i32> {
+        let out = Command::new("/bin/ps")
+            .args(["-axww", "-o", "pid=,command="])
+            .output()
+            .ok()?;
+        let profile = format!("--user-data-dir={}", profile.display());
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| l.contains(&profile))
+            .filter_map(|l| l.split_whitespace().next()?.parse().ok())
+            .find(|&pid| exe(pid) == "Google Chrome")
+    }
 
     type Posts = Arc<Mutex<Vec<(String, Value)>>>;
     type Count = Arc<std::sync::atomic::AtomicUsize>;
@@ -1712,30 +2267,68 @@ mod mac {
         out.write_all(text.as_bytes())
     }
 
+    /// What looking for a page target's element came to.
+    struct Look {
+        aim: Option<Frame>,
+        looks: usize,
+        took: Duration,
+        /// The roles and frames the first look saw, if it found none.
+        first: Option<Vec<Value>>,
+    }
+
+    /// A page as it shows on a display.
+    struct Shown {
+        window: El,
+        /// The page's viewport, in global points.
+        web: Frame,
+        /// Its size by the page's own word.
+        viewport: (f64, f64),
+        dpr: f64,
+        targets: Vec<Value>,
+    }
+
+    impl Shown {
+        /// A target's number on the page, and its box in global points.
+        fn place_of(&self, target: &Value) -> (i64, Frame) {
+            let f = |k: &str| target[k].as_f64().unwrap_or(0.0) / self.dpr;
+            (
+                target["i"].as_i64().unwrap_or(-1),
+                Frame {
+                    x: self.web.x + f("x"),
+                    y: self.web.y + f("y"),
+                    w: f("w"),
+                    h: f("h"),
+                },
+            )
+        }
+    }
+
     struct Chrome {
         pid: i32,
+        /// The page it shows: `elements` or `canvas`.
+        page: &'static str,
         profile: PathBuf,
         posts: Posts,
         requests: Count,
     }
 
     impl Chrome {
-        /// Our own Chrome, on a throwaway profile, showing the elements page
-        /// as an app window. Its process is the one new Chrome with a window.
+        /// Our own Chrome, on a throwaway profile, showing a fixture page
+        /// as an app window.
         fn start(
             work: &Path,
-            pages: PathBuf,
-            reporter: PathBuf,
+            o: &Options,
             d: &Display,
+            page: &'static str,
         ) -> Result<Self, String> {
+            let pages = o.pages.clone().ok_or("--pages is needed for Chrome")?;
+            let reporter = o
+                .reporter
+                .clone()
+                .ok_or("--reporter is needed for Chrome")?;
             let (port, posts, requests) = serve(pages, reporter)?;
-            let profile = work.join("chrome");
+            let profile = work.join(format!("chrome-{page}"));
             fs::create_dir_all(&profile).map_err(|e| e.to_string())?;
-            let before: HashSet<i32> = windows()
-                .iter()
-                .filter(|w| exe(w.pid) == "Google Chrome")
-                .map(|w| w.pid)
-                .collect();
             let f = place(d, CHROME_SIZE);
             Command::new("/usr/bin/open")
                 .args(["-na", "Google Chrome", "--args"])
@@ -1750,28 +2343,29 @@ mod mac {
                 ])
                 .arg(format!("--window-position={},{}", f.x, f.y))
                 .arg(format!("--window-size={},{}", f.w, f.h))
-                .arg(format!("--app=http://127.0.0.1:{port}/elements.html"))
+                .arg(format!("--app=http://127.0.0.1:{port}/{page}.html"))
                 .status()
                 .map_err(|e| e.to_string())?;
-            let pid = wait_for(ms(20_000), || {
-                windows()
-                    .iter()
-                    .find(|w| {
-                        w.layer == 0
-                            && !before.contains(&w.pid)
-                            && exe(w.pid) == "Google Chrome"
-                            && w.frame.w >= 400.0
-                            && w.frame.h >= 300.0
-                    })
-                    .map(|w| w.pid)
-            })
-            .ok_or("our Chrome opened no window")?;
-            Ok(Self {
+            let pid = wait_for(ms(20_000), || chrome_on(&profile))
+                .ok_or("our Chrome didn't start within 20 s; if it comes up later, close it")?;
+            // From here on it closes, however the run ends.
+            let ours = Self {
                 pid,
+                page,
                 profile,
                 posts,
                 requests,
+            };
+            wait_for(ms(20_000), || {
+                windows()
+                    .iter()
+                    .any(|w| {
+                        w.layer == 0 && w.pid == pid && w.frame.w >= 400.0 && w.frame.h >= 300.0
+                    })
+                    .then_some(())
             })
+            .ok_or("our Chrome opened no window")?;
+            Ok(ours)
         }
 
         fn window(&self) -> Option<El> {
@@ -1783,11 +2377,11 @@ mod mac {
 
         /// The page's newest word about itself: its targets, scale and
         /// viewport.
-        fn page(&self) -> Option<Value> {
+        fn word(&self) -> Option<Value> {
             lock(&self.posts)
                 .iter()
                 .rev()
-                .find(|(p, v)| p == "/targets" && v["page"] == "elements")
+                .find(|(p, v)| p == "/targets" && v["page"] == self.page)
                 .map(|(_, v)| v.clone())
         }
 
@@ -1808,58 +2402,137 @@ mod mac {
         }
 
         /// The element Chrome reports for a page target: the one at its
-        /// centre, or the nearest ancestor of about its size.
-        fn aim(&self, box_pt: Frame) -> Option<Frame> {
-            let mut e = El::app(self.pid).at(box_pt.centre())?;
+        /// centre, or the nearest ancestor of about its size. If there is
+        /// none, the roles and frames it saw on the way up.
+        fn aim(&self, box_pt: Frame) -> Result<Frame, Vec<Value>> {
+            let mut seen = Vec::new();
+            let mut next = El::app(self.pid).at(box_pt.centre());
             for _ in 0..6 {
-                if let Some(f) = e.frame()
+                let Some(e) = next else { break };
+                let frame = e.frame();
+                seen.push(json!([e.role(), frame.map(|f| f.json())]));
+                if let Some(f) = frame
                     && f.w >= box_pt.w - 4.0
                     && f.h >= box_pt.h - 4.0
                 {
-                    return (f.w <= box_pt.w + 8.0 && f.h <= box_pt.h + 8.0).then_some(f);
+                    if f.w <= box_pt.w + 8.0 && f.h <= box_pt.h + 8.0 {
+                        return Ok(f);
+                    }
+                    break;
                 }
-                e = e.el("AXParent")?;
+                next = e.el("AXParent");
             }
-            None
+            Err(seen)
         }
 
-        fn round(&self, d: &Display, i: usize, results: &mut Results) -> Result<(), String> {
+        /// `aim`, again until it finds the element, for up to `LOOK_LIMIT`.
+        fn look(&self, box_pt: Frame) -> Look {
+            let start = Instant::now();
+            let mut first = None;
+            let mut looks = 0;
+            loop {
+                looks += 1;
+                let aim = match self.aim(box_pt) {
+                    Ok(f) => Some(f),
+                    Err(seen) => {
+                        first.get_or_insert(seen);
+                        None
+                    }
+                };
+                if aim.is_some() || start.elapsed() >= LOOK_LIMIT {
+                    return Look {
+                        aim,
+                        looks,
+                        took: start.elapsed(),
+                        first,
+                    };
+                }
+                sleep(LOOK_EVERY);
+            }
+        }
+
+        /// Our window on a display, in front, once its page has drawn at
+        /// the display's scale.
+        fn show(&self, d: &Display) -> Result<Shown, String> {
             let app = El::app(self.pid);
             let window = self.window().ok_or("our Chrome has no window")?;
             window.set_frame(place(d, CHROME_SIZE));
             raise(&app, &window);
             sleep(ms(SETTLE_MS));
-            let page = wait_for(ms(15_000), || {
-                self.page()
+            let word = wait_for(ms(15_000), || {
+                self.word()
                     .filter(|p| (p["dpr"].as_f64().unwrap_or(0.0) - d.scale).abs() < 0.01)
             })
             .ok_or_else(|| {
                 format!(
-                    "the page didn't come up at scale {}: {} requests, last word {:?}",
+                    "the {} page didn't come up at scale {}: {} requests, last word {:?}",
+                    self.page,
                     d.scale,
                     self.requests.load(std::sync::atomic::Ordering::Relaxed),
-                    self.page().map(|p| p["dpr"].clone())
+                    self.word().map(|p| p["dpr"].clone())
                 )
             })?;
-            let web = window
-                .find(2000, &mut |e| e.role() == "AXWebArea")
-                .and_then(|w| w.frame())
-                .ok_or("no web area")?;
-            let dpr = d.scale;
-            let targets = page["targets"].as_array().cloned().unwrap_or_default();
+            let web = wait_for(LOOK_LIMIT, || {
+                window
+                    .find(2000, &mut |e| e.role() == "AXWebArea")
+                    .and_then(|w| w.frame())
+            })
+            .ok_or("no web area")?;
+            let side = |k: &str| word["viewport"][k].as_f64().unwrap_or(0.0);
+            Ok(Shown {
+                window,
+                web,
+                viewport: (side("w"), side("h")),
+                dpr: d.scale,
+                targets: word["targets"].as_array().cloned().unwrap_or_default(),
+            })
+        }
+
+        /// What the page saw of an action on target `index` since event
+        /// `before`: whether it did what it should, or why not.
+        fn saw(&self, action: Action, index: i64, before: usize) -> (bool, String) {
+            let want = match action {
+                Action::Click => Some("click"),
+                Action::RightClick => Some("contextmenu"),
+                Action::DoubleClick => Some("dblclick"),
+                Action::Move => None,
+            };
+            match want {
+                Some(w) => {
+                    let _ = wait_for(ms(800), || {
+                        self.events_since(before)
+                            .iter()
+                            .any(|e| e["kind"] == w)
+                            .then_some(())
+                    });
+                }
+                None => sleep(ms(500)),
+            }
+            let seen = self.events_since(before);
+            let first = want.and_then(|w| seen.iter().find(|e| e["kind"] == w));
+            match (action, first) {
+                (Action::Move, _) if seen.is_empty() => (true, String::new()),
+                (Action::Move, _) => (false, "the page saw a click".into()),
+                (_, None) => (false, format!("no {} seen", want.unwrap_or(""))),
+                (_, Some(e)) => match e["hit"].as_i64() {
+                    Some(hit) if hit == index => {
+                        if action == Action::Click && seen.iter().any(|e| e["kind"] == "dblclick") {
+                            (false, "a double click".into())
+                        } else {
+                            (true, String::new())
+                        }
+                    }
+                    Some(hit) if hit >= 0 => (false, "on another target".into()),
+                    _ => (false, "on no target".into()),
+                },
+            }
+        }
+
+        fn round(&self, d: &Display, i: usize, results: &mut Results) -> Result<(), String> {
+            let shown = self.show(d)?;
             let pick = |kind: &str, n: usize| -> Option<(i64, Frame)> {
-                let of: Vec<&Value> = targets.iter().filter(|t| t["type"] == kind).collect();
-                let t = of.get(n % of.len().max(1))?;
-                let f = |k: &str| t[k].as_f64().unwrap_or(0.0) / dpr;
-                Some((
-                    t["i"].as_i64().unwrap_or(-1),
-                    Frame {
-                        x: web.x + f("x"),
-                        y: web.y + f("y"),
-                        w: f("w"),
-                        h: f("h"),
-                    },
-                ))
+                let of: Vec<&Value> = shown.targets.iter().filter(|t| t["type"] == kind).collect();
+                Some(shown.place_of(of.get(n % of.len().max(1))?))
             };
             let plan = [
                 (Action::Click, "button", 10 + i),
@@ -1869,57 +2542,177 @@ mod mac {
             ];
             for (action, kind, n) in plan {
                 let (index, page_box) = pick(kind, n).ok_or(format!("no {kind} on the page"))?;
-                let aim = self
-                    .aim(page_box)
-                    .ok_or(format!("Chrome reports no element of the {kind}'s size"))?;
+                let look = self.look(page_box);
+                let ours = Within {
+                    pid: self.pid,
+                    window: &shown.window,
+                };
+                let Some(aim) = look.aim else {
+                    // Counted as failed, with what Chrome said instead, and
+                    // whether its tree has the element after all: a wrong
+                    // answer at the point, or a gap in the tree.
+                    let in_tree = shown
+                        .window
+                        .find(5000, &mut |e| {
+                            e.frame().is_some_and(|f| {
+                                let ((x, y), (px, py)) = (f.centre(), page_box.centre());
+                                (x - px).abs() <= 4.0
+                                    && (y - py).abs() <= 4.0
+                                    && (f.w - page_box.w).abs() <= 8.0
+                                    && (f.h - page_box.h).abs() <= 8.0
+                            })
+                        })
+                        .is_some();
+                    results.add(json!({
+                        "round": ROUND.load(std::sync::atomic::Ordering::Relaxed),
+                        "covered": false,
+                        "app": App::Chrome.name(),
+                        "display": d.id,
+                        "action": action.name(),
+                        "kind": kind,
+                        "ok": false,
+                        "did": false,
+                        "why": format!(
+                            "Chrome reports no element of its size at its centre, in {} looks; {} in the tree",
+                            look.looks,
+                            if in_tree { "it is" } else { "nor is one" }
+                        ),
+                        "page_box": page_box.json(),
+                        "looks": look.looks,
+                        "first_look": look.first,
+                        "in_tree": in_tree,
+                    }))?;
+                    continue;
+                };
                 let before = self.event_count();
-                let a = invoke(aim, action)?;
-                let want = match action {
-                    Action::Click => Some("click"),
-                    Action::RightClick => Some("contextmenu"),
-                    Action::DoubleClick => Some("dblclick"),
-                    Action::Move => None,
-                };
-                match want {
-                    Some(w) => {
-                        let _ = wait_for(ms(800), || {
-                            self.events_since(before)
-                                .iter()
-                                .any(|e| e["kind"] == w)
-                                .then_some(())
-                        });
-                    }
-                    None => sleep(ms(500)),
-                }
-                let seen = self.events_since(before);
-                let first = want.and_then(|w| seen.iter().find(|e| e["kind"] == w));
-                let (did, why) = match (action, first) {
-                    (Action::Move, _) if seen.is_empty() => (true, String::new()),
-                    (Action::Move, _) => (false, "the page saw a click".into()),
-                    (_, None) => (false, format!("no {} seen", want.unwrap_or(""))),
-                    (_, Some(e)) if e["hit"].as_i64() != Some(index) => {
-                        (false, "on another target".into())
-                    }
-                    (Action::Click, _) if seen.iter().any(|e| e["kind"] == "dblclick") => {
-                        (false, "a double click".into())
-                    }
-                    _ => (true, String::new()),
-                };
+                let a = invoke(ours, aim, action)?;
+                let (did, why) = self.saw(action, index, before);
                 let mut r = row_for(App::Chrome, d, action, kind, aim, &a, did, &why);
                 let (px, py) = page_box.centre();
                 r["page_dx"] = json!(r1(a.landed.0 - px));
                 r["page_dy"] = json!(r1(a.landed.1 - py));
-                results.add(r);
+                if look.looks > 1 {
+                    r["looks"] = json!(look.looks);
+                    r["looked_ms"] = json!(r1(look.took.as_secs_f64() * 1000.0));
+                    r["first_look"] = json!(look.first);
+                }
+                results.add(r)?;
                 sleep(ms(400));
             }
             Ok(())
         }
 
-        fn stop(&self) {
-            // SAFETY: a signal to our own Chrome, which this run started.
-            unsafe { libc::kill(self.pid, libc::SIGTERM) };
-            sleep(ms(2000));
-            let _ = fs::remove_dir_all(&self.profile);
+        /// The canvas page's buttons, each clicked once, as `check-run.ps1
+        /// -Check canvas` does (D-044). Accessibility has nothing there to
+        /// aim at, so the page's own boxes are the targets.
+        fn canvas(&self, d: &Display, buttons: usize, results: &mut Results) -> Result<(), String> {
+            let shown = self.show(d)?;
+            let (vw, vh) = shown.viewport;
+            println!(
+                "  canvas on display {}: viewport {vw}x{vh}, web area {}, {} buttons",
+                d.id,
+                shown.web.json(),
+                shown.targets.len()
+            );
+            if vw <= CANVAS_PAGE.0 || vh <= CANVAS_PAGE.1 {
+                return Err(format!(
+                    "the canvas page's viewport ({vw}x{vh}) must be larger than the page, or accessibility counts it as known"
+                ));
+            }
+            if shown.targets.is_empty() {
+                return Err("the canvas page named no buttons".into());
+            }
+            sleep(CANVAS_SETTLE);
+            let ours = Within {
+                pid: self.pid,
+                window: &shown.window,
+            };
+            // Without vision's hints on the page, the label nearest the
+            // cursor is on something else, maybe in a window that isn't ours.
+            // So nothing is clicked before a move has landed on a button by
+            // vision's hint: a move clicks nothing, wherever it lands. Each
+            // try has another button, as vision may miss one.
+            let tries = 3;
+            let mut found = false;
+            let mut left_out = Vec::new();
+            for k in 1..=tries {
+                let target = &shown.targets[k * shown.targets.len() / (tries + 1)];
+                let (_, button) = shown.place_of(target);
+                let a = invoke(ours, button, Action::Move)?;
+                let by_vision = a.record.as_ref().is_some_and(|r| r["source"] == "vision");
+                found = a.acted && by_vision && button.holds(a.landed);
+                if found {
+                    break;
+                }
+                if a.covered {
+                    let kind = target["type"].as_str().unwrap_or("");
+                    left_out.push(row_for(
+                        App::Canvas,
+                        d,
+                        Action::Move,
+                        kind,
+                        button,
+                        &a,
+                        false,
+                        "",
+                    ));
+                }
+                sleep(CANVAS_SETTLE);
+            }
+            // Something covers the page, which says nothing about vision. The
+            // run goes on, and fails at its end for the display not tested.
+            if left_out.len() == tries {
+                return left_out.into_iter().try_for_each(|r| results.add(r));
+            }
+            if !found {
+                return Err(format!(
+                    "vision's hints aren't on the canvas page on display {}, in {tries} tries, {} of them covered: is Screen Recording allowed, vision on and not paused, and the page in view?",
+                    d.id,
+                    left_out.len()
+                ));
+            }
+            // Fewer than all: spread over the page's rows.
+            let all = shown.targets.len();
+            let n = buttons.min(all);
+            for k in 0..n {
+                let target = &shown.targets[k * all / n];
+                let (index, button) = shown.place_of(target);
+                let before = self.event_count();
+                let a = invoke(ours, button, Action::Click)?;
+                let (did, why) = self.saw(Action::Click, index, before);
+                let kind = target["type"].as_str().unwrap_or("");
+                let mut r = row_for(App::Canvas, d, Action::Click, kind, button, &a, did, &why);
+                r["button"] = json!(index);
+                results.add(r)?;
+                if a.acted && !shown.web.holds(a.landed) {
+                    return Err("a click on the canvas page landed outside it; stopping".into());
+                }
+                sleep(ms(250));
+            }
+            Ok(())
+        }
+    }
+
+    /// Once started, our Chrome closes and its profile goes, however the run
+    /// ends.
+    impl Drop for Chrome {
+        fn drop(&mut self) {
+            // Looked for again: its number can be another process's by now.
+            let up = || chrome_on(&self.profile) == Some(self.pid);
+            if up() {
+                // SAFETY: a signal to our own Chrome, which this run started.
+                unsafe { libc::kill(self.pid, libc::SIGTERM) };
+                if wait_for(ms(5000), || (!up()).then_some(())).is_none() {
+                    eprintln!("drive: our Chrome is still up; close it");
+                }
+            } else {
+                eprintln!("drive: our Chrome was gone already, or couldn't be found");
+            }
+            // Its helpers may still write there for a moment.
+            let gone = || fs::remove_dir_all(&self.profile).is_ok() || !self.profile.exists();
+            if wait_for(ms(3000), || gone().then_some(())).is_none() {
+                eprintln!("drive: our Chrome's profile couldn't be removed");
+            }
         }
     }
 
@@ -2026,9 +2819,13 @@ mod mac {
             sleep(ms(SETTLE_MS));
             let message = Self::message_box(&window).ok_or("no message box in Claude")?;
             let aim = message.frame().ok_or("the message box has no frame")?;
+            let ours = Within {
+                pid: self.pid,
+                window: &window,
+            };
 
             // Click: the message box takes the keyboard.
-            let a = invoke(aim, Action::Click)?;
+            let a = invoke(ours, aim, Action::Click)?;
             let did = wait_for(ms(1500), || Self::focused(&message).then_some(())).is_some();
             results.add(row_for(
                 App::Claude,
@@ -2039,11 +2836,11 @@ mod mac {
                 &a,
                 did,
                 if did { "" } else { "not focused" },
-            ));
+            ))?;
             sleep(ms(400));
 
             // Right click: its menu, closed with Esc.
-            let a = invoke(aim, Action::RightClick)?;
+            let a = invoke(ours, aim, Action::RightClick)?;
             let did = menu_seen_and_closed(self.pid);
             results.add(row_for(
                 App::Claude,
@@ -2054,12 +2851,12 @@ mod mac {
                 &a,
                 did,
                 if did { "" } else { "no menu" },
-            ));
+            ))?;
             sleep(ms(400));
 
             // Double click: two clicks with counts 1 and 2, the box still
             // focused, and a word selected if it holds text.
-            let a = invoke(aim, Action::DoubleClick)?;
+            let a = invoke(ours, aim, Action::DoubleClick)?;
             sleep(ms(300));
             let counts = a
                 .record
@@ -2096,18 +2893,20 @@ mod mac {
                 &a,
                 did,
                 why,
-            ));
+            ))?;
             sleep(ms(400));
 
-            // Move: nothing clicked, the message box keeps the keyboard.
+            // Move: nothing clicked, and the message box keeps the keyboard, if
+            // it had it: not if the clicks before were left out.
+            let was = Self::focused(&message);
             let other = Self::other(&window, aim).ok_or("nothing to move onto in Claude")?;
-            let a = invoke(other, Action::Move)?;
+            let a = invoke(ours, other, Action::Move)?;
             sleep(ms(400));
             let clicked = a
                 .record
                 .as_ref()
                 .is_some_and(|r| !r["click_seen"].is_null());
-            let did = !clicked && Self::focused(&message) && !menu_open(self.pid);
+            let did = !clicked && Self::focused(&message) == was && !menu_open(self.pid);
             results.add(row_for(
                 App::Claude,
                 d,
@@ -2117,7 +2916,7 @@ mod mac {
                 &a,
                 did,
                 if did { "" } else { "something changed" },
-            ));
+            ))?;
             sleep(ms(400));
             Ok(())
         }
@@ -2158,7 +2957,7 @@ mod mac {
         if locked() {
             return Err("the screen is locked".into());
         }
-        let hootkey = hootkey_pid().ok_or("Hootkey isn't running (no panels)")?;
+        let hootkey = measured_hootkey()?;
         let all = displays()?;
         let chosen: Vec<Display> = if o.displays.is_empty() {
             all
@@ -2196,6 +2995,7 @@ mod mac {
         let file = fs::File::create(&o.out).map_err(|e| e.to_string())?;
         let mut results = Results {
             rows: Vec::new(),
+            again: Vec::new(),
             file,
         };
         let log_from = log_len();
@@ -2210,12 +3010,12 @@ mod mac {
                 None
             };
             let chrome = if o.apps.contains(&App::Chrome) {
-                let pages = o.pages.clone().ok_or("--pages is needed for Chrome")?;
-                let reporter = o
-                    .reporter
-                    .clone()
-                    .ok_or("--reporter is needed for Chrome")?;
-                Some(Chrome::start(&work, pages, reporter, &chosen[0])?)
+                Some(Chrome::start(&work, &o, &chosen[0], "elements")?)
+            } else {
+                None
+            };
+            let canvas = if o.apps.contains(&App::Canvas) {
+                Some(Chrome::start(&work, &o, &chosen[0], "canvas")?)
             } else {
                 None
             };
@@ -2233,10 +3033,11 @@ mod mac {
                 }
                 let placed = Instant::now();
                 if let Some(f) = &finder {
-                    let w = f.window(&chosen[0])?;
+                    // Kept at once, so that it closes however this ends.
+                    let w = &*finder_window.insert(f.window(&chosen[0])?);
                     let placed = Instant::now();
                     sleep(ms(2000));
-                    let (took, tries, right) = f.fresh(&w, placed, FRESH_LIMIT)?;
+                    let (took, tries, right) = f.fresh(w, placed, FRESH_LIMIT)?;
                     println!(
                         "Finder's new window: hints {} after {took:.1} s, {tries} moves",
                         if right { "right" } else { "still not right" }
@@ -2246,7 +3047,6 @@ mod mac {
                         "{}",
                         json!({"fresh": "finder", "right": right, "after_s": r1(took), "moves": tries})
                     );
-                    finder_window = Some(w);
                 }
                 if let Some(wait) = FIRST_SETTLE.checked_sub(placed.elapsed()) {
                     println!(
@@ -2278,6 +3078,11 @@ mod mac {
                                     c.round(d, round + n, &mut results)?;
                                     c.window().and_then(|w| w.frame())
                                 }
+                                App::Canvas => {
+                                    let c = canvas.as_ref().ok_or("no canvas page")?;
+                                    c.canvas(d, o.buttons, &mut results)?;
+                                    c.window().and_then(|w| w.frame())
+                                }
                                 App::Claude => {
                                     let c = claude.as_ref().ok_or("no Claude")?;
                                     c.round(d, &mut results)?;
@@ -2287,6 +3092,10 @@ mod mac {
                             let at = window.map_or(d.frame.centre(), |f| f.centre());
                             for _ in 0..o.latency {
                                 show_and_cancel(at)?;
+                                sleep(ms(500 + (start.elapsed().as_millis() % 500) as u64));
+                            }
+                            for &wait in &o.again {
+                                results.add_again(*app, d.id, show_again(at, wait)?);
                                 sleep(ms(500 + (start.elapsed().as_millis() % 500) as u64));
                             }
                         }
@@ -2302,9 +3111,6 @@ mod mac {
             {
                 eprintln!("drive: {e}");
             }
-            if let Some(c) = &chrome {
-                c.stop();
-            }
             if let Some(c) = &claude {
                 c.restore();
             }
@@ -2317,31 +3123,58 @@ mod mac {
             El::app(pid).set_bool("AXFrontmost", true);
         }
         let _ = fs::remove_dir_all(&work);
+        // The second invoke of an --again pair skips what others do, as vision
+        // mostly may not read yet, so its times aren't judged with theirs.
+        let seconds: HashSet<u64> = results
+            .again
+            .iter()
+            .filter_map(|r| r["unix_ms"].as_u64())
+            .collect();
+        let (again, invokes): (Vec<Value>, Vec<Value>) =
+            log_since(log_from).into_iter().partition(|r| {
+                r["unix_ms"]
+                    .as_u64()
+                    .is_some_and(|at| seconds.contains(&at))
+            });
         summary(
             &results.rows,
-            &log_since(log_from),
+            &invokes,
+            again.len(),
             &chosen,
             start.elapsed(),
         );
-        outcome
+        again_summary(&results.again);
+        outcome?;
+        let untested = results.untested(&chosen, !o.again.is_empty());
+        if untested.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("not tested: {}", untested.join("; ")))
+        }
     }
 
+    /// By nearest rank, as in `hootkey report`, so that both give the same.
     fn pct(sorted: &[f64], p: f64) -> f64 {
         if sorted.is_empty() {
             return f64::NAN;
         }
-        let i = ((p / 100.0) * (sorted.len() - 1) as f64).round() as usize;
-        sorted[i.min(sorted.len() - 1)]
+        let rank = (p / 100.0 * sorted.len() as f64).ceil() as usize;
+        sorted[rank.clamp(1, sorted.len()) - 1]
     }
 
-    fn summary(rows: &[Value], invokes: &[Value], displays: &[Display], took: Duration) {
-        let covered = rows.iter().filter(|r| r["covered"] == true).count();
-        let rows: Vec<Value> = rows
-            .iter()
-            .filter(|r| r["covered"] != true)
-            .cloned()
-            .collect();
-        let rows = &rows[..];
+    /// What the run showed. `quick` is how many invokes right after a hide
+    /// aren't among `invokes`.
+    fn summary(
+        rows: &[Value],
+        invokes: &[Value],
+        quick: usize,
+        displays: &[Display],
+        took: Duration,
+    ) {
+        let (covered, rows): (Vec<Value>, Vec<Value>) =
+            rows.iter().cloned().partition(|r| r["covered"] == true);
+        let on_canvas = |r: &Value| r["app"] == App::Canvas.name();
+        let (canvas, rows): (Vec<Value>, Vec<Value>) = rows.into_iter().partition(on_canvas);
         println!("\nRan {:.1} minutes.", took.as_secs_f64() / 60.0);
         println!(
             "\nt2, hotkey to the first frame with the hints, per display (bar: p95 under 100 ms, aim under 50):"
@@ -2367,6 +3200,151 @@ mod mac {
                 all
             );
         }
+        if quick > 0 {
+            println!("  left out: {quick} invokes right after a hide (--again)");
+        }
+        if canvas.iter().chain(&covered).any(on_canvas) {
+            println!(
+                "\nCanvas page: buttons whose hint clicked them (bar: 95 of 100 on each display):"
+            );
+        }
+        for d in displays {
+            let here = |r: &&Value| r["display"].as_u64() == Some(u64::from(d.id));
+            let of: Vec<&Value> = canvas.iter().filter(here).collect();
+            let left_out = |action: Action| -> Vec<&Value> {
+                covered
+                    .iter()
+                    .filter(here)
+                    .filter(|r| on_canvas(r) && r["action"] == action.name())
+                    .collect()
+            };
+            // The moves are a round's tries: with them covered, none of its
+            // buttons was clicked.
+            let rounds: HashSet<u64> = left_out(Action::Move)
+                .iter()
+                .filter_map(|r| r["round"].as_u64())
+                .collect();
+            if !rounds.is_empty() {
+                println!(
+                    "  display {}: not tested in {} of the rounds, as the page was covered",
+                    d.id,
+                    rounds.len()
+                );
+            }
+            let buttons = left_out(Action::Click).len();
+            if buttons > 0 {
+                println!(
+                    "  display {}: {buttons} more buttons were covered, so not tested",
+                    d.id
+                );
+            }
+            if of.is_empty() {
+                continue;
+            }
+            let count = |f: &dyn Fn(&Value) -> bool| of.iter().filter(|r| f(r)).count();
+            println!(
+                "  display {}: {} of {}; on vision's hints {}, accessibility's {}; within 1 pt of the button's centre {}",
+                d.id,
+                count(&|r| r["ok"] == true),
+                of.len(),
+                count(&|r| r["source"] == "vision"),
+                count(&|r| r["source"] == "a11y"),
+                count(&|r| r["within_1pt"] == true),
+            );
+            for r in of.iter().filter(|r| r["ok"] != true) {
+                println!(
+                    "    missed: button {} ({}): {}",
+                    r["button"],
+                    r["kind"].as_str().unwrap_or(""),
+                    r["why"].as_str().unwrap_or("")
+                );
+            }
+        }
+        if !rows.is_empty() {
+            action_summary(&rows);
+        }
+        let offs: Vec<f64> = rows
+            .iter()
+            .chain(&canvas)
+            .filter_map(|r| r["off"].as_f64())
+            .collect();
+        let worst = offs.iter().copied().fold(0.0, f64::max);
+        println!(
+            "  click watch: {} clicks seen, the farthest {:.2} pt from its click point",
+            offs.len(),
+            worst
+        );
+        println!(
+            "  hotkeys pressed again, as the hints were still up after a cancel: {}",
+            AGAIN.load(std::sync::atomic::Ordering::Relaxed)
+        );
+        println!(
+            "  targets covered by a window above the apps, left out: {}",
+            covered.len()
+        );
+        if let Some((on, max)) = hootkey_pid().and_then(hootkey_tap) {
+            println!(
+                "  Hootkey's keyboard tap: on {on}, the system's latency figure {max:.1} ms (not its own time); found off before a label key {} times",
+                TAP_OFF.load(std::sync::atomic::Ordering::Relaxed)
+            );
+        }
+        let failed: Vec<&Value> = rows
+            .iter()
+            .filter(|r| !r["ok"].as_bool().unwrap_or(false))
+            .collect();
+        for r in failed {
+            println!(
+                "  failed: round {} {} display {} {}: {}",
+                r["round"],
+                r["app"].as_str().unwrap_or(""),
+                r["display"],
+                r["action"].as_str().unwrap_or(""),
+                r["why"].as_str().unwrap_or("")
+            );
+        }
+    }
+
+    /// Whether vision took our own hints for things to click ([`show_again`]).
+    fn again_summary(rows: &[Value]) {
+        if rows.is_empty() {
+            return;
+        }
+        let (told, left): (Vec<&Value>, Vec<&Value>) =
+            rows.iter().partition(|r| r["left_out"].is_null());
+        let mut gaps: Vec<f64> = told.iter().filter_map(|r| r["gap_ms"].as_f64()).collect();
+        gaps.sort_by(f64::total_cmp);
+        let num = |v: &Value| v.as_i64().unwrap_or(0);
+        let more: Vec<i64> = told
+            .iter()
+            .map(|r| num(&r["boxes_after"]) - num(&r["boxes_before"]))
+            .filter(|n| *n > 0)
+            .collect();
+        if let (Some(first), Some(last)) = (gaps.first(), gaps.last()) {
+            println!(
+                "\nThe hotkey again {first:.0}–{last:.0} ms after a hide: {} of {} with more of vision's boxes than just before, at most {} more",
+                more.len(),
+                told.len(),
+                more.iter().max().unwrap_or(&0)
+            );
+            println!(
+                "  at {} of them vision had surely read all that had changed on the cursor's display; the others may have come too early, or read only part of it",
+                told.iter().filter(|r| r["could_tell"] == true).count()
+            );
+        } else {
+            println!("\nThe hotkey again after a hide: not tested");
+        }
+        let mut why: BTreeMap<&str, usize> = BTreeMap::new();
+        for r in left {
+            *why.entry(r["left_out"].as_str().unwrap_or("")).or_default() += 1;
+        }
+        for (why, n) in why {
+            println!("  left out: {n}, as {why}");
+        }
+    }
+
+    /// The four actions' counts, by app and display, by action, and once the
+    /// windows had been placed.
+    fn action_summary(rows: &[Value]) {
         println!(
             "\nActions: done, logged as such, and within 1 pt of the target (click watch's off too):"
         );
@@ -2405,38 +3383,11 @@ mod mac {
                 later.len()
             );
         }
-        let offs: Vec<f64> = rows.iter().filter_map(|r| r["off"].as_f64()).collect();
-        let worst = offs.iter().copied().fold(0.0, f64::max);
-        println!(
-            "  click watch: {} clicks seen, the farthest {:.2} pt from its click point",
-            offs.len(),
-            worst
-        );
-        println!(
-            "  hotkeys pressed again after a cancel left no line: {}",
-            AGAIN.load(std::sync::atomic::Ordering::Relaxed)
-        );
-        println!("  targets covered by a window above the apps, left out: {covered}");
-        if let Some((on, max)) = hootkey_pid().and_then(hootkey_tap) {
-            println!(
-                "  Hootkey's keyboard tap: on {on}, the system's latency figure {max:.1} ms (not its own time); found off before a label key {} times",
-                TAP_OFF.load(std::sync::atomic::Ordering::Relaxed)
-            );
-        }
-        let failed: Vec<&Value> = rows
+        let late = rows
             .iter()
-            .filter(|r| !r["ok"].as_bool().unwrap_or(false))
-            .collect();
-        for r in failed {
-            println!(
-                "  failed: round {} {} display {} {}: {}",
-                r["round"],
-                r["app"].as_str().unwrap_or(""),
-                r["display"],
-                r["action"].as_str().unwrap_or(""),
-                r["why"].as_str().unwrap_or("")
-            );
-        }
+            .filter(|r| r["looks"].as_u64() > Some(1))
+            .count();
+        println!("  Chrome's elements not found at the first look: {late}");
     }
 
     // --- ends: what ends a hint session (D-064) -----------------------------
@@ -2497,7 +3448,7 @@ mod mac {
             .any(|w| w.layer == 19 && exe(w.pid) == "WindowManager")
     }
 
-    /// Where `invoke` puts the cursor for a target: label a goes to it.
+    /// Where an invoke puts the cursor for a target: label a goes to it.
     fn near(target: Frame) -> (f64, f64) {
         let (cx, cy) = target.centre();
         (
@@ -2512,25 +3463,24 @@ mod mac {
         safe_to_press()?;
         move_cursor(at);
         sleep(ms(150));
-        let from = log_len();
-        hotkey();
-        sleep(ms(HINTS_UP_MS));
-        Ok(from)
+        show_hints(HINTS_UP_MS)
     }
 
     /// The first label, a, aa or aaa, with ⌥ so that at most the cursor
-    /// moves: a key at a time, while Hootkey's tap is on (otherwise the key
-    /// would reach the app in front), until the invoke after `from` ends.
+    /// moves: a key at a time, until the invoke after `from` ends. Only while
+    /// its hints are up, with each key before counted, and Hootkey's tap is
+    /// on: otherwise the key would reach the app in front.
     fn type_label_a_move(from: u64) -> Result<Option<Value>, String> {
-        for _ in 0..3 {
+        for keys in 0..3 {
             safe_to_press()?;
             let pid = hootkey_pid().ok_or("Hootkey is no longer running")?;
             wait_for(ms(500), || hootkey_tap(pid).filter(|t| t.0).map(|_| ()))
                 .ok_or("Hootkey's keyboard tap is off; not typing a label")?;
-            press(KEY_A, Action::Move.held());
-            if let Some(line) = line_within(from, ms(400)) {
-                return Ok(Some(line));
+            if showing() != Some(keys) {
+                break;
             }
+            press(KEY_A, Action::Move.held());
+            wait_for(ms(2000), || (showing() != Some(keys)).then_some(()));
         }
         Ok(line_within(from, ms(1100)))
     }
@@ -2545,13 +3495,6 @@ mod mac {
 
     fn line_within(from: u64, limit: Duration) -> Option<Value> {
         wait_for(limit, || log_since(from).pop())
-    }
-
-    /// Hints still up after `from` taken down by the hotkey, and its line.
-    fn end_with_hotkey(from: u64) -> Result<Value, String> {
-        safe_to_press()?;
-        hotkey();
-        line_within(from, ms(1500)).ok_or_else(|| "no line after the hotkey".to_string())
     }
 
     fn ends(args: &[String]) -> Result<(), String> {
@@ -2570,7 +3513,7 @@ mod mac {
         if locked() {
             return Err("the screen is locked".into());
         }
-        let hootkey = hootkey_pid().ok_or("Hootkey isn't running (no panels)")?;
+        let hootkey = measured_hootkey()?;
         let d = displays()?.into_iter().next().ok_or("no display")?;
         if let Some(w) = above_apps(d.frame).first() {
             return Err(format!(
@@ -2590,21 +3533,27 @@ mod mac {
         let mut file = fs::File::create(&out).map_err(|e| e.to_string())?;
         let front_before = front_pid();
         let cursor_before = cursor();
-        let finder = Finder::new(&work, 1)?;
-        let window = finder.window(&d)?;
-        let placed = Instant::now();
-        sleep(ms(2000));
-        let (took, tries, right) = finder.fresh(&window, placed, FRESH_LIMIT)?;
-        println!("Finder's window: hints right {right} after {took:.1} s, {tries} moves");
-        if let Some(wait) = FIRST_SETTLE.checked_sub(placed.elapsed()) {
-            sleep(wait);
-        }
         let mut rows = Vec::new();
+        // Kept out here, so that it closes however this ends.
+        let mut opened = None;
         let result = (|| -> Result<(), String> {
+            let finder = Finder::new(&work, 1)?;
+            let window = &*opened.insert(finder.window(&d)?);
+            let placed = Instant::now();
+            sleep(ms(2000));
+            let (took, tries, right) = finder.fresh(window, placed, FRESH_LIMIT)?;
+            println!("Finder's window: hints right {right} after {took:.1} s, {tries} moves");
+            if let Some(wait) = FIRST_SETTLE.checked_sub(placed.elapsed()) {
+                sleep(wait);
+            }
             let app = El::app(finder.pid);
+            let ours = Within {
+                pid: finder.pid,
+                window,
+            };
             let home = window.frame().ok_or("our window has no frame")?;
             let aim = |name: &str| -> Result<Frame, String> {
-                let row = Finder::row(&window, name).ok_or(format!("no row {name}"))?;
+                let row = Finder::row(window, name).ok_or(format!("no row {name}"))?;
                 Finder::aim(&row).ok_or_else(|| "no cell".to_string())
             };
             // Clear of the rows and the status bar: a click there selects
@@ -2640,16 +3589,16 @@ mod mac {
                     rows.push(row);
                 };
             let settle_front = || {
-                raise(&app, &window);
+                raise(&app, window);
                 sleep(ms(800));
             };
 
             // A pick, with nothing changed: it acts.
             settle_front();
             let c1 = aim("c1")?;
-            let a = invoke(c1, Action::Click)?;
+            let a = invoke(ours, c1, Action::Click)?;
             let line = a.record.as_ref();
-            let selected = Finder::row(&window, "c1").is_some_and(|r| Finder::selected(&r));
+            let selected = Finder::row(window, "c1").is_some_and(|r| Finder::selected(&r));
             let got = line.and_then(|l| l["outcome"].as_str()) == Some("click");
             add(
                 "pick, nothing changed",
@@ -2658,9 +3607,10 @@ mod mac {
                 got && selected,
                 if selected { "" } else { "not selected" },
             );
+            a.go_on()?;
             sleep(ms(600));
             let m1 = aim("m1")?;
-            let a = invoke(m1, Action::Move)?;
+            let a = invoke(ours, m1, Action::Move)?;
             let (cx, cy) = m1.centre();
             let landed = (a.landed.0 - cx).abs() <= 1.0 && (a.landed.1 - cy).abs() <= 1.0;
             let line = a.record.as_ref();
@@ -2672,41 +3622,57 @@ mod mac {
                 got && landed,
                 if landed { "" } else { "not landed" },
             );
+            a.go_on()?;
             sleep(ms(600));
+
+            // The click and the scrolls go to what is under the cursor, which
+            // may have been moved since: it must be our window.
+            let still_ours = |from: u64| -> Result<(), String> {
+                let e = match ours.ready(cursor()) {
+                    Ok(Ready::Yes(_)) => return Ok(()),
+                    Ok(Ready::Covered) => "a window lies over our Finder window; stopping".into(),
+                    Err(e) => e,
+                };
+                cancel(from)?;
+                Err(e)
+            };
 
             // The user's mouse.
             let from = hints_up(empty)?;
             if let Some(l) = log_since(from).pop() {
                 add("click", "mouse", Some(&l), false, "ended before the click");
             } else {
+                still_ours(from)?;
                 click_here();
                 let line = line_within(from, ms(1500));
                 let ok = line.as_ref().and_then(|l| l["outcome"].as_str()) == Some("mouse");
                 add("click", "mouse", line.as_ref(), ok, "");
                 if line.is_none() {
-                    end_with_hotkey(from)?;
+                    cancel(from)?;
                 }
             }
             sleep(ms(600));
             let from = hints_up(empty)?;
+            still_ours(from)?;
             scroll(-40);
             let line = line_within(from, ms(1500));
             let ok = line.as_ref().and_then(|l| l["outcome"].as_str()) == Some("mouse");
             add("scroll", "mouse", line.as_ref(), ok, "");
             if line.is_none() {
-                end_with_hotkey(from)?;
+                cancel(from)?;
             }
             sleep(ms(600));
 
             // A scroll that moves nothing, then 1.5 s of nothing: the hints
             // stay up, so showing them changed no app.
             let from = hints_up(empty)?;
+            still_ours(from)?;
             scroll(0);
             sleep(ms(1500));
             let early = log_since(from).pop();
             let line = match &early {
                 Some(l) => l.clone(),
-                None => end_with_hotkey(from)?,
+                None => cancel(from)?,
             };
             let ok = early.is_none() && line["outcome"].as_str() == Some("cancel");
             add(
@@ -2730,7 +3696,7 @@ mod mac {
             let ok = line.as_ref().and_then(|l| l["outcome"].as_str()) == Some("app");
             add("another app in front", "app", line.as_ref(), ok, "");
             if line.is_none() {
-                end_with_hotkey(from)?;
+                cancel(from)?;
             }
             settle_front();
 
@@ -2745,7 +3711,7 @@ mod mac {
             };
             let line = match line {
                 Some(l) => l,
-                None => end_with_hotkey(from)?,
+                None => cancel(from)?,
             };
             let ok = matches!(line["outcome"].as_str(), Some("app" | "cancel"));
             add("cmd-tab", "app or cancel", Some(&line), ok, note);
@@ -2770,7 +3736,7 @@ mod mac {
                 if still { "" } else { "the cursor moved" },
             );
             if line.is_none() {
-                end_with_hotkey(from)?;
+                cancel(from)?;
             }
             window.set_frame(home);
             settle_front();
@@ -2798,7 +3764,7 @@ mod mac {
                 note,
             );
             if line.is_none() {
-                end_with_hotkey(from)?;
+                cancel(from)?;
             }
             if mission_control_up() {
                 toggle_mission_control()?;
@@ -2835,7 +3801,7 @@ mod mac {
                 note,
             );
             if line.is_none() {
-                end_with_hotkey(from)?;
+                cancel(from)?;
             }
             if mission_control_up() {
                 toggle_mission_control()?;
@@ -2846,7 +3812,9 @@ mod mac {
             let _ = toggle_mission_control();
             sleep(ms(1000));
         }
-        if let Err(e) = close_window(&window) {
+        if let Some(w) = &opened
+            && let Err(e) = close_window(w)
+        {
             eprintln!("drive: {e}");
         }
         release_modifiers();

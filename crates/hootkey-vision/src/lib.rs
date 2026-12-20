@@ -105,7 +105,7 @@ pub trait VisionProvider: Send + Sync {
     /// background loop holds back until they are gone.
     fn hints_shown(&self);
     /// The hints were taken down at `at`: the loop goes on from the first
-    /// frame that can't show them.
+    /// frame that can't show them, or after a while if none comes.
     fn hints_hidden(&self, at: Timestamp);
 
     /// The hotkey came at `at`: read what changed on `monitor` since it was

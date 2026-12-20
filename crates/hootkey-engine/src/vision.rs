@@ -11,7 +11,8 @@
 //! - **Gaps** are asked of accessibility at most once a second, on a pass;
 //!   until it has them, every tile is watched.
 //! - **Our own hints:** from a show until the first frame that can't show
-//!   them any more, the worker leaves every monitor alone. The frames in
+//!   them any more, or [`Params::hide_timeout`] after the hide if none
+//!   comes, the worker leaves every monitor alone. The frames in
 //!   between dirty their tiles, but don't make them hot or put them behind
 //!   a repeating tile's wait (D-049).
 //! - **Off:** with the background loop off (battery saver, `on-demand`),
@@ -72,10 +73,13 @@ pub struct Params {
     /// Gaps are asked again at most this often.
     pub gaps_every: Duration,
     /// After the hints are taken down, a frame put on screen at least this
-    /// much later can't show them: one refresh at 60 Hz, and a little.
+    /// much later can't show them: one refresh at 60 Hz, and a little. A Mac
+    /// takes longer, and its app sets its own.
     pub hide_margin: Duration,
-    /// ... and if no frame comes, the screen didn't change where they were,
-    /// so the loop goes on after this.
+    /// ... and if no such frame comes, the loop goes on after this. Either
+    /// the screen didn't change where they were, or the frame of the hide
+    /// itself came within the margin and none after it, as on a Mac's still
+    /// screen. Whether the hide is on screen by then isn't checked.
     pub hide_timeout: Duration,
     /// After a failed read, a monitor is left alone this long.
     pub retry_after: Duration,
