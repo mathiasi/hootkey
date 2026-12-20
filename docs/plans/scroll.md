@@ -1,6 +1,6 @@
 # Scrolling plan: hold a key, then J and K, or tilt your head
 
-Status: **draft, 2026-12-20, waiting for your approval.** You asked for it in the plan the same day, after two tries of a trial. Nothing is built in Hootkey. The open questions are at the end.
+Status: **approved 2026-12-20,** with the suggested answers to the open questions at the end. You asked for it in the plan the same day, after two tries of a trial. Nothing is built in Hootkey yet: Part A follows M4's step 12, and Part B after that.
 
 ## Goal
 
@@ -142,6 +142,8 @@ Each step ends in commits that compile and pass CI on all three OSes.
 - **The trial had one person and one camera.** The built-in camera sits lower and at another angle, and wasn't tried.
 
 ## Open questions for you
+
+Answered on 2026-12-20: the suggestions, all four. Whether you use right Command for anything wasn't said; with the key off until set, nothing depends on it yet.
 
 1. **Which key, and is it on from the start?** I suggest right Command on the Mac and right Ctrl on Windows, but off until you set it, because it takes shortcuts from other apps. Do you use right Command for anything?
 2. **When is Part A built?** It needs nothing from M4. I suggest after M4's step 12, since both change the Mac app and its settings, and the webcam is required for v1 while this isn't. Sooner is possible, with some merging.
