@@ -53,6 +53,12 @@ if [[ "$name" == hootkey ]]; then
     cp "$repo_root/assets/brand/app-icon/Hootkey.icns" "$app/Contents/Resources/"
     icon="<key>CFBundleIconFile</key><string>Hootkey</string>"
 fi
+# Why the app wants the camera, which macOS shows when it asks. macOS ends an
+# app that asks without this line.
+camera=""
+if [[ "$name" == mac-headpose ]]; then
+    camera="<key>NSCameraUsageDescription</key><string>This test finds out which display you face. The picture stays in memory and is never saved.</string>"
+fi
 cat >"$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -75,6 +81,7 @@ cat >"$app/Contents/Info.plist" <<EOF
     <key>LSUIElement</key>
     <true/>
     $icon
+    $camera
 </dict>
 </plist>
 EOF
