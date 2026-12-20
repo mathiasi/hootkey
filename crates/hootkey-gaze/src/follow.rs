@@ -10,25 +10,20 @@
 
 #![forbid(unsafe_code)]
 
-use thiserror::Error;
-
+use crate::boxes::{Relation, mostly_inside};
 use crate::calibration::FacePoints;
 use crate::camera::Camera;
 use crate::detect::{Detection, largest};
 use crate::face::{FaceBox, FaceShape, HeadPose, LANDMARKS, plausible};
 use crate::frame::Frame;
 use crate::pose::{self, Pose};
-use crate::source::{HFOV_DEG, HeadReader};
+use crate::source::{HFOV_DEG, HeadReader, ModelError};
 
 /// YuNet runs on one frame in this many while the face is followed.
 pub const DETECT_EVERY: u32 = 10;
 
 /// 68 points in the frame's pixels.
 pub type Landmarks = [[f32; 2]; LANDMARKS];
-
-#[derive(Clone, Debug, Error, PartialEq, Eq)]
-#[error("{0}")]
-pub struct ModelError(pub String);
 
 /// The two face models.
 pub trait FaceModels {
@@ -49,51 +44,6 @@ pub struct Face {
     pub detected: bool,
     /// The points pass the plausibility check, so the next frame follows.
     pub plausible: bool,
-}
-
-/// The box as the points' centre and spread give it: the centre's offset
-/// and the box's size, in units of the spread.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Relation {
-    offset: [f32; 2],
-    size: [f32; 2],
-}
-
-/// The points' centre, and their root-mean-square distance from it, at
-/// least 1.
-fn spread(points: &Landmarks) -> ([f32; 2], f32) {
-    let n = points.len() as f32;
-    let (sx, sy) = points
-        .iter()
-        .fold((0.0, 0.0), |(x, y), p| (x + p[0], y + p[1]));
-    let c = [sx / n, sy / n];
-    let ss: f32 = points
-        .iter()
-        .map(|p| (p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2))
-        .sum();
-    (c, (ss / n).sqrt().max(1.0))
-}
-
-fn relation(b: FaceBox, points: &Landmarks) -> Relation {
-    let (c, s) = spread(points);
-    Relation {
-        offset: [
-            (b.x + b.width / 2.0 - c[0]) / s,
-            (b.y + b.height / 2.0 - c[1]) / s,
-        ],
-        size: [b.width / s, b.height / s],
-    }
-}
-
-fn boxed(r: Relation, points: &Landmarks) -> FaceBox {
-    let (c, s) = spread(points);
-    let (w, h) = (r.size[0] * s, r.size[1] * s);
-    FaceBox {
-        x: c[0] + r.offset[0] * s - w / 2.0,
-        y: c[1] + r.offset[1] * s - h / 2.0,
-        width: w,
-        height: h,
-    }
 }
 
 /// Follows the face from frame to frame.
@@ -145,18 +95,11 @@ impl Follower {
         models: &mut M,
     ) -> Result<Option<Face>, ModelError> {
         self.detected = false;
-        let (w, h) = (frame.width as f32, frame.height as f32);
         // Follow while the box stays mostly in the frame.
-        let inside = |b: &FaceBox| {
-            b.width > 16.0
-                && b.x > -0.25 * b.width
-                && b.y > -0.25 * b.height
-                && b.x + 0.75 * b.width < w
-                && b.y + 0.75 * b.height < h
-        };
+        let size = (frame.width, frame.height);
         let followed = match (self.relation, &self.last) {
             (Some(r), Some(p)) if self.since < DETECT_EVERY => {
-                Some(boxed(r, p)).filter(|b| inside(b))
+                Some(r.boxed(p)).filter(|b| mostly_inside(b, size))
             }
             _ => None,
         };
@@ -175,7 +118,7 @@ impl Follower {
         let landmarks = models.landmarks(frame, face_box)?;
         if detected {
             self.since = 1;
-            self.relation = Some(relation(face_box, &landmarks));
+            self.relation = Some(Relation::of(face_box, &landmarks));
         } else {
             self.since += 1;
         }

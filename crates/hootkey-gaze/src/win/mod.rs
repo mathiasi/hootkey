@@ -12,11 +12,11 @@ use hootkey_core::Monitor;
 use known_folders::{KnownFolder, get_known_folder_path};
 use thiserror::Error;
 
-use crate::calibration::{Calibration, Change, Check, calibrated_monitors};
+use crate::calibration::{Check, calibrated_monitors};
 use crate::camera::{CameraError, CameraInfo, pick_camera};
 use crate::files::{ModelFiles, NotFound, search_dirs};
-use crate::follow::{ByPoints, ModelError};
-use crate::source::{Gaze, GazeConfig, Platform, Timing};
+use crate::follow::ByPoints;
+use crate::source::{Gaze, GazeConfig, ModelError, Platform, Timing, check_file};
 
 mod camera;
 mod displays;
@@ -60,35 +60,24 @@ pub fn start(config: GazeConfig) -> Result<Gaze, StartError> {
 /// [`Check::Unchecked`], not an unplugged camera. It waits for that list,
 /// so call it off the app's main thread.
 pub fn check(config: &GazeConfig, monitors: &[Monitor]) -> Check {
-    let calibration = match Calibration::load(&config.calibration) {
-        Ok(None) => return Check::Missing,
-        Ok(Some(c)) => c,
-        Err(e) => return Check::Unusable(e.to_string()),
-    };
-    // A monitor without a device ID is a change, not left out: the rest
-    // could match while it is one the calibration never saw.
-    let Some(now) = calibrated_monitors(monitors, |m| monitor_device(&m.name)) else {
-        return Check::Changed(Change::Monitors);
-    };
-    let camera: Result<Option<String>, String> = std::thread::scope(|s| {
-        std::thread::Builder::new()
-            .name("gaze-check".into())
-            .spawn_scoped(s, || {
-                let _com = Com::init().map_err(|e| e.to_string())?;
-                let cameras = camera::cameras().map_err(|e| e.to_string())?;
-                Ok(pick_camera(&cameras, &config.camera).map(|c| c.id.clone()))
+    check_file::<WinPlatform>(
+        config,
+        || calibrated_monitors(monitors, |m| monitor_device(&m.name)),
+        || {
+            std::thread::scope(|s| {
+                std::thread::Builder::new()
+                    .name("gaze-check".into())
+                    .spawn_scoped(s, || {
+                        let _com = Com::init().map_err(|e| e.to_string())?;
+                        let cameras = camera::cameras().map_err(|e| e.to_string())?;
+                        Ok(pick_camera(&cameras, &config.camera).map(|c| c.id.clone()))
+                    })
+                    .map_err(|e| e.to_string())?
+                    .join()
+                    .map_err(|_| "its thread panicked".to_owned())?
             })
-            .map_err(|e| e.to_string())?
-            .join()
-            .map_err(|_| "its thread panicked".to_owned())?
-    });
-    match camera {
-        Ok(camera) => calibration.check_setup(camera.as_deref(), &now),
-        Err(why) => match calibration.check_setup(None, &now) {
-            Check::Fits => Check::Unchecked(format!("the cameras couldn't be listed: {why}")),
-            other => other,
         },
-    }
+    )
 }
 
 /// The system, on the gaze thread.

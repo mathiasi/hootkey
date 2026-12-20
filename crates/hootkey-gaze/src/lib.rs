@@ -33,6 +33,8 @@ mod track;
 
 // The source runs on Windows only in M4; elsewhere only its tests build.
 #[cfg(any(windows, test))]
+mod boxes;
+#[cfg(any(windows, test))]
 mod camera;
 #[cfg(any(windows, test))]
 mod detect;

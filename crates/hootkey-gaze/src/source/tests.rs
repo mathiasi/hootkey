@@ -886,6 +886,60 @@ fn a_calibration_on_other_face_points_isnt_used() {
 }
 
 #[test]
+fn the_calibration_file_is_checked_against_todays_setup() {
+    fn never<T>() -> T {
+        panic!("asked for nothing")
+    }
+    let file = File::new("check");
+    let config = GazeConfig::new(file.0.clone());
+    let good = calibration(CAMERA);
+    let today = || Some(good.monitors.clone());
+    let camera = || Ok(Some(CAMERA.to_owned()));
+    assert_eq!(
+        check_file::<FakePlatform>(&config, never, never),
+        Check::Missing
+    );
+    std::fs::write(&file.0, "{").unwrap();
+    assert!(matches!(
+        check_file::<FakePlatform>(&config, never, never),
+        Check::Unusable(_)
+    ));
+    file.write(&Calibration {
+        face_points: FacePoints::Vision,
+        ..good.clone()
+    });
+    assert_eq!(
+        check_file::<FakePlatform>(&config, never, never),
+        Check::Unusable("the calibration was made on other points of the face".into())
+    );
+    file.write(&good);
+    let check = |monitors: Option<Vec<CalibratedMonitor>>, camera: Result<Option<&str>, &str>| {
+        let camera = camera.map(|c| c.map(str::to_owned)).map_err(str::to_owned);
+        check_file::<FakePlatform>(&config, || monitors, || camera)
+    };
+    assert_eq!(
+        check_file::<FakePlatform>(&config, today, camera),
+        Check::Fits
+    );
+    // An unplugged camera isn't another one.
+    assert_eq!(check(today(), Ok(None)), Check::Fits);
+    assert_eq!(
+        check(today(), Ok(Some("another"))),
+        Check::Changed(Change::Camera)
+    );
+    let changed = Check::Changed(Change::Monitors);
+    assert_eq!(check(None, Ok(Some(CAMERA))), changed, "one without an ID");
+    let fewer = today().map(|m| m[1..].to_vec());
+    assert_eq!(check(fewer.clone(), Ok(Some(CAMERA))), changed);
+    // No list of cameras: the monitors still count.
+    assert_eq!(check(fewer, Err("no list")), changed);
+    assert_eq!(
+        check(today(), Err("no list")),
+        Check::Unchecked("the cameras couldn't be listed: no list".into())
+    );
+}
+
+#[test]
 fn the_same_monitors_under_new_numbers_keep_the_calibration() {
     let (gaze, control, _world, _file) = start("renumbered");
     control.set_on(true);

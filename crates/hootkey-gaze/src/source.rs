@@ -47,13 +47,13 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use hootkey_core::{Monitor, MonitorId, Timestamp};
+use thiserror::Error;
 
 use crate::calibration::{
-    CalibratedMonitor, Calibration, FacePoints, FileError, calibrated_monitor,
+    CalibratedMonitor, Calibration, Change, Check, FacePoints, FileError, calibrated_monitor,
 };
 use crate::camera::{Camera, CameraError, CameraInfo};
 use crate::flow::CalibrationEvent;
-use crate::follow::ModelError;
 use crate::pose::Pose;
 use crate::slot::Slot;
 use crate::stats::{Every, Minute};
@@ -63,6 +63,11 @@ use crate::{GazeEstimate, GazeRead, GazeSource, GazeStatus, Newest};
 /// The camera's assumed field of view across, degrees (D-066). The
 /// calibration file's version changes with it (D-067).
 pub const HFOV_DEG: f64 = 60.0;
+
+/// Why a frame couldn't be read, or what reads the head didn't load.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+#[error("{0}")]
+pub struct ModelError(pub String);
 
 /// What the gaze thread needs from the system.
 pub trait Platform {
@@ -128,6 +133,44 @@ impl GazeConfig {
             calibration,
             tuning: Tuning::START,
         }
+    }
+}
+
+/// Why a calibration of the other system's isn't used here.
+const OTHER_POINTS: &str = "the calibration was made on other points of the face";
+
+/// `P`'s calibration file against the monitors plugged in, as `monitors`
+/// gives them, and the camera `config` names, whose ID `camera` looks up. Both
+/// are only asked when there is a file that can be used. A list of cameras
+/// that fails is [`Check::Unchecked`], not an unplugged camera.
+#[cfg_attr(
+    not(any(windows, target_os = "macos")),
+    allow(dead_code, reason = "only the systems' `check` calls it")
+)]
+pub(crate) fn check_file<P: Platform>(
+    config: &GazeConfig,
+    monitors: impl FnOnce() -> Option<Vec<CalibratedMonitor>>,
+    camera: impl FnOnce() -> Result<Option<String>, String>,
+) -> Check {
+    let calibration = match Calibration::load(&config.calibration) {
+        Ok(None) => return Check::Missing,
+        Ok(Some(c)) => c,
+        Err(e) => return Check::Unusable(e.to_string()),
+    };
+    if calibration.face_points != <P::Reader as HeadReader<P::Camera>>::FACE_POINTS {
+        return Check::Unusable(OTHER_POINTS.to_owned());
+    }
+    // A monitor without a device ID is a change, not left out: the rest
+    // could match while it is one the calibration never saw.
+    let Some(now) = monitors() else {
+        return Check::Changed(Change::Monitors);
+    };
+    match camera() {
+        Ok(camera) => calibration.check_setup(camera.as_deref(), &now),
+        Err(why) => match calibration.check_setup(None, &now) {
+            Check::Fits => Check::Unchecked(format!("the cameras couldn't be listed: {why}")),
+            other => other,
+        },
     }
 }
 
@@ -1168,9 +1211,7 @@ impl<P: Platform> Worker<P> {
             }
         };
         if calibration.face_points != <P::Reader as HeadReader<P::Camera>>::FACE_POINTS {
-            return Err(NoTracker::Uncalibrated(
-                "the calibration was made on other points of the face".to_owned(),
-            ));
+            return Err(NoTracker::Uncalibrated(OTHER_POINTS.to_owned()));
         }
         // Every monitor must be known: one left out could be one the
         // calibration never saw.
