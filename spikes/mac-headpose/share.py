@@ -228,18 +228,18 @@ class Chrome:
 
 
 class App:
-    """The trial app in its `share` mode."""
+    """The trial app in a mode that takes commands from a file."""
 
-    def __init__(self, app, out, camera, rates=()):
+    def __init__(self, app, out, camera, rates=(), mode="share"):
         self.commands, self.said = out / "commands", out / "app.txt"
         self.commands.write_text("")
         self.said.write_text("")
-        args = ["share", "--log", str(out), "--commands", str(self.commands)]
+        args = [mode, "--log", str(out), "--commands", str(self.commands)]
         to = ["--stdout", str(self.said), "--stderr", str(self.said)]
         run = ["open", "-n", *to, app, "--args", *args, "--camera", camera]
         subprocess.run([*run, *rates], check=True)
         until = time.monotonic() + 15
-        while not list(out.glob("share-*.jsonl")):
+        while not list(out.glob(f"{mode}-*.jsonl")):
             if time.monotonic() > until:
                 # It may only be slow, and must not stay then.
                 self.tell("quit")

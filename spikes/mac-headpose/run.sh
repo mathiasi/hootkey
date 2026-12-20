@@ -42,6 +42,12 @@
 #                                            640x480 and 1280x720: about 2
 #                                            minutes with someone at the desk who
 #                                            keeps still
+#   spikes/mac-headpose/run.sh source        Hootkey's own gaze source, as step
+#                                            10 built it: a minute with someone
+#                                            at the desk who looks at each
+#                                            display, then about 12 in which they
+#                                            can work on. --camera nosuch tries
+#                                            it with no camera and no window
 #   spikes/mac-headpose/run.sh idle [ARGS]   what the open camera costs; with
 #                                            INSIDE=FILE it also samples the
 #                                            app's threads into that file
@@ -66,13 +72,13 @@ pane="x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
 what="${1:-}"
 [[ $# -eq 0 ]] || shift
 case "$what" in
-    list | permission | times | live | pass | try | cost | share | sizes | idle | ways | bench) ;;
+    list | permission | times | live | pass | try | cost | share | sizes | source | idle | ways | bench) ;;
     --forget)
         tccutil reset Camera "$id"
         exit
         ;;
     *)
-        sed -n '9,53p' "$0" >&2
+        sed -n '9,59p' "$0" >&2
         exit 2
         ;;
 esac
@@ -123,6 +129,23 @@ Click Next to start."
         ended=0
         "$here/share.py" --app "$app" --out "$out" "$@" >"$said" 2>&1 || ended=$?
         [[ "$*" == *--fake* ]] || afplay /System/Library/Sounds/Glass.aiff
+        exit "$ended"
+    fi
+    if [[ "$what" == source ]]; then
+        [[ "$*" == *nosuch* ]] || step "This takes about 13 minutes, and you're only needed for the first one.
+
+1. Click Next. A small Chrome window opens, with a new profile made for this test. Chrome asks to use your camera: click ALLOW. Then sit as you usually do.
+2. First sound: look at the Dell, and let your eyes wander over it, until the next sound 10 seconds later.
+3. Second sound: the same with the MacBook's display.
+4. Then a sound every 5 seconds, eight in all: look at the Dell, the MacBook, the Dell, and so on.
+5. A different sound: you can work on. Leave the small window open, and please start no calls.
+
+A last sound tells you that it's done, and the window closes by itself. The picture stays in memory and is never saved.
+
+Click Next to start."
+        ended=0
+        "$here/source.py" --app "$app" --out "$out" "$@" >"$said" 2>&1 || ended=$?
+        [[ "$*" == *nosuch* ]] || afplay /System/Library/Sounds/Glass.aiff
         exit "$ended"
     fi
     if [[ "$what" == sizes && "$*" != *drawn* ]]; then
