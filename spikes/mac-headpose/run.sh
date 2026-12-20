@@ -113,9 +113,10 @@ if [[ "$what" != permission ]]; then
 A sound tells you that it's done, and the window closes by itself. The picture stays in memory and is never saved.
 
 Click Next to start."
-        "$here/share.py" --app "$app" --out "$out" "$@" >"$said" 2>&1 || true
+        ended=0
+        "$here/share.py" --app "$app" --out "$out" "$@" >"$said" 2>&1 || ended=$?
         [[ "$*" == *--fake* ]] || afplay /System/Library/Sounds/Glass.aiff
-        exit
+        exit "$ended"
     fi
     if [[ "$what" == cost && "$*" == *--name* ]]; then
         [[ "$*" == *drawn* ]] || step "This takes just over a minute. Work as you usually do, at this desk, with the StreamCam on. There is nothing to look at.

@@ -222,6 +222,8 @@ class App:
         until = time.monotonic() + 15
         while not list(out.glob("share-*.jsonl")):
             if time.monotonic() > until:
+                # It may only be slow, and must not stay then.
+                self.tell("quit")
                 sys.exit(f"the trial app didn't start: {self.said.read_text()}")
             time.sleep(0.05)
 
@@ -243,19 +245,22 @@ class App:
 
 
 def summary(theirs, ours):
-    """Per phase and app: frames a second, sizes, the longest gap."""
+    """Per phase and app: frames a second, sizes, and the longest gap, once
+    settled and from the phase's start."""
     names = list(OrderedDict.fromkeys(l["phase"] for l in ours if l.get("phase")))
     for phase in names:
         print(f"\n{phase}")
         for who, lines in (("Hootkey", ours), ("Chrome", theirs)):
             # A phase comes once a round, so each round's start is left out.
-            kept, spent, before = [], 0.0, None
+            kept, every, spent, before = [], [], 0.0, None
             for l in lines:
                 if l.get("phase") != before:
                     spent, before = 0.0, l.get("phase")
                 spent += l["secs"]
-                if l.get("phase") == phase and l["open"] and spent > SETTLE:
-                    kept.append(l)
+                if l.get("phase") == phase and l["open"]:
+                    every.append(l["gap_ms"])
+                    if spent > SETTLE:
+                        kept.append(l)
             if not kept:
                 print(f"  {who:8} off")
                 continue
@@ -266,7 +271,7 @@ def summary(theirs, ours):
             age = f", {median(ages):.0f} ms old" if ages else ""
             says = kept[-1].get("says")
             says = f"; it says {says}" if says else ""
-            print(f"  {who:8} {fps:5.1f} fps of {sizes}, longest gap {gap:.0f} ms{age}{says}")
+            print(f"  {who:8} {fps:5.1f} fps of {sizes}, longest gap {gap:.0f} ms, {max(every):.0f} from the start{age}{says}")
         ran = [l["camera"] for l in ours if l.get("phase") == phase and l.get("camera")]
         if ran:
             seen = OrderedDict.fromkeys(f"{c['format']} at {c['rate']}" for c in ran)

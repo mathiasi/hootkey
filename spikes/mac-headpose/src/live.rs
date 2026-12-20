@@ -500,7 +500,7 @@ pub fn idle(o: &Opts) -> Result<(), String> {
         "idle",
         json!({"core_pct": r2(core), "seconds": seconds, "own_pct": r2(share(0)),
                "kernel_pct": r2(share(1)), "frames": frames, "secs": r2(secs), "what": what,
-               "direct": o.want.direct}),
+               "direct": o.want.direct, "hz": hz}),
     )
 }
 

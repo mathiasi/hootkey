@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The camera through CoreMediaIO, one layer below AVFoundation. macOS puts
 //! its video effects on AVFoundation's frames, and runs the hand gestures'
-//! recognition for that in this process, at 5 to 9% of a core. On macOS 27.3
+//! recognition for that in this process, at 5 to 11% of a core. On macOS 27.3
 //! it ran with the gestures off in Control Center, and with both of the
 //! Info.plist keys that Apple has for it set to false; and every format of
 //! both cameras allows it. Frames from here haven't been through that: the
@@ -90,13 +90,16 @@ unsafe extern "C" fn altered(_stream: u32, _token: *mut c_void, shared: *mut c_v
     }
 }
 
+/// A stream's format and rate, as far as it gave them.
+type Before = (Option<CFRetained<CMFormatDescription>>, Option<f64>);
+
 pub struct Direct {
     device: u32,
     stream: u32,
     _queue: CFRetained<CMSimpleQueue>,
     shared: Box<Shared>,
     /// The format and rate it had, to be put back.
-    before: (Option<CFRetained<CMFormatDescription>>, Option<f64>),
+    before: Before,
     running: bool,
     /// The format and the rate it runs at.
     pub what: String,
@@ -119,6 +122,16 @@ fn format(stream: u32) -> Option<CFRetained<CMFormatDescription>> {
 
 fn set_format(stream: u32, f: &CMFormatDescription) -> Result<(), String> {
     check(set(stream, FORMAT, &[&raw const *f]), "the format")
+}
+
+/// Sets what a stream had before. Nothing more can be done if it refuses.
+fn put_back(stream: u32, (f, r): &Before) {
+    if let Some(f) = f {
+        let _ = set_format(stream, f);
+    }
+    if let Some(r) = r {
+        set(stream, RATE, &[*r]);
+    }
 }
 
 fn rate(stream: u32) -> Option<f64> {
@@ -184,6 +197,16 @@ impl Direct {
             return Self::start(device, stream, &f, fps, want, (None, None));
         }
         let before = (format(stream), rate(stream));
+        let opened = Self::set_and_start(device, stream, want, before.clone());
+        if opened.is_err() {
+            // There is no `Direct` whose end would do it, and the settings
+            // are the device's: another app may be using it.
+            put_back(stream, &before);
+        }
+        opened
+    }
+
+    fn set_and_start(device: u32, stream: u32, want: Want, before: Before) -> Result<Self, String> {
         let f = wanted(stream, want.size)?;
         let mut rates = [0f64; 64];
         set_format(stream, &f)?;
@@ -207,7 +230,7 @@ impl Direct {
         f: &CMFormatDescription,
         fps: f64,
         want: Want,
-        before: (Option<CFRetained<CMFormatDescription>>, Option<f64>),
+        before: Before,
     ) -> Result<Self, String> {
         let shared = Box::new(Shared {
             queue: AtomicPtr::new(null_mut()),
@@ -284,11 +307,6 @@ impl Drop for Direct {
         self.shared
             .queue
             .store(null::<CMSimpleQueue>().cast_mut(), Ordering::Release);
-        if let Some(f) = &self.before.0 {
-            let _ = set_format(self.stream, f);
-        }
-        if let Some(r) = self.before.1 {
-            set(self.stream, RATE, &[r]);
-        }
+        put_back(self.stream, &self.before);
     }
 }

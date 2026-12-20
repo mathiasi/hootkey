@@ -21,8 +21,9 @@ const SETTLE: Duration = Duration::from_secs(5);
 /// Each part on its own shows how far the cost moves within the minute.
 const PART: Duration = Duration::from_secs(10);
 
-/// Apple's processes that work for an open camera or for Vision, and no
-/// others, so that no other app's name gets into the log.
+/// Apple's processes that work for an open camera or for Vision: these in
+/// their names, and started from macOS's own folders, so that no other app's
+/// name gets into the log.
 const THEIRS: [&str; 5] = ["camera", "uvc", "cmio", "vdc", "aned"];
 
 /// Their time on any core so far, seconds, by name.
@@ -36,7 +37,11 @@ fn theirs() -> Result<BTreeMap<String, f64>, String> {
         let Some((time, path)) = line.trim().split_once(' ') else {
             continue;
         };
-        let name = path.trim().rsplit('/').next().unwrap_or_default();
+        let path = path.trim();
+        if !path.starts_with("/System/") && !path.starts_with("/usr/") {
+            continue;
+        }
+        let name = path.rsplit('/').next().unwrap_or_default();
         let low = name.to_lowercase();
         if THEIRS.iter().any(|t| low.contains(t)) {
             // Hours, minutes and seconds, as far as there are any.

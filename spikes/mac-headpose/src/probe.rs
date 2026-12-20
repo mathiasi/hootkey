@@ -464,9 +464,13 @@ fn watch(o: &Opts) -> Result<(), String> {
     Ok(())
 }
 
-/// The whole lines of `file` after the first `done`.
+/// The whole lines of `file` after the first `done`. Once the file is gone, so
+/// is whoever gave the commands, and the app must not wait for more.
 pub fn lines(file: &Path, done: &mut usize) -> Vec<String> {
-    let text = std::fs::read_to_string(file).unwrap_or_default();
+    let text = match std::fs::read_to_string(file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return vec!["quit".into()],
+        text => text.unwrap_or_default(),
+    };
     // A line still being written has no end yet.
     let whole = &text[..text.rfind('\n').map_or(0, |i| i + 1)];
     let new: Vec<String> = whole.lines().skip(*done).map(String::from).collect();

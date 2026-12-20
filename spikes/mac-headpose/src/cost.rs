@@ -58,17 +58,23 @@ unsafe extern "C" {
     fn pthread_set_qos_class_self_np(class: u32, relative_priority: i32) -> i32;
 }
 
-/// A performance core's cycles a second, from a thread kept busy for 0.3 s:
-/// cycles then read as a share of such a core, as in Spike L.
+/// A performance core's cycles a second, from a thread kept busy: cycles then
+/// read as a share of such a core, as in Spike L. The best of five, as Spike
+/// N's: an M1's core runs slower when others are busy too, and one reading of
+/// 0.3 s, as Spike O's runs had, gave 2.4 to 3.2 GHz. Five still differ by a
+/// few percent, so compare runs at one clock: every log has its own as `hz`.
 pub fn busy_hz() -> f64 {
     std::thread::spawn(|| {
         set_qos(Qos::Interactive);
-        let (a, t) = (cycles(), Instant::now());
         let mut x = 0u64;
-        while t.elapsed().as_millis() < 300 {
-            x = std::hint::black_box(x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1));
-        }
-        (cycles() - a) as f64 / t.elapsed().as_secs_f64()
+        let mut once = || {
+            let (a, t) = (cycles(), Instant::now());
+            while t.elapsed().as_millis() < 200 {
+                x = std::hint::black_box(x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1));
+            }
+            (cycles() - a) as f64 / t.elapsed().as_secs_f64()
+        };
+        (0..5).map(|_| once()).fold(0.0, f64::max)
     })
     .join()
     .unwrap_or(f64::NAN)
