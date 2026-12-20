@@ -45,7 +45,7 @@ Hootkey writes its settings to `config.toml` on first start: `%APPDATA%\Hootkey\
 
 ## Status
 
-Hootkey is early. Windows comes first, macOS is close behind, and Linux comes later. Releases start at 0.1.0; until the first one is out, build Hootkey from source. Each release's notes, and `CHANGELOG.md`, list what it changed. Two milestones are under way: vision on macOS ([docs/plans/M3.md](docs/plans/M3.md)), and on Windows, choosing the monitor by where your head turns, with a webcam ([docs/plans/M4.md](docs/plans/M4.md)). [docs/PLAN.md](docs/PLAN.md) has the last one done, vision on Windows.
+Hootkey is early. Windows comes first, macOS is close behind, and Linux comes later. Releases start at 0.1.0; until the first one is out, build Hootkey from source. Each release's notes, and `CHANGELOG.md`, list what it changed. One milestone is under way: choosing the monitor by where your head turns, with a webcam, first on Windows and then on macOS ([docs/plans/M4.md](docs/plans/M4.md)). The last one done is vision on macOS ([docs/plans/M3.md](docs/plans/M3.md)).
 
 ## The owl
 
