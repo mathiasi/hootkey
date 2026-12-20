@@ -222,6 +222,8 @@ impl Direct {
             let fps = rate(stream).ok_or("the camera has no rate")?;
             return Self::start(device, stream, &f, fps, want, None);
         }
+        // Looked for first: a camera without it is left as it is.
+        wanted(stream, want.size)?;
         let before = Before {
             stream,
             format: format(stream),

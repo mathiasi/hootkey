@@ -6,9 +6,10 @@
 First with someone at the desk, about a minute: they look at each display, for
 a calibration, and then at one after the other. Then without them: pauses, and
 Chrome joining and leaving a camera that Hootkey reads. Hootkey looks every 5
-minutes whether it is alone again, so that part takes about 11 minutes.
+minutes whether it is alone again, so that part takes about 12 minutes.
 
---camera nosuch tries the script, with no camera and no Chrome, at --speed 10.
+--camera nosuch tries the script with no camera and no Chrome. --speed 20
+takes it at 20 times the pace.
 """
 
 import argparse

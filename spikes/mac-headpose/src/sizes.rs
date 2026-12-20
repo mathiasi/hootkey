@@ -17,7 +17,7 @@ use objc2_core_video::{CVPixelBufferGetHeight, CVPixelBufferGetWidth};
 use serde_json::json;
 
 use crate::cost::busy_hz;
-use crate::live::{Source, beep, median};
+use crate::live::{Source, beep};
 use crate::log::r2;
 use crate::points::hit;
 use crate::probe::Opts;
@@ -53,6 +53,18 @@ fn by_height(w: f64, h: f64) -> Camera {
         fy: f,
         cx: w / 2.0,
         cy: h / 2.0,
+    }
+}
+
+/// The median: of an even count, the mean of the two in the middle. Not
+/// `live::median`, which takes the higher, as Spike O's outputs did.
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    let n = v.len();
+    match n {
+        0 => f64::NAN,
+        _ if n % 2 == 1 => v[n / 2],
+        _ => f64::midpoint(v[n / 2 - 1], v[n / 2]),
     }
 }
 

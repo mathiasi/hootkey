@@ -47,7 +47,8 @@
 #                                            at the desk who looks at each
 #                                            display, then about 12 in which they
 #                                            can work on. --camera nosuch tries
-#                                            it with no camera and no window
+#                                            it with no camera and no window;
+#                                            add --speed 20 to make that 40 s
 #   spikes/mac-headpose/run.sh idle [ARGS]   what the open camera costs; with
 #                                            INSIDE=FILE it also samples the
 #                                            app's threads into that file
@@ -78,7 +79,7 @@ case "$what" in
         exit
         ;;
     *)
-        sed -n '9,59p' "$0" >&2
+        sed -n '9,60p' "$0" >&2
         exit 2
         ;;
 esac
@@ -95,6 +96,16 @@ commands="$out/commands"
 : >"$commands"
 
 keep() {
+    # A test Chrome that a stopped run left, by its own profile only. It is
+    # ended first, so it no longer writes there, as share.py's quit() does.
+    local chrome="user-data-dir=$out/chrome-profile" sign
+    for sign in TERM KILL; do
+        pkill -"$sign" -f "$chrome" 2>/dev/null || true
+        for _ in {1..50}; do
+            pgrep -f "$chrome" >/dev/null || break 2
+            sleep 0.1
+        done
+    done
     if compgen -G "$out/*.jsonl" >/dev/null; then
         mkdir -p "$here/logs"
         cp "$out"/*.jsonl "$here/logs/"
@@ -117,7 +128,7 @@ OSA
 if [[ "$what" != permission ]]; then
     trap keep EXIT
     if [[ "$what" == share ]]; then
-        [[ "$*" == *--fake* ]] || step "This takes about 5 minutes, and you're only needed at the start.
+        [[ "$*" == *--fake* ]] || step "This takes 4 to 5 minutes, and you're only needed at the start.
 
 1. Click Next. A small Chrome window opens, with a new profile made for this test. Your own Chrome isn't touched.
 2. Chrome asks to use your camera. Click ALLOW. If macOS asks about Chrome and the camera too, that one is yours to answer.
