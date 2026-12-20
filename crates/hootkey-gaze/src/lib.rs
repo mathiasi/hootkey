@@ -8,15 +8,15 @@
 //! the [`Calibration`] with its report and file. And the calibration's
 //! [`Flow`] (M4's step 6): which dot is up when, and which frames are its.
 //!
-//! The source, on Windows (M4's step 5): [`Gaze`], the gaze thread that
-//! reads the camera and publishes the estimate, and `win`, the camera, the
-//! models and the monitors' IDs it runs on. Elsewhere the thread is only
-//! tested, with fakes. At the hotkey the engine reads it once
+//! The source, on Windows (M4's step 5) and the Mac (step 10): [`Gaze`], the
+//! gaze thread that reads the camera and publishes the estimate, and `win`
+//! or `mac`, the camera, what finds the face and the monitors' IDs it runs
+//! on. Elsewhere the thread is only tested, with fakes. At the hotkey the engine reads it once
 //! ([`GazeSource::read`], M4's step 7), and the invoke log keeps what it
 //! read.
 //!
-//! Every file forbids `unsafe` but the two in `win` that call Windows, which
-//! allow it with their reason (D-017).
+//! Every file forbids `unsafe` but those in `win` and `mac` that call the
+//! system, which allow it with their reason (D-017).
 
 use std::fmt;
 use std::time::Duration;
@@ -31,10 +31,10 @@ mod flow;
 pub mod pose;
 mod track;
 
-// The source runs on Windows only in M4; elsewhere only its tests build.
-#[cfg(any(windows, test))]
+// The source runs on Windows and the Mac; elsewhere only its tests build.
+#[cfg(any(windows, target_os = "macos", test))]
 mod boxes;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 mod camera;
 #[cfg(any(windows, test))]
 mod detect;
@@ -46,12 +46,20 @@ mod follow;
 mod frame;
 #[cfg(any(windows, test))]
 mod landmarks;
-#[cfg(any(windows, test))]
+#[cfg(target_os = "macos")]
+pub mod mac;
+#[cfg(any(target_os = "macos", test))]
+mod mac_camera;
+#[cfg(any(target_os = "macos", test))]
+mod points;
+#[cfg(any(windows, target_os = "macos", test))]
 mod slot;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 mod source;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 mod stats;
+#[cfg(any(target_os = "macos", test))]
+mod vision;
 #[cfg(windows)]
 pub mod win;
 
@@ -76,7 +84,7 @@ pub use flow::{
 pub use pose::{Angles, Camera, Pose};
 pub use track::{Tracker, TrackerError, Tuning};
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub use source::{Gaze, GazeConfig, GazeControl, GazeReader, HFOV_DEG, Timing, status_name};
 
 #[derive(Clone, Copy, Debug, PartialEq)]

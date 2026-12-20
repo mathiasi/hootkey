@@ -40,6 +40,18 @@ impl Camera {
         }
     }
 
+    /// `hfov_deg` across a picture of 4 to 3 as high as this one, whatever
+    /// this one's width: a camera that cuts off the sides to make a 4:3
+    /// picture, as the StreamCam does, then has the same focal length at both
+    /// shapes, in shares of the height. At 4:3 it is [`Self::from_hfov`]. On
+    /// the Mac another app may set the size (D-m94gc).
+    pub fn from_height(width: f64, height: f64, hfov_deg: f64) -> Self {
+        Self {
+            cx: width / 2.0,
+            ..Self::from_hfov(height * 4.0 / 3.0, height, hfov_deg)
+        }
+    }
+
     /// Where a point in the camera's frame lands in the image.
     pub fn project(&self, p: Vec3) -> [f64; 2] {
         [
@@ -397,6 +409,18 @@ mod tests {
         (a.yaw - b.yaw).abs() < tol
             && (a.pitch - b.pitch).abs() < tol
             && (a.roll - b.roll).abs() < tol
+    }
+
+    #[test]
+    fn by_the_height_a_wider_picture_has_the_same_focal_length() {
+        let small = Camera::from_height(640.0, 480.0, 60.0);
+        assert_eq!(small, Camera::from_hfov(640.0, 480.0, 60.0));
+        let wide = Camera::from_height(1280.0, 720.0, 60.0);
+        assert!((wide.fx - 1.5 * small.fx).abs() < 1e-9);
+        assert_eq!((wide.cx, wide.cy), (640.0, 360.0));
+        // That is 75.2° across at 16:9.
+        let across = 2.0 * (640.0 / wide.fx).atan().to_degrees();
+        assert!((across - 75.2).abs() < 0.05, "{across}");
     }
 
     #[test]

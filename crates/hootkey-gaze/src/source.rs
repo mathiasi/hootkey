@@ -6,8 +6,8 @@
 //! next comes.
 //!
 //! The camera and what reads the head come through [`Platform`], so this
-//! file has no system calls and is tested everywhere with fakes. `win`
-//! gives the real ones.
+//! file has no system calls and is tested everywhere with fakes. `win` and
+//! `mac` give the real ones.
 //!
 //! - **Off,** the default: the camera is never opened, and the models are
 //!   let go.
@@ -89,10 +89,8 @@ pub trait Platform {
     fn monitor_device(&mut self, monitor: &Monitor) -> Option<String>;
 }
 
-/// Reads the head in a camera's frames: on Windows [`ByPoints`], from a
-/// face model's 68 points.
-///
-/// [`ByPoints`]: crate::follow::ByPoints
+/// Reads the head in a camera's frames: on Windows `ByPoints`, from a face
+/// model's 68 points, and on the Mac `ByVision`, from Apple's.
 pub trait HeadReader<C: Camera> {
     /// Where its points on the face come from. Only a calibration made on
     /// the same fits.
@@ -118,7 +116,7 @@ pub trait HeadReader<C: Camera> {
 pub struct GazeConfig {
     /// The camera: its device ID, or a part of its name, ignoring case.
     pub camera: String,
-    /// The calibration file, `%APPDATA%\Hootkey\gaze.json` in the app.
+    /// The calibration file, `gaze.json` in the app's folder.
     pub calibration: PathBuf,
     pub tuning: Tuning,
 }
@@ -214,7 +212,7 @@ impl Timing {
 /// camera set to no more than one frame a period isn't scheduled: each of
 /// its frames is taken, whatever its jitter.
 #[derive(Debug)]
-struct Cadence {
+pub(crate) struct Cadence {
     every: Duration,
     /// How long before it is due a frame is taken.
     early: Duration,
@@ -224,7 +222,7 @@ struct Cadence {
 impl Cadence {
     /// For a camera whose rate isn't known: a frame up to a quarter period
     /// early is taken, as for one at 10 fps or more.
-    fn new(every: Duration) -> Self {
+    pub(crate) fn new(every: Duration) -> Self {
         Self {
             every,
             early: every / 4,
@@ -253,7 +251,7 @@ impl Cadence {
     }
 
     /// Whether the models run on a frame read at `now`.
-    fn take(&mut self, now: Instant) -> bool {
+    pub(crate) fn take(&mut self, now: Instant) -> bool {
         if self.due.is_some_and(|due| now + self.early < due) {
             return false;
         }
