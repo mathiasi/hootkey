@@ -211,7 +211,7 @@ The gaps are the longest of both rounds. Outside the changes themselves, Chrome'
 3. **Take any frame size,** and let it change while reading.
 4. **Alone with the camera, set 640×480 at 10 fps and read every other frame.** Go back to that after a call: Chrome leaves the camera at 1280×720 and 30 fps.
 5. **When closing, put the old settings back only if nobody else uses the camera.** The spike always does, and it froze Chrome for 1.5 s. A call that joined later would also get a size and rate it didn't ask for. That order isn't tested.
-6. **Open it through CoreMediaIO.** M4.md says AVFoundation, so step 10 changes there.
+6. **Open it through CoreMediaIO.** M4.md said AVFoundation until this result.
 7. **The hit needs a place in the classifier.** Hootkey's calibration already saves the head's place.
 
 ## Not measured
