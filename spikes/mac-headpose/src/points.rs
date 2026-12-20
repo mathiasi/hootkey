@@ -5,7 +5,9 @@
 //!
 //! Apple doesn't say what each point of a region is. The places here are from
 //! a drawn face looking at the camera (`mac-headpose bench`, macOS 27.3,
-//! revision 3 with 76 points), so a region with another count gives nothing.
+//! revision 3 with 76 points), so a nose or a face's outline with another count
+//! gives nothing. Of the eyes and the lips only the outermost points are used,
+//! whatever their count.
 
 use hootkey_gaze::{LANDMARKS, POSE_LANDMARKS};
 

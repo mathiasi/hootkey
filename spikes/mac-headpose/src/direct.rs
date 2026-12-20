@@ -90,16 +90,34 @@ unsafe extern "C" fn altered(_stream: u32, _token: *mut c_void, shared: *mut c_v
     }
 }
 
-/// A stream's format and rate, as far as it gave them.
-type Before = (Option<CFRetained<CMFormatDescription>>, Option<f64>);
+/// What a stream had before we set it, as far as it said. It's put back when
+/// this goes: once, and also when the camera then fails to open, since the
+/// settings are the device's and another app may be using it.
+struct Before {
+    stream: u32,
+    format: Option<CFRetained<CMFormatDescription>>,
+    rate: Option<f64>,
+}
+
+impl Drop for Before {
+    fn drop(&mut self) {
+        if let Some(f) = &self.format {
+            let _ = set_format(self.stream, f);
+        }
+        if let Some(r) = self.rate {
+            set(self.stream, RATE, &[r]);
+        }
+    }
+}
 
 pub struct Direct {
+    /// The first field, so that it goes right after `drop` has stopped the
+    /// stream. None when nothing was set.
+    _before: Option<Before>,
     device: u32,
     stream: u32,
     _queue: CFRetained<CMSimpleQueue>,
     shared: Box<Shared>,
-    /// The format and rate it had, to be put back.
-    before: Before,
     running: bool,
     /// The format and the rate it runs at.
     pub what: String,
@@ -122,16 +140,6 @@ fn format(stream: u32) -> Option<CFRetained<CMFormatDescription>> {
 
 fn set_format(stream: u32, f: &CMFormatDescription) -> Result<(), String> {
     check(set(stream, FORMAT, &[&raw const *f]), "the format")
-}
-
-/// Sets what a stream had before. Nothing more can be done if it refuses.
-fn put_back(stream: u32, (f, r): &Before) {
-    if let Some(f) = f {
-        let _ = set_format(stream, f);
-    }
-    if let Some(r) = r {
-        set(stream, RATE, &[*r]);
-    }
 }
 
 fn rate(stream: u32) -> Option<f64> {
@@ -194,20 +202,14 @@ impl Direct {
         if want.keep {
             let f = format(stream).ok_or("the camera has no format")?;
             let fps = rate(stream).ok_or("the camera has no rate")?;
-            return Self::start(device, stream, &f, fps, want, (None, None));
+            return Self::start(device, stream, &f, fps, want, None);
         }
-        let before = (format(stream), rate(stream));
-        let opened = Self::set_and_start(device, stream, want, before.clone());
-        if opened.is_err() {
-            // There is no `Direct` whose end would do it, and the settings
-            // are the device's: another app may be using it.
-            put_back(stream, &before);
-        }
-        opened
-    }
-
-    fn set_and_start(device: u32, stream: u32, want: Want, before: Before) -> Result<Self, String> {
         let f = wanted(stream, want.size)?;
+        let before = Before {
+            stream,
+            format: format(stream),
+            rate: rate(stream),
+        };
         let mut rates = [0f64; 64];
         set_format(stream, &f)?;
         let n = get(stream, RATES, &mut rates).unwrap_or(0) / size_of::<f64>();
@@ -220,7 +222,7 @@ impl Direct {
             .min_by(f64::total_cmp)
             .ok_or("the camera is too slow")?;
         check(set(stream, RATE, &[fps]), "the rate")?;
-        Self::start(device, stream, &f, fps, want, before)
+        Self::start(device, stream, &f, fps, want, Some(before))
     }
 
     /// Starts the stream, as `f` and `fps` say that it's set.
@@ -230,7 +232,7 @@ impl Direct {
         f: &CMFormatDescription,
         fps: f64,
         want: Want,
-        before: Before,
+        before: Option<Before>,
     ) -> Result<Self, String> {
         let shared = Box::new(Shared {
             queue: AtomicPtr::new(null_mut()),
@@ -251,11 +253,11 @@ impl Direct {
         };
         shared.queue.store(q, Ordering::Release);
         let mut out = Self {
+            _before: before,
             device,
             stream,
             _queue: queue,
             shared,
-            before,
             running: false,
             what: String::new(),
         };
@@ -307,6 +309,5 @@ impl Drop for Direct {
         self.shared
             .queue
             .store(null::<CMSimpleQueue>().cast_mut(), Ordering::Release);
-        put_back(self.stream, &self.before);
     }
 }

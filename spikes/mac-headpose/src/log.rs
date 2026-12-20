@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The host clock, and the log: lines of JSON as Spike N's, each with its
-//! kind `k` and its time `t` in µs. Numbers, states and the camera's name
-//! only: never pixels.
+//! kind `k` and its time `t` in µs. Numbers, states, the camera's name and
+//! those of Apple's own processes only: never pixels.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;

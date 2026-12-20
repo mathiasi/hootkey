@@ -38,7 +38,9 @@ fn theirs() -> Result<BTreeMap<String, f64>, String> {
             continue;
         };
         let path = path.trim();
-        if !path.starts_with("/System/") && !path.starts_with("/usr/") {
+        let own = path.starts_with("/System/")
+            || (path.starts_with("/usr/") && !path.starts_with("/usr/local/"));
+        if !own {
             continue;
         }
         let name = path.rsplit('/').next().unwrap_or_default();
