@@ -15,7 +15,9 @@ use crate::filter::{AngleFilter, OneEuroParams};
 use crate::pose::{Angles, Pose};
 use crate::{GazeEstimate, MonitorOrder};
 
-/// The numbers the invoke log will tune (M4, "Picking the monitor").
+/// The numbers the invoke log will tune (M4, "Picking the monitor"). The log
+/// keeps yaw and pitch only, so on the Mac, where the hit picks the monitor,
+/// it can tune the angles' numbers but not the hit's.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tuning {
     /// For yaw and pitch.
@@ -134,8 +136,10 @@ impl Tracker {
         self.step(at, angles, x)
     }
 
-    /// [`Self::update_pose`] for a head whose place isn't known. None where
-    /// the hit picks the monitor, which needs the place.
+    /// [`Self::update_pose`] for a head whose place isn't known, for tests
+    /// of the angles. None where the hit picks the monitor, which needs the
+    /// place.
+    #[cfg(test)]
     pub fn update(&mut self, at: Timestamp, angles: Angles) -> Option<GazeEstimate> {
         match self.classifier.feature() {
             Feature::Angles => self.step(at, angles, [angles.yaw, angles.pitch]),

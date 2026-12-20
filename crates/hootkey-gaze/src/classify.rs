@@ -97,7 +97,7 @@ pub struct Classifier {
 pub enum FitError {
     #[error("a calibration needs 2 or more monitors; it has {0}")]
     TooFewMonitors(usize),
-    #[error("monitor {0} has no samples")]
+    #[error("monitor {0} has no samples to fit on")]
     NoSamples(usize),
     #[error("the floors must be finite and above 0")]
     Floors,

@@ -20,7 +20,7 @@
 
 use std::ffi::c_void;
 use std::fmt;
-use std::ptr::{NonNull, null_mut};
+use std::ptr::{self, NonNull, null_mut};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -40,7 +40,7 @@ use objc2_foundation::NSArray;
 
 use super::cmio;
 use crate::camera::{Camera, CameraError, CameraInfo, FPS, Mailbox, Waited, Wake};
-use crate::mac_camera::{Device, Kind, Sharing, Size, pick_rate, pick_size};
+use crate::mac_camera::{Device, Kind, Sharing, Size, pick_rate, pick_size, readable};
 use crate::source::{Cadence, Timing};
 
 fn video() -> Result<&'static AVMediaType, CameraError> {
@@ -133,8 +133,8 @@ impl Sample {
 }
 
 /// Where CoreMediaIO's thread leaves the camera's frames: None while no
-/// camera is open. One for all cameras of a gaze thread, which outlives them,
-/// so a call that comes late finds nothing to do.
+/// camera is open. One for all cameras of a gaze thread, kept for the rest
+/// of the process, so a call that comes late finds nothing to do.
 #[derive(Debug, Default)]
 pub struct Incoming(Mutex<Option<Running>>);
 
@@ -182,7 +182,7 @@ impl Drop for Running {
 /// CoreMediaIO's call when the queue has a sample.
 unsafe extern "C" fn altered(_stream: u32, _token: *mut c_void, incoming: *mut c_void) {
     // SAFETY: the `Incoming` that `Stream::start` gave with this function. It
-    // outlives every camera.
+    // is never freed.
     let Some(incoming) = (unsafe { incoming.cast::<Incoming>().as_ref() }) else {
         return;
     };
@@ -199,13 +199,19 @@ unsafe extern "C" fn altered(_stream: u32, _token: *mut c_void, incoming: *mut c
 #[derive(Debug)]
 pub struct Setting {
     format: CFRetained<CMFormatDescription>,
-    fps: f64,
+    /// None if the camera doesn't say, and in what Hootkey made if it set
+    /// no rate. Then the rate isn't compared.
+    fps: Option<f64>,
 }
 
 impl PartialEq for Setting {
     fn eq(&self, other: &Self) -> bool {
         // A rate is a ratio of whole numbers: 1% is for the rounding.
-        size(&self.format) == size(&other.format) && (self.fps - other.fps).abs() <= 0.01 * self.fps
+        let rate = match (self.fps, other.fps) {
+            (Some(a), Some(b)) => (a - b).abs() <= 0.01 * a,
+            _ => true,
+        };
+        size(&self.format) == size(&other.format) && rate
     }
 }
 
@@ -229,10 +235,13 @@ fn size(format: &CMFormatDescription) -> Size {
 struct Stream {
     device: u32,
     stream: u32,
-    incoming: Arc<Incoming>,
+    incoming: &'static Incoming,
     mailbox: Arc<Mailbox<Sample>>,
     /// The queue was taken, so it is to be given back.
     open: bool,
+    /// Hootkey set the rate, or tried to, and not only the format: putting
+    /// the old setting back puts its rate back too.
+    rate_set: bool,
 }
 
 impl Stream {
@@ -255,36 +264,51 @@ impl Device for Stream {
     fn setting(&self) -> Option<Setting> {
         Some(Setting {
             format: cmio::format(self.stream)?,
-            fps: cmio::rate(self.stream)?,
+            fps: cmio::rate(self.stream),
+        })
+    }
+
+    fn readable_now(&self) -> bool {
+        cmio::format(self.stream).is_some_and(|f| readable(&size(&f)))
+    }
+
+    fn made(&self) -> Option<Setting> {
+        Some(Setting {
+            format: cmio::format(self.stream)?,
+            fps: cmio::rate(self.stream).filter(|_| self.rate_set),
         })
     }
 
     fn set_ours(&mut self) -> Result<(), CameraError> {
+        self.rate_set = false;
         let formats = cmio::formats(self.stream);
         let sizes: Vec<Size> = formats.iter().map(|f| size(f)).collect();
         let i = pick_size(&sizes).ok_or(CameraError::Missing("format that gaze reads"))?;
         cmio::set_format(self.stream, &formats[i])?;
         // The rates are the format's. A camera that names none keeps its own.
-        match pick_rate(&cmio::rates(self.stream)) {
-            Some(fps) => cmio::set_rate(self.stream, fps),
-            None => Ok(()),
+        if let Some(fps) = pick_rate(&cmio::rates(self.stream)) {
+            self.rate_set = true;
+            cmio::set_rate(self.stream, fps)?;
         }
+        Ok(())
     }
 
     fn put_back(&mut self, to: &Setting) {
-        let back = cmio::set_format(self.stream, &to.format)
-            .and_then(|()| cmio::set_rate(self.stream, to.fps));
+        let back = cmio::set_format(self.stream, &to.format).and_then(|()| match to.fps {
+            Some(fps) if self.rate_set => cmio::set_rate(self.stream, fps),
+            _ => Ok(()),
+        });
         if let Err(e) = back {
             tracing::warn!("gaze: the camera's old settings weren't put back: {e}");
         }
     }
 
     fn start(&mut self) -> Result<(), CameraError> {
-        let refcon = Arc::as_ptr(&self.incoming).cast_mut().cast();
+        let refcon = ptr::from_ref(self.incoming).cast_mut().cast();
         // Before the call: if it fails partway, the queue is given back too.
         self.open = true;
-        // SAFETY: the `Incoming` that `altered` expects. The gaze thread's
-        // platform holds it until the thread ends, after its cameras.
+        // SAFETY: the `Incoming` that `altered` expects, which is never
+        // freed.
         let queue = unsafe { cmio::queue(self.stream, Some(altered), refcon) }?
             .ok_or(CameraError::Missing("queue of frames"))?;
         self.set_running(Some(Running {
@@ -321,20 +345,21 @@ pub struct CmioCamera {
 }
 
 impl CmioCamera {
-    pub fn open(info: &CameraInfo, incoming: &Arc<Incoming>) -> Result<Self, CameraError> {
+    pub fn open(info: &CameraInfo, incoming: &'static Incoming) -> Result<Self, CameraError> {
         if !allowed()? {
             return Err(CameraError::NotAllowed);
         }
-        let device =
-            cmio::device(&info.id).ok_or_else(|| CameraError::NotFound(info.name.clone()))?;
+        // Listed by AVFoundation, but unknown to CoreMediaIO.
+        let device = cmio::device(&info.id).ok_or(CameraError::Missing("device in CoreMediaIO"))?;
         let stream = cmio::stream(device).ok_or(CameraError::Missing("stream of frames"))?;
         let mailbox = Arc::<Mailbox<Sample>>::default();
         let stream = Stream {
             device,
             stream,
-            incoming: Arc::clone(incoming),
+            incoming,
             mailbox: Arc::clone(&mailbox),
             open: false,
+            rate_set: false,
         };
         Ok(Self {
             sharing: Sharing::open(stream, Instant::now())?,
@@ -378,6 +403,7 @@ impl Drop for CmioCamera {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mac::pictures::{picture, sample};
     use crate::mac_camera::CAMERA_FPS;
 
     /// Whatever cameras this Mac has: listing them and reading their formats
@@ -406,6 +432,25 @@ mod tests {
     fn a_sample_says_nothing_of_its_picture() {
         // What the mailbox prints, should a log line ever hold it.
         let m = Mailbox::<Sample>::default();
-        assert!(format!("{m:?}").contains("item: None"));
+        m.put(sample(&picture(|_, _| 100.0, |_, _| false)));
+        let said = format!("{m:?}");
+        assert!(said.contains("item: Some(Sample)"), "{said}");
+    }
+
+    #[test]
+    fn a_rate_that_hootkey_didnt_set_isnt_compared() {
+        let format = || {
+            let s = sample(&picture(|_, _| 100.0, |_, _| false));
+            // SAFETY: a getter that retains the format.
+            unsafe { s.0.format_description() }.unwrap()
+        };
+        let at = |fps| Setting {
+            format: format(),
+            fps,
+        };
+        assert_eq!(at(Some(10.0)), at(Some(10.04)));
+        assert_ne!(at(Some(10.0)), at(Some(30.0)));
+        assert_eq!(at(None), at(Some(30.0)));
+        assert_eq!(at(Some(30.0)), at(None));
     }
 }

@@ -15,8 +15,9 @@
 //!   after [`Timing::idle`] without input. The app tells [`GazeControl`].
 //!   A read waiting for a frame is ended at once, and the camera closed
 //!   (D-071): within the close, after the models if they are on a frame.
-//! - **Uncalibrated:** no `gaze.json` for this camera and these monitors.
-//!   The camera isn't opened, so its light stays off, until a calibration
+//! - **Uncalibrated:** no `gaze.json` for this camera and these monitors,
+//!   or one made on the other system's points of the face. The camera isn't
+//!   opened, so its light stays off, until a calibration
 //!   is there ([`GazeControl::reload_calibration`]).
 //! - **Calibrating** (M4's step 6): the camera is read without a
 //!   calibration, whether gaze is on or not, and each frame's pose goes to
@@ -61,7 +62,9 @@ use crate::track::{Tracker, Tuning};
 use crate::{GazeEstimate, GazeRead, GazeSource, GazeStatus, Newest};
 
 /// The camera's assumed field of view across, degrees (D-066). The
-/// calibration file's version changes with it (D-067).
+/// calibration file's version changes with it (D-067). Windows reads it
+/// across its 640×480 frames. The Mac reads it across a 4:3 picture as high
+/// as the frame (`Camera::from_height`), so a 1280×720 frame is 75.2° across.
 pub const HFOV_DEG: f64 = 60.0;
 
 /// Why a frame couldn't be read, or what reads the head didn't load.
@@ -78,7 +81,9 @@ pub trait Platform {
     /// none does.
     fn camera(&mut self, choice: &str) -> Result<Option<CameraInfo>, CameraError>;
 
-    /// Opens a camera, at the size and rate gaze reads.
+    /// Opens a camera: on Windows at the size and rate gaze reads; on the
+    /// Mac as `mac_camera::Sharing` decides, which may leave the camera as
+    /// another app set it.
     fn open(&mut self, camera: &CameraInfo) -> Result<Self::Camera, CameraError>;
 
     /// Loads what reads the head. It is kept while gaze is on, also while
@@ -114,7 +119,8 @@ pub trait HeadReader<C: Camera> {
 /// The source's settings. Step 7's config fills them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GazeConfig {
-    /// The camera: its device ID, or a part of its name, ignoring case.
+    /// The camera: its device ID, or a part of its name, ignoring case. On
+    /// the Mac, `"built-in"` is the Mac's own camera.
     pub camera: String,
     /// The calibration file, `gaze.json` in the app's folder.
     pub calibration: PathBuf,
@@ -141,10 +147,6 @@ const OTHER_POINTS: &str = "the calibration was made on other points of the face
 /// gives them, and the camera `config` names, whose ID `camera` looks up. Both
 /// are only asked when there is a file that can be used. A list of cameras
 /// that fails is [`Check::Unchecked`], not an unplugged camera.
-#[cfg_attr(
-    not(any(windows, target_os = "macos")),
-    allow(dead_code, reason = "only the systems' `check` calls it")
-)]
 pub(crate) fn check_file<P: Platform>(
     config: &GazeConfig,
     monitors: impl FnOnce() -> Option<Vec<CalibratedMonitor>>,
@@ -1304,6 +1306,7 @@ impl<P: Platform> Worker<P> {
                             CalibrationEvent::Opened {
                                 camera: camera.id.clone(),
                                 name: camera.name.clone(),
+                                face_points: <P::Reader as HeadReader<P::Camera>>::FACE_POINTS,
                             },
                         );
                         " to calibrate"

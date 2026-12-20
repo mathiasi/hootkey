@@ -38,9 +38,14 @@ use crate::pose::Pose;
 /// What the gaze thread tells a calibration, on its channel.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CalibrationEvent {
-    /// The camera is open: its device ID, which the file keeps, and its
-    /// name.
-    Opened { camera: String, name: String },
+    /// The camera is open: its device ID, which the file keeps, its name,
+    /// and whose points on the face the poses come from, which the file keeps
+    /// too.
+    Opened {
+        camera: String,
+        name: String,
+        face_points: FacePoints,
+    },
     /// A frame was read at `at`: the head's pose, or None without a face.
     Frame { at: Timestamp, pose: Option<Pose> },
     /// The camera can't be read, and why. The thread tries again later.
@@ -206,15 +211,6 @@ impl Flow {
         })
     }
 
-    /// The same flow with poses from `face_points`, which the calibration then
-    /// keeps. Without this they are Windows'.
-    pub fn with_face_points(self, face_points: FacePoints) -> Self {
-        Self {
-            face_points,
-            ..self
-        }
-    }
-
     /// The monitors, left to right, as the calibration lists them.
     pub fn monitors(&self) -> &[Monitor] {
         &self.monitors
@@ -258,7 +254,11 @@ impl Flow {
 
     pub fn event(&mut self, e: CalibrationEvent) {
         match e {
-            CalibrationEvent::Opened { camera, .. } => {
+            CalibrationEvent::Opened {
+                camera,
+                face_points,
+                ..
+            } => {
                 // Another camera once frames have come, after a pause the
                 // flow didn't end: its samples and the first's can't be
                 // saved under one ID. Before the first frame, the camera
@@ -270,6 +270,7 @@ impl Flow {
                     return;
                 }
                 self.camera = Some(camera);
+                self.face_points = face_points;
                 self.lost = None;
             }
             CalibrationEvent::Frame { at, pose } => self.frame(at, pose),
@@ -646,9 +647,14 @@ mod tests {
     }
 
     fn opened() -> CalibrationEvent {
+        opened_on(FacePoints::Facemap)
+    }
+
+    fn opened_on(face_points: FacePoints) -> CalibrationEvent {
         CalibrationEvent::Opened {
             camera: "cam".into(),
             name: "C920".into(),
+            face_points,
         }
     }
 
@@ -898,8 +904,8 @@ mod tests {
     #[test]
     fn the_calibration_keeps_where_the_face_points_came_from() {
         for face_points in [FacePoints::Facemap, FacePoints::Vision] {
-            let mut f = flow().with_face_points(face_points);
-            f.event(opened());
+            let mut f = flow();
+            f.event(opened_on(face_points));
             run(&mut f, 1000);
             tick(&mut f, 1000 + 27_300);
             let done = f.finish(1).unwrap();
@@ -908,12 +914,6 @@ mod tests {
             let report = done.report.unwrap();
             assert!(report.points.iter().all(|p| p.right_share() == Some(1.0)));
         }
-        let mut f = flow();
-        f.event(opened());
-        assert_eq!(
-            f.finish(1).unwrap().calibration.face_points,
-            FacePoints::Facemap
-        );
     }
 
     #[test]
@@ -1084,6 +1084,7 @@ mod tests {
         let other = || CalibrationEvent::Opened {
             camera: "other".into(),
             name: "C920".into(),
+            face_points: FacePoints::Facemap,
         };
         // Before the first frame, the camera opened last is the one.
         let mut f = flow();

@@ -9,17 +9,23 @@
 //!
 //! - **Opening:** CoreMediaIO says whether any app reads the camera. If none
 //!   does, Hootkey sets its own size and rate. Else it sets nothing, and
-//!   takes what comes.
+//!   takes what comes. A camera that fails to take the setting is read as
+//!   it is too, if gaze reads what it has. One that offers no format gaze
+//!   reads isn't opened while nobody else has it, nor one that fails to take
+//!   the setting and is left on a format gaze can't read.
 //! - **Reading:** a setting that Hootkey didn't make means that another app
-//!   has joined. From then on Hootkey sets nothing.
+//!   has joined. From then on Hootkey sets nothing. A rate that Hootkey
+//!   didn't set, as on a camera that names none, isn't compared.
 //! - **Alone again?** That an app has left can't be seen while Hootkey
 //!   reads, since it counts itself too. So every [`LOOK_EVERY`] it lets go
 //!   of the camera, looks, and takes it back: with its own setting if nobody
 //!   has it.
 //! - **Closing:** the old setting is put back, unless another app has the
-//!   camera or has set it.
+//!   camera or has set it, or the system doesn't say that the camera is free
+//!   within a second, or doesn't say what it is set to (unplugged).
 //!
-//! An app that joins with the very same size and rate isn't seen.
+//! An app that joins with the very same size and rate isn't seen, nor one
+//! with the same size on a camera whose rate Hootkey doesn't set.
 
 #![forbid(unsafe_code)]
 
@@ -40,11 +46,15 @@ const CHECK_EVERY: Duration = Duration::from_secs(1);
 /// gaze.
 pub const LOOK_EVERY: Duration = Duration::from_secs(5 * 60);
 
-/// After Hootkey lets go, the system says for 0.17 to 0.27 s that the camera
-/// is still in use (step 10's check). It is asked this often, this many
-/// times: for half a second.
+/// After Hootkey lets go, the system says for a while that the camera is
+/// still in use: 0.17 to 0.27 s in step 10's check, and up to about 0.46 s
+/// in its live try, the stop included. It is asked this often: for half a
+/// second when Hootkey looks whether it is alone, where a wrong "no" only
+/// waits for the next look, and for a second before the old setting is put
+/// back.
 const ASK_EVERY: Duration = Duration::from_millis(20);
-const ASKS: u32 = 25;
+const LOOK_ASKS: u32 = 25;
+const CLOSE_ASKS: u32 = 50;
 
 /// What a camera is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +105,11 @@ const PIXELS: [u32; 3] = [
     u32::from_be_bytes(*b"2vuy"),
 ];
 
+/// Whether Vision reads frames of this format.
+pub fn readable(s: &Size) -> bool {
+    PIXELS.contains(&s.pixels)
+}
+
 /// The size to set: [`WIDTH`]x[`HEIGHT`], else the smallest that covers it,
 /// else the largest. Of two alike, the one whose pixels come first in
 /// [`PIXELS`]. None if Vision can read none of them.
@@ -133,7 +148,17 @@ pub trait Device {
     /// None if the system doesn't say.
     fn setting(&self) -> Option<Self::Setting>;
 
-    /// Sets the size and the rate that gaze wants.
+    /// Whether gaze reads the format it has now. False if the system
+    /// doesn't say.
+    fn readable_now(&self) -> bool;
+
+    /// What [`Self::set_ours`] set, as the camera has it now, without what
+    /// it left as it was: a change there isn't another app's.
+    fn made(&self) -> Option<Self::Setting>;
+
+    /// Sets the size that gaze wants, and the rate if the camera names any.
+    /// Fails with [`CameraError::Missing`], having set nothing, if it offers
+    /// no format gaze reads.
     fn set_ours(&mut self) -> Result<(), CameraError>;
 
     /// Sets it as it was before.
@@ -151,7 +176,8 @@ pub trait Device {
 #[derive(Debug)]
 struct Ours<S> {
     before: Option<S>,
-    /// What it was set to when it started; None until then.
+    /// What Hootkey set, as the camera had it once started, without a rate
+    /// that Hootkey didn't set; None until then.
     set: Option<S>,
 }
 
@@ -159,10 +185,14 @@ struct Ours<S> {
 #[derive(Debug)]
 pub struct Sharing<D: Device> {
     device: D,
-    /// None while the camera is on another app's setting.
+    /// None while the camera is on another app's setting, or on its own
+    /// when it failed to take ours.
     ours: Option<Ours<D::Setting>>,
     /// When the setting, or who has the camera, was last looked at.
     looked: Instant,
+    /// False once the camera failed to take our setting: it isn't tried
+    /// again, nor looked at, until the camera is opened again.
+    settable: bool,
 }
 
 impl<D: Device> Sharing<D> {
@@ -172,13 +202,15 @@ impl<D: Device> Sharing<D> {
             device,
             ours: None,
             looked: now,
+            settable: true,
         };
         s.begin()?;
         Ok(s)
     }
 
     /// Before a read, at `now`: sees whether another app has joined, or
-    /// whether all others have left. After an error the camera is closed.
+    /// whether all others have left, unless the camera failed to take our
+    /// setting. After an error the camera is closed.
     pub fn check(&mut self, now: Instant) -> Result<(), CameraError> {
         let since = now.saturating_duration_since(self.looked);
         if let Some(ours) = &self.ours {
@@ -190,7 +222,7 @@ impl<D: Device> Sharing<D> {
                 self.ours = None;
                 tracing::info!("gaze: another app uses the camera too, so its settings are kept");
             }
-        } else if since >= LOOK_EVERY {
+        } else if self.settable && since >= LOOK_EVERY {
             self.looked = now;
             self.device.stop();
             self.begin()?;
@@ -203,25 +235,56 @@ impl<D: Device> Sharing<D> {
 
     /// Starts the stream, on our own setting if nobody else has the camera.
     fn begin(&mut self) -> Result<(), CameraError> {
-        if self.alone() {
+        if self.alone(LOOK_ASKS) {
             // Kept before anything is set, so a step that fails leaves the
             // camera as it was.
-            self.ours = Some(Ours {
-                before: self.device.setting(),
-                set: None,
-            });
-            self.device.set_ours()?;
+            let before = self.device.setting();
+            match self.device.set_ours() {
+                Ok(()) => self.ours = Some(Ours { before, set: None }),
+                // Nothing it offers is read, so neither is what it has now.
+                Err(e @ CameraError::Missing(_)) => return Err(e),
+                Err(e) => {
+                    // Our own stream doesn't run yet: in use is another app.
+                    if let Some(before) = &before
+                        && self.device.setting().as_ref() != Some(before)
+                        && !self.device.in_use()
+                    {
+                        self.device.put_back(before);
+                    }
+                    // Else it would be turned on at every try, for frames
+                    // that give no face.
+                    if !self.device.readable_now() {
+                        return Err(match e {
+                            CameraError::Failed {
+                                step,
+                                code,
+                                message,
+                            } => CameraError::Failed {
+                                step,
+                                code,
+                                message: format!(
+                                    "{message}, and the camera isn't on a format gaze reads"
+                                ),
+                            },
+                            e => e,
+                        });
+                    }
+                    tracing::warn!("gaze: the camera can't be set, so it is read as it is: {e}");
+                    self.settable = false;
+                }
+            }
         }
         self.device.start()?;
         if let Some(ours) = &mut self.ours {
-            ours.set = self.device.setting();
+            ours.set = self.device.made();
         }
         Ok(())
     }
 
-    /// Whether nobody has the camera, with Hootkey's own stream stopped.
-    fn alone(&mut self) -> bool {
-        for _ in 0..ASKS {
+    /// Whether nobody has the camera, with Hootkey's own stream stopped:
+    /// asked at once, and again after each of up to `asks` waits.
+    fn alone(&mut self, asks: u32) -> bool {
+        for _ in 0..asks {
             if !self.device.in_use() {
                 return true;
             }
@@ -248,13 +311,20 @@ impl<D: Device> Drop for Sharing<D> {
         let Some(before) = &ours.before else {
             return;
         };
+        // Unplugged, or the system doesn't say what it is set to: nothing can
+        // be compared, and an unplugged camera can't be set.
+        if self.device.setting().is_none() {
+            return;
+        }
         // The device, not the copy from the start: another app may have
         // joined since the last look.
         if ours.set.as_ref() == Some(before) || changed(&self.device, &ours) {
             return;
         }
-        if self.alone() {
+        if self.alone(CLOSE_ASKS) {
             self.device.put_back(before);
+        } else {
+            tracing::info!("gaze: the camera isn't free, so its old settings weren't put back");
         }
     }
 }
@@ -317,6 +387,8 @@ mod tests {
         assert_eq!(pick_size(&[s(160, 120, b"420v"), all[5]]), Some(1));
         assert_eq!(pick_size(&all[1..2]), None, "compressed");
         assert_eq!(pick_size(&[]), None);
+        assert!(readable(&all[2]) && readable(&all[3]));
+        assert!(!readable(&all[1]), "compressed");
     }
 
     #[test]
@@ -329,20 +401,55 @@ mod tests {
         assert_eq!(pick_rate(&[]), None);
     }
 
-    /// A setting: 10 is ours, and 0 the one from before.
+    /// A setting's size: 10 is ours, and 0 the one from before.
     type Rate = u32;
     const OURS: Rate = 10;
+    /// A compressed format, which gaze doesn't read.
+    const MJPEG: Rate = 7;
+
+    /// A setting: its size, and its rate, which this camera chooses itself,
+    /// as one that names no rates. So a rate is compared only when both
+    /// sides have one, as in `mac/camera.rs`.
+    #[derive(Debug)]
+    struct Seen {
+        size: Rate,
+        rate: Option<u32>,
+    }
+
+    impl PartialEq for Seen {
+        fn eq(&self, other: &Self) -> bool {
+            let rate = match (self.rate, other.rate) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            };
+            self.size == other.size && rate
+        }
+    }
 
     /// The camera, as the system has it.
     #[derive(Default)]
     struct World {
         setting: Cell<Rate>,
+        /// The rate the camera chose.
+        rate: Cell<u32>,
+        /// It offers no format gaze reads.
+        unreadable: Cell<bool>,
+        /// Another app starts on it while Hootkey sets it.
+        joins_while_set: Cell<bool>,
+        /// A set that fails changes nothing.
+        fails_at_once: Cell<bool>,
+        /// It was unplugged.
+        gone: Cell<bool>,
+        /// How often Hootkey asked whether it is in use.
+        asked: Cell<u32>,
         /// Other apps that read it.
         others: Cell<u32>,
         /// Hootkey reads it.
         here: Cell<bool>,
         /// Asks for which it says that it is in use after Hootkey's stop.
         slow: Cell<u32>,
+        /// What `slow` is set to by a stop: 10, 0.2 s, unless this says.
+        lag: Cell<Option<u32>>,
         /// This step fails.
         fails: Cell<Option<&'static str>>,
         /// What Hootkey did.
@@ -357,7 +464,11 @@ mod tests {
         fn step(&self, step: &'static str) -> Result<(), CameraError> {
             self.did.borrow_mut().push(step.into());
             if self.fails.get() == Some(step) {
-                return Err(CameraError::Missing(step));
+                return Err(CameraError::Failed {
+                    step,
+                    code: 1,
+                    message: "failed".into(),
+                });
             }
             Ok(())
         }
@@ -374,11 +485,12 @@ mod tests {
     struct Fake(Rc<World>);
 
     impl Device for Fake {
-        type Setting = Rate;
+        type Setting = Seen;
 
         fn in_use(&self) -> bool {
             let w = &self.0;
-            if w.here.get() || w.others.get() > 0 {
+            w.asked.set(w.asked.get() + 1);
+            if w.here.get() || w.others.get() > 0 || w.gone.get() {
                 return true;
             }
             let slow = w.slow.get();
@@ -386,18 +498,42 @@ mod tests {
             slow > 0
         }
 
-        fn setting(&self) -> Option<Rate> {
-            Some(self.0.setting.get())
+        fn setting(&self) -> Option<Seen> {
+            (!self.0.gone.get()).then(|| Seen {
+                size: self.0.setting.get(),
+                rate: Some(self.0.rate.get()),
+            })
+        }
+
+        fn readable_now(&self) -> bool {
+            !self.0.gone.get() && self.0.setting.get() != MJPEG
+        }
+
+        /// Hootkey sets only the size.
+        fn made(&self) -> Option<Seen> {
+            (!self.0.gone.get()).then(|| Seen {
+                size: self.0.setting.get(),
+                rate: None,
+            })
         }
 
         fn set_ours(&mut self) -> Result<(), CameraError> {
-            self.0.setting.set(OURS);
+            if self.0.unreadable.get() {
+                self.0.did.borrow_mut().push("look for a format".into());
+                return Err(CameraError::Missing("format that gaze reads"));
+            }
+            if !(self.0.fails_at_once.get() && self.0.fails.get() == Some("set")) {
+                self.0.setting.set(OURS);
+            }
+            if self.0.joins_while_set.get() {
+                self.0.joined(Some(30));
+            }
             self.0.step("set")
         }
 
-        fn put_back(&mut self, to: &Rate) {
-            self.0.did.borrow_mut().push(format!("back to {to}"));
-            self.0.setting.set(*to);
+        fn put_back(&mut self, to: &Seen) {
+            self.0.did.borrow_mut().push(format!("back to {}", to.size));
+            self.0.setting.set(to.size);
         }
 
         fn start(&mut self) -> Result<(), CameraError> {
@@ -409,8 +545,8 @@ mod tests {
         fn stop(&mut self) {
             if self.0.here.replace(false) {
                 self.0.did.borrow_mut().push("stop".into());
-                // The system needs 0.2 s to say so.
-                self.0.slow.set(10);
+                // The system needs a while to say so.
+                self.0.slow.set(self.0.lag.get().unwrap_or(10));
             }
         }
 
@@ -498,15 +634,118 @@ mod tests {
     #[test]
     fn a_step_that_fails_leaves_the_camera_as_it_was() {
         let t = Instant::now();
-        for (step, did) in [
-            ("set", vec!["set", "back to 0"]),
-            ("start", vec!["set", "start", "back to 0"]),
-        ] {
+        let w = Rc::<World>::default();
+        w.fails.set(Some("start"));
+        assert!(matches!(
+            open(&w, t).err(),
+            Some(CameraError::Failed { step: "start", .. })
+        ));
+        assert_eq!(w.did(), ["set", "start", "back to 0"]);
+        assert_eq!(w.setting.get(), 0);
+    }
+
+    #[test]
+    fn a_camera_that_cant_be_set_is_read_as_it_is() {
+        let t = Instant::now();
+        let w = Rc::<World>::default();
+        // It fails after it changed something, which is put back.
+        w.fails.set(Some("set"));
+        let mut s = open(&w, t).unwrap();
+        assert_eq!(w.did(), ["set", "back to 0", "start"]);
+        // Not tried again, nor looked at: nobody else has it.
+        for i in 0..3600 {
+            s.check(t + SECOND * i).unwrap();
+        }
+        assert!(w.did().is_empty());
+        drop(s);
+        assert_eq!(w.did(), ["stop"]);
+        assert_eq!(w.setting.get(), 0);
+    }
+
+    #[test]
+    fn a_camera_left_on_a_format_gaze_cant_read_isnt_opened() {
+        let t = Instant::now();
+        // Whether the failed set changed it, and so it was put back, or not.
+        for (at_once, did) in [(false, vec!["set", "back to 7"]), (true, vec!["set"])] {
             let w = Rc::<World>::default();
-            w.fails.set(Some(step));
-            assert_eq!(open(&w, t).err(), Some(CameraError::Missing(step)));
+            w.setting.set(MJPEG);
+            w.fails.set(Some("set"));
+            w.fails_at_once.set(at_once);
+            let e = CameraError::Failed {
+                step: "set",
+                code: 1,
+                message: "failed, and the camera isn't on a format gaze reads".into(),
+            };
+            assert_eq!(open(&w, t).err(), Some(e));
             assert_eq!(w.did(), did);
-            assert_eq!(w.setting.get(), 0);
+            assert!(!w.here.get());
+        }
+    }
+
+    #[test]
+    fn a_failed_setting_isnt_put_back_under_an_app_that_just_joined() {
+        let t = Instant::now();
+        let w = Rc::<World>::default();
+        w.fails.set(Some("set"));
+        w.joins_while_set.set(true);
+        drop(open(&w, t).unwrap());
+        assert_eq!(w.did(), ["set", "start", "stop"]);
+        assert_eq!(w.setting.get(), 30);
+    }
+
+    #[test]
+    fn an_unplugged_camera_isnt_waited_for() {
+        let t = Instant::now();
+        let w = Rc::<World>::default();
+        let s = open(&w, t).unwrap();
+        w.did();
+        w.gone.set(true);
+        w.asked.set(0);
+        drop(s);
+        assert_eq!(w.did(), ["stop"]);
+        assert_eq!(w.asked.get(), 0);
+    }
+
+    #[test]
+    fn a_camera_with_nothing_to_read_isnt_opened() {
+        let t = Instant::now();
+        let w = Rc::<World>::default();
+        w.unreadable.set(true);
+        let e = CameraError::Missing("format that gaze reads");
+        assert_eq!(open(&w, t).err(), Some(e));
+        assert_eq!(w.did(), ["look for a format"]);
+        assert!(!w.here.get());
+    }
+
+    #[test]
+    fn a_rate_that_the_camera_changes_itself_isnt_another_app() {
+        // As one that names no rates may, in low light.
+        let t = Instant::now();
+        let w = Rc::<World>::default();
+        let mut s = open(&w, t).unwrap();
+        assert_eq!(w.did(), ["set", "start"]);
+        w.rate.set(15);
+        // Not taken for another app's setting: no look at 5 minutes.
+        for i in 0..600 {
+            s.check(t + SECOND * i).unwrap();
+        }
+        assert!(w.did().is_empty());
+        drop(s);
+        assert_eq!(w.did(), ["stop", "back to 0"]);
+    }
+
+    #[test]
+    fn closing_waits_a_second_for_the_camera_to_be_free() {
+        let t = Instant::now();
+        // Hootkey's own stop takes this many asks to show: 50 at 20 ms, and
+        // one more at the end.
+        for (lag, did) in [(50, vec!["stop", "back to 0"]), (51, vec!["stop"])] {
+            let w = Rc::<World>::default();
+            let s = open(&w, t).unwrap();
+            w.did();
+            w.lag.set(Some(lag));
+            drop(s);
+            assert_eq!(w.did(), did, "{lag}");
         }
     }
 

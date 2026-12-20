@@ -189,7 +189,9 @@ pub trait Camera: 'static {
         false
     }
 
-    /// The rate the camera was set to, frames a second, if known.
+    /// The rate its frames come at, frames a second, if known: on Windows
+    /// the rate the camera was set to, on the Mac after Hootkey's own
+    /// skipping.
     fn frame_rate(&self) -> Option<f64> {
         None
     }

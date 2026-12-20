@@ -11,9 +11,9 @@
 //! The source, on Windows (M4's step 5) and the Mac (step 10): [`Gaze`], the
 //! gaze thread that reads the camera and publishes the estimate, and `win`
 //! or `mac`, the camera, what finds the face and the monitors' IDs it runs
-//! on. Elsewhere the thread is only tested, with fakes. At the hotkey the engine reads it once
-//! ([`GazeSource::read`], M4's step 7), and the invoke log keeps what it
-//! read.
+//! on. Elsewhere the thread is only tested, with fakes. At the hotkey the
+//! engine reads it once ([`GazeSource::read`], M4's step 7), and the invoke
+//! log keeps what it read.
 //!
 //! Every file forbids `unsafe` but those in `win` and `mac` that call the
 //! system, which allow it with their reason (D-017).
@@ -92,7 +92,8 @@ pub struct GazeEstimate {
     pub monitor: MonitorId,
     /// How sure, 0 to 1: 0.5 when the nearest rival is as near ([`confidence`]).
     pub confidence: f32,
-    /// The head's yaw and pitch as the classifier read them, filtered.
+    /// The head's yaw and pitch, filtered. On Windows the classifier read
+    /// them; on the Mac it read the hit, and these are kept for the log.
     pub yaw_deg: f32,
     pub pitch_deg: f32,
     pub at: Timestamp,

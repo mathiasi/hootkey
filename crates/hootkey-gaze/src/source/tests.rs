@@ -1875,6 +1875,112 @@ fn poses_after(rx: &Receiver<CalibrationEvent>, since: Timestamp, n: usize) -> V
     got
 }
 
+/// The fake platform, with a reader that says its points are Vision's.
+struct VisionPlatform(FakePlatform);
+
+struct AsVision(ByPoints<FakeModels>);
+
+impl HeadReader<FakeCamera> for AsVision {
+    const FACE_POINTS: FacePoints = FacePoints::Vision;
+
+    fn usable(&self, frame: &Frame<'_>) -> bool {
+        HeadReader::<FakeCamera>::usable(&self.0, frame)
+    }
+
+    fn read(&mut self, frame: &Frame<'_>) -> Result<Option<Pose>, ModelError> {
+        HeadReader::<FakeCamera>::read(&mut self.0, frame)
+    }
+
+    fn searched(&self) -> bool {
+        HeadReader::<FakeCamera>::searched(&self.0)
+    }
+
+    fn reset(&mut self) {
+        HeadReader::<FakeCamera>::reset(&mut self.0);
+    }
+}
+
+impl Platform for VisionPlatform {
+    type Camera = FakeCamera;
+    type Reader = AsVision;
+
+    fn camera(&mut self, choice: &str) -> Result<Option<CameraInfo>, CameraError> {
+        self.0.camera(choice)
+    }
+
+    fn open(&mut self, camera: &CameraInfo) -> Result<FakeCamera, CameraError> {
+        self.0.open(camera)
+    }
+
+    fn load_reader(&mut self) -> Result<AsVision, ModelError> {
+        self.0.load_reader().map(AsVision)
+    }
+
+    fn monitor_device(&mut self, m: &Monitor) -> Option<String> {
+        self.0.monitor_device(m)
+    }
+}
+
+/// [`start`] on [`VisionPlatform`], with a calibration on Vision's points.
+fn start_vision(name: &str) -> (Gaze, GazeControl, File) {
+    let file = File::new(name);
+    file.write(&on_vision());
+    let world = Arc::new(World::default());
+    *lock(&world.yaw) = Some(0.0);
+    let platform = move || VisionPlatform(FakePlatform(world));
+    let gaze = Gaze::spawn(platform, GazeConfig::new(file.0.clone()), TIMING).unwrap();
+    let control = gaze.control();
+    control.set_monitors(monitors());
+    (gaze, control, file)
+}
+
+fn on_vision() -> Calibration {
+    Calibration {
+        face_points: FacePoints::Vision,
+        ..calibration(CAMERA)
+    }
+}
+
+#[test]
+fn a_reader_on_visions_points_takes_a_calibration_on_them() {
+    let (gaze, control, file) = start_vision("vision-tracks");
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    file.write(&calibration(CAMERA));
+    control.reload_calibration();
+    until("uncalibrated", || gaze.status() == GazeStatus::Uncalibrated);
+    // The file's check too.
+    let config = GazeConfig::new(file.0.clone());
+    let check = || {
+        let today = || Some(calibration(CAMERA).monitors);
+        check_file::<VisionPlatform>(&config, today, || Ok(Some(CAMERA.to_owned())))
+    };
+    assert_eq!(
+        check(),
+        Check::Unusable("the calibration was made on other points of the face".into())
+    );
+    file.write(&on_vision());
+    assert_eq!(check(), Check::Fits);
+}
+
+#[test]
+fn calibrating_says_whose_points_the_reader_has() {
+    let (_gaze, control, _file) = start_vision("vision-points");
+    let (tx, rx) = channel();
+    control.calibrate(tx);
+    let got = events(&rx, 1);
+    assert!(
+        matches!(
+            got[0],
+            CalibrationEvent::Opened {
+                face_points: FacePoints::Vision,
+                ..
+            }
+        ),
+        "{got:?}"
+    );
+}
+
 #[test]
 fn calibrating_reads_the_camera_without_a_calibration() {
     let (gaze, control, world, file) = start("calibrate");
@@ -1888,7 +1994,8 @@ fn calibrating_reads_the_camera_without_a_calibration() {
         got[0],
         CalibrationEvent::Opened {
             camera: CAMERA.into(),
-            name: "HD Pro Webcam C920".into()
+            name: "HD Pro Webcam C920".into(),
+            face_points: FacePoints::Facemap,
         }
     );
     let poses: Vec<_> = got[1..]

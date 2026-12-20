@@ -7,8 +7,6 @@
 //! system, which allow it with their reason. The workspace denies it in this
 //! file.
 
-use std::sync::Arc;
-
 use hootkey_core::Monitor;
 
 use crate::calibration::{Check, calibrated_monitors};
@@ -20,6 +18,8 @@ use crate::vision::ByVision;
 mod camera;
 mod cmio;
 mod displays;
+#[cfg(test)]
+mod pictures;
 mod vision;
 
 pub use crate::mac_camera::BUILT_IN;
@@ -51,11 +51,20 @@ pub fn check(config: &GazeConfig, monitors: &[Monitor]) -> Check {
 }
 
 /// The system, on the gaze thread.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct MacPlatform {
-    /// Here, since the system may still call into it just after a camera
-    /// closed.
-    incoming: Arc<Incoming>,
+    /// Kept for the rest of the process: the system may still call into it
+    /// after a camera has closed, and after the gaze thread has ended. A few
+    /// bytes for each gaze thread.
+    incoming: &'static Incoming,
+}
+
+impl Default for MacPlatform {
+    fn default() -> Self {
+        Self {
+            incoming: Box::leak(Box::default()),
+        }
+    }
 }
 
 impl Platform for MacPlatform {
@@ -67,7 +76,7 @@ impl Platform for MacPlatform {
     }
 
     fn open(&mut self, camera: &CameraInfo) -> Result<CmioCamera, CameraError> {
-        CmioCamera::open(camera, &self.incoming)
+        CmioCamera::open(camera, self.incoming)
     }
 
     fn load_reader(&mut self) -> Result<Self::Reader, ModelError> {
