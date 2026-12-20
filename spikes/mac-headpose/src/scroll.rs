@@ -44,9 +44,9 @@ const SILENCE: Duration = Duration::from_secs(3);
 /// How long the Accessibility switch is waited for.
 const PATIENCE: Duration = Duration::from_secs(600);
 /// A hold that lasts longer, seconds, is taken for a key-up that was missed.
-/// macOS can't be asked: the scrolls posted here carry no modifiers, and after
-/// the first one it answers that no key is down. In the first real trial that
-/// cut every hold off half a second after the page began to move.
+/// macOS can't be asked: in the first real trial it answered that the key was
+/// up about half a second after the page began to move, and so cut every
+/// hold off. Most likely because the scrolls posted here carry no modifiers.
 const LONGEST: f64 = 120.0;
 
 fn secs() -> f64 {
@@ -62,7 +62,8 @@ fn lock(t: &Mutex<Tilt>) -> MutexGuard<'_, Tilt> {
 struct Hold {
     tilt: bool,
     began: f64,
-    /// From the key to the first pixel, seconds.
+    /// From the tick that first saw it held to the first pixel, seconds: not
+    /// from the key itself.
     first: Option<f64>,
     /// Points moved either way, and where that led.
     way: u64,
@@ -440,11 +441,11 @@ pub fn scroll(o: &Opts) -> Result<(), String> {
     let (sender, done) = mpsc::channel();
     let mut check = None;
     let mut threads = Vec::new();
+    tap::end_on_sigterm();
     if o.unseen {
         page::build()?;
         check = Some(Check::new(&shared, &mut src)?);
     } else {
-        tap::end_on_sigterm();
         threads.push(tap::start(shared.clone())?);
     }
     threads.push({
@@ -462,12 +463,12 @@ pub fn scroll(o: &Opts) -> Result<(), String> {
                 log.put("hold", h.clone())?;
                 holds.push(h);
             }
-            if let Some(c) = &mut check {
+            if tap::told_to_end() {
+                return Ok("it was told to");
+            } else if let Some(c) = &mut check {
                 if !c.step(&shared, &mut src)? {
                     return Ok("the check is through");
                 }
-            } else if tap::told_to_end() {
-                return Ok("it was told to");
             } else if shared.keys().quit() {
                 return Ok("right Command and Esc");
             } else if began.elapsed() >= Duration::from_secs(o.secs) {
@@ -505,7 +506,7 @@ pub fn scroll(o: &Opts) -> Result<(), String> {
             )?;
             if !ready && pitch.is_some() {
                 ready = true;
-                log.say("ready", "a face is found, and the keys work", json!({}))?;
+                log.say("ready", "a face is found", json!({}))?;
                 if !o.unseen {
                     beep("Tink");
                 }

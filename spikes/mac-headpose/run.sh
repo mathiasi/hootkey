@@ -102,6 +102,24 @@ keep() {
     rm -rf "$out"
 }
 
+# For `scroll`: after Ctrl-C or a closed terminal, the app goes on, since
+# it isn't this shell's child. So it's told to end as Command and Esc end it,
+# and its log is kept once it has.
+stop_trial() {
+    local pid
+    pid="$(pgrep -f "$app/Contents/MacOS/mac-headpose")" || true
+    if [[ -n "$pid" ]]; then
+        # shellcheck disable=SC2086 # one ID a line
+        kill -TERM $pid 2>/dev/null || true
+        for _ in {1..50}; do
+            # shellcheck disable=SC2086
+            kill -0 $pid 2>/dev/null || break
+            sleep 0.1
+        done
+    fi
+    keep
+}
+
 # step TEXT: waits until Next is clicked; Stop ends the run.
 step() {
     osascript - "$1" <<'OSA' >/dev/null
@@ -220,6 +238,7 @@ A sound tells you that it's ready. The StreamCam is on all the time, so please s
 
 Click Next to start."
     if [[ "$what" == scroll ]]; then
+        trap stop_trial EXIT
         # Twice at most: once it's allowed, it has to start afresh.
         for round in 1 2; do
             ended=0
@@ -236,8 +255,10 @@ Click Next to start."
             wait "$trial" || ended=$?
             grep -q '^switched on' "$said" || break
         done
-        # `open` doesn't pass the app's own exit code on.
+        # `open` doesn't pass the app's own exit code on. Without its last
+        # line, it ended with an error.
         ! grep -q '^WRONG' "$said" || ended=1
+        grep -q '^ended:' "$said" || ended=1
         [[ "$*" == *drawn* ]] || afplay /System/Library/Sounds/Glass.aiff
         exit "$ended"
     fi

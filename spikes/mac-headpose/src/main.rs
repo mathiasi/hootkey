@@ -11,7 +11,7 @@
 //!   mac-headpose look --log DIR
 //!   mac-headpose cost --log DIR --name SETUP [--secs 60] [--camera-fps 30] [CAMERA]
 //!   mac-headpose share --log DIR --commands FILE [CAMERA]
-//!   mac-headpose scroll --log DIR [--secs 600] [--fps 10] [--dead 5] [--speed 2000] [--unseen yes] [CAMERA]
+//!   mac-headpose scroll --log DIR [--secs 60] [--fps 5] [--dead 5] [--speed 2000] [--unseen yes] [CAMERA]
 //!   mac-headpose idle --log DIR [--pixels nv12|native|nothing] [CAMERA]
 //!   mac-headpose ways --log DIR [--rounds N] [--fps 5]
 //!   mac-headpose bench
