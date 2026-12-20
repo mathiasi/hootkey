@@ -11,6 +11,7 @@
 //!   mac-headpose look --log DIR
 //!   mac-headpose cost --log DIR --name SETUP [--secs 60] [--camera-fps 30] [CAMERA]
 //!   mac-headpose share --log DIR --commands FILE [CAMERA]
+//!   mac-headpose sizes --log DIR [CAMERA]
 //!   mac-headpose idle --log DIR [--pixels nv12|native|nothing] [CAMERA]
 //!   mac-headpose ways --log DIR [--rounds N] [--fps 5]
 //!   mac-headpose bench
@@ -33,6 +34,8 @@
 //!   are; with `--camera-fps` the camera runs faster and frames are dropped.
 //! - `share` opens and closes the camera as a file says, beside Chrome, and
 //!   logs what came each second: `share.py` runs both.
+//! - `sizes` compares the head at 640x480 and at 1280x720, in turns, with
+//!   someone who keeps still.
 //! - `idle` says what the open camera costs, with its frames only taken.
 //! - `ways` runs Vision in several ways at 5 fps on drawn heads, with no
 //!   camera, and says what each costs and whether its angles stay the same.
@@ -74,6 +77,8 @@ mod points;
 mod probe;
 #[cfg(target_os = "macos")]
 mod share;
+#[cfg(target_os = "macos")]
+mod sizes;
 #[cfg(target_os = "macos")]
 mod stage;
 #[cfg(target_os = "macos")]

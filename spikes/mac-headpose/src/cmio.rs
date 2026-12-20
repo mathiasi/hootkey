@@ -22,6 +22,8 @@ const DEVICES: u32 = u32::from_be_bytes(*b"dev#");
 const UID: u32 = u32::from_be_bytes(*b"uid ");
 /// `kCMIODevicePropertyDeviceIsRunningSomewhere`.
 const RUNNING: u32 = u32::from_be_bytes(*b"gone");
+/// `kCMIODevicePropertyDeviceIsRunning`.
+const RUNNING_HERE: u32 = u32::from_be_bytes(*b"goin");
 
 #[link(name = "CoreMediaIO", kind = "framework")]
 unsafe extern "C" {
@@ -131,9 +133,18 @@ fn name_of(id: u32) -> Option<String> {
     Some(s.to_string())
 }
 
+fn flag(id: u32, selector: u32) -> Option<bool> {
+    let mut on = [0u32];
+    get(id, selector, &mut on)?;
+    Some(on[0] != 0)
+}
+
 /// Whether any app reads the camera now.
 pub fn running(id: u32) -> Option<bool> {
-    let mut on = [0u32];
-    get(id, RUNNING, &mut on)?;
-    Some(on[0] != 0)
+    flag(id, RUNNING)
+}
+
+/// Whether the camera runs in this process, as CoreMediaIO's header puts it.
+pub fn running_here(id: u32) -> Option<bool> {
+    flag(id, RUNNING_HERE)
 }

@@ -35,6 +35,13 @@
 #                                            about 5 minutes; someone clicks
 #                                            Allow in Chrome first. --fake tries
 #                                            it with no camera and no window
+#   spikes/mac-headpose/run.sh share --signs whether Hootkey can tell that Chrome
+#                                            uses the camera too, and that it has
+#                                            left: about 4 minutes, as above
+#   spikes/mac-headpose/run.sh sizes         whether the head reads the same at
+#                                            640x480 and 1280x720: about 2
+#                                            minutes with someone at the desk who
+#                                            keeps still
 #   spikes/mac-headpose/run.sh idle [ARGS]   what the open camera costs; with
 #                                            INSIDE=FILE it also samples the
 #                                            app's threads into that file
@@ -59,13 +66,13 @@ pane="x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
 what="${1:-}"
 [[ $# -eq 0 ]] || shift
 case "$what" in
-    list | permission | times | live | pass | try | cost | share | idle | ways | bench) ;;
+    list | permission | times | live | pass | try | cost | share | sizes | idle | ways | bench) ;;
     --forget)
         tccutil reset Camera "$id"
         exit
         ;;
     *)
-        sed -n '9,46p' "$0" >&2
+        sed -n '9,53p' "$0" >&2
         exit 2
         ;;
 esac
@@ -117,6 +124,16 @@ Click Next to start."
         "$here/share.py" --app "$app" --out "$out" "$@" >"$said" 2>&1 || ended=$?
         [[ "$*" == *--fake* ]] || afplay /System/Library/Sounds/Glass.aiff
         exit "$ended"
+    fi
+    if [[ "$what" == sizes && "$*" != *drawn* ]]; then
+        step "This takes about two minutes. Sit as you usually do, and keep your head as still as you can.
+
+1. First sound: look at the middle of the Dell, until the next sound, about a minute.
+2. Second sound: look at the middle of the MacBook's display, until the last sound.
+
+The StreamCam goes on and off many times. Please start no calls. The picture stays in memory and is never saved.
+
+Click Next to start."
     fi
     if [[ "$what" == cost && "$*" == *--name* ]]; then
         [[ "$*" == *drawn* ]] || step "This takes just over a minute. Work as you usually do, at this desk, with the StreamCam on. There is nothing to look at.

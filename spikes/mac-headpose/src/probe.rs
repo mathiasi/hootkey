@@ -18,6 +18,7 @@ use crate::log::{Log, ms_since, now_ns, r2};
 use crate::minute;
 use crate::pass;
 use crate::share;
+use crate::sizes;
 use crate::ways;
 
 const USAGE: &str = "usage: mac-headpose list
@@ -28,6 +29,7 @@ const USAGE: &str = "usage: mac-headpose list
        mac-headpose look --log DIR
        mac-headpose cost --log DIR --name SETUP [--secs 60] [--camera-fps 30] [CAMERA]
        mac-headpose share --log DIR --commands FILE [CAMERA]
+       mac-headpose sizes --log DIR [CAMERA]
        mac-headpose idle --log DIR [--pixels nv12|native|nothing] [CAMERA]
        mac-headpose ways --log DIR [--rounds N] [--fps 5] [--name WAY,WAY]
        mac-headpose bench
@@ -169,6 +171,7 @@ pub fn run(o: &Opts) -> Result<(), String> {
         "look" => pass::look(o),
         "cost" => minute::cost(o),
         "share" => share::share(o),
+        "sizes" => sizes::sizes(o),
         "bench" => live::bench(),
         "ways" => ways::ways(o),
         "way" => ways::way(o),
