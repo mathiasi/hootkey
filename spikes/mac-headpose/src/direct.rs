@@ -236,6 +236,15 @@ impl Direct {
     /// Sets the camera to `want` while it runs, as Hootkey would once it's
     /// alone with it again.
     pub fn set(&mut self, want: Want) -> Result<(), String> {
+        // Opened on another app's setting: what it left is put back on
+        // close, as Hootkey would.
+        if self.before.is_none() {
+            self.before = Some(Before {
+                stream: self.stream,
+                format: format(self.stream),
+                rate: rate(self.stream),
+            });
+        }
         let (_, fps) = settle(self.stream, want)?;
         *self
             .shared

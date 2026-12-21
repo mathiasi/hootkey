@@ -20,7 +20,7 @@ use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use hootkey_core::Monitor;
+use hootkey_core::{Monitor, Timestamp};
 use hootkey_gaze::{
     Calibration, CalibrationEvent, CalibrationPoint, Check, FacePoints, Gaze, GazeConfig,
     GazeControl, GazeSource, GazeStatus, HeadSample, PointKind, calibrated_monitors, mac,
@@ -57,9 +57,10 @@ struct Tally {
 struct Making {
     heard: Receiver<CalibrationEvent>,
     camera: Option<String>,
-    began: Instant,
+    /// The gaze thread's clock, which a frame's `at` is on.
+    began: Timestamp,
     /// The display looked at, and since when.
-    now: Option<(usize, Instant)>,
+    now: Option<(usize, Timestamp)>,
     points: Vec<CalibrationPoint>,
 }
 
@@ -69,14 +70,15 @@ impl Making {
             match e {
                 CalibrationEvent::Opened { camera, .. } => self.camera = Some(camera),
                 CalibrationEvent::Lost(why) => log.put("lost", json!({ "why": why }))?,
-                CalibrationEvent::Frame { pose, .. } => {
+                CalibrationEvent::Frame { at, pose } => {
                     let Some((_, since)) = self.now else { continue };
                     let Some(point) = self.points.last_mut() else {
                         continue;
                     };
-                    if since.elapsed() >= SETTLED {
+                    // By when it was read, not when it came here.
+                    if at.duration_since(since) >= SETTLED {
                         point.frames += 1;
-                        let t = self.began.elapsed().as_millis() as u32;
+                        let t = at.duration_since(self.began).as_millis() as u32;
                         point.samples.extend(pose.map(|p| HeadSample::new(t, &p)));
                     }
                 }
@@ -149,12 +151,12 @@ impl Try {
                     Making {
                         heard,
                         camera: None,
-                        began: Instant::now(),
+                        began: Timestamp::now(),
                         now: None,
                         points: Vec::new(),
                     }
                 });
-                m.now = Some((monitor, Instant::now()));
+                m.now = Some((monitor, Timestamp::now()));
                 m.points.push(CalibrationPoint {
                     monitor,
                     at: PointKind::Centre,
