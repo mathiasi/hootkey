@@ -337,6 +337,10 @@ impl Device for Stream {
     fn wait(&mut self, time: Duration) {
         std::thread::sleep(time);
     }
+
+    fn wait_unless_woken(&mut self, time: Duration) -> bool {
+        self.mailbox.woken_within(time)
+    }
 }
 
 /// A camera that gaze reads. Dropping it closes it.
@@ -374,9 +378,10 @@ impl Camera for CmioCamera {
     type Frame<'a> = Sample;
 
     fn read(&mut self, timeout: Duration, f: &mut dyn FnMut(&Sample)) -> Result<bool, CameraError> {
-        // The look every 5 minutes takes up to about half a second of it.
+        // The look every 5 minutes ends by then too, or when woken.
         let start = Instant::now();
-        self.sharing.check(start)?;
+        let until = start.checked_add(timeout);
+        self.sharing.check(start, until)?;
         match self.mailbox.wait(timeout.saturating_sub(start.elapsed())) {
             Waited::Got(sample) => {
                 f(&sample);

@@ -279,6 +279,18 @@ impl<T> Mailbox<T> {
         drop(item);
     }
 
+    /// Waits up to `timeout` for a wake, and leaves it for the next wait.
+    /// True if there is one.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn woken_within(&self, timeout: Duration) -> bool {
+        let inbox = self.inbox();
+        let (inbox, _) = self
+            .changed
+            .wait_timeout_while(inbox, timeout, |i| !i.woken)
+            .unwrap_or_else(PoisonError::into_inner);
+        inbox.woken
+    }
+
     /// The camera is closing: drops what is there, and anything put later,
     /// so nothing of a closed camera is kept.
     pub fn close(&self) {
@@ -445,6 +457,16 @@ mod tests {
             CameraError::NotAllowed.to_string(),
             "Hootkey isn't allowed to use the camera"
         );
+    }
+
+    #[test]
+    fn a_wake_waited_for_is_left_for_the_read() {
+        let m = Mailbox::<u32>::default();
+        assert!(!m.woken_within(Duration::from_millis(1)));
+        m.wake();
+        assert!(m.woken_within(Duration::from_secs(5)));
+        assert_eq!(m.wait(Duration::from_secs(5)), Waited::Woken);
+        assert!(!m.woken_within(Duration::from_millis(1)));
     }
 
     #[test]

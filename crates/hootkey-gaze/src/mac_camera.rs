@@ -170,6 +170,10 @@ pub trait Device {
     fn stop(&mut self);
 
     fn wait(&mut self, time: Duration);
+
+    /// Waits up to `time`, less if the read is woken, and leaves the wake
+    /// for the read. True if it was woken.
+    fn wait_unless_woken(&mut self, time: Duration) -> bool;
 }
 
 /// The camera as Hootkey set it.
@@ -204,14 +208,18 @@ impl<D: Device> Sharing<D> {
             looked: now,
             settable: true,
         };
-        s.begin()?;
+        s.begin(None)?;
         Ok(s)
     }
 
     /// Before a read, at `now`: sees whether another app has joined, or
     /// whether all others have left, unless the camera failed to take our
     /// setting. After an error the camera is closed.
-    pub fn check(&mut self, now: Instant) -> Result<(), CameraError> {
+    ///
+    /// `until` is when the read must end. The look whether Hootkey is alone
+    /// then ends at it, or when the read is woken, and takes the camera as
+    /// another app's. Its stop and start aren't cut short.
+    pub fn check(&mut self, now: Instant, until: Option<Instant>) -> Result<(), CameraError> {
         let since = now.saturating_duration_since(self.looked);
         if let Some(ours) = &self.ours {
             if since < CHECK_EVERY {
@@ -225,7 +233,7 @@ impl<D: Device> Sharing<D> {
         } else if self.settable && since >= LOOK_EVERY {
             self.looked = now;
             self.device.stop();
-            self.begin()?;
+            self.begin(until)?;
             if self.ours.is_some() {
                 tracing::info!("gaze: no other app uses the camera any more");
             }
@@ -234,8 +242,8 @@ impl<D: Device> Sharing<D> {
     }
 
     /// Starts the stream, on our own setting if nobody else has the camera.
-    fn begin(&mut self) -> Result<(), CameraError> {
-        if self.alone(LOOK_ASKS) {
+    fn begin(&mut self, until: Option<Instant>) -> Result<(), CameraError> {
+        if self.alone(LOOK_ASKS, until) {
             // Kept before anything is set, so a step that fails leaves the
             // camera as it was.
             let before = self.device.setting();
@@ -282,13 +290,24 @@ impl<D: Device> Sharing<D> {
     }
 
     /// Whether nobody has the camera, with Hootkey's own stream stopped:
-    /// asked at once, and again after each of up to `asks` waits.
-    fn alone(&mut self, asks: u32) -> bool {
+    /// asked at once, and again after each of up to `asks` waits. With
+    /// `until`, the answer is no once it has passed or the read is woken.
+    /// Without it nothing cuts the waits short: putting the old setting back
+    /// hangs on them.
+    fn alone(&mut self, asks: u32, until: Option<Instant>) -> bool {
         for _ in 0..asks {
             if !self.device.in_use() {
                 return true;
             }
-            self.device.wait(ASK_EVERY);
+            match until {
+                None => self.device.wait(ASK_EVERY),
+                Some(t) => {
+                    let left = t.saturating_duration_since(Instant::now());
+                    if left.is_zero() || self.device.wait_unless_woken(ASK_EVERY.min(left)) {
+                        return false;
+                    }
+                }
+            }
         }
         !self.device.in_use()
     }
@@ -321,7 +340,7 @@ impl<D: Device> Drop for Sharing<D> {
         if ours.set.as_ref() == Some(before) || changed(&self.device, &ours) {
             return;
         }
-        if self.alone(CLOSE_ASKS) {
+        if self.alone(CLOSE_ASKS, None) {
             // Again: an app may have set it, and left, while we waited.
             if self.device.setting().is_none() || changed(&self.device, &ours) {
                 return;
@@ -449,6 +468,8 @@ mod tests {
         sets_while_waited: Cell<Option<Rate>>,
         /// How often Hootkey asked whether it is in use.
         asked: Cell<u32>,
+        /// The read was woken.
+        woken: Cell<bool>,
         /// Other apps that read it.
         others: Cell<u32>,
         /// Hootkey reads it.
@@ -563,6 +584,10 @@ mod tests {
         }
 
         fn wait(&mut self, _: Duration) {}
+
+        fn wait_unless_woken(&mut self, _: Duration) -> bool {
+            self.0.woken.get()
+        }
     }
 
     fn open(w: &Rc<World>, at: Instant) -> Result<Sharing<Fake>, CameraError> {
@@ -579,7 +604,7 @@ mod tests {
         assert_eq!(w.did(), ["set", "start"]);
         // An hour alone: nothing more is done.
         for i in 0..3600 {
-            s.check(t + SECOND * i).unwrap();
+            s.check(t + SECOND * i, None).unwrap();
         }
         assert!(w.did().is_empty());
         drop(s);
@@ -597,16 +622,39 @@ mod tests {
         let t = Instant::now();
         let mut s = open(&w, t).unwrap();
         assert_eq!(w.did(), ["start"]);
-        s.check(t + SECOND * 299).unwrap();
+        s.check(t + SECOND * 299, None).unwrap();
         assert!(w.did().is_empty());
         // Five minutes on, the other app is still there.
-        s.check(t + SECOND * 300).unwrap();
+        s.check(t + SECOND * 300, None).unwrap();
         assert_eq!(w.did(), ["stop", "start"]);
-        s.check(t + SECOND * 599).unwrap();
+        s.check(t + SECOND * 599, None).unwrap();
         assert!(w.did().is_empty());
         drop(s);
         assert_eq!(w.did(), ["stop"]);
         assert_eq!(w.setting.get(), 30);
+    }
+
+    #[test]
+    fn a_look_ends_when_the_read_is_woken_or_must_end() {
+        let t = Instant::now();
+        let five = t + SECOND * 300;
+        let far = Some(five + SECOND * 10);
+        // Alone again by then, once its own stop shows: set, if nothing
+        // cuts the look short.
+        for (woken, until, did) in [
+            (false, far, vec!["stop", "set", "start"]),
+            (true, far, vec!["stop", "start"]),
+            (false, Some(t), vec!["stop", "start"]),
+        ] {
+            let w = Rc::<World>::default();
+            w.joined(Some(30));
+            let mut s = open(&w, t).unwrap();
+            w.others.set(0);
+            w.did();
+            w.woken.set(woken);
+            s.check(five, until).unwrap();
+            assert_eq!(w.did(), did, "{woken} {until:?}");
+        }
     }
 
     #[test]
@@ -615,13 +663,13 @@ mod tests {
         let t = Instant::now();
         let mut s = open(&w, t).unwrap();
         w.joined(Some(30));
-        s.check(t + SECOND).unwrap();
+        s.check(t + SECOND, None).unwrap();
         w.did();
         // It leaves, which can't be seen until the next look.
         w.others.set(0);
-        s.check(t + SECOND * 300).unwrap();
+        s.check(t + SECOND * 300, None).unwrap();
         assert!(w.did().is_empty());
-        s.check(t + SECOND * 301).unwrap();
+        s.check(t + SECOND * 301, None).unwrap();
         assert_eq!(w.did(), ["stop", "set", "start"]);
         // What it left is put back, as if Hootkey hadn't been there.
         drop(s);
@@ -666,7 +714,7 @@ mod tests {
         assert_eq!(w.did(), ["set", "back to 0", "start"]);
         // Not tried again, nor looked at: nobody else has it.
         for i in 0..3600 {
-            s.check(t + SECOND * i).unwrap();
+            s.check(t + SECOND * i, None).unwrap();
         }
         assert!(w.did().is_empty());
         drop(s);
@@ -751,7 +799,7 @@ mod tests {
         w.rate.set(15);
         // Not taken for another app's setting: no look at 5 minutes.
         for i in 0..600 {
-            s.check(t + SECOND * i).unwrap();
+            s.check(t + SECOND * i, None).unwrap();
         }
         assert!(w.did().is_empty());
         drop(s);
