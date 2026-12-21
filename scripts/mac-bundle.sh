@@ -58,6 +58,8 @@ fi
 camera=""
 if [[ "$name" == mac-headpose ]]; then
     camera="<key>NSCameraUsageDescription</key><string>This test finds out which display you face. The picture stays in memory and is never saved.</string>"
+elif [[ "$name" == hootkey ]]; then
+    camera="<key>NSCameraUsageDescription</key><string>Hootkey shows hints on the display you face, which the camera tells. The picture stays in memory and is never saved.</string>"
 fi
 cat >"$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

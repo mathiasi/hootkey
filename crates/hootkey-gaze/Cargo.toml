@@ -34,10 +34,13 @@ windows-core.workspace = true
 # by hand, AVFoundation for which cameras there are and whether they may be
 # used, and Vision for the face (D-m94gc).
 [target.'cfg(target_os = "macos")'.dependencies]
+# The answer to asking for the camera comes in a block.
+block2.workspace = true
 objc2.workspace = true
 objc2-av-foundation = { workspace = true, features = [
     "AVCaptureDevice",
     "AVMediaFormat",
+    "block2",
 ] }
 objc2-core-foundation = { workspace = true, features = [
     "CFArray",
@@ -58,6 +61,7 @@ objc2-core-video = { workspace = true, features = [
 ] }
 objc2-foundation = { workspace = true, features = [
     "NSArray",
+    "NSBundle",
     "NSDictionary",
     "NSEnumerator",
     "NSError",
