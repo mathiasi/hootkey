@@ -594,11 +594,11 @@ pub fn monitor_names(monitors: &[Monitor]) -> Vec<(MonitorId, String)> {
 }
 
 /// Each monitor's name, left to right: by its place, for 2 or 3 side by
-/// side; else by Windows' display number.
+/// side; else by the system's display number.
 fn names(monitors: &[Monitor]) -> Vec<String> {
     let side_by_side = monitors
         .windows(2)
-        .all(|w| w[1].origin.x >= w[0].origin.x + f64::from(w[0].size_px.0) - 1.0);
+        .all(|w| w[1].origin.x >= right_edge(&w[0]) - 1.0);
     let places: &[&str] = match (monitors.len(), side_by_side) {
         (2, true) => &["left", "right"],
         (3, true) => &["left", "middle", "right"],
@@ -612,6 +612,13 @@ fn names(monitors: &[Monitor]) -> Vec<String> {
     } else {
         places.iter().map(|p| format!("the {p} monitor")).collect()
     }
+}
+
+/// Where a monitor's right edge is in global units: pixels on Windows,
+/// and points on the Mac, where a Retina display has two pixels to one.
+fn right_edge(m: &Monitor) -> f64 {
+    let width = i32::try_from(m.size_px.0).unwrap_or(i32::MAX);
+    m.to_global(Point::new(width, 0)).x
 }
 
 #[cfg(test)]
@@ -1206,6 +1213,34 @@ mod tests {
         assert_eq!(f.names, ["display 1", "display 5", "display 6"]);
         let f = Flow::new(&desk()[..2], t(0), FlowTiming::DEFAULT).unwrap();
         assert_eq!(f.names, ["the left monitor", "the right monitor"]);
+    }
+
+    #[test]
+    fn retina_displays_side_by_side_go_by_their_place() {
+        // The Mac's desk: a 4K display at 2 pixels a point, with the
+        // MacBook's to its right, in points.
+        let retina = |id: u32, x: f64, w: u32| Monitor {
+            scale: 2.0,
+            px_per_global: 2.0,
+            ..monitor(id, x, w)
+        };
+        let ms = [retina(1, 0.0, 3840), retina(2, 1920.0, 2560)];
+        let f = Flow::new(
+            &ms.map(|m| (m, "uuid".to_owned())),
+            t(0),
+            FlowTiming::DEFAULT,
+        )
+        .unwrap();
+        assert_eq!(f.names, ["the left monitor", "the right monitor"]);
+        // A MacBook left of a display at one pixel a point.
+        let ms = [retina(1, 0.0, 2560), monitor(2, 1280.0, 1920)];
+        let names = monitor_names(&ms);
+        assert_eq!(names[0].1, "the left monitor");
+        assert_eq!(names[1].1, "the right monitor");
+        // Overlapping by more than a point, they aren't side by side.
+        let ms = [retina(1, 0.0, 3840), retina(2, 1900.0, 2560)];
+        let names = monitor_names(&ms);
+        assert_eq!(names[0].1, "display 1");
     }
 
     #[test]
