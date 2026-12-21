@@ -4,10 +4,11 @@
 //! | OS | Config | Logs |
 //! | --- | --- | --- |
 //! | Windows | `%APPDATA%\Hootkey\config.toml` | `%LOCALAPPDATA%\Hootkey\logs\` |
-//!
-//! On Windows the camera's calibration is `gaze.json`, beside the config.
 //! | macOS | `~/Library/Application Support/Hootkey/config.toml` | `~/Library/Logs/Hootkey/` |
 //! | others | XDG's config folder | XDG's data folder, for `hootkey report` |
+//!
+//! On Windows and the Mac the camera's calibration is `gaze.json`, beside
+//! the config.
 //!
 //! The `directories` crate would do this, but it pulls in `option-ext`,
 //! which is MPL-2.0, and `deny.toml` allows only permissive licences.
@@ -47,7 +48,7 @@ impl Paths {
 
     /// The camera's calibration (M4), beside the config file: numbers
     /// only, the head's angles and position at each dot, and no images.
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "macos", test))]
     pub fn gaze(&self) -> PathBuf {
         self.config.with_file_name("gaze.json")
     }

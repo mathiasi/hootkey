@@ -37,9 +37,15 @@ macro_rules! by_platform {
     (alt) => {
         "Option"
     };
-    // Gaze is Windows' only, so far (M4).
+    // Gaze's switch comes to the Mac with M4's step 12; calibrating it
+    // came with step 11.
     (gaze) => {
-        ""
+        r##"
+# The camera that "Calibrate camera" in the menu reads (M4): "built-in" for
+# the Mac's own, or a part of its name, or its device ID. Frames stay in
+# memory and are never saved.
+camera = "built-in"
+"##
     };
 }
 
@@ -307,19 +313,25 @@ pub struct Settings {
         allow(dead_code, reason = "gaze comes to the Mac in M4's Part B")
     )]
     pub gaze: bool,
-    /// Which camera gaze reads: a part of its name, or its device ID.
+    /// Which camera gaze reads: a part of its name, or its device ID, or
+    /// on the Mac "built-in".
     #[cfg_attr(
-        not(windows),
-        allow(dead_code, reason = "gaze comes to the Mac in M4's Part B")
+        not(any(windows, target_os = "macos")),
+        allow(dead_code, reason = "only Windows and the Mac read a camera")
     )]
     pub camera: String,
     /// A `tracing` filter, such as `info,hootkey_a11y=debug`.
     pub log: String,
 }
 
-/// The camera M4 was planned with: `hootkey_gaze::GazeConfig`'s default,
-/// which this crate can't name on the Mac.
+/// The camera M4 was planned with on Windows: `hootkey_gaze::GazeConfig`'s
+/// default, which this crate can't name everywhere.
+#[cfg(not(target_os = "macos"))]
 pub const DEFAULT_CAMERA: &str = "C920";
+/// The Mac's own camera, `hootkey_gaze::mac::BUILT_IN`: every Mac but the
+/// mini, Studio and Pro has one.
+#[cfg(target_os = "macos")]
+pub const DEFAULT_CAMERA: &str = "built-in";
 
 impl Default for Settings {
     fn default() -> Self {
@@ -1106,7 +1118,7 @@ mod tests {
     fn gaze_is_off_by_default_and_on_only_on_windows() {
         let d = Settings::default();
         assert!(!d.gaze);
-        assert_eq!(d.camera, "C920");
+        assert_eq!(d.camera, DEFAULT_CAMERA);
         assert_eq!(parse_gaze_on("On", false), Ok(true));
         assert_eq!(parse_gaze_on("off", true), Ok(false));
         assert_eq!(
@@ -1124,7 +1136,7 @@ mod tests {
             assert!(problems.is_empty(), "{problems:?}");
         }
         let (settings, problems) = parse("camera = \"\"\n");
-        assert_eq!(settings.camera, "C920");
+        assert_eq!(settings.camera, DEFAULT_CAMERA);
         assert_eq!(problems, ["camera: it is empty; using the default"]);
     }
 

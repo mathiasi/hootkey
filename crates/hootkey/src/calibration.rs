@@ -21,8 +21,8 @@
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
-    not(windows),
-    allow(dead_code, reason = "only the app on Windows calibrates so far")
+    not(any(windows, target_os = "macos")),
+    allow(dead_code, reason = "only the apps on Windows and the Mac calibrate")
 )]
 
 use std::path::Path;
@@ -58,7 +58,12 @@ pub struct Dots<S> {
     events: Receiver<CalibrationEvent>,
     /// The dot last sent to the overlay, so only a change is sent.
     sent: Option<View>,
-    /// What the app noted at the start.
+    /// What the app noted at the start. The Mac's is kept only for what it
+    /// holds while the dots are up.
+    #[cfg_attr(
+        not(windows),
+        allow(dead_code, reason = "only Windows reads what it noted")
+    )]
     pub start: S,
 }
 
