@@ -324,7 +324,9 @@ impl Device for Stream {
         if !std::mem::take(&mut self.open) {
             return;
         }
-        cmio::stop(self.device, self.stream);
+        if let Err(e) = cmio::stop(self.device, self.stream) {
+            tracing::warn!("gaze: the camera may still be on: {e}");
+        }
         // SAFETY: takes the function back, so nothing is expected of the
         // pointer. An error changes nothing: what is left finds no camera.
         let _ = unsafe { cmio::queue(self.stream, None, null_mut()) };
@@ -372,8 +374,10 @@ impl Camera for CmioCamera {
     type Frame<'a> = Sample;
 
     fn read(&mut self, timeout: Duration, f: &mut dyn FnMut(&Sample)) -> Result<bool, CameraError> {
-        self.sharing.check(Instant::now())?;
-        match self.mailbox.wait(timeout) {
+        // The look every 5 minutes takes up to about half a second of it.
+        let start = Instant::now();
+        self.sharing.check(start)?;
+        match self.mailbox.wait(timeout.saturating_sub(start.elapsed())) {
             Waited::Got(sample) => {
                 f(&sample);
                 Ok(true)

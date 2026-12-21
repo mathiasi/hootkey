@@ -272,9 +272,10 @@ pub fn start(device: u32, stream: u32) -> Result<(), CameraError> {
 }
 
 /// Best effort: a device that is gone says so, and there is nothing to do.
-pub fn stop(device: u32, stream: u32) {
+pub fn stop(device: u32, stream: u32) -> Result<(), CameraError> {
     // SAFETY: as in `start`.
-    call(|| unsafe { CMIODeviceStopStream(device, stream) });
+    let status = call(|| unsafe { CMIODeviceStopStream(device, stream) });
+    done(status, "stopping the camera")
 }
 
 #[cfg(test)]

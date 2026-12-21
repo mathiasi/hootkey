@@ -322,6 +322,10 @@ impl<D: Device> Drop for Sharing<D> {
             return;
         }
         if self.alone(CLOSE_ASKS) {
+            // Again: an app may have set it, and left, while we waited.
+            if self.device.setting().is_none() || changed(&self.device, &ours) {
+                return;
+            }
             self.device.put_back(before);
         } else {
             tracing::info!("gaze: the camera isn't free, so its old settings weren't put back");
@@ -440,6 +444,9 @@ mod tests {
         fails_at_once: Cell<bool>,
         /// It was unplugged.
         gone: Cell<bool>,
+        /// Another app sets it to this, and leaves, while Hootkey waits for
+        /// it to be free.
+        sets_while_waited: Cell<Option<Rate>>,
         /// How often Hootkey asked whether it is in use.
         asked: Cell<u32>,
         /// Other apps that read it.
@@ -495,6 +502,11 @@ mod tests {
             }
             let slow = w.slow.get();
             w.slow.set(slow.saturating_sub(1));
+            if slow > 0
+                && let Some(r) = w.sets_while_waited.take()
+            {
+                w.setting.set(r);
+            }
             slow > 0
         }
 
@@ -690,6 +702,18 @@ mod tests {
         w.joins_while_set.set(true);
         drop(open(&w, t).unwrap());
         assert_eq!(w.did(), ["set", "start", "stop"]);
+        assert_eq!(w.setting.get(), 30);
+    }
+
+    #[test]
+    fn an_app_that_set_it_while_we_waited_keeps_its_setting() {
+        let t = Instant::now();
+        let w = Rc::<World>::default();
+        let s = open(&w, t).unwrap();
+        w.did();
+        w.sets_while_waited.set(Some(30));
+        drop(s);
+        assert_eq!(w.did(), ["stop"]);
         assert_eq!(w.setting.get(), 30);
     }
 

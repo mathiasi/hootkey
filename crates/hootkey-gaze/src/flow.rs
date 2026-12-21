@@ -491,7 +491,20 @@ impl Finished {
         let report = match &self.report {
             Ok(r) => r,
             Err(FitError::NoSamples(i)) => {
-                return vec![format!("No face was found at {}'s dots.", name(*i))];
+                // On the Mac a pose has no hit when the face turns too far
+                // from the camera, so a monitor can have poses and nothing
+                // to fit on.
+                let posed = (self.calibration.points.iter())
+                    .any(|p| p.monitor == *i && !p.samples.is_empty());
+                let line = if posed {
+                    format!(
+                        "The faces at {}'s dots were turned too far from the camera.",
+                        name(*i)
+                    )
+                } else {
+                    format!("No face was found at {}'s dots.", name(*i))
+                };
+                return vec![line];
             }
             Err(e) => return vec![format!("Its samples can't be used: {e}.")],
         };
@@ -1128,6 +1141,21 @@ mod tests {
         assert_eq!(
             done.lines(),
             ["No face was found at the right monitor's dots."]
+        );
+    }
+
+    #[test]
+    fn faces_that_give_nothing_to_fit_on_arent_called_missing() {
+        let mut f = flow();
+        f.event(opened_on(FacePoints::Vision));
+        run(&mut f, 1000);
+        tick(&mut f, 1000 + 27_300);
+        let mut done = f.finish(1).unwrap();
+        // As if none of the right monitor's poses had a hit.
+        done.report = Err(FitError::NoSamples(2));
+        assert_eq!(
+            done.lines(),
+            ["The faces at the right monitor's dots were turned too far from the camera."]
         );
     }
 
