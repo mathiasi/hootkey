@@ -6,8 +6,11 @@
 //! Platform-free, so that it is tested everywhere.
 
 #![cfg_attr(
-    not(windows),
-    allow(dead_code, reason = "only the overlay on Windows draws dots so far")
+    not(any(windows, target_os = "macos")),
+    allow(
+        dead_code,
+        reason = "only the overlays on Windows and the Mac draw dots"
+    )
 )]
 
 use hootkey_core::Point;
