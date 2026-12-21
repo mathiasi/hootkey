@@ -49,6 +49,11 @@ const SKIPPED: [&str; 4] = [
     "screencapture",
     "screencaptureui",
 ];
+/// Every Hootkey's executable, in its bundle and from cargo.
+const HOOTKEY: &str = "hootkey";
+/// The layer of Hootkey's hint panels, `NSScreenSaverWindowLevel`
+/// (`hootkey-overlay`'s `make_panel`).
+const PANEL_LAYER: i32 = 1000;
 
 /// What a listed window is, which decides how it is walked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -284,8 +289,8 @@ pub struct Listing {
 }
 
 /// The on-screen windows of other processes, topmost first, without the
-/// desktop, windows with no alpha or below the normal layer, and the
-/// skipped owners' windows.
+/// desktop, windows with no alpha or below the normal layer, the skipped
+/// owners' windows and other Hootkeys' hint panels.
 pub fn list() -> Vec<Listed> {
     try_listing().map(|l| l.windows).unwrap_or_default()
 }
@@ -350,6 +355,13 @@ fn is_overview(layer: i32, exe: &str) -> bool {
 /// What a listed window at `layer` of the executable `exe` is, or `None`
 /// to leave it out. Only the first Dock window at the Dock's layer is the
 /// Dock; `dock_seen` says whether a listing has had it.
+///
+/// Another Hootkey's hint panels are left out as our own are: one over each
+/// display, see-through, ignoring the mouse, and always on screen. A test
+/// build beside the daily Hootkey, with a config of its own and so a lock of
+/// its own, listed the other's panels as windows over both displays on
+/// 2026-12-21. Neither walked a window under them until the daily one quit,
+/// and the test build's first two hotkeys found no hints at all.
 fn what_of(layer: i32, exe: &str, dock_seen: &mut bool) -> Option<What> {
     Some(match (layer, exe) {
         (MENU_BAR_LAYER, "WindowServer") => What::MenuBar,
@@ -360,6 +372,7 @@ fn what_of(layer: i32, exe: &str, dock_seen: &mut bool) -> Option<What> {
         }
         (_, "Dock") => return None,
         (_, exe) if SKIPPED.contains(&exe) => return None,
+        (PANEL_LAYER, HOOTKEY) => return None,
         (MENU_LAYER, _) => What::Menu,
         _ => What::Window,
     })
@@ -433,6 +446,19 @@ mod tests {
         assert_eq!(what(NORMAL_LAYER, "Google Chrome"), Some(What::Window));
         assert_eq!(what(MENU_LAYER, "Google Chrome"), Some(What::Menu));
         assert_eq!(what(MENU_BAR_LAYER, "WindowServer"), Some(What::MenuBar));
+    }
+
+    /// A second Hootkey on 2026-12-21: its panel over each display, at the
+    /// screen saver's layer, hid every window under it. Its other windows
+    /// are an app's like any other, and another app's window at that layer
+    /// still covers what is under it.
+    #[test]
+    fn another_hootkeys_hint_panels_are_left_out() {
+        let what = |layer, exe| what_of(layer, exe, &mut false);
+        assert_eq!(what(PANEL_LAYER, "hootkey"), None);
+        assert_eq!(what(NORMAL_LAYER, "hootkey"), Some(What::Window));
+        assert_eq!(what(MENU_LAYER, "hootkey"), Some(What::Menu));
+        assert_eq!(what(PANEL_LAYER, "Some Overlay"), Some(What::Window));
     }
 
     /// Mission Control on 2026-12-09: WindowManager's backdrop over each
