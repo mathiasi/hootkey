@@ -170,5 +170,5 @@ Releases are made by [release-please](https://github.com/googleapis/release-plea
 Each zip also has `LICENSE` and `THIRD_PARTY_NOTICES.md`.
 
 - **The release certificate** is a self-signed one, in the `MACOS_SIGNING_PEM` secret as a PEM file with its key. Its designated requirement stays the same from release to release, so macOS keeps the permissions given to the last one. A new certificate means every user grants them again. Without the secret, the app is signed ad hoc, with a warning.
-- **A failed build** can be run again for an existing release: Actions → Release → Run workflow, with the tag. It replaces the release's assets.
+- **A failed build** can be run again for an existing release: Actions → Release → Run workflow, with the tag. It replaces the release's assets. For a release from before the Windows zip had `models`, also pick its tag under "Use workflow from", since its notices don't cover them; the build fails otherwise.
 - **A PR that changes the release files** runs the builds and zips as a dry run, with nothing published. The zips are on the run's page.

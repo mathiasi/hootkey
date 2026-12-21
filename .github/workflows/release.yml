@@ -21,7 +21,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: An existing release's tag, such as v0.1.0, to build and upload its assets again
+        description: An existing release's tag, such as v0.5.0, to build and upload its assets again
         required: true
 
 permissions:
@@ -96,7 +96,13 @@ jobs:
       - name: Zip for Windows
         if: runner.os == 'Windows'
         shell: pwsh
+        # The downloads have no time limit of their own.
+        timeout-minutes: 15
         run: |
+          # A tag from before the zip had the models: its notices lack them.
+          if (-not (Select-String -Quiet -SimpleMatch facemap_3dmm THIRD_PARTY_NOTICES.md)) {
+            throw "THIRD_PARTY_NOTICES.md doesn't cover gaze's models. For an older release, run the workflow from its tag."
+          }
           $stage = New-Item -ItemType Directory -Force dist/stage
           Copy-Item target/release/hootkey.exe, LICENSE, THIRD_PARTY_NOTICES.md $stage
           # Gaze's ONNX Runtime and face models, in `models` beside the

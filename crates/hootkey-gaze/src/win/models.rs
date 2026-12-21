@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::error::Error;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
@@ -32,23 +33,32 @@ const VC_RUNTIME: &str = "https://aka.ms/vc14/vc_redist.x64.exe";
 /// once built.
 static ENV: Mutex<Option<Environment>> = Mutex::new(None);
 
+/// A DLL that Windows won't load may lack the Visual C++ runtime, and
+/// Windows' error doesn't name it.
+fn not_loaded(e: &LoadDynamicError) -> ModelError {
+    ModelError(match e {
+        LoadDynamicError::Dlopen { error, path } => {
+            // Windows' own error, which `error`'s words leave out.
+            let why = error
+                .source()
+                .map_or_else(|| error.to_string(), ToString::to_string);
+            format!(
+                "ONNX Runtime didn't load: {why}, {}. It needs Microsoft's \
+                 newest Visual C++ runtime for x64, {VC_RUNTIME}",
+                path.display()
+            )
+        }
+        _ => format!("ONNX Runtime: {e}"),
+    })
+}
+
 fn environment(runtime: &Path) -> Result<Environment, ModelError> {
     let mut env = ENV.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(e) = env.as_ref() {
         return Ok(e.clone());
     }
     let built = ort::init_from(runtime)
-        .map_err(|e| {
-            // The DLL was found, so if Windows won't load it, it most likely
-            // lacks the Visual C++ runtime. The error doesn't say so.
-            let hint = match e {
-                LoadDynamicError::Dlopen { .. } => {
-                    format!("install Microsoft's newest Visual C++ runtime for x64, {VC_RUNTIME}: ")
-                }
-                _ => String::new(),
-            };
-            ModelError(format!("ONNX Runtime: {hint}{e}"))
-        })?
+        .map_err(|e| not_loaded(&e))?
         .with_name("hootkey-gaze")
         .with_telemetry(false)
         .build()
