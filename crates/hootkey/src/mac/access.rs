@@ -2,8 +2,8 @@
 //! The window that asks for permissions: Accessibility, which Hootkey can't
 //! do without (M3.md, first start), and Screen Recording for vision, as
 //! optional and only once ([`super::recording`]). Each has a part that says
-//! why, and a button that has macOS list Hootkey under it and opens that
-//! pane of System Settings. The app takes a part out once its permission is
+//! why, and a button that asks macOS, which may list Hootkey there, and
+//! opens that pane of System Settings. The app takes a part out once its permission is
 //! on, and closes the window with the last one.
 
 #![allow(
@@ -43,6 +43,22 @@ const ACCESSIBILITY: Part = Part {
     pane: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
 };
 
+/// The same, where macOS can allow an app for some apps only: since 27.3.
+/// Its list called Accessibility holds only apps that Apple chose. macOS
+/// showed no question there, and the switch can't be turned on for an app
+/// that is allowed some apps (D-hht88).
+const WHOLE_MAC: Part = Part {
+    title: "Hootkey needs to control your entire Mac",
+    why: "Hootkey needs this to see the hotkey and the label keys you type after it, to find \
+        where buttons and links are, and to click them. It never reads their text, or anything \
+        else you type.",
+    how: "Under Privacy & Security, System & App Protection Override, add Hootkey with the + button \
+        and choose Override System Protections. Choosing single apps isn't enough: the hotkey then \
+        does nothing. If Hootkey is listed for single apps, remove it first. Before macOS 27.3, \
+        this was Accessibility. Hints start as soon as it's allowed, without a restart.",
+    ..ACCESSIBILITY
+};
+
 const RECORDING: Part = Part {
     title: "Optional: Screen Recording, for more hints",
     why: "Some apps don't say where their buttons are. With Screen Recording, Hootkey finds them \
@@ -56,11 +72,17 @@ const RECORDING: Part = Part {
 };
 
 impl Part {
-    /// The parts that `asks` wants, from the top down.
-    fn of(asks: Asks) -> Vec<(&'static Self, Sel)> {
+    /// The parts that `asks` wants, from the top down. `some_apps` is whether
+    /// macOS can allow Hootkey for some apps only.
+    fn of(asks: Asks, some_apps: bool) -> Vec<(&'static Self, Sel)> {
+        let allow = if some_apps {
+            &WHOLE_MAC
+        } else {
+            &ACCESSIBILITY
+        };
         let accessibility = asks
             .accessibility
-            .then_some((&ACCESSIBILITY, sel!(openAccessibility:)));
+            .then_some((allow, sel!(openAccessibility:)));
         let recording = asks.recording.then_some((&RECORDING, sel!(openRecording:)));
         accessibility.into_iter().chain(recording).collect()
     }
@@ -102,7 +124,8 @@ define_class!(
         #[unsafe(method(openAccessibility:))]
         fn open_accessibility(&self, _sender: Option<&NSView>) {
             let trusted = hootkey_input::mac::ask_for_accessibility();
-            tracing::info!(trusted, "asked macOS to list Hootkey under Accessibility");
+            tracing::info!(trusted, "asked macOS about Accessibility");
+            // macOS may ask nothing and list nothing (D-hht88).
             open_pane(&ACCESSIBILITY);
         }
 
@@ -224,7 +247,7 @@ impl AccessWindow {
             add(&label, PAD, y, text_width, height);
             y + height
         };
-        let parts = Part::of(asks);
+        let parts = Part::of(asks, hootkey_input::mac::can_allow_some_apps());
         // Screen Recording alone is asked for once, so there is no later,
         // except from the menu.
         let no = if asks.accessibility {
@@ -296,12 +319,34 @@ mod tests {
                 accessibility,
                 recording,
             };
-            let parts = Part::of(asks);
+            let parts = Part::of(asks, false);
             parts.iter().map(|(p, _)| p.title).collect::<Vec<_>>()
         };
         assert_eq!(titles(true, true), [ACCESSIBILITY.title, RECORDING.title]);
         assert_eq!(titles(true, false), [ACCESSIBILITY.title]);
         assert_eq!(titles(false, true), [RECORDING.title]);
         assert!(titles(false, false).is_empty());
+    }
+
+    /// Only macOS 27.3 and later have that way to the whole Mac, and that
+    /// name for the list.
+    #[test]
+    fn the_whole_mac_is_asked_for_where_macos_can_allow_less() {
+        let asks = Asks {
+            accessibility: true,
+            recording: false,
+        };
+        let part = |some_apps| Part::of(asks, some_apps)[0].0;
+        let how = |some_apps| part(some_apps).how;
+        for new in [
+            "Override System Protections",
+            "Protection Override",
+            "remove it",
+        ] {
+            assert!(how(true).contains(new) && !how(false).contains(new));
+        }
+        assert!(how(false).contains("Accessibility"));
+        assert!(!part(true).title.contains("Accessibility"));
+        assert_eq!(WHOLE_MAC.pane, ACCESSIBILITY.pane);
     }
 }
