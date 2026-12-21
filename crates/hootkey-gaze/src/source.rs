@@ -13,11 +13,13 @@
 //!   let go.
 //! - **Paused** from the tray, while the session is locked or asleep, and
 //!   after [`Timing::idle`] without input. The app tells [`GazeControl`].
-//!   Also with one monitor, as when a laptop leaves the desk: there is
-//!   nothing to choose between, so the camera isn't even looked for (M4's
-//!   step 12). Back at the desk, the calibration fits again.
-//!   A read waiting for a frame is ended at once, and the camera closed
-//!   (D-071): within the close, after the models if they are on a frame.
+//!   On the Mac, also in Low Power Mode and while it is hot (M4's open
+//!   question 11). A read waiting for a frame is ended at once, and the
+//!   camera closed (D-071): within the close, after the models if they are
+//!   on a frame.
+//! - **Paused with one monitor** too, as when a laptop leaves the desk
+//!   (M4's step 12): there is nothing to choose between, so the camera isn't
+//!   even looked for. Back at the desk, the calibration fits again.
 //! - **Uncalibrated:** no `gaze.json` for this camera and these monitors,
 //!   or one made on the other system's points of the face. The camera isn't
 //!   opened, so its light stays off, until a calibration
@@ -285,6 +287,10 @@ pub enum Pause {
     Tray,
     Locked,
     Asleep,
+    /// Low Power Mode, on the Mac.
+    LowPower,
+    /// The Mac's thermal state is serious or critical.
+    Hot,
     Idle,
 }
 
@@ -292,9 +298,12 @@ impl Pause {
     fn words(self) -> String {
         match self {
             Self::OneMonitor => format!("only one {MONITOR}"),
+            Self::Tray if cfg!(target_os = "macos") => "from the menu".into(),
             Self::Tray => "from the tray".into(),
             Self::Locked => "the session is locked".into(),
             Self::Asleep => "the computer is going to sleep".into(),
+            Self::LowPower => "Low Power Mode is on".into(),
+            Self::Hot => "the computer is hot".into(),
             Self::Idle => "no input for 5 minutes".into(),
         }
     }
@@ -310,6 +319,8 @@ struct Inputs {
     paused: bool,
     locked: bool,
     asleep: bool,
+    low_power: bool,
+    hot: bool,
     idle: bool,
     calibrating: bool,
 }
@@ -324,8 +335,10 @@ enum Want {
 
 fn want(i: &Inputs) -> Want {
     // The user asked to calibrate: the camera is read whether gaze is on
-    // or not, through the tray's pause and the idle one. Not while the
-    // session is locked or the computer sleeps.
+    // or not, through the tray's pause, Low Power Mode, heat and the idle
+    // one. Not while the session is locked or the computer sleeps. The
+    // apps don't start the dots with one monitor, and a calibration that
+    // is running when one goes ends with the hints that it is drawn on.
     if i.calibrating {
         return if i.locked {
             Want::Paused(Pause::Locked)
@@ -340,6 +353,8 @@ fn want(i: &Inputs) -> Want {
         (i.paused, Pause::Tray),
         (i.locked, Pause::Locked),
         (i.asleep, Pause::Asleep),
+        (i.low_power, Pause::LowPower),
+        (i.hot, Pause::Hot),
         (i.idle, Pause::Idle),
     ]
     .into_iter()
@@ -774,6 +789,17 @@ impl GazeControl {
     pub fn set_asleep(&self, asleep: bool) {
         self.0.update(|c| {
             c.inputs.asleep = asleep;
+            false
+        });
+    }
+
+    /// Low Power Mode, and whether the computer is hot: the Mac pauses gaze
+    /// for both, as it pauses vision's background work (M4's open question
+    /// 11). Windows doesn't call it.
+    pub fn set_power(&self, low_power: bool, hot: bool) {
+        self.0.update(|c| {
+            c.inputs.low_power = low_power;
+            c.inputs.hot = hot;
             false
         });
     }

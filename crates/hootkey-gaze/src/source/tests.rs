@@ -719,10 +719,12 @@ fn the_estimate_follows_the_head() {
 fn each_pause_closes_the_camera_and_stops_reading() {
     let (gaze, control, world, _file) = start("pause");
     control.set_on(true);
-    let pauses: [(&str, &dyn Fn(bool)); 4] = [
+    let pauses: [(&str, &dyn Fn(bool)); 6] = [
         ("tray", &|p| control.set_paused(p)),
         ("lock", &|p| control.set_locked(p)),
         ("sleep", &|p| control.set_asleep(p)),
+        ("low power", &|p| control.set_power(p, false)),
+        ("heat", &|p| control.set_power(false, p)),
         ("idle", &|p| {
             control.set_input_idle(if p {
                 Duration::from_secs(300)
@@ -753,7 +755,7 @@ fn each_pause_closes_the_camera_and_stops_reading() {
         set(false);
     }
     until("tracking", || tracking(&gaze));
-    assert_eq!(world.opens.load(Ordering::SeqCst), 5);
+    assert_eq!(world.opens.load(Ordering::SeqCst), 7);
     // Models are kept while paused.
     assert_eq!(world.loads.load(Ordering::SeqCst), 1);
 }
@@ -2291,6 +2293,8 @@ fn pauses_rank_below_off() {
         paused: true,
         locked: true,
         asleep: true,
+        low_power: true,
+        hot: true,
         idle: true,
         ..base
     };
@@ -2307,8 +2311,19 @@ fn pauses_rank_below_off() {
         want(&Inputs { idle: true, ..base }),
         Want::Paused(Pause::Idle)
     );
-    // Calibrating goes through off, the tray and idle; not the lock or
-    // sleep.
+    assert_eq!(
+        want(&Inputs {
+            low_power: true,
+            ..base
+        }),
+        Want::Paused(Pause::LowPower)
+    );
+    assert_eq!(
+        want(&Inputs { hot: true, ..base }),
+        Want::Paused(Pause::Hot)
+    );
+    // Calibrating goes through off, the tray, Low Power Mode, heat and
+    // idle; not the lock or sleep.
     let calibrating = Inputs {
         calibrating: true,
         ..Inputs::default()

@@ -178,8 +178,9 @@ impl fmt::Debug for MonitorOrder {
 pub enum GazeStatus {
     /// The camera is switched off, the default. It is never opened.
     Off,
-    /// From the tray, while the session is locked or asleep, or after a
-    /// time without input.
+    /// With one monitor; from the tray or the menu; while the session is
+    /// locked or asleep, in Low Power Mode or while the Mac is hot; or
+    /// after a time without input.
     Paused,
     /// Switched on, before the first frame.
     Starting,
