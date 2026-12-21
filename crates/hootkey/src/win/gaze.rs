@@ -7,10 +7,13 @@
 //! same thread when gaze is off, and reads the camera through "off", the
 //! tray's pause and idle, not through the lock or sleep.
 //!
+//! With one monitor, gaze pauses itself and the tray asks for nothing
+//! ([`crate::gaze`]).
+//!
 //! The tray's camera item and tooltip say what gaze is doing. While gaze
-//! is on, the owl's dot asks for a calibration when there is none, or
-//! when the camera or the monitors changed since; while it is off, nothing
-//! is asked.
+//! is on with more than one monitor, the owl's dot asks for a calibration
+//! when there is none, or when the camera or the monitors changed since;
+//! while it is off, nothing is asked.
 
 #![forbid(unsafe_code)]
 
@@ -136,11 +139,12 @@ impl App {
     pub(super) fn camera_words(&self) -> String {
         let calibrating = matches!(self.calibrate, Some(Calibrate::Dots(_)));
         let read = self.gaze.as_ref().map(GazeSource::read);
-        let monitors = self
-            .running
-            .as_ref()
-            .map_or(&[][..], |r| r.engine.monitors());
-        camera_state(self.settings.gaze, calibrating, read.as_ref(), monitors)
+        camera_state(
+            self.settings.gaze,
+            calibrating,
+            read.as_ref(),
+            self.monitors(),
+        )
     }
 }
 

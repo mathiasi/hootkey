@@ -377,7 +377,8 @@ impl App {
 
     fn show_state(&self) {
         let on = self.settings.gaze;
-        let ask = crate::gaze::calibration_ask(on, self.gaze_check.as_ref());
+        let monitors = self.monitors();
+        let ask = crate::gaze::calibration_ask(on, monitors, self.gaze_check.as_ref());
         let stopped = self.running.as_ref().is_some_and(|r| r.worker_panicked);
         let problem = self
             .problem
@@ -393,10 +394,17 @@ impl App {
         self.tray.show_camera(on, &camera);
         let off = self.settings.vision == VisionMode::Off;
         self.tray.show_vision(self.vision_paused, off);
-        let can_calibrate =
-            self.running.is_some() && !matches!(self.calibrate, Some(Calibrate::Dots(_)));
-        let again = crate::gaze::asks_again(on, self.gaze_check.as_ref());
-        self.tray.show_calibrate(can_calibrate, again);
+        let calibrating = matches!(self.calibrate, Some(Calibrate::Dots(_)));
+        let can = crate::gaze::can_calibrate(self.running.is_some(), calibrating, monitors);
+        let again = crate::gaze::asks_again(on, monitors, self.gaze_check.as_ref());
+        self.tray.show_calibrate(can, again);
+    }
+
+    /// The monitors the hints run on; none while they don't.
+    fn monitors(&self) -> &[Monitor] {
+        self.running
+            .as_ref()
+            .map_or(&[][..], |r| r.engine.monitors())
     }
 
     fn command(&mut self, c: Command) {
@@ -973,18 +981,20 @@ impl App {
             return;
         };
         let drawn_on = self.running.as_ref().map(|r| r.engine.monitors());
-        if !displays::starts_again(drawn_on, &now, !self.paused && !self.locked) {
-            return;
+        if displays::starts_again(drawn_on, &now, !self.paused && !self.locked) {
+            let monitors = now.len();
+            if drawn_on.is_some() {
+                tracing::info!(monitors, "the displays changed; restarting hints");
+            } else {
+                // Nothing to compare with, so they may be the same.
+                tracing::info!(monitors, "the hints weren't running; trying them again");
+            }
+            self.stop();
+            self.start();
         }
-        let monitors = now.len();
-        if drawn_on.is_some() {
-            tracing::info!(monitors, "the displays changed; restarting hints");
-        } else {
-            // Nothing to compare with, so they may be the same.
-            tracing::info!(monitors, "the hints weren't running; trying them again");
+        if self.running.is_none() {
+            self.monitors_changed_unrun(&now);
         }
-        self.stop();
-        self.start();
     }
 
     fn log_walks(&mut self) {

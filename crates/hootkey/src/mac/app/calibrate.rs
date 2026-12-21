@@ -52,6 +52,7 @@ use crate::calibration::{
     stopped_note,
 };
 use crate::exits;
+use crate::gaze::can_calibrate;
 use crate::invokes::Ending;
 
 /// Calibrating, or its note on screen.
@@ -360,12 +361,16 @@ impl App {
         self.show_calibrate();
     }
 
-    /// Greys "Calibrate camera" while it can't start, and while macOS asks
-    /// for the camera.
+    /// Greys "Calibrate camera" while it can't start, as with one display,
+    /// and while macOS asks for the camera.
     pub(super) fn show_calibrate(&mut self) {
-        let enabled = self.running.is_some()
-            && self.asking_camera.is_none()
-            && !matches!(self.calibrate, Some(Calibrate::Dots(_)));
+        let monitors = self
+            .running
+            .as_ref()
+            .map_or(&[][..], |r| r.engine.monitors());
+        let calibrating = matches!(self.calibrate, Some(Calibrate::Dots(_)));
+        let enabled = can_calibrate(self.running.is_some(), calibrating, monitors)
+            && self.asking_camera.is_none();
         if let Some(menu) = &mut self.menu {
             menu.show_calibrate(enabled);
         }

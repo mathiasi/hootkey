@@ -13,6 +13,9 @@
 //!   let go.
 //! - **Paused** from the tray, while the session is locked or asleep, and
 //!   after [`Timing::idle`] without input. The app tells [`GazeControl`].
+//!   Also with one monitor, as when a laptop leaves the desk: there is
+//!   nothing to choose between, so the camera isn't even looked for (M4's
+//!   step 12). Back at the desk, the calibration fits again.
 //!   A read waiting for a frame is ended at once, and the camera closed
 //!   (D-071): within the close, after the models if they are on a frame.
 //! - **Uncalibrated:** no `gaze.json` for this camera and these monitors,
@@ -54,7 +57,7 @@ use crate::calibration::{
     CalibratedMonitor, Calibration, Change, Check, FacePoints, FileError, calibrated_monitor,
 };
 use crate::camera::{Camera, CameraError, CameraInfo};
-use crate::flow::CalibrationEvent;
+use crate::flow::{CalibrationEvent, MONITOR};
 use crate::pose::Pose;
 use crate::slot::Slot;
 use crate::stats::{Every, Minute};
@@ -277,6 +280,8 @@ impl Cadence {
 /// Why gaze is paused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Pause {
+    /// Only one monitor is known: gaze needs two to choose between.
+    OneMonitor,
     Tray,
     Locked,
     Asleep,
@@ -284,12 +289,13 @@ pub enum Pause {
 }
 
 impl Pause {
-    fn words(self) -> &'static str {
+    fn words(self) -> String {
         match self {
-            Self::Tray => "from the tray",
-            Self::Locked => "the session is locked",
-            Self::Asleep => "the computer is going to sleep",
-            Self::Idle => "no input for 5 minutes",
+            Self::OneMonitor => format!("only one {MONITOR}"),
+            Self::Tray => "from the tray".into(),
+            Self::Locked => "the session is locked".into(),
+            Self::Asleep => "the computer is going to sleep".into(),
+            Self::Idle => "no input for 5 minutes".into(),
         }
     }
 }
@@ -298,6 +304,9 @@ impl Pause {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Inputs {
     on: bool,
+    /// Exactly one monitor is known. None, before the app has said, isn't
+    /// one: the calibration then says that they aren't known yet.
+    one_monitor: bool,
     paused: bool,
     locked: bool,
     asleep: bool,
@@ -327,6 +336,7 @@ fn want(i: &Inputs) -> Want {
         };
     }
     let pause = [
+        (i.one_monitor, Pause::OneMonitor),
         (i.paused, Pause::Tray),
         (i.locked, Pause::Locked),
         (i.asleep, Pause::Asleep),
@@ -780,10 +790,12 @@ impl GazeControl {
     }
 
     /// The monitors now, as the engine has them. A calibration must be for
-    /// these.
+    /// these. With only one, gaze pauses: there is nothing to choose
+    /// between.
     pub fn set_monitors(&self, monitors: Vec<Monitor>) {
         self.0.update(|c| {
             let changed = c.monitors != monitors;
+            c.inputs.one_monitor = monitors.len() == 1;
             c.monitors = monitors;
             changed
         });
@@ -1069,7 +1081,7 @@ impl<P: Platform> Worker<P> {
                 }
                 Want::Paused(why) => {
                     self.retry.reset();
-                    self.say(GazeStatus::Paused, why.words().into());
+                    self.say(GazeStatus::Paused, why.words());
                     self.sleep(GazeStatus::Paused, snap.generation, None);
                 }
                 Want::Run | Want::Calibrate => {

@@ -33,7 +33,7 @@ use crate::calibration::{
     stopped_note,
 };
 use crate::exits;
-use crate::gaze::ask_again;
+use crate::gaze::{ask_again, one_monitor};
 use crate::invokes::Ending;
 
 /// Calibrating, or its note on screen.
@@ -360,6 +360,17 @@ impl App {
     pub(super) fn check_calibration(&mut self) {
         let path = self.paths.gaze();
         self.checks += 1;
+        // No calibration is for one monitor, and none is asked for, also
+        // once hints are paused and the monitors aren't known: back at the
+        // desk, the check runs again.
+        if self
+            .running
+            .as_ref()
+            .is_some_and(|r| one_monitor(r.engine.monitors()))
+        {
+            self.gaze_check = None;
+            return;
+        }
         // Only a file that isn't there is missing: one that can't be read,
         // or a folder in its place, is the check's to call unusable.
         if matches!(path.try_exists(), Ok(false)) {
@@ -382,6 +393,19 @@ impl App {
             });
         if let Err(e) = spawned {
             tracing::warn!("gaze: can't check the calibration: {e}");
+        }
+    }
+
+    /// The monitors changed and hints don't run, paused or not started
+    /// again: with one, nothing asks for a calibration, as with hints
+    /// running, and a check still on its way is let go. Hints check again
+    /// as they start.
+    pub(super) fn monitors_changed_unrun(&mut self, now: &[Monitor]) {
+        if one_monitor(now) {
+            self.checks += 1;
+            if self.gaze_check.take().is_some() {
+                self.show_state();
+            }
         }
     }
 

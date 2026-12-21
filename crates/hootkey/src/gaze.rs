@@ -7,6 +7,11 @@
 //! While gaze is on, a calibration is asked for when there is none, or
 //! when the camera or the monitors changed since. While it is off, nothing
 //! is asked.
+//!
+//! With one monitor, as when a laptop leaves the desk, there is nothing to
+//! choose between ([`one_monitor`]): the gaze thread keeps the camera
+//! closed, the item says that gaze needs two, and no calibration is asked
+//! for, as none can be made. Back at the desk, the old one fits again.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -19,6 +24,12 @@ use hootkey_gaze::{Change, Check, GazeRead, GazeStatus, MONITOR, monitor_names};
 
 /// The ask when gaze is on without a calibration.
 pub const CALIBRATE_FIRST: &str = "calibrate the camera to use it";
+
+/// Exactly one monitor: gaze has nothing to choose between. None, as while
+/// hints are paused, isn't one: nothing is known.
+pub fn one_monitor(monitors: &[Monitor]) -> bool {
+    monitors.len() == 1
+}
 
 /// What gaze is doing, after "Camera: ". `read` is None when the gaze
 /// thread couldn't start.
@@ -33,6 +44,9 @@ pub fn camera_state(
     }
     if !on {
         return "off".into();
+    }
+    if one_monitor(monitors) {
+        return format!("needs two {MONITOR}s");
     }
     let Some(read) = read else {
         return "can't start".into();
@@ -71,19 +85,26 @@ pub fn ask_again(check: &Check) -> Option<String> {
     Some(format!("calibrate the camera again: {why}"))
 }
 
-/// The ask for a calibration: only while gaze is on, and once the
-/// calibration was checked.
-pub fn calibration_ask(on: bool, check: Option<&Check>) -> Option<String> {
-    match check.filter(|_| on)? {
+/// The ask for a calibration: only while gaze is on, with more than one
+/// monitor, and once the calibration was checked.
+pub fn calibration_ask(on: bool, monitors: &[Monitor], check: Option<&Check>) -> Option<String> {
+    match check.filter(|_| on && !one_monitor(monitors))? {
         Check::Missing => Some(CALIBRATE_FIRST.into()),
         c => ask_again(c),
     }
 }
 
-/// The calibration item says "again": gaze is on, and the camera or the
-/// monitors changed since, or the file can't be used.
-pub fn asks_again(on: bool, check: Option<&Check>) -> bool {
-    on && matches!(check, Some(Check::Changed(_) | Check::Unusable(_)))
+/// The calibration item says "again": gaze is on, with more than one
+/// monitor, and the camera or the monitors changed since, or the file
+/// can't be used.
+pub fn asks_again(on: bool, monitors: &[Monitor], check: Option<&Check>) -> bool {
+    on && !one_monitor(monitors) && matches!(check, Some(Check::Changed(_) | Check::Unusable(_)))
+}
+
+/// Whether the calibration item can start the dots: with hints running,
+/// none up already, and more than one monitor.
+pub fn can_calibrate(running: bool, calibrating: bool, monitors: &[Monitor]) -> bool {
+    running && !calibrating && !one_monitor(monitors)
 }
 
 /// The check found a file it couldn't use, but gaze reads the camera with
@@ -175,6 +196,16 @@ mod tests {
         assert_eq!(state(true, false, tracking(5, false)), "unsure");
         // A monitor the engine doesn't have.
         assert_eq!(state(true, false, tracking(9, true)), "display 9");
+
+        // One monitor, as a laptop away from the desk: gaze is paused.
+        let alone = &desk[..1];
+        let paused = read(GazeStatus::Paused, Newest::None);
+        let needs = format!("needs two {MONITOR}s");
+        assert_eq!(camera_state(true, false, Some(&paused), alone), needs);
+        assert_eq!(camera_state(true, false, None, alone), needs);
+        assert_eq!(camera_state(false, false, Some(&paused), alone), "off");
+        // None known, as with hints paused, isn't one.
+        assert_eq!(camera_state(true, false, Some(&paused), &[]), "paused");
     }
 
     #[test]
@@ -198,30 +229,53 @@ mod tests {
 
     #[test]
     fn a_calibration_is_asked_for_only_while_gaze_is_on() {
+        let desk = desk();
+        let ask = |on, check| calibration_ask(on, &desk, check);
+        let again = |on, check| asks_again(on, &desk, check);
         let changed = Check::Changed(Change::Monitors);
         for check in [None, Some(&Check::Missing), Some(&changed)] {
-            assert_eq!(calibration_ask(false, check), None);
-            assert!(!asks_again(false, check));
+            assert_eq!(ask(false, check), None);
+            assert!(!again(false, check));
         }
-        assert_eq!(calibration_ask(true, None), None, "not checked yet");
-        assert_eq!(calibration_ask(true, Some(&Check::Fits)), None);
+        assert_eq!(ask(true, None), None, "not checked yet");
+        assert_eq!(ask(true, Some(&Check::Fits)), None);
         // The cameras couldn't be listed: no ask, as gaze checks again.
         let unchecked = Check::Unchecked("no list".into());
-        assert_eq!(calibration_ask(true, Some(&unchecked)), None);
-        assert!(!asks_again(true, Some(&unchecked)));
+        assert_eq!(ask(true, Some(&unchecked)), None);
+        assert!(!again(true, Some(&unchecked)));
         assert_eq!(
-            calibration_ask(true, Some(&Check::Missing)).as_deref(),
+            ask(true, Some(&Check::Missing)).as_deref(),
             Some(CALIBRATE_FIRST)
         );
-        assert!(!asks_again(true, Some(&Check::Missing)));
+        assert!(!again(true, Some(&Check::Missing)));
         assert_eq!(
-            calibration_ask(true, Some(&changed)),
+            ask(true, Some(&changed)),
             Some(format!(
                 "calibrate the camera again: the {MONITOR}s changed"
             ))
         );
-        assert!(asks_again(true, Some(&changed)));
-        assert!(asks_again(true, Some(&Check::Unusable("version 2".into()))));
+        assert!(again(true, Some(&changed)));
+        assert!(again(true, Some(&Check::Unusable("version 2".into()))));
+    }
+
+    #[test]
+    fn with_one_monitor_nothing_is_asked_and_the_dots_cant_start() {
+        let desk = desk();
+        let alone = &desk[..1];
+        let changed = Check::Changed(Change::Monitors);
+        for check in [Check::Missing, changed, Check::Unusable("v2".into())] {
+            assert_eq!(calibration_ask(true, alone, Some(&check)), None);
+            assert!(!asks_again(true, alone, Some(&check)));
+        }
+        assert!(!can_calibrate(true, false, alone));
+        assert!(can_calibrate(true, false, &desk));
+        assert!(!can_calibrate(false, false, &desk), "hints aren't running");
+        assert!(!can_calibrate(true, true, &desk), "the dots are up");
+        // Back at the desk, it asks as before.
+        assert_eq!(
+            calibration_ask(true, &desk, Some(&Check::Missing)).as_deref(),
+            Some(CALIBRATE_FIRST)
+        );
     }
 
     #[test]

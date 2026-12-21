@@ -38,6 +38,8 @@ struct World {
     busy: AtomicBool,
     /// No camera is listed.
     unplugged: AtomicBool,
+    /// Times the cameras were listed.
+    lists: AtomicU32,
     /// Reads fail from the next one on.
     failing: AtomicBool,
     /// Reads are held, past wakes and timeouts, until the test lets them
@@ -116,6 +118,7 @@ impl Platform for FakePlatform {
     type Reader = ByPoints<FakeModels>;
 
     fn camera(&mut self, choice: &str) -> Result<Option<CameraInfo>, CameraError> {
+        self.0.lists.fetch_add(1, Ordering::SeqCst);
         if self.0.unplugged.load(Ordering::SeqCst) {
             return Ok(None);
         }
@@ -753,6 +756,37 @@ fn each_pause_closes_the_camera_and_stops_reading() {
     assert_eq!(world.opens.load(Ordering::SeqCst), 5);
     // Models are kept while paused.
     assert_eq!(world.loads.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn with_one_monitor_the_camera_isnt_even_looked_for() {
+    let (gaze, control, world, _file) = start("one-monitor");
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+
+    // The laptop leaves the desk.
+    control.set_monitors(vec![monitor(1, 0.0)]);
+    assert_eq!(gaze.status(), GazeStatus::Paused, "at once");
+    assert_eq!(gaze.current(), None);
+    until("closed", || !world.open_now.load(Ordering::SeqCst));
+    let lists = world.lists.load(Ordering::SeqCst);
+    sleep(Duration::from_millis(100));
+    assert_eq!(world.lists.load(Ordering::SeqCst), lists, "listed");
+    assert_eq!(gaze.status(), GazeStatus::Paused);
+
+    // Back at the desk, the calibration fits again.
+    control.set_monitors(monitors());
+    until("tracking", || tracking(&gaze));
+    assert_eq!(world.opens.load(Ordering::SeqCst), 2);
+
+    // Started away from the desk, it never looks.
+    let (gaze, control, world, _file) = start("one-monitor-at-start");
+    control.set_monitors(vec![monitor(1, 0.0)]);
+    control.set_on(true);
+    sleep(Duration::from_millis(100));
+    assert_eq!(gaze.status(), GazeStatus::Paused);
+    assert_eq!(world.lists.load(Ordering::SeqCst), 0);
+    assert_eq!(world.opens.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -2253,13 +2287,21 @@ fn pauses_rank_below_off() {
     assert_eq!(want(&base), Want::Run);
     assert_eq!(want(&Inputs::default()), Want::Off);
     let all = Inputs {
+        one_monitor: true,
         paused: true,
         locked: true,
         asleep: true,
         idle: true,
         ..base
     };
-    assert_eq!(want(&all), Want::Paused(Pause::Tray));
+    assert_eq!(want(&all), Want::Paused(Pause::OneMonitor));
+    assert_eq!(
+        want(&Inputs {
+            one_monitor: false,
+            ..all
+        }),
+        Want::Paused(Pause::Tray)
+    );
     assert_eq!(want(&Inputs { on: false, ..all }), Want::Off);
     assert_eq!(
         want(&Inputs { idle: true, ..base }),
