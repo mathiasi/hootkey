@@ -18,9 +18,10 @@ use ort::value::TensorRef;
 use crate::detect::{Detection, Output, decode};
 use crate::face::FaceBox;
 use crate::files::ModelFiles;
-use crate::follow::{FaceModels, Landmarks, ModelError};
+use crate::follow::{FaceModels, Landmarks};
 use crate::frame::{Crop, Frame, crop_rgb, half_bgr, half_size};
 use crate::landmarks::{Face3dmm, Npy, SIZE, npy_f32};
+use crate::source::ModelError;
 
 /// The process's one environment: `ort` allows one, ever, so it is kept
 /// once built.

@@ -583,7 +583,7 @@ fn log_report(finished: &Finished, ids: &[u32], saved: &Result<(), String>) {
 #[cfg(test)]
 mod tests {
     use hootkey_core::{GlobalPoint, MonitorId};
-    use hootkey_gaze::{Angles, Pose};
+    use hootkey_gaze::{Angles, FacePoints, Pose};
 
     use super::*;
 
@@ -613,6 +613,7 @@ mod tests {
         f.event(CalibrationEvent::Opened {
             camera: "cam".into(),
             name: "C920".into(),
+            face_points: FacePoints::Facemap,
         });
         for k in 0..90u64 {
             let at = Timestamp(k * 200 * ms);

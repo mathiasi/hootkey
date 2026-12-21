@@ -10,7 +10,9 @@
 //! apply to old calibrations. A file of another version is refused and the
 //! user calibrates again; it isn't converted (prior art, 6). A change to
 //! how poses are computed, such as the face shape or the camera's assumed
-//! field of view, is a new version.
+//! field of view, is a new version. Where the face's points came from is in
+//! the file ([`FacePoints`]): Windows and the Mac read them differently, and
+//! a calibration on one's points can't be used with the other's.
 //!
 //! The file is written whole or not at all ([`Calibration::save`]), and
 //! checked against today's camera and monitors
@@ -27,11 +29,41 @@ use hootkey_core::whole_file::{self, Flush};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::classify::{Classifier, FLOORS, Features, FitError};
-use crate::pose::Pose;
+use crate::classify::{Classifier, Feature, Features, FitError};
+use crate::pose::{Angles, Pose};
 
 /// The file format's version.
 pub const VERSION: u32 = 1;
+
+/// Where the points on the face come from, which also settles what of the
+/// pose picks the monitor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FacePoints {
+    /// Windows' face model, facemap_3dmm (D-066). A file that doesn't say
+    /// is one of these, and one of these doesn't say, so Windows' files are
+    /// as they were before the Mac had gaze.
+    #[default]
+    #[serde(rename = "3dmm")]
+    Facemap,
+    /// Apple's Vision, on the Mac (D-m94gc).
+    #[serde(rename = "vision")]
+    Vision,
+}
+
+impl FacePoints {
+    /// What picks the monitor: yaw and pitch on Windows (D-066), the hit on
+    /// the Mac (D-m94gc).
+    pub fn feature(self) -> Feature {
+        match self {
+            Self::Facemap => Feature::Angles,
+            Self::Vision => Feature::Hit,
+        }
+    }
+
+    fn unsaid(&self) -> bool {
+        *self == Self::default()
+    }
+}
 
 /// A dot of the calibration on a monitor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -106,8 +138,8 @@ pub struct HeadSample {
     pub yaw: f64,
     pub pitch: f64,
     pub roll: f64,
-    /// The nose tip in the camera's frame, mm. Not a feature (D-066); kept
-    /// for tuning.
+    /// The nose tip in the camera's frame, mm. With the angles it gives the
+    /// hit (D-m94gc); on Windows it is kept for tuning only (D-066).
     pub x: f64,
     pub y: f64,
     pub z: f64,
@@ -128,8 +160,14 @@ impl HeadSample {
         }
     }
 
-    pub fn features(&self) -> Features {
-        [self.yaw, self.pitch]
+    /// None for the hit of a head that doesn't face the camera's plane.
+    pub fn features(&self, feature: Feature) -> Option<Features> {
+        let angles = Angles {
+            yaw: self.yaw,
+            pitch: self.pitch,
+            roll: self.roll,
+        };
+        feature.of(angles, [self.x, self.y, self.z])
     }
 
     fn is_finite(&self) -> bool {
@@ -158,6 +196,8 @@ pub struct Calibration {
     /// The camera's device ID: a moved or other camera needs a new
     /// calibration.
     pub camera: String,
+    #[serde(default, skip_serializing_if = "FacePoints::unsaid")]
+    pub face_points: FacePoints,
     pub monitors: Vec<CalibratedMonitor>,
     pub points: Vec<CalibrationPoint>,
 }
@@ -222,25 +262,28 @@ struct Probe {
 }
 
 impl Calibration {
-    /// The classifier, with M4's floors.
+    /// The classifier, with its feature's floors.
     pub fn fit(&self) -> Result<Classifier, FitError> {
-        self.fit_with(FLOORS)
+        self.fit_with(self.face_points.feature().floors())
     }
 
-    /// The classifier: each monitor's samples over all its points.
+    /// The classifier: each monitor's samples over all its points. A sample
+    /// without the feature is left out.
     pub fn fit_with(&self, floors: Features) -> Result<Classifier, FitError> {
+        let feature = self.face_points.feature();
         let mut per_monitor: Vec<Vec<Features>> = vec![Vec::new(); self.monitors.len()];
         for p in &self.points {
             if let Some(v) = per_monitor.get_mut(p.monitor) {
-                v.extend(p.samples.iter().map(HeadSample::features));
+                v.extend(p.samples.iter().filter_map(|s| s.features(feature)));
             }
         }
-        Classifier::fit(&per_monitor, floors)
+        Classifier::fit_on(feature, &per_monitor, floors)
     }
 
     /// M4's report, for `classifier` fitted on this calibration.
     pub fn report(&self, classifier: &Classifier) -> Report {
         let n = classifier.monitors();
+        let pick = |s: &HeadSample| classifier.nearest(s.features(classifier.feature())?);
         let closest = (0..n)
             .flat_map(|a| (a + 1..n).map(move |b| (a, b)))
             .filter_map(|(a, b)| {
@@ -263,7 +306,7 @@ impl Calibration {
                 right: u32::try_from(
                     p.samples
                         .iter()
-                        .filter(|s| classifier.nearest(s.features()) == Some(p.monitor))
+                        .filter(|s| pick(s) == Some(p.monitor))
                         .count(),
                 )
                 .unwrap_or(u32::MAX),
@@ -458,7 +501,7 @@ mod tests {
     use hootkey_core::whole_file::ABANDONED;
 
     use super::*;
-    use crate::pose::Angles;
+    use crate::{FLOORS, HIT_FLOORS};
 
     fn monitor(device: &str, x: i32) -> CalibratedMonitor {
         CalibratedMonitor {
@@ -513,9 +556,108 @@ mod tests {
         Calibration {
             made_unix_ms: 1_796_990_000_000,
             camera: "usb#vid_046d&pid_082d".into(),
+            face_points: FacePoints::Facemap,
             monitors,
             points,
         }
+    }
+
+    /// A calibration on the Mac: the head keeps turning the same way, and
+    /// moves aside for the second monitor. Only the hit tells them apart.
+    fn leaning() -> Calibration {
+        let points = [0.0, 300.0]
+            .iter()
+            .enumerate()
+            .map(|(monitor, &x)| CalibrationPoint {
+                monitor,
+                at: PointKind::Centre,
+                frames: 8,
+                samples: samples(0, 8, 0.0, 0.0)
+                    .into_iter()
+                    .map(|s| HeadSample { x, ..s })
+                    .collect(),
+            })
+            .collect();
+        Calibration {
+            face_points: FacePoints::Vision,
+            monitors: vec![monitor("main", 0), monitor("side", 2560)],
+            points,
+            ..calibration()
+        }
+    }
+
+    #[test]
+    fn the_face_points_settle_what_picks_the_monitor() {
+        let cal = calibration();
+        let c = cal.fit().unwrap();
+        assert_eq!(c.feature(), Feature::Angles);
+        assert_eq!(c, cal.fit_with(FLOORS).unwrap());
+
+        let cal = leaning();
+        let c = cal.fit().unwrap();
+        assert_eq!(c.feature(), Feature::Hit);
+        assert_eq!(c, cal.fit_with(HIT_FLOORS).unwrap());
+        let m = c.mean(1).unwrap();
+        assert!((m[0] - 300.0).abs() < 5.0, "{m:?}");
+        // The report reads the samples by the hit too.
+        let r = cal.report(&c);
+        assert!(r.points.iter().all(|p| p.right == 8), "{:?}", r.points);
+        assert!(r.closest.unwrap().distance > 10.0);
+
+        // Read as Windows' points, the same samples are one heap of angles.
+        let angles = Calibration {
+            face_points: FacePoints::Facemap,
+            ..cal
+        };
+        let c = angles.fit().unwrap();
+        assert!(c.separation(0, 1).unwrap() < 0.1);
+    }
+
+    #[test]
+    fn a_sample_without_a_hit_is_left_out_of_the_fit() {
+        let mut cal = leaning();
+        let fitted = cal.fit().unwrap();
+        let p = &mut cal.points[1];
+        p.frames = 9;
+        let away = HeadSample {
+            yaw: 120.0,
+            ..p.samples[0]
+        };
+        p.samples.push(away);
+        let c = cal.fit().unwrap();
+        assert_eq!(c, fitted);
+        // The face was found there, but on no monitor.
+        let p = cal.report(&c).points[1];
+        assert_eq!((p.frames, p.found, p.right), (9, 9, 8));
+        // Nothing but such samples is nothing to fit.
+        for s in &mut cal.points[1].samples {
+            s.yaw = 120.0;
+        }
+        assert_eq!(cal.fit(), Err(FitError::NoSamples(1)));
+    }
+
+    #[test]
+    fn the_file_says_where_the_face_points_came_from() {
+        // Windows' files stay as they were.
+        let text = calibration().to_json().unwrap();
+        assert!(!text.contains("face_points"));
+        let back = Calibration::from_json(&text).unwrap();
+        assert_eq!(back.face_points, FacePoints::Facemap);
+
+        let text = leaning().to_json().unwrap();
+        assert!(text.contains(r#""face_points": "vision""#), "{text}");
+        let back = Calibration::from_json(&text).unwrap();
+        assert_eq!(back.face_points, FacePoints::Vision);
+
+        let said = text.replace("vision", "3dmm");
+        let back = Calibration::from_json(&said).unwrap();
+        assert_eq!(back.face_points, FacePoints::Facemap);
+        // Points this Hootkey doesn't know can't be used.
+        let other = text.replace("vision", "other");
+        assert!(matches!(
+            Calibration::from_json(&other),
+            Err(FileError::Json(_))
+        ));
     }
 
     #[test]

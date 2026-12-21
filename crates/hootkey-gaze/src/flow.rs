@@ -29,8 +29,8 @@ use hootkey_core::{Monitor, MonitorId, Point, Timestamp};
 use thiserror::Error;
 
 use crate::calibration::{
-    CalibratedMonitor, Calibration, CalibrationPoint, HeadSample, PointKind, Report, Verdict,
-    calibrated_monitor,
+    CalibratedMonitor, Calibration, CalibrationPoint, FacePoints, HeadSample, PointKind, Report,
+    Verdict, calibrated_monitor,
 };
 use crate::classify::FitError;
 use crate::pose::Pose;
@@ -38,9 +38,14 @@ use crate::pose::Pose;
 /// What the gaze thread tells a calibration, on its channel.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CalibrationEvent {
-    /// The camera is open: its device ID, which the file keeps, and its
-    /// name.
-    Opened { camera: String, name: String },
+    /// The camera is open: its device ID, which the file keeps, its name,
+    /// and whose points on the face the poses come from, which the file keeps
+    /// too.
+    Opened {
+        camera: String,
+        name: String,
+        face_points: FacePoints,
+    },
     /// A frame was read at `at`: the head's pose, or None without a face.
     Frame { at: Timestamp, pose: Option<Pose> },
     /// The camera can't be read, and why. The thread tries again later.
@@ -136,6 +141,7 @@ pub struct Flow {
     timing: FlowTiming,
     created: Timestamp,
     camera: Option<String>,
+    face_points: FacePoints,
     /// The first frame's time: the samples' times count from here.
     first: Option<Timestamp>,
     /// When each dot before the one up now went up.
@@ -191,6 +197,7 @@ impl Flow {
             timing,
             created: now,
             camera: None,
+            face_points: FacePoints::default(),
             first: None,
             shown: Vec::new(),
             asked: now,
@@ -247,7 +254,11 @@ impl Flow {
 
     pub fn event(&mut self, e: CalibrationEvent) {
         match e {
-            CalibrationEvent::Opened { camera, .. } => {
+            CalibrationEvent::Opened {
+                camera,
+                face_points,
+                ..
+            } => {
                 // Another camera once frames have come, after a pause the
                 // flow didn't end: its samples and the first's can't be
                 // saved under one ID. Before the first frame, the camera
@@ -259,6 +270,7 @@ impl Flow {
                     return;
                 }
                 self.camera = Some(camera);
+                self.face_points = face_points;
                 self.lost = None;
             }
             CalibrationEvent::Frame { at, pose } => self.frame(at, pose),
@@ -447,6 +459,7 @@ impl Flow {
         let calibration = Calibration {
             made_unix_ms,
             camera,
+            face_points: self.face_points,
             monitors: self.calibrated,
             points: self.points,
         };
@@ -478,7 +491,20 @@ impl Finished {
         let report = match &self.report {
             Ok(r) => r,
             Err(FitError::NoSamples(i)) => {
-                return vec![format!("No face was found at {}'s dots.", name(*i))];
+                // On the Mac a pose has no hit when the face turns too far
+                // from the camera, so a monitor can have poses and nothing
+                // to fit on.
+                let posed = (self.calibration.points.iter())
+                    .any(|p| p.monitor == *i && !p.samples.is_empty());
+                let line = if posed {
+                    format!(
+                        "The faces at {}'s dots were turned too far from the camera.",
+                        name(*i)
+                    )
+                } else {
+                    format!("No face was found at {}'s dots.", name(*i))
+                };
+                return vec![line];
             }
             Err(e) => return vec![format!("Its samples can't be used: {e}.")],
         };
@@ -634,9 +660,14 @@ mod tests {
     }
 
     fn opened() -> CalibrationEvent {
+        opened_on(FacePoints::Facemap)
+    }
+
+    fn opened_on(face_points: FacePoints) -> CalibrationEvent {
         CalibrationEvent::Opened {
             camera: "cam".into(),
             name: "C920".into(),
+            face_points,
         }
     }
 
@@ -884,6 +915,21 @@ mod tests {
     }
 
     #[test]
+    fn the_calibration_keeps_where_the_face_points_came_from() {
+        for face_points in [FacePoints::Facemap, FacePoints::Vision] {
+            let mut f = flow();
+            f.event(opened_on(face_points));
+            run(&mut f, 1000);
+            tick(&mut f, 1000 + 27_300);
+            let done = f.finish(1).unwrap();
+            assert_eq!(done.calibration.face_points, face_points);
+            // Each display is told apart by its own feature.
+            let report = done.report.unwrap();
+            assert!(report.points.iter().all(|p| p.right_share() == Some(1.0)));
+        }
+    }
+
+    #[test]
     fn a_whole_run_makes_a_calibration_and_its_report() {
         let mut f = flow();
         f.event(opened());
@@ -1051,6 +1097,7 @@ mod tests {
         let other = || CalibrationEvent::Opened {
             camera: "other".into(),
             name: "C920".into(),
+            face_points: FacePoints::Facemap,
         };
         // Before the first frame, the camera opened last is the one.
         let mut f = flow();
@@ -1094,6 +1141,21 @@ mod tests {
         assert_eq!(
             done.lines(),
             ["No face was found at the right monitor's dots."]
+        );
+    }
+
+    #[test]
+    fn faces_that_give_nothing_to_fit_on_arent_called_missing() {
+        let mut f = flow();
+        f.event(opened_on(FacePoints::Vision));
+        run(&mut f, 1000);
+        tick(&mut f, 1000 + 27_300);
+        let mut done = f.finish(1).unwrap();
+        // As if none of the right monitor's poses had a hit.
+        done.report = Err(FitError::NoSamples(2));
+        assert_eq!(
+            done.lines(),
+            ["The faces at the right monitor's dots were turned too far from the camera."]
         );
     }
 

@@ -30,5 +30,57 @@ windows = { workspace = true, features = [
 # The camera reader's callback, through `#[implement]` (D-071).
 windows-core.workspace = true
 
+# The Mac source: the camera through CoreMediaIO, whose few calls are declared
+# by hand, AVFoundation for which cameras there are and whether they may be
+# used, and Vision for the face (D-m94gc).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-av-foundation = { workspace = true, features = [
+    "AVCaptureDevice",
+    "AVMediaFormat",
+] }
+objc2-core-foundation = { workspace = true, features = [
+    "CFArray",
+    "CFCGTypes",
+    "CFString",
+    "CFUUID",
+] }
+objc2-core-media = { workspace = true, features = [
+    "CMFormatDescription",
+    "CMSampleBuffer",
+    "CMSimpleQueue",
+    "objc2-core-video",
+] }
+objc2-core-video = { workspace = true, features = [
+    "CVBuffer",
+    "CVImageBuffer",
+    "CVPixelBuffer",
+] }
+objc2-foundation = { workspace = true, features = [
+    "NSArray",
+    "NSDictionary",
+    "NSEnumerator",
+    "NSError",
+    "NSString",
+] }
+objc2-vision = { workspace = true, features = [
+    "VNDetectFaceLandmarksRequest",
+    "VNDetectFaceRectanglesRequest",
+    "VNFaceLandmarks",
+    "VNFaceObservationAccepting",
+    "VNObservation",
+    "VNRequest",
+    "VNRequestHandler",
+    "VNTypes",
+    "objc2-core-foundation",
+    "objc2-core-video",
+] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-core-graphics = { workspace = true, features = ["CGDirectDisplay", "CGError"] }
+# For a sample that no camera took.
+objc2-core-media = { workspace = true, features = ["CMTime"] }
+objc2-core-video = { workspace = true, features = ["CVBase", "CVReturn"] }
+
 [lints]
 workspace = true

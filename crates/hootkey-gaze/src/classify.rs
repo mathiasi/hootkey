@@ -2,13 +2,16 @@
 //! M4's classifier ("Picking the monitor"): each monitor's mean over its
 //! calibration samples, one covariance pooled over all monitors with a
 //! floor added to each feature's variance, and the nearest monitor by
-//! Mahalanobis distance. The features are yaw and pitch (D-066).
+//! Mahalanobis distance. The features are yaw and pitch on Windows (D-066)
+//! and the hit on the Mac (D-m94gc): [`Feature`].
 
 #![forbid(unsafe_code)]
 
 use thiserror::Error;
 
-/// Yaw and pitch, degrees.
+use crate::pose::{Angles, Vec3};
+
+/// Yaw and pitch, degrees; or the hit, mm.
 pub type Features = [f64; 2];
 type Mat2 = [[f64; 2]; 2];
 
@@ -17,6 +20,59 @@ type Mat2 = [[f64; 2]; 2];
 /// calibration in one posture can't lean on pitch, which posture moves
 /// (prior art, 2). GazeSwitch's, as Spike N used them.
 pub const FLOORS: Features = [1.0, 5.0];
+
+/// The floors for the hit, mm: 11 across and 57 up or down, which is what
+/// [`FLOORS`]' degrees are on the camera's plane from 650 mm away. Those of
+/// the spikes' analysis (D-m94gc).
+pub const HIT_FLOORS: Features = [11.0, 57.0];
+
+/// What of a head's pose picks the monitor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Feature {
+    /// Yaw and pitch, degrees (D-066).
+    #[default]
+    Angles,
+    /// Where the nose's line meets the camera's plane, mm (D-m94gc). It
+    /// takes the head's place too, so leaning aside counts.
+    Hit,
+}
+
+impl Feature {
+    /// The feature of a head at `position`, mm, turned by `angles`. None
+    /// for the hit of a head that doesn't face the camera's plane.
+    pub fn of(self, angles: Angles, position: Vec3) -> Option<Features> {
+        match self {
+            Self::Angles => Some([angles.yaw, angles.pitch]),
+            Self::Hit => hit(angles, position),
+        }
+    }
+
+    pub fn floors(self) -> Features {
+        match self {
+            Self::Angles => FLOORS,
+            Self::Hit => HIT_FLOORS,
+        }
+    }
+}
+
+/// Where the line from `position` along the nose meets the camera's plane,
+/// mm from the camera: x to the image's right, y down. None when the nose
+/// points along that plane or away from it, within about 6° of it: there
+/// the hit runs off to infinity.
+fn hit(angles: Angles, position: Vec3) -> Option<Features> {
+    let (yaw, pitch) = (angles.yaw.to_radians(), angles.pitch.to_radians());
+    // The nose's direction, with z away from the camera.
+    let nose = [
+        yaw.sin() * pitch.cos(),
+        -pitch.sin(),
+        -yaw.cos() * pitch.cos(),
+    ];
+    if nose[2] > -0.1 {
+        return None;
+    }
+    let far = -position[2] / nose[2];
+    Some([position[0] + far * nose[0], position[1] + far * nose[1]])
+}
 
 /// A monitor, by its place in the calibration, and its distance from a
 /// pose in Mahalanobis units.
@@ -28,6 +84,8 @@ pub struct Ranked {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Classifier {
+    /// What the samples were, and what it must be asked with.
+    feature: Feature,
     means: Vec<Features>,
     /// The pooled covariance before the floors, for logs and tuning.
     pooled: Mat2,
@@ -39,7 +97,7 @@ pub struct Classifier {
 pub enum FitError {
     #[error("a calibration needs 2 or more monitors; it has {0}")]
     TooFewMonitors(usize),
-    #[error("monitor {0} has no samples")]
+    #[error("monitor {0} has no samples to fit on")]
     NoSamples(usize),
     #[error("the floors must be finite and above 0")]
     Floors,
@@ -48,9 +106,19 @@ pub enum FitError {
 }
 
 impl Classifier {
-    /// Fits on each monitor's samples: `samples[i]` are monitor i's. A
-    /// sample that isn't a pair of finite numbers is left out.
+    /// Fits on each monitor's yaw and pitch: [`Self::fit_on`] with
+    /// [`Feature::Angles`].
     pub fn fit(samples: &[Vec<Features>], floors: Features) -> Result<Self, FitError> {
+        Self::fit_on(Feature::Angles, samples, floors)
+    }
+
+    /// Fits on each monitor's samples of `feature`: `samples[i]` are monitor
+    /// i's. A sample that isn't a pair of finite numbers is left out.
+    pub fn fit_on(
+        feature: Feature,
+        samples: &[Vec<Features>],
+        floors: Features,
+    ) -> Result<Self, FitError> {
         if samples.len() < 2 {
             return Err(FitError::TooFewMonitors(samples.len()));
         }
@@ -105,10 +173,16 @@ impl Classifier {
             return Err(FitError::Singular);
         }
         Ok(Self {
+            feature,
             means,
             pooled,
             inverse,
         })
+    }
+
+    /// What it was fitted on.
+    pub fn feature(&self) -> Feature {
+        self.feature
     }
 
     /// How many monitors it tells apart.
@@ -176,6 +250,53 @@ pub fn confidence(picked: f64, rival: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn facing(yaw: f64, pitch: f64) -> Angles {
+        Angles {
+            yaw,
+            pitch,
+            roll: 0.0,
+        }
+    }
+
+    #[test]
+    fn the_hit_is_where_the_nose_meets_the_cameras_plane() {
+        let at = [10.0, 20.0, 600.0];
+        let of = |yaw, pitch| Feature::Hit.of(facing(yaw, pitch), at);
+        assert_eq!(of(0.0, 0.0), Some([10.0, 20.0]));
+        let [x, y] = of(45.0, 0.0).unwrap();
+        assert!((x - 610.0).abs() < 1e-9 && (y - 20.0).abs() < 1e-9);
+        // The nose up: the hit goes up, and y points down.
+        let [x, y] = of(0.0, 45.0).unwrap();
+        assert!((x - 10.0).abs() < 1e-9 && (y + 580.0).abs() < 1e-9);
+        // Leaning aside moves it, without any turn.
+        let aside = Feature::Hit.of(facing(0.0, 0.0), [60.0, 20.0, 600.0]);
+        assert_eq!(aside, Some([60.0, 20.0]));
+    }
+
+    #[test]
+    fn a_head_turned_away_from_the_camera_has_no_hit() {
+        let at = [10.0, 20.0, 600.0];
+        for (yaw, pitch) in [(95.0, 0.0), (-86.0, 0.0), (0.0, 88.0), (180.0, 0.0)] {
+            assert_eq!(Feature::Hit.of(facing(yaw, pitch), at), None, "{yaw}");
+            let angles = Feature::Angles.of(facing(yaw, pitch), at);
+            assert_eq!(angles, Some([yaw, pitch]));
+        }
+        assert!(Feature::Hit.of(facing(80.0, 0.0), at).is_some());
+    }
+
+    #[test]
+    fn the_hits_floors_are_the_angles_ones_from_650_mm() {
+        for (mm, deg) in HIT_FLOORS.iter().zip(FLOORS) {
+            assert!((mm - 650.0 * deg.to_radians().tan()).abs() < 0.5, "{mm}");
+        }
+        assert_eq!(Feature::Angles.floors(), FLOORS);
+        assert_eq!(Feature::Hit.floors(), HIT_FLOORS);
+        assert_eq!(
+            Classifier::fit(&three(), FLOORS).unwrap().feature(),
+            Feature::Angles
+        );
+    }
 
     /// Three monitors in a row, 30° apart in yaw, with pitch moving more.
     fn three() -> Vec<Vec<Features>> {

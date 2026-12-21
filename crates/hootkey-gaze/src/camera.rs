@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The camera as the gaze thread sees it, and the choices made about it
-//! that need no camera to test: which device, and which of its formats
-//! (D-063, D-066). The Windows reader is in `win/camera.rs`.
+//! The camera as the gaze thread sees it, and the choices Windows makes
+//! about it that need no camera to test: which device, and which of its
+//! formats (D-063, D-066). The readers are in `win/camera.rs` and
+//! `mac/camera.rs`, and the Mac's choices in `mac_camera.rs`.
 
 #![forbid(unsafe_code)]
 
@@ -9,23 +10,27 @@ use std::fmt;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use crate::frame::{Frame, PixelFormat};
+#[cfg(any(windows, test))]
+use crate::frame::PixelFormat;
 
 /// The size gaze reads at (D-063).
 pub const WIDTH: u32 = 640;
 pub const HEIGHT: u32 = 480;
-/// The rate it asks for (D-066).
+/// The rate it reads at (D-066, D-m94gc): Windows asks the camera for it,
+/// and the Mac skips frames.
 pub const FPS: u32 = 5;
-/// The slowest rate it takes (D-068). It was set when a pause waited for
+/// The slowest rate Windows takes (D-068). It was set when a pause waited for
 /// the read to return; a pause now ends the wait at once (D-071), and the
 /// floor stays.
+#[cfg(any(windows, test))]
 pub const MIN_FPS: f64 = 2.0;
 
 /// A camera the system lists.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CameraInfo {
-    /// The device's ID: on Windows, Media Foundation's symbolic link. The
-    /// calibration is tied to it (M4, "Calibration").
+    /// The device's ID: on Windows, Media Foundation's symbolic link, and on
+    /// the Mac the device's unique ID. The calibration is tied to it (M4,
+    /// "Calibration").
     pub id: String,
     /// Its friendly name, such as "HD Pro Webcam C920".
     pub name: String,
@@ -33,6 +38,7 @@ pub struct CameraInfo {
 
 /// The camera `choice` names: the one whose ID is `choice`, ignoring case,
 /// else the first whose name holds it, ignoring case.
+#[cfg(any(windows, test))]
 pub fn pick_camera<'a>(cameras: &'a [CameraInfo], choice: &str) -> Option<&'a CameraInfo> {
     let want = choice.trim().to_lowercase();
     if want.is_empty() {
@@ -49,6 +55,7 @@ pub fn pick_camera<'a>(cameras: &'a [CameraInfo], choice: &str) -> Option<&'a Ca
 }
 
 /// One of the formats a camera offers.
+#[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Format {
     pub pixels: PixelFormat,
@@ -63,6 +70,7 @@ pub struct Format {
 /// at least [`MIN_FPS`].
 /// At a faster rate the gaze thread drops frames without running the
 /// models on them.
+#[cfg(any(windows, test))]
 pub fn pick_format(formats: &[Format]) -> Option<usize> {
     let want = f64::from(FPS);
     for pixels in [PixelFormat::Yuy2, PixelFormat::Nv12] {
@@ -107,9 +115,20 @@ pub enum CameraError {
     NotFound(String),
     /// Another app is reading it: the first read failed with
     /// `MF_E_HW_MFT_FAILED_START_STREAMING` (D-063).
+    #[cfg_attr(
+        target_os = "macos",
+        allow(dead_code, reason = "on a Mac, apps share a camera")
+    )]
     Busy,
     /// It offers no format gaze reads.
+    #[cfg(any(windows, test))]
     NoFormat,
+    /// The Mac's user hasn't let Hootkey use the camera.
+    #[cfg(any(target_os = "macos", test))]
+    NotAllowed,
+    /// The Mac's camera doesn't have this, which it needs to be read.
+    #[cfg(any(target_os = "macos", test))]
+    Missing(&'static str),
     /// A call failed: which step, and the system's code and words.
     Failed {
         step: &'static str,
@@ -123,10 +142,15 @@ impl fmt::Display for CameraError {
         match self {
             Self::NotFound(choice) => write!(f, "no camera matches {choice:?}"),
             Self::Busy => write!(f, "another app is using the camera"),
+            #[cfg(any(windows, test))]
             Self::NoFormat => write!(
                 f,
                 "the camera offers no {WIDTH}×{HEIGHT} YUY2 or NV12 format at {MIN_FPS} fps or more"
             ),
+            #[cfg(any(target_os = "macos", test))]
+            Self::NotAllowed => write!(f, "Hootkey isn't allowed to use the camera"),
+            #[cfg(any(target_os = "macos", test))]
+            Self::Missing(what) => write!(f, "the camera has no {what}"),
             Self::Failed {
                 step,
                 code,
@@ -137,7 +161,11 @@ impl fmt::Display for CameraError {
 }
 
 /// An open camera. Dropping it closes it and lets the device go.
-pub trait Camera {
+pub trait Camera: 'static {
+    /// What a read lends: on Windows the pixels, as `frame::Frame`, and on
+    /// the Mac the system's own sample.
+    type Frame<'a>;
+
     /// Waits up to `timeout` for the next frame and lends it to `f`. False
     /// if no frame came: the read gave none, the time ran out, or the
     /// camera's [`Camera::waker`] ended the wait. A frame still on its way
@@ -146,7 +174,7 @@ pub trait Camera {
     fn read(
         &mut self,
         timeout: Duration,
-        f: &mut dyn FnMut(&Frame<'_>),
+        f: &mut dyn FnMut(&Self::Frame<'_>),
     ) -> Result<bool, CameraError>;
 
     /// Ends a read's wait from another thread, or the next read's if none
@@ -161,7 +189,9 @@ pub trait Camera {
         false
     }
 
-    /// The rate the camera was set to, frames a second, if known.
+    /// The rate its frames come at, frames a second, if known: on Windows
+    /// the rate the camera was set to, on the Mac after Hootkey's own
+    /// skipping.
     fn frame_rate(&self) -> Option<f64> {
         None
     }
@@ -239,6 +269,26 @@ impl<T> Mailbox<T> {
             return Waited::Woken;
         }
         inbox.item.take().map_or(Waited::TimedOut, Waited::Got)
+    }
+
+    /// Drops what is there: the camera stopped for a moment, and the next
+    /// read gets what comes after that.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn clear(&self) {
+        let item = self.inbox().item.take();
+        drop(item);
+    }
+
+    /// Waits up to `timeout` for a wake, and leaves it for the next wait.
+    /// True if there is one.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn woken_within(&self, timeout: Duration) -> bool {
+        let inbox = self.inbox();
+        let (inbox, _) = self
+            .changed
+            .wait_timeout_while(inbox, timeout, |i| !i.woken)
+            .unwrap_or_else(PoisonError::into_inner);
+        inbox.woken
     }
 
     /// The camera is closing: drops what is there, and anything put later,
@@ -395,5 +445,37 @@ mod tests {
             CameraError::NoFormat.to_string(),
             "the camera offers no 640×480 YUY2 or NV12 format at 2 fps or more"
         );
+    }
+
+    #[test]
+    fn the_macs_errors_say_what_is_missing() {
+        assert_eq!(
+            CameraError::Missing("stream").to_string(),
+            "the camera has no stream"
+        );
+        assert_eq!(
+            CameraError::NotAllowed.to_string(),
+            "Hootkey isn't allowed to use the camera"
+        );
+    }
+
+    #[test]
+    fn a_wake_waited_for_is_left_for_the_read() {
+        let m = Mailbox::<u32>::default();
+        assert!(!m.woken_within(Duration::from_millis(1)));
+        m.wake();
+        assert!(m.woken_within(Duration::from_secs(5)));
+        assert_eq!(m.wait(Duration::from_secs(5)), Waited::Woken);
+        assert!(!m.woken_within(Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn a_cleared_mailbox_gives_only_what_comes_after() {
+        let m = Mailbox::default();
+        m.put(1);
+        m.clear();
+        assert_eq!(m.wait(Duration::from_millis(1)), Waited::TimedOut);
+        m.put(2);
+        assert_eq!(m.wait(Duration::from_millis(1)), Waited::Got(2));
     }
 }

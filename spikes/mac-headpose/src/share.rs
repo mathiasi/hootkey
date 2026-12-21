@@ -2,7 +2,12 @@
 //! `share`: opens and closes the camera as a file says, while `share.py`
 //! does the same with Chrome, and logs each second what came and how the
 //! camera runs. The commands, a line each: `phase NAME`, `open`, `open-keep`
-//! (which leaves the camera's format and rate as they are), `close`, `quit`.
+//! (which leaves the camera's format and rate as they are), `set` (which sets
+//! them while it reads), `close`, `close-leave` (which doesn't put the old
+//! ones back), `quit`.
+//!
+//! Each change of what macOS says about the camera gets a line at once: that
+//! is how Hootkey could tell whether another app has it too.
 
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
@@ -11,6 +16,7 @@ use objc2::rc::autoreleasepool;
 use objc2_core_video::{CVPixelBufferGetHeight, CVPixelBufferGetWidth};
 use serde_json::{Value, json};
 
+use crate::cam::Listed;
 use crate::cmio;
 use crate::direct;
 use crate::live::{Source, median};
@@ -50,18 +56,37 @@ fn camera(id: Option<u32>) -> Value {
     json!({"format": what, "rate": rate.map(r2), "running": cmio::running(id)})
 }
 
+/// What macOS says about who reads the camera. AVFoundation's word leaves
+/// this app out, by its description; CoreMediaIO's first counts it.
+fn signs(cam: Option<&Listed>, id: Option<u32>) -> Value {
+    let mut v = camera(id);
+    if let (Some(c), Some(id)) = (cam, id) {
+        // SAFETY: a plain getter.
+        v["other"] = unsafe { c.device.isInUseByAnotherApplication() }.into();
+        v["here"] = cmio::running_here(id).into();
+    }
+    v
+}
+
 pub fn share(o: &Opts) -> Result<(), String> {
     let commands = o.commands.as_deref().ok_or("--commands FILE is missing")?;
-    let id = if o.camera == "drawn" {
+    let cam = if o.camera == "drawn" {
         None
     } else {
-        o.find()?.cmio()
+        Some(o.find()?)
     };
+    let id = cam.as_ref().and_then(Listed::cmio);
+    let mut said = Value::Null;
     let mut log: Log = o.log()?;
     let (mut src, mut phase, mut done) = (None::<Source>, String::new(), 0);
     let (mut tally, mut last) = (Tally::new(), Instant::now());
     log.put("ready", json!({"camera": camera(id)}))?;
     loop {
+        let now = autoreleasepool(|_| signs(cam.as_ref(), id));
+        if now != said {
+            log.put("signs", json!({ "signs": now }))?;
+            said = now;
+        }
         let new = lines(commands, &mut done);
         if !new.is_empty() || tally.began.elapsed() >= SECOND {
             let t = std::mem::replace(&mut tally, Tally::new());
@@ -95,8 +120,18 @@ pub fn share(o: &Opts) -> Result<(), String> {
                     }
                     last = Instant::now();
                 }
-                "close" => {
-                    if let Some(s) = src.take() {
+                "set" => {
+                    if let Some(Source::Direct(d)) = &mut src
+                        && let Err(e) = d.set(o.want)
+                    {
+                        log.put("refused", json!({ "why": e }))?;
+                    }
+                }
+                "close" | "close-leave" => {
+                    if let Some(mut s) = src.take() {
+                        if let (Source::Direct(d), "close-leave") = (&mut s, c.as_str()) {
+                            d.leave();
+                        }
                         s.close(&mut log)?;
                     }
                 }

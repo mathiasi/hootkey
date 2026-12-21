@@ -35,6 +35,20 @@
 #                                            about 5 minutes; someone clicks
 #                                            Allow in Chrome first. --fake tries
 #                                            it with no camera and no window
+#   spikes/mac-headpose/run.sh share --signs whether Hootkey can tell that Chrome
+#                                            uses the camera too, and that it has
+#                                            left: about 4 minutes, as above
+#   spikes/mac-headpose/run.sh sizes         whether the head reads the same at
+#                                            640x480 and 1280x720: about 2
+#                                            minutes with someone at the desk who
+#                                            keeps still
+#   spikes/mac-headpose/run.sh source        Hootkey's own gaze source, as step
+#                                            10 built it: a minute with someone
+#                                            at the desk who looks at each
+#                                            display, then about 12 in which they
+#                                            can work on. --camera nosuch tries
+#                                            it with no camera and no window;
+#                                            add --speed 20 to make that 40 s
 #   spikes/mac-headpose/run.sh scroll [ARGS] scrolling by tilting the head while
 #                                            right Command is held, beside J and
 #                                            K with it; up to 10 minutes with
@@ -70,14 +84,14 @@ accessibility="x-apple.systempreferences:com.apple.preference.security?Privacy_A
 what="${1:-}"
 [[ $# -eq 0 ]] || shift
 case "$what" in
-    list | permission | times | live | pass | try | cost | share | scroll | idle | ways | bench) ;;
+    list | permission | times | live | pass | try | cost | share | sizes | source | scroll | idle | ways | bench) ;;
     --forget)
         tccutil reset Camera "$id"
         tccutil reset Accessibility "$id"
         exit
         ;;
     *)
-        sed -n '9,56p' "$0" >&2
+        sed -n '9,70p' "$0" >&2
         exit 2
         ;;
 esac
@@ -94,6 +108,16 @@ commands="$out/commands"
 : >"$commands"
 
 keep() {
+    # A test Chrome that a stopped run left, by its own profile only. It is
+    # ended first, so it no longer writes there, as share.py's quit() does.
+    local chrome="user-data-dir=$out/chrome-profile" sign
+    for sign in TERM KILL; do
+        pkill -"$sign" -f "$chrome" 2>/dev/null || true
+        for _ in {1..50}; do
+            pgrep -f "$chrome" >/dev/null || break 2
+            sleep 0.1
+        done
+    done
     if compgen -G "$out/*.jsonl" >/dev/null; then
         mkdir -p "$here/logs"
         cp "$out"/*.jsonl "$here/logs/"
@@ -135,7 +159,7 @@ OSA
 if [[ "$what" != permission ]]; then
     trap keep EXIT
     if [[ "$what" == share ]]; then
-        [[ "$*" == *--fake* ]] || step "This takes about 5 minutes, and you're only needed at the start.
+        [[ "$*" == *--fake* ]] || step "This takes 4 to 5 minutes, and you're only needed at the start.
 
 1. Click Next. A small Chrome window opens, with a new profile made for this test. Your own Chrome isn't touched.
 2. Chrome asks to use your camera. Click ALLOW. If macOS asks about Chrome and the camera too, that one is yours to answer.
@@ -148,6 +172,33 @@ Click Next to start."
         "$here/share.py" --app "$app" --out "$out" "$@" >"$said" 2>&1 || ended=$?
         [[ "$*" == *--fake* ]] || afplay /System/Library/Sounds/Glass.aiff
         exit "$ended"
+    fi
+    if [[ "$what" == source ]]; then
+        [[ "$*" == *nosuch* ]] || step "This takes about 13 minutes, and you're only needed for the first one.
+
+1. Click Next. A small Chrome window opens, with a new profile made for this test. Chrome asks to use your camera: click ALLOW. Then sit as you usually do.
+2. First sound: look at the Dell, and let your eyes wander over it, until the next sound 10 seconds later.
+3. Second sound: the same with the MacBook's display.
+4. Then a sound every 5 seconds, eight in all: look at the Dell, the MacBook, the Dell, and so on.
+5. A different sound: you can work on. Leave the small window open, and please start no calls.
+
+A last sound tells you that it's done, and the window closes by itself. The picture stays in memory and is never saved.
+
+Click Next to start."
+        ended=0
+        "$here/source.py" --app "$app" --out "$out" "$@" >"$said" 2>&1 || ended=$?
+        [[ "$*" == *nosuch* ]] || afplay /System/Library/Sounds/Glass.aiff
+        exit "$ended"
+    fi
+    if [[ "$what" == sizes && "$*" != *drawn* ]]; then
+        step "This takes about two minutes. Sit as you usually do, and keep your head as still as you can.
+
+1. First sound: look at the middle of the Dell, until the next sound, about a minute.
+2. Second sound: look at the middle of the MacBook's display, until the last sound.
+
+The StreamCam goes on and off many times. Please start no calls. The picture stays in memory and is never saved.
+
+Click Next to start."
     fi
     if [[ "$what" == cost && "$*" == *--name* ]]; then
         [[ "$*" == *drawn* ]] || step "This takes just over a minute. Work as you usually do, at this desk, with the StreamCam on. There is nothing to look at.

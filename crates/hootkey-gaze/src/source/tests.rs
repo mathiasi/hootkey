@@ -14,11 +14,11 @@ use hootkey_core::GlobalPoint;
 
 use super::*;
 use crate::calibration::{CalibrationPoint, HeadSample, PointKind};
-use crate::camera::{Mailbox, Waited, Wake};
+use crate::camera::{Mailbox, Waited, Wake, pick_camera};
 use crate::detect::Detection;
 use crate::face::FaceBox;
-use crate::follow::Landmarks;
-use crate::frame::PixelFormat;
+use crate::follow::{ByPoints, FaceModels, Landmarks};
+use crate::frame::{Frame, PixelFormat};
 use crate::pose::{Angles, Pose};
 use crate::testing::landmarks;
 
@@ -113,16 +113,17 @@ struct FakeModels(Arc<World>);
 
 impl Platform for FakePlatform {
     type Camera = FakeCamera;
-    type Models = FakeModels;
+    type Reader = ByPoints<FakeModels>;
 
-    fn cameras(&mut self) -> Result<Vec<CameraInfo>, CameraError> {
+    fn camera(&mut self, choice: &str) -> Result<Option<CameraInfo>, CameraError> {
         if self.0.unplugged.load(Ordering::SeqCst) {
-            return Ok(vec![]);
+            return Ok(None);
         }
-        Ok(vec![CameraInfo {
+        let listed = [CameraInfo {
             id: CAMERA.into(),
             name: "HD Pro Webcam C920".into(),
-        }])
+        }];
+        Ok(pick_camera(&listed, choice).cloned())
     }
 
     fn open(&mut self, _: &CameraInfo) -> Result<FakeCamera, CameraError> {
@@ -152,12 +153,12 @@ impl Platform for FakePlatform {
         })
     }
 
-    fn load_models(&mut self) -> Result<FakeModels, ModelError> {
+    fn load_reader(&mut self) -> Result<ByPoints<FakeModels>, ModelError> {
         self.0.loads.fetch_add(1, Ordering::SeqCst);
         while self.0.load_gate.load(Ordering::SeqCst) {
             sleep(Duration::from_millis(2));
         }
-        Ok(FakeModels(Arc::clone(&self.0)))
+        Ok(ByPoints::new(FakeModels(Arc::clone(&self.0))))
     }
 
     /// None for a monitor whose name says it's unknown.
@@ -167,6 +168,8 @@ impl Platform for FakePlatform {
 }
 
 impl Camera for FakeCamera {
+    type Frame<'a> = Frame<'a>;
+
     fn read(
         &mut self,
         timeout: Duration,
@@ -331,6 +334,7 @@ fn calibration(camera: &str) -> Calibration {
     Calibration {
         made_unix_ms: 1_797_000_000_000,
         camera: camera.into(),
+        face_points: FacePoints::Facemap,
         monitors: calibrated,
         points,
     }
@@ -864,6 +868,75 @@ fn a_calibration_that_cant_be_used_is_uncalibrated_until_a_change() {
         assert_eq!(world.opens.load(Ordering::SeqCst), 0);
         control.set_on(false);
     }
+}
+
+#[test]
+fn a_calibration_on_other_face_points_isnt_used() {
+    let (gaze, control, world, file) = start("other-points");
+    file.write(&Calibration {
+        face_points: FacePoints::Vision,
+        ..calibration(CAMERA)
+    });
+    control.set_on(true);
+    until("uncalibrated", || gaze.status() == GazeStatus::Uncalibrated);
+    assert_eq!(world.opens.load(Ordering::SeqCst), 0);
+    file.write(&calibration(CAMERA));
+    control.reload_calibration();
+    until("tracking", || tracking(&gaze));
+}
+
+#[test]
+fn the_calibration_file_is_checked_against_todays_setup() {
+    fn never<T>() -> T {
+        panic!("asked for nothing")
+    }
+    let file = File::new("check");
+    let config = GazeConfig::new(file.0.clone());
+    let good = calibration(CAMERA);
+    let today = || Some(good.monitors.clone());
+    let camera = || Ok(Some(CAMERA.to_owned()));
+    assert_eq!(
+        check_file::<FakePlatform>(&config, never, never),
+        Check::Missing
+    );
+    std::fs::write(&file.0, "{").unwrap();
+    assert!(matches!(
+        check_file::<FakePlatform>(&config, never, never),
+        Check::Unusable(_)
+    ));
+    file.write(&Calibration {
+        face_points: FacePoints::Vision,
+        ..good.clone()
+    });
+    assert_eq!(
+        check_file::<FakePlatform>(&config, never, never),
+        Check::Unusable("the calibration was made on other points of the face".into())
+    );
+    file.write(&good);
+    let check = |monitors: Option<Vec<CalibratedMonitor>>, camera: Result<Option<&str>, &str>| {
+        let camera = camera.map(|c| c.map(str::to_owned)).map_err(str::to_owned);
+        check_file::<FakePlatform>(&config, || monitors, || camera)
+    };
+    assert_eq!(
+        check_file::<FakePlatform>(&config, today, camera),
+        Check::Fits
+    );
+    // An unplugged camera isn't another one.
+    assert_eq!(check(today(), Ok(None)), Check::Fits);
+    assert_eq!(
+        check(today(), Ok(Some("another"))),
+        Check::Changed(Change::Camera)
+    );
+    let changed = Check::Changed(Change::Monitors);
+    assert_eq!(check(None, Ok(Some(CAMERA))), changed, "one without an ID");
+    let fewer = today().map(|m| m[1..].to_vec());
+    assert_eq!(check(fewer.clone(), Ok(Some(CAMERA))), changed);
+    // No list of cameras: the monitors still count.
+    assert_eq!(check(fewer, Err("no list")), changed);
+    assert_eq!(
+        check(today(), Err("no list")),
+        Check::Unchecked("the cameras couldn't be listed: no list".into())
+    );
 }
 
 #[test]
@@ -1802,6 +1875,112 @@ fn poses_after(rx: &Receiver<CalibrationEvent>, since: Timestamp, n: usize) -> V
     got
 }
 
+/// The fake platform, with a reader that says its points are Vision's.
+struct VisionPlatform(FakePlatform);
+
+struct AsVision(ByPoints<FakeModels>);
+
+impl HeadReader<FakeCamera> for AsVision {
+    const FACE_POINTS: FacePoints = FacePoints::Vision;
+
+    fn usable(&self, frame: &Frame<'_>) -> bool {
+        HeadReader::<FakeCamera>::usable(&self.0, frame)
+    }
+
+    fn read(&mut self, frame: &Frame<'_>) -> Result<Option<Pose>, ModelError> {
+        HeadReader::<FakeCamera>::read(&mut self.0, frame)
+    }
+
+    fn searched(&self) -> bool {
+        HeadReader::<FakeCamera>::searched(&self.0)
+    }
+
+    fn reset(&mut self) {
+        HeadReader::<FakeCamera>::reset(&mut self.0);
+    }
+}
+
+impl Platform for VisionPlatform {
+    type Camera = FakeCamera;
+    type Reader = AsVision;
+
+    fn camera(&mut self, choice: &str) -> Result<Option<CameraInfo>, CameraError> {
+        self.0.camera(choice)
+    }
+
+    fn open(&mut self, camera: &CameraInfo) -> Result<FakeCamera, CameraError> {
+        self.0.open(camera)
+    }
+
+    fn load_reader(&mut self) -> Result<AsVision, ModelError> {
+        self.0.load_reader().map(AsVision)
+    }
+
+    fn monitor_device(&mut self, m: &Monitor) -> Option<String> {
+        self.0.monitor_device(m)
+    }
+}
+
+/// [`start`] on [`VisionPlatform`], with a calibration on Vision's points.
+fn start_vision(name: &str) -> (Gaze, GazeControl, File) {
+    let file = File::new(name);
+    file.write(&on_vision());
+    let world = Arc::new(World::default());
+    *lock(&world.yaw) = Some(0.0);
+    let platform = move || VisionPlatform(FakePlatform(world));
+    let gaze = Gaze::spawn(platform, GazeConfig::new(file.0.clone()), TIMING).unwrap();
+    let control = gaze.control();
+    control.set_monitors(monitors());
+    (gaze, control, file)
+}
+
+fn on_vision() -> Calibration {
+    Calibration {
+        face_points: FacePoints::Vision,
+        ..calibration(CAMERA)
+    }
+}
+
+#[test]
+fn a_reader_on_visions_points_takes_a_calibration_on_them() {
+    let (gaze, control, file) = start_vision("vision-tracks");
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    file.write(&calibration(CAMERA));
+    control.reload_calibration();
+    until("uncalibrated", || gaze.status() == GazeStatus::Uncalibrated);
+    // The file's check too.
+    let config = GazeConfig::new(file.0.clone());
+    let check = || {
+        let today = || Some(calibration(CAMERA).monitors);
+        check_file::<VisionPlatform>(&config, today, || Ok(Some(CAMERA.to_owned())))
+    };
+    assert_eq!(
+        check(),
+        Check::Unusable("the calibration was made on other points of the face".into())
+    );
+    file.write(&on_vision());
+    assert_eq!(check(), Check::Fits);
+}
+
+#[test]
+fn calibrating_says_whose_points_the_reader_has() {
+    let (_gaze, control, _file) = start_vision("vision-points");
+    let (tx, rx) = channel();
+    control.calibrate(tx);
+    let got = events(&rx, 1);
+    assert!(
+        matches!(
+            got[0],
+            CalibrationEvent::Opened {
+                face_points: FacePoints::Vision,
+                ..
+            }
+        ),
+        "{got:?}"
+    );
+}
+
 #[test]
 fn calibrating_reads_the_camera_without_a_calibration() {
     let (gaze, control, world, file) = start("calibrate");
@@ -1815,7 +1994,8 @@ fn calibrating_reads_the_camera_without_a_calibration() {
         got[0],
         CalibrationEvent::Opened {
             camera: CAMERA.into(),
-            name: "HD Pro Webcam C920".into()
+            name: "HD Pro Webcam C920".into(),
+            face_points: FacePoints::Facemap,
         }
     );
     let poses: Vec<_> = got[1..]

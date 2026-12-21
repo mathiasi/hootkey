@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use crate::face::{FaceBox, LANDMARKS};
+use crate::points::Regions;
 use crate::pose::{Camera, Pose, Vec3};
 
 /// Spike N's generic face, as [`crate::FaceShape::GENERIC`] holds it.
@@ -85,4 +86,56 @@ pub fn landmarks(pose: &Pose) -> ([[f32; 2]; LANDMARKS], FaceBox) {
             height: y1 - y0,
         },
     )
+}
+
+/// Vision's regions as `camera` sees [`FACE`] at `pose`, with other points
+/// round it, the person's left eye first.
+pub fn regions(pose: &Pose, camera: &Camera) -> Regions {
+    let g = FACE;
+    let lid = |a: usize, b: usize, dy: f64| {
+        let m = [0, 1, 2].map(|k| f64::midpoint(g[a][k], g[b][k]));
+        [m[0], m[1] + dy, m[2] - 4.0]
+    };
+    let shape: [Vec<Vec3>; 6] = [
+        // An eye each, its outline starting at the top lid.
+        vec![lid(2, 3, -5.0), g[3], lid(2, 3, 5.0), g[2]],
+        vec![lid(0, 1, -5.0), g[0], lid(0, 1, 5.0), g[1]],
+        vec![
+            g[8],
+            [0.0, -32.0, 14.0],
+            [0.0, -16.0, 7.0],
+            g[4],
+            [-14.0, 6.0, 14.0],
+            [14.0, 6.0, 14.0],
+        ],
+        vec![
+            [0.0, -32.0, 14.0],
+            [-16.0, -5.0, 20.0],
+            [-17.0, 12.0, 20.0],
+            [-8.0, 13.0, 16.0],
+            g[9],
+            [8.0, 13.0, 16.0],
+            [17.0, 12.0, 20.0],
+            [16.0, -5.0, 20.0],
+        ],
+        vec![g[5], [0.0, 24.0, 12.0], g[6], [0.0, 40.0, 14.0]],
+        (0..17)
+            .map(|i| {
+                let t = f64::from(i - 8) / 8.0;
+                let [x, y, z] = g[7];
+                [x + 70.0 * t, y - 70.0 * t * t, z + 68.0 * t * t]
+            })
+            .collect(),
+    ];
+    let [left, right, crest, nose, lips, contour] = shape.map(|v| {
+        let seen = pose.project(&v, camera);
+        seen.iter().map(|p| p.map(|c| c as f32)).collect()
+    });
+    Regions {
+        eyes: [left, right],
+        crest,
+        nose,
+        lips,
+        contour,
+    }
 }

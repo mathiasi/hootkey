@@ -19,7 +19,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from statistics import median
@@ -42,6 +42,23 @@ ROUND = [
     ("Chrome first, Hootkey has left again", [("h", "close")], 12),
     ("both off at the end", [("c", "close")], 5),
 ]
+# With --signs: can Hootkey tell, while it reads the camera, that Chrome has it
+# too, that Chrome has left, and that nobody else has it? And two changes that
+# Spike O left out: Hootkey setting the camera again once it's alone, and
+# leaving a call that joined after it.
+SIGNS = [
+    ("Hootkey alone", [("h", "open")], 10),
+    ("Hootkey first, Chrome joins", [("c", "open")], 12),
+    ("Chrome has left, Hootkey goes on", [("c", "close")], 10),
+    ("Hootkey sets the camera again", [("h", "set")], 10),
+    ("Chrome joins with Hootkey's own size and rate", [("c", "same")], 12),
+    ("Chrome has left again", [("c", "close")], 8),
+    ("Chrome joins, for Hootkey to leave", [("c", "open")], 10),
+    ("Hootkey leaves, and puts nothing back", [("h", "close-leave")], 10),
+    ("Hootkey joins and changes nothing", [("h", "open-keep")], 10),
+    ("Chrome leaves Hootkey alone", [("c", "close")], 10),
+    ("both off", [("h", "close")], 5),
+]
 # Left out of a phase's numbers: the change itself.
 SETTLE = 3.0
 
@@ -57,7 +74,13 @@ async function allow() {
   const any = await navigator.mediaDevices.getUserMedia({video: true});
   any.getTracks().forEach(t => t.stop());
   const all = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === "videoinput");
-  const it = all.find(d => d.label.includes(NAME));
+  // The same camera as the trial app's, or none: Chrome knows only names,
+  // so "built-in" and a name that fits several aren't guessed at.
+  const want = NAME.trim().toLowerCase();
+  if (want === "built-in") throw new Error("give Chrome the built-in camera's name with --camera");
+  const fits = all.filter(d => d.label.toLowerCase().includes(want));
+  if (fits.length > 1) throw new Error("more than one camera is called " + NAME);
+  const it = fits[0];
   if (!it) throw new Error("Chrome lists no camera called " + NAME);
   id = it.deviceId;
   document.getElementById("say").textContent =
@@ -65,9 +88,9 @@ async function allow() {
 }
 
 // As a call asks for it.
-async function open() {
+async function open(width = 1280, height = 720, rate = 30) {
   const s = await navigator.mediaDevices.getUserMedia({video: {deviceId: {exact: id},
-    width: {ideal: 1280}, height: {ideal: 720}, frameRate: {ideal: 30}}});
+    width: {ideal: width}, height: {ideal: height}, frameRate: {ideal: rate}}});
   track = s.getVideoTracks()[0];
   const mine = track;
   last = performance.now();
@@ -85,6 +108,8 @@ async function open() {
     }
   })();
 }
+
+const same = () => open(640, 480, 10);
 
 function close() {
   if (track) track.stop();
@@ -106,7 +131,7 @@ function second() {
     if (!c.what) continue;
     try {
       second();
-      await {allow, open, close}[c.what]();
+      await {allow, open, same, close}[c.what]();
       await post("did", {what: c.what});
     } catch (e) {
       await post("did", {what: c.what, error: String(e)});
@@ -209,18 +234,18 @@ class Chrome:
 
 
 class App:
-    """The trial app in its `share` mode."""
+    """The trial app in a mode that takes commands from a file."""
 
-    def __init__(self, app, out, camera):
+    def __init__(self, app, out, camera, rates=(), mode="share"):
         self.commands, self.said = out / "commands", out / "app.txt"
         self.commands.write_text("")
         self.said.write_text("")
-        args = ["share", "--log", str(out), "--commands", str(self.commands)]
+        args = [mode, "--log", str(out), "--commands", str(self.commands)]
         to = ["--stdout", str(self.said), "--stderr", str(self.said)]
         run = ["open", "-n", *to, app, "--args", *args, "--camera", camera]
-        subprocess.run(run, check=True)
+        subprocess.run([*run, *rates], check=True)
         until = time.monotonic() + 15
-        while not list(out.glob("share-*.jsonl")):
+        while not list(out.glob(f"{mode}-*.jsonl")):
             if time.monotonic() > until:
                 # It may only be slow, and must not stay then.
                 self.tell("quit")
@@ -244,9 +269,9 @@ class App:
         subprocess.run(["pkill", "-x", "mac-headpose"])
 
 
-def summary(theirs, ours):
+def summary(theirs, ours, settle):
     """Per phase and app: frames a second, sizes, and the longest gap, once
-    settled and from the phase's start."""
+    settled (after `settle` seconds) and from the phase's start."""
     names = list(OrderedDict.fromkeys(l["phase"] for l in ours if l.get("phase")))
     for phase in names:
         print(f"\n{phase}")
@@ -259,7 +284,7 @@ def summary(theirs, ours):
                 spent += l["secs"]
                 if l.get("phase") == phase and l["open"]:
                     every.append(l["gap_ms"])
-                    if spent > SETTLE:
+                    if spent > settle:
                         kept.append(l)
             if not kept:
                 print(f"  {who:8} off")
@@ -278,8 +303,29 @@ def summary(theirs, ours):
             print(f"  the camera itself: {', then '.join(seen)}")
 
 
+def told(ours):
+    """What macOS said about the camera, and when, from each phase's start."""
+    print("\nWhat macOS said, with the seconds since the phase began:")
+    began, signs, rounds = None, None, Counter()
+    for l in ours:
+        what = l.get("what", "")
+        if l["k"] == "command" and what.startswith("phase "):
+            began = l["t"]
+            rounds[what] += 1
+            print(f"\n{what[6:]}, round {rounds[what]}\n    0.00  {signs}")
+        elif l["k"] == "signs" and l["signs"]:
+            s = l["signs"]
+            signs = (
+                f"in use by another app: {s['other']}; runs anywhere: {s['running']}; "
+                f"runs here: {s['here']}; {s['format']} at {s['rate']}"
+            )
+            if began is not None:
+                print(f"  {(l['t'] - began) / 1e6:6.2f}  {signs}")
+
+
 def main():
     p = argparse.ArgumentParser()
+    p.add_argument("--signs", action="store_true")
     p.add_argument("--app", required=True)
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--camera", default="StreamCam")
@@ -304,9 +350,10 @@ def main():
     try:
         if why := chrome.tell("allow", 180):
             sys.exit(f"Chrome got no camera: {why}")
-        app = App(o.app, o.out, "drawn" if o.fake else o.camera)
+        rates = ["--fps", "5", "--camera-fps", "10"] if o.signs else []
+        app = App(o.app, o.out, "drawn" if o.fake else o.camera, rates)
         for n in range(1, o.rounds + 1):
-            for name, steps, secs in ROUND:
+            for name, steps, secs in SIGNS if o.signs else ROUND:
                 chrome.phase = name
                 app.tell(f"phase {name}")
                 log("phase", what=name, round=n)
@@ -328,7 +375,9 @@ def main():
     for l in ours:
         if l["k"] == "refused":
             print(f"the app couldn't open the camera: {l['why']}")
-    summary(theirs, [l for l in ours if l["k"] == "second"])
+    summary(theirs, [l for l in ours if l["k"] == "second"], SETTLE / o.speed)
+    if o.signs:
+        told(ours)
 
 
 if __name__ == "__main__":

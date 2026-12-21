@@ -113,7 +113,7 @@ impl Drop for Before {
 pub struct Direct {
     /// The first field, so that it goes right after `drop` has stopped the
     /// stream. None when nothing was set.
-    _before: Option<Before>,
+    before: Option<Before>,
     device: u32,
     stream: u32,
     _queue: CFRetained<CMSimpleQueue>,
@@ -187,6 +187,24 @@ fn wanted(stream: u32, size: (u32, u32)) -> Result<CFRetained<CMFormatDescriptio
         .ok_or_else(|| format!("the camera has no NV12 at {}x{}", size.0, size.1))
 }
 
+/// Sets the stream to what's wanted, and says what that is.
+fn settle(stream: u32, want: Want) -> Result<(CFRetained<CMFormatDescription>, f64), String> {
+    let f = wanted(stream, want.size)?;
+    let mut rates = [0f64; 64];
+    set_format(stream, &f)?;
+    let n = get(stream, RATES, &mut rates).unwrap_or(0) / size_of::<f64>();
+    // The slowest rate that is fast enough; the pace thins out the rest.
+    let least = want.camera_fps.unwrap_or(0.0).max(want.fps);
+    let fps = rates[..n]
+        .iter()
+        .copied()
+        .filter(|r| *r >= least - 0.01)
+        .min_by(f64::total_cmp)
+        .ok_or("the camera is too slow")?;
+    check(set(stream, RATE, &[fps]), "the rate")?;
+    Ok((f, fps))
+}
+
 impl Direct {
     pub fn open(cam: &Listed, want: Want) -> Result<Self, String> {
         if access()? != Access::Allowed {
@@ -204,25 +222,43 @@ impl Direct {
             let fps = rate(stream).ok_or("the camera has no rate")?;
             return Self::start(device, stream, &f, fps, want, None);
         }
-        let f = wanted(stream, want.size)?;
+        // Looked for first: a camera without it is left as it is.
+        wanted(stream, want.size)?;
         let before = Before {
             stream,
             format: format(stream),
             rate: rate(stream),
         };
-        let mut rates = [0f64; 64];
-        set_format(stream, &f)?;
-        let n = get(stream, RATES, &mut rates).unwrap_or(0) / size_of::<f64>();
-        // The slowest rate that is fast enough; the pace thins out the rest.
-        let least = want.camera_fps.unwrap_or(0.0).max(want.fps);
-        let fps = rates[..n]
-            .iter()
-            .copied()
-            .filter(|r| *r >= least - 0.01)
-            .min_by(f64::total_cmp)
-            .ok_or("the camera is too slow")?;
-        check(set(stream, RATE, &[fps]), "the rate")?;
+        let (f, fps) = settle(stream, want)?;
         Self::start(device, stream, &f, fps, want, Some(before))
+    }
+
+    /// Sets the camera to `want` while it runs, as Hootkey would once it's
+    /// alone with it again.
+    pub fn set(&mut self, want: Want) -> Result<(), String> {
+        // Opened on another app's setting: what it left is put back on
+        // close, as Hootkey would.
+        if self.before.is_none() {
+            self.before = Some(Before {
+                stream: self.stream,
+                format: format(self.stream),
+                rate: rate(self.stream),
+            });
+        }
+        let (_, fps) = settle(self.stream, want)?;
+        *self
+            .shared
+            .pace
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Pace::new(want.fps, fps);
+        Ok(())
+    }
+
+    /// Closing won't put the old settings back.
+    pub fn leave(&mut self) {
+        if let Some(b) = &mut self.before {
+            (b.format, b.rate) = (None, None);
+        }
     }
 
     /// Starts the stream, as `f` and `fps` say that it's set.
@@ -253,7 +289,7 @@ impl Direct {
         };
         shared.queue.store(q, Ordering::Release);
         let mut out = Self {
-            _before: before,
+            before,
             device,
             stream,
             _queue: queue,
