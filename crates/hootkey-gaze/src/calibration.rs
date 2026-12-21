@@ -96,16 +96,18 @@ pub struct CalibratedMonitor {
     /// The monitor's stable device ID: display numbers don't outlive a
     /// change of display configuration, and the calibration must.
     pub device: String,
-    /// Its rectangle in the desktop's coordinates.
+    /// Its place in the desktop's coordinates (pixels on Windows, points on
+    /// the Mac), and its size in pixels.
     pub x: i32,
     pub y: i32,
     pub width: u32,
     pub height: u32,
 }
 
-/// A monitor as a calibration records it (D-067): its stable device ID and
-/// its rectangle in the desktop's pixels. Calibrating and checking a
-/// calibration both make them here, so they match.
+/// A monitor as a calibration records it (D-067): its stable device ID, its
+/// place in the desktop's coordinates and its size in pixels, which on the
+/// Mac are two different units. Calibrating and checking a calibration both
+/// make them here, so they match.
 pub fn calibrated_monitor(device: String, m: &Monitor) -> CalibratedMonitor {
     CalibratedMonitor {
         device,

@@ -1,14 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Calibrating the camera (M4's step 6), from the tray's "Calibrate
-//! camera". The gaze thread reads the camera for it whether gaze is on or
-//! not, and [`Flow`] says which dot is up. The dots are drawn on the hint
-//! overlays, so no window is made and none takes focus, and the keyboard is
-//! grabbed as for hints: Esc cancels, and other keys go nowhere.
-//!
-//! At the end the report is drawn on the primary monitor and logged, and a
-//! calibration that fits is saved to `gaze.json` beside the config. Any key
-//! or a click closes the report; it goes by itself after
-//! [`NOTE_FOR_MS`].
+//! camera": Windows' part. What both apps say and decide is in
+//! [`crate::calibration`]; the tray, the timers, the beeps and the hook are
+//! here.
 //!
 //! When the camera or the monitors change, a saved calibration no longer
 //! fits: while gaze is on, the tray asks for another ([`ask_again`]).
@@ -17,70 +11,40 @@
 //!
 //! Calibration needs hints running: it draws on their overlays and grabs
 //! the keyboard through their hook. A pause, the lock, new displays or a
-//! full-screen app in front end it. Its samples are for the dots drawn:
-//! each dot's time starts when its overlay says it was drawn, a dot that
-//! can't be drawn ends it, and the displays are read again before it is
-//! saved.
+//! full-screen app in front end it, and so does a lost GPU device.
 
 #![forbid(unsafe_code)]
 
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::channel;
 use std::thread;
 
-use hootkey_core::{Monitor, MonitorId, PhysicalKey, Timestamp};
+use hootkey_core::{Monitor, Timestamp};
 use hootkey_gaze::win::monitor_device;
-use hootkey_gaze::{
-    Calibration, CalibrationEvent, Change, Check, Finished, Flow, FlowTiming, Sound, View,
-    calibrated_monitors,
-};
+use hootkey_gaze::{Calibration, Change, Check, Flow, FlowTiming, Sound, calibrated_monitors};
 use hootkey_input::{HookEvent, KeyboardGrab};
 use hootkey_overlay::OverlayRenderer;
 use hootkey_overlay::win::monitors;
 
 use super::{App, DISPLAY_MESSAGES, TIMER_CALIBRATE, TIMER_NOTE, TIMER_NOTE_DRAWN, sys};
+use crate::calibration::{
+    self, Dots, End, Input, NOTE_DRAWN_MS, NOTE_FOR_MS, TICK_MS, note_monitor, report_note,
+    stopped_note,
+};
 use crate::exits;
 use crate::invokes::Ending;
 
-/// How often the flow is looked at while the dots are up.
-pub const TICK_MS: u32 = 50;
-/// How long a note or the report stays up, unless a key closes it.
-pub const NOTE_FOR_MS: u32 = 30_000;
-/// How long a note has to be drawn, as a dot has: the keyboard waits on it.
-pub const NOTE_DRAWN_MS: u32 = 3_000;
-
-/// The last line of every note.
-const CLOSE: &str = "Any key closes this.";
-
 /// Calibrating, or its note on screen.
-pub enum Calibrate {
-    /// Boxed: the flow holds every dot's samples.
-    Dots(Box<Dots>),
-    /// A note or the report, until a key, a click or [`NOTE_FOR_MS`].
-    Note,
-}
+pub type Calibrate = calibration::Calibrate<Start>;
 
-/// The dots, while they are up.
-pub struct Dots {
-    flow: Flow,
-    events: Receiver<CalibrationEvent>,
-    /// The dot last sent to the overlay, so only a change is sent.
-    sent: Option<View>,
+/// What Windows changes that the dots look at.
+pub struct Start {
     /// [`DISPLAY_MESSAGES`] at the start: a display change since, even one
     /// undone before Hootkey looked, means nothing is saved.
     displays: u64,
     /// The overlays' [`WinOverlay::losses`](hootkey_overlay::win::WinOverlay::losses)
     /// at the start: another since means a dot went, and the dots stop.
     losses: u64,
-}
-
-/// The monitor a note goes on: the primary, or the first.
-fn note_monitor(monitors: &[Monitor]) -> Option<MonitorId> {
-    monitors
-        .iter()
-        .find(|m| m.primary)
-        .or(monitors.first())
-        .map(|m| m.id)
 }
 
 /// The tone for a sound: higher for the samples' start, as Spike N's
@@ -102,26 +66,6 @@ pub fn ask_again(check: &Check) -> Option<String> {
         Check::Unusable(_) => "gaze.json can't be used",
     };
     Some(format!("calibrate the camera again: {why}"))
-}
-
-/// The report's note: whether it was saved, what [`Finished::lines`] says,
-/// and how to close it.
-pub fn report_note(finished: &Finished, saved: &Result<(), String>) -> String {
-    let head = match (&finished.report, saved) {
-        (Err(_), _) => "Not calibrated: try again from the tray.".to_owned(),
-        (Ok(_), Ok(())) => "Calibrated and saved.".to_owned(),
-        (Ok(_), Err(why)) => format!("Calibrated, but not saved: {why}."),
-    };
-    std::iter::once(head)
-        .chain(finished.lines())
-        .chain(std::iter::once(CLOSE.to_owned()))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// A note that calibration couldn't start or go on.
-pub fn stopped_note(why: &str) -> String {
-    format!("Calibration stopped: {why}.\n{CLOSE}")
 }
 
 impl App {
@@ -192,16 +136,14 @@ impl App {
         self.grab(true);
         let names: Vec<u32> = flow.monitors().iter().map(|m| m.id.0).collect();
         tracing::info!(monitors = ?names, dots = flow.dots(), "gaze: calibrating");
-        self.calibrate = Some(Calibrate::Dots(Box::new(Dots {
-            flow,
-            events,
-            sent: None,
+        let start = Start {
             displays: DISPLAY_MESSAGES.load(Ordering::SeqCst),
             losses: self
                 .running
                 .as_ref()
                 .map_or(0, |r| r.engine.parts().overlay.losses()),
-        })));
+        };
+        self.calibrate = Some(Calibrate::Dots(Box::new(Dots::new(flow, events, start))));
         self.calibration_tick();
         self.show_state();
     }
@@ -222,50 +164,19 @@ impl App {
         // drawn it again since: samples in between would be for a dot that
         // wasn't there. Seen here before the dots can end, as they do only
         // some time after the last sample.
-        if r.engine.parts().overlay.losses() != dots.losses {
+        if r.engine.parts().overlay.losses() != dots.start.losses {
             self.fail_calibration("the graphics card was reset during it");
             return;
         }
-        // Whether the dot is up yet, before the frames read since: those
-        // read after it was drawn then count for it.
-        if let Some(View::Dot { monitor, at, .. }) = &dots.sent
-            && let Some(drawn) = r.engine.parts_mut().overlay.target_drawn(*monitor, *at)
-        {
-            dots.flow.drawn(drawn);
-        }
-        for e in dots.events.try_iter() {
-            dots.flow.event(e);
-        }
-        let tick = dots.flow.tick(now);
+        let tick = dots.tick(&mut r.engine.parts_mut().overlay, now);
         if let Some(s) = tick.sound {
             let (hz, ms) = tone(s);
             sys::beep(hz, ms);
         }
-        match tick.view {
-            View::Dot {
-                monitor,
-                at,
-                ref caption,
-            } => {
-                if dots.sent.as_ref() == Some(&tick.view) {
-                    return;
-                }
-                let moved = !matches!(
-                    dots.sent,
-                    Some(View::Dot { monitor: m, .. }) if m == monitor
-                );
-                let overlay = &mut r.engine.parts_mut().overlay;
-                if moved {
-                    overlay.hide_all();
-                }
-                match overlay.show_target(monitor, at, caption) {
-                    Ok(()) => dots.sent = Some(tick.view),
-                    // The samples would be for a dot that isn't there.
-                    Err(e) => self.fail_calibration(&format!("the dot couldn't be drawn: {e}")),
-                }
-            }
-            View::Done => self.finish_calibration(),
-            View::Failed(why) => self.fail_calibration(&why),
+        match tick.end {
+            None => {}
+            Some(End::Done) => self.finish_calibration(),
+            Some(End::Failed(why)) => self.fail_calibration(&why),
         }
     }
 
@@ -279,22 +190,19 @@ impl App {
 
     /// Every dot is done: the report, and the file if it fits.
     fn finish_calibration(&mut self) {
-        let Some(Calibrate::Dots(mut dots)) = self.calibrate.take() else {
+        let Some(Calibrate::Dots(dots)) = self.calibrate.take() else {
             return;
         };
-        // Ended, the gaze thread sends nothing more: events go out under the
-        // control's lock. So a loss sent since the last tick is here now,
-        // and the flow then refuses to finish.
+        // Ended, the gaze thread sends nothing more, and the dots read what
+        // it sent last.
         self.stop_dots();
-        for e in dots.events.try_iter() {
-            dots.flow.event(e);
-        }
         // The keyboard stays grabbed through the save and the report: let
         // go between them, a key held across the save would reach the app
         // in front, and the report's grab would then swallow its release,
         // leaving it down there.
-        let ids: Vec<u32> = dots.flow.monitors().iter().map(|m| m.id.0).collect();
-        let finished = match dots.flow.finish(exits::unix_ms()) {
+        let ids = dots.monitor_ids();
+        let displays = dots.start.displays;
+        let finished = match dots.finish(exits::unix_ms()) {
             Ok(f) => f,
             Err(why) => {
                 tracing::warn!("gaze: calibration stopped: {why}");
@@ -302,28 +210,14 @@ impl App {
                 return;
             }
         };
-        let saved = match &finished.report {
-            // A display change is handled 500 ms late, so the dots can end
-            // first: their samples may be for monitors that have moved. One
-            // undone within those 500 ms is never handled, so any change
-            // Windows sent counts, not only one still there.
-            Ok(_)
-                if DISPLAY_MESSAGES.load(Ordering::SeqCst) != dots.displays
-                    || !displays_unchanged(&finished.calibration) =>
-            {
-                Err("the displays changed during it".to_owned())
-            }
-            Ok(_) => {
-                let path = self.paths.gaze();
-                finished
-                    .calibration
-                    .save(&path)
-                    .map(|()| tracing::info!("gaze: calibration saved to {}", path.display()))
-                    .map_err(|e| e.to_string())
-            }
-            Err(e) => Err(e.to_string()),
-        };
-        log_report(&finished, &ids, &saved);
+        // A display change is handled 500 ms late, so the dots can end
+        // first: their samples may be for monitors that have moved. One
+        // undone within those 500 ms is never handled, so any change
+        // Windows sent counts, not only one still there.
+        let saved = calibration::save(&finished, &self.paths.gaze(), |c| {
+            DISPLAY_MESSAGES.load(Ordering::SeqCst) == displays && displays_unchanged(c)
+        });
+        calibration::log_report(&finished, &ids, &saved);
         if saved.is_ok() {
             if let Some(g) = &self.gaze {
                 g.control().reload_calibration();
@@ -369,15 +263,7 @@ impl App {
         let fullscreen = r.fullscreen.is_some();
         let primary = note_monitor(r.engine.monitors());
         let overlay = &mut r.engine.parts_mut().overlay;
-        overlay.hide_all();
-        let mut shown = if fullscreen {
-            Err("not shown, as a full-screen app is in front".to_owned())
-        } else {
-            primary.map_or_else(
-                || Err("there is no monitor".to_owned()),
-                |m| overlay.show_note(m, text).map_err(|e| e.to_string()),
-            )
-        };
+        let mut shown = calibration::show_note(overlay, primary, text, fullscreen);
         for (timer, ms) in [(TIMER_NOTE, NOTE_FOR_MS), (TIMER_NOTE_DRAWN, NOTE_DRAWN_MS)] {
             if shown.is_ok() {
                 shown = self
@@ -459,22 +345,14 @@ impl App {
     /// A hook event while calibrating or its note is up: true if it was
     /// calibration's, so hints don't see it.
     pub(super) fn calibration_input(&mut self, e: HookEvent) -> bool {
-        match (&self.calibrate, e) {
-            (None, _) => false,
-            (Some(Calibrate::Dots(_)), HookEvent::Key(k))
-                if k.down && k.key == PhysicalKey::Escape =>
-            {
-                self.cancel_calibration("Esc");
+        match calibration::input(self.calibrate.as_ref(), &e) {
+            Input::NotOurs => false,
+            Input::Swallowed => true,
+            Input::Cancel(why) => {
+                self.cancel_calibration(why);
                 true
             }
-            (Some(Calibrate::Dots(_)), HookEvent::Hotkey { .. }) => {
-                self.cancel_calibration("the hotkey");
-                true
-            }
-            // Other keys go nowhere; the mouse goes on to apps as ever.
-            (Some(Calibrate::Dots(_)), _) => true,
-            (Some(Calibrate::Note), HookEvent::Key(k)) if !k.down => true,
-            (Some(Calibrate::Note), _) => {
+            Input::CloseNote => {
                 self.close_calibration_note();
                 true
             }
@@ -547,118 +425,9 @@ fn displays_unchanged(c: &Calibration) -> bool {
         .is_some_and(|now| c.same_setup(&c.camera, &now))
 }
 
-/// The report in the log: counts and numbers only.
-fn log_report(finished: &Finished, ids: &[u32], saved: &Result<(), String>) {
-    let id = |i: usize| ids.get(i).copied().unwrap_or(0);
-    match &finished.report {
-        Ok(r) => {
-            for p in &r.points {
-                tracing::info!(
-                    monitor = id(p.monitor),
-                    at = ?p.at,
-                    frames = p.frames,
-                    found = p.found,
-                    right = p.right,
-                    weak = p.weak(),
-                    "gaze: a calibration dot"
-                );
-            }
-            let closest = r.closest.map(|s| {
-                let d = (s.distance * 100.0).round() / 100.0;
-                (id(s.a), id(s.b), d, format!("{:?}", s.verdict()))
-            });
-            tracing::info!(
-                ?closest,
-                saved = saved.is_ok(),
-                "gaze: calibrated: the closest two monitors, their separation and its verdict"
-            );
-        }
-        Err(e) => tracing::warn!("gaze: not calibrated: {e}"),
-    }
-    for line in finished.lines() {
-        tracing::info!("gaze: {line}");
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use hootkey_core::{GlobalPoint, MonitorId};
-    use hootkey_gaze::{Angles, FacePoints, Pose};
-
     use super::*;
-
-    fn monitor(id: u32, x: f64) -> (Monitor, String) {
-        let m = Monitor {
-            id: MonitorId(id),
-            name: format!(r"\\.\DISPLAY{id}"),
-            size_px: (2560, 1440),
-            scale: 1.0,
-            origin: GlobalPoint::new(x, 0.0),
-            px_per_global: 1.0,
-            primary: x == 0.0,
-        };
-        (m, format!("dev-{id}"))
-    }
-
-    /// A flow run through with the head at each monitor's yaw, or with no
-    /// face at the second monitor if `blind`.
-    fn finished(blind: bool) -> Finished {
-        let ms = 1_000_000;
-        let mut f = Flow::new(
-            &[monitor(6, 0.0), monitor(5, 2560.0)],
-            Timestamp(0),
-            FlowTiming::DEFAULT,
-        )
-        .unwrap();
-        f.event(CalibrationEvent::Opened {
-            camera: "cam".into(),
-            name: "C920".into(),
-            face_points: FacePoints::Facemap,
-        });
-        for k in 0..90u64 {
-            let at = Timestamp(k * 200 * ms);
-            let second = k >= 45;
-            let yaw = if second { -30.0 } else { 0.0 };
-            let pose = (!(blind && second)).then(|| {
-                Pose::new(
-                    Angles {
-                        yaw: yaw + (k % 3) as f64,
-                        pitch: 0.0,
-                        roll: 0.0,
-                    },
-                    [0.0, 0.0, 650.0],
-                )
-            });
-            f.event(CalibrationEvent::Frame { at, pose });
-            f.tick(at);
-            f.drawn(at);
-        }
-        f.finish(1).unwrap()
-    }
-
-    #[test]
-    fn the_report_note_says_whether_it_was_saved() {
-        let done = finished(false);
-        let note = report_note(&done, &Ok(()));
-        let lines: Vec<&str> = note.lines().collect();
-        assert_eq!(lines[0], "Calibrated and saved.");
-        assert!(lines[1].starts_with("Separation "), "{note}");
-        assert_eq!(lines.last(), Some(&CLOSE));
-        let note = report_note(&done, &Err("access denied".into()));
-        assert!(note.starts_with("Calibrated, but not saved: access denied.\n"));
-    }
-
-    #[test]
-    fn a_calibration_without_a_face_isnt_saved() {
-        let done = finished(true);
-        let note = report_note(&done, &Err("monitor 1 has no samples".into()));
-        assert_eq!(
-            note,
-            "Not calibrated: try again from the tray.\n\
-             No face was found at the right monitor's dots.\n\
-             Any key closes this."
-        );
-    }
 
     #[test]
     fn the_tray_asks_again_only_when_something_changed() {
@@ -688,13 +457,5 @@ mod tests {
     #[test]
     fn the_samples_start_higher_than_they_end() {
         assert!(tone(Sound::Start).0 > tone(Sound::End).0);
-    }
-
-    #[test]
-    fn a_stopped_note_says_why_and_how_to_close_it() {
-        assert_eq!(
-            stopped_note("the camera gave no frame in 10 s"),
-            "Calibration stopped: the camera gave no frame in 10 s.\nAny key closes this."
-        );
     }
 }

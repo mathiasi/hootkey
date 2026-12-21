@@ -41,7 +41,8 @@ const ENDED: i32 = 3;
 #[derive(Clone, Debug)]
 pub struct Watching {
     pub grab: GrabRelease,
-    /// Whether hints are up ([`hootkey_overlay::mac::MacOverlay::shown`]).
+    /// Whether hints, or calibration's dot or note, are up
+    /// ([`hootkey_overlay::mac::MacOverlay::shown`]).
     pub shown: Arc<AtomicBool>,
 }
 

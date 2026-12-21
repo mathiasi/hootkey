@@ -13,6 +13,7 @@ pub mod mock;
 // Platform-free, so that it is tested everywhere.
 #[cfg(any(test, windows))]
 mod recovery;
+mod target;
 #[cfg(windows)]
 pub mod win;
 
@@ -151,8 +152,7 @@ pub trait OverlayRenderer {
     /// Calibration (M4): a dot to look at on `monitor`, at `at` in its
     /// pixels, with `caption` under it, in place of whatever that overlay
     /// showed. As with hints, no window is made and none takes focus.
-    /// Refused by a backend that can't draw one yet: the Mac's, until its
-    /// part of M4.
+    /// Refused by a backend that can't draw one.
     fn show_target(
         &mut self,
         monitor: MonitorId,
@@ -271,7 +271,7 @@ mod tests {
         );
     }
 
-    /// Hints only, as the Mac's overlay is until its part of M4.
+    /// Hints only, as the Mac's overlay was until its part of M4.
     struct HintsOnly;
 
     impl OverlayRenderer for HintsOnly {

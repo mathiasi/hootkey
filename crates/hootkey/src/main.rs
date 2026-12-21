@@ -21,6 +21,9 @@
 //! `report` it borrows the console of the terminal it was started from.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+// Calibrating the camera, as both apps do it, and tested everywhere.
+#[cfg(any(windows, target_os = "macos", test))]
+mod calibration;
 // Only the apps on Windows and the Mac read the config and write invoke
 // lines; Linux has none yet.
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]

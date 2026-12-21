@@ -32,6 +32,11 @@
 //! a lock and the displays' sleep come as notifications ([`power`]),
 //! full-screen apps and the time since the last input are looked at once a
 //! second, and "Pause vision" is in the menu.
+//!
+//! "Calibrate camera" in the menu calibrates the camera for gaze on the
+//! hints' panels, with the gaze thread ([`calibrate`]).
+
+mod calibrate;
 
 use std::cell::RefCell;
 use std::path::Path;
@@ -52,7 +57,7 @@ use hootkey_core::{GlobalPoint, Monitor, MonitorId, Scale, Timestamp};
 use hootkey_engine::power::{PowerInputs, VisionMode};
 use hootkey_engine::vision::{Options as VisionOptions, Params as VisionParams, Vision};
 use hootkey_engine::{Action, Engine, InvokeStats, Outcome, Parts};
-use hootkey_gaze::NoGaze;
+use hootkey_gaze::{Gaze, NoGaze};
 use hootkey_input::mac::{
     Access, ClickSeen, ClickWatch, GrabRelease, MacInjector, MacKeyboard, MacLayout, TapState,
     accessibility, secure_input,
@@ -67,6 +72,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::NSPoint;
 
+use self::calibrate::{Asking, Calibrate};
 use super::access::{AccessWindow, Answer};
 use super::clicks::{self, Checks};
 use super::displays::{SETTLE, Settle, Watch};
@@ -255,6 +261,15 @@ struct App {
     instance_held: bool,
     /// Restarts for a worker that panicked.
     restarts: Restarts,
+    /// Calibrating the camera, or its note on screen.
+    calibrate: Option<Calibrate>,
+    /// Counts calibration's changes: a timer set before the last one does
+    /// nothing.
+    calibration_n: u64,
+    /// The gaze thread, from the first calibration on.
+    gaze: Option<Gaze>,
+    /// macOS is asking the user for the camera.
+    asking_camera: Option<Asking>,
 }
 
 /// Logs what was done with each remap of Caps Lock left over. Says whether
@@ -338,7 +353,10 @@ impl App {
             });
         };
         match MenuBar::new(commands, self.state) {
-            Ok(menu) => self.menu = Some(menu),
+            Ok(menu) => {
+                self.menu = Some(menu);
+                self.show_calibrate();
+            }
             Err(e) => {
                 tracing::error!("couldn't create the menu bar item: {e}");
                 self.quit("couldn't create the menu bar item");
@@ -507,6 +525,7 @@ impl App {
         match built {
             Ok(r) => {
                 self.running = Some(r);
+                self.show_calibrate();
                 self.apply_power(false);
                 self.set_state(State {
                     failed: false,
@@ -660,6 +679,8 @@ impl App {
     /// Stops the hints, ending an invoke that is up, and gives back the
     /// provider to keep or end.
     fn stop(&mut self) -> Option<Arc<MacA11y>> {
+        // Its dots and grab are the engine's.
+        self.cancel_calibration("hints stopped");
         self.log_tap();
         let stopped = self
             .running
@@ -674,6 +695,7 @@ impl App {
         // streams tell.
         self.follow_indicator();
         let r = self.running.take()?;
+        self.show_calibrate();
         // The panels and the tap go with the engine.
         drop(r.engine);
         drop(r.measure);
@@ -725,6 +747,13 @@ impl App {
         }
         self.power = power;
         log_power(power);
+        // The camera closes for both, so the dots would wait for nothing.
+        if power.locked {
+            self.cancel_calibration("the screen was locked");
+        } else if power.asleep {
+            self.cancel_calibration("the displays went to sleep");
+        }
+        self.feed_gaze();
         self.apply_power(false);
     }
 
@@ -746,6 +775,9 @@ impl App {
             None => tracing::info!("no full-screen app in front any more"),
         }
         r.fullscreen = now.map(|m| (m, Timestamp::now()));
+        if now.is_some() {
+            self.cancel_calibration("a full-screen app came to the front");
+        }
     }
 
     /// The menu's "Pause vision".
@@ -807,6 +839,9 @@ impl App {
     fn hook_event(&mut self, e: HookEvent) {
         // Each is the user's doing.
         self.used = Some(Timestamp::now());
+        if self.calibration_input(e) {
+            return;
+        }
         // Capture opens before the invoke where it was parked. Its first
         // image comes after this invoke's deadline, so it is the next one
         // that has it.
@@ -879,13 +914,19 @@ impl App {
         }
     }
 
-    /// Hints are up, but the keyboard isn't grabbed: the watchdog released
-    /// it while the main thread hung, Accessibility went, or the tap's
-    /// callback panicked. Keys reach the apps again, so the hints go too.
+    /// Hints or a calibration are up, but the keyboard isn't grabbed: the
+    /// watchdog released it while the main thread hung, Accessibility went,
+    /// or the tap's callback panicked. Keys reach the apps again, so the
+    /// hints go too, and the calibration ends, as Esc would no longer reach
+    /// it.
     fn released(&mut self) {
-        if self.running.as_ref().is_some_and(|r| !r.grab.is_grabbed())
-            && self.take_down(Ending::Released)
-        {
+        let released = self.running.as_ref().is_some_and(|r| !r.grab.is_grabbed());
+        // Only calibration's dots or note: this runs every second, and an
+        // open question about the camera has no grab to lose.
+        if released && self.calibrate.is_some() {
+            self.cancel_calibration("the keyboard was let go");
+        }
+        if released && self.take_down(Ending::Released) {
             tracing::warn!("the keyboard was released with hints up; they're taken down");
         }
     }
@@ -1109,6 +1150,8 @@ impl App {
         self.follow_window();
         self.check_fullscreen();
         self.apply_power(false);
+        self.feed_gaze();
+        self.show_calibrate();
         self.ticks += 1;
         if self.ticks.is_multiple_of(60) {
             self.minute();
@@ -1136,8 +1179,14 @@ impl App {
         }
         // A restart would take them down, and the rest of a label would go to
         // the app in front. The grab says it from the hotkey on, before the
-        // engine has heard of the press. The next minute does it.
-        if r.engine.is_showing() || r.grab.is_grabbed() {
+        // engine has heard of the press. It would also end calibration, or
+        // the dots that macOS's question about the camera is to start. The
+        // next minute does it.
+        if r.engine.is_showing()
+            || r.grab.is_grabbed()
+            || self.calibrate.is_some()
+            || self.asking_camera == Some(Asking::ForDots)
+        {
             return;
         }
         match self.restarts.panicked(Instant::now()) {
@@ -1230,6 +1279,7 @@ impl App {
                 self.apply_power(false);
                 self.show_vision();
             }
+            Command::Calibrate => self.calibrate_from_menu(),
             Command::OpenConfig => open(&self.paths.config, true),
             Command::ReloadConfig => {
                 let (settings, notes) = config::load(&self.paths.config);
@@ -1238,6 +1288,8 @@ impl App {
                 if settings.log != self.settings.log {
                     tracing::info!("the log setting applies from the next start");
                 }
+                // The next calibration starts a thread for the new camera.
+                let camera_changed = settings.camera != self.settings.camera;
                 self.settings = settings;
                 tracing::info!("config reloaded");
                 self.show_vision();
@@ -1248,6 +1300,9 @@ impl App {
                     ..self.state
                 });
                 self.restart();
+                if camera_changed {
+                    self.drop_gaze();
+                }
             }
             Command::OpenLogs => open(&self.paths.logs, false),
             Command::SaveHints => {
@@ -1504,6 +1559,10 @@ pub fn run(measure: bool) -> ExitCode {
         caps_guard: None,
         instance_held,
         restarts: Restarts::default(),
+        calibrate: None,
+        calibration_n: 0,
+        gaze: None,
+        asking_camera: None,
     };
     APP.with(|a| *a.borrow_mut() = Some(app));
 
@@ -1537,6 +1596,7 @@ pub fn run(measure: bool) -> ExitCode {
         }
         // The tap and the panels go, then the item in the menu bar.
         app.shut();
+        app.drop_gaze();
         app.join_stopping();
         if let Some(guard) = app.caps_guard.take() {
             guard.end();

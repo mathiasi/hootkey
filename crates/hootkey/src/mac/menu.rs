@@ -27,6 +27,8 @@ pub enum Command {
     TogglePause,
     /// The vision item was clicked; its check mark says which way.
     ToggleVision,
+    /// "Calibrate camera" (M4 step 11).
+    Calibrate,
     OpenConfig,
     ReloadConfig,
     OpenLogs,
@@ -125,6 +127,9 @@ pub struct MenuBar {
     menu: Menu,
     pause: CheckMenuItem,
     vision: CheckMenuItem,
+    /// "Calibrate camera", greyed while it can't start.
+    calibrate: MenuItem,
+    calibrate_enabled: bool,
     save: CheckMenuItem,
     access: MenuItem,
     recording: MenuItem,
@@ -157,6 +162,7 @@ impl MenuBar {
     ) -> Result<Self, String> {
         let pause = CheckMenuItem::new("Pause hints", true, false, None);
         let vision = CheckMenuItem::new("Pause vision", true, false, None);
+        let calibrate = MenuItem::new("Calibrate camera", true, None);
         let open_config = MenuItem::new("Open config file", true, None);
         let reload = MenuItem::new("Reload config", true, None);
         let open_logs = MenuItem::new("Open log folder", true, None);
@@ -168,6 +174,7 @@ impl MenuBar {
         menu.append_items(&[
             &pause,
             &vision,
+            &calibrate,
             &PredefinedMenuItem::separator(),
             &open_config,
             &reload,
@@ -181,6 +188,7 @@ impl MenuBar {
         let ids = [
             (pause.id().clone(), Command::TogglePause),
             (vision.id().clone(), Command::ToggleVision),
+            (calibrate.id().clone(), Command::Calibrate),
             (open_config.id().clone(), Command::OpenConfig),
             (reload.id().clone(), Command::ReloadConfig),
             (open_logs.id().clone(), Command::OpenLogs),
@@ -208,6 +216,8 @@ impl MenuBar {
             menu,
             pause,
             vision,
+            calibrate,
+            calibrate_enabled: true,
             save,
             access,
             recording,
@@ -249,6 +259,16 @@ impl MenuBar {
     /// click ticks or unticks it by itself, so this follows each.
     pub fn show_saving(&self, on: bool) {
         self.save.set_checked(on);
+    }
+
+    /// Greys "Calibrate camera" while it can't start: without hints or
+    /// while its dots are up, as Windows' tray does, and while macOS asks
+    /// for the camera.
+    pub fn show_calibrate(&mut self, enabled: bool) {
+        if enabled != self.calibrate_enabled {
+            self.calibrate.set_enabled(enabled);
+            self.calibrate_enabled = enabled;
+        }
     }
 
     /// Takes the lines that are there out, and puts `lines` at the top with

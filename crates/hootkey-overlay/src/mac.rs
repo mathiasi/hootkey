@@ -18,7 +18,15 @@
 //!
 //! [`MacOverlay::shown`] tells another thread whether hints are up, for the
 //! app's watchdog: a hung main thread must not leave labels on screen
-//! (D-031).
+//! (D-031). Calibration's dots and notes count as hints there.
+//!
+//! Calibration (M4) draws on the same panels: a dot with a caption under
+//! it, or a note at the middle of the display, sized and placed as on
+//! Windows ([`crate::target`]). The dot and the caption's panel are layers
+//! of their own, made when the first is shown; the text is one image, laid
+//! out by Core Text, made at each show. As with hints, a show is handed to
+//! the window server before it returns, so the time it was drawn is known
+//! at once.
 //!
 //! Sizes in [`Hint`] are monitor-local pixels (D-001); layers are in points,
 //! a pixel being `1 / scale` of one.
@@ -34,7 +42,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 
-use hootkey_core::{GlobalPoint, Label, Monitor, MonitorId, PhysicalKey, Timestamp};
+use hootkey_core::{GlobalPoint, Label, Monitor, MonitorId, PhysicalKey, Point, Timestamp};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly};
@@ -43,20 +51,21 @@ use objc2_app_kit::{
     NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_core_foundation::{
-    CFAttributedString, CFData, CFDictionary, CFRetained, CFString, CFType, CGFloat, CGPoint,
-    CGRect, CGSize,
+    CFAttributedString, CFData, CFDictionary, CFIndex, CFRange, CFRetained, CFString, CFType,
+    CGFloat, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGColor, CGColorSpace, CGContext, CGImage,
     CGImageAlphaInfo, CGPath,
 };
 use objc2_core_text::{
-    CTFont, CTFontManagerCreateFontDescriptorFromData, CTFontUIFontType, CTLine,
+    CTFont, CTFontManagerCreateFontDescriptorFromData, CTFontUIFontType, CTFramesetter, CTLine,
     kCTFontAttributeName, kCTForegroundColorAttributeName,
 };
 use objc2_foundation::{NSNumber, NSString};
 use objc2_quartz_core::{CALayer, CATransaction};
 
+use crate::target::{TargetSizes, caption_origin, wrap_width};
 use crate::{
     Hint, LabelFont, NUNITO_EXTRA_BOLD, OverlayError, OverlayRenderer, Presented, SHADOW_BLUR,
     SHADOW_OFFSET, Style, label_origin,
@@ -154,25 +163,111 @@ struct Glyphs {
     made: HashMap<char, Glyph>,
 }
 
+/// The labels' typeface at `size` pixels.
+fn font(kind: LabelFont, size: CGFloat) -> Result<CFRetained<CTFont>, OverlayError> {
+    Ok(match kind {
+        // SAFETY: a UI font of a fixed kind and size, with no language.
+        LabelFont::System => unsafe {
+            CTFont::new_ui_font_for_language(CTFontUIFontType::EmphasizedSystem, size, None)
+        }
+        .ok_or_else(|| OverlayError::Os("no system font".into()))?,
+        LabelFont::Nunito => {
+            let data = CFData::from_static_bytes(NUNITO_EXTRA_BOLD);
+            // SAFETY: the data is a font file, and lives as long as the
+            // program.
+            let descriptor = unsafe { CTFontManagerCreateFontDescriptorFromData(&data) }
+                .ok_or_else(|| OverlayError::Os("Nunito didn't load".into()))?;
+            // SAFETY: no matrix is given.
+            unsafe { CTFont::with_font_descriptor(&descriptor, size, std::ptr::null()) }
+        }
+    })
+}
+
+/// `text` in `font` and `ink`, as a string Core Text lays out.
+fn attributed(font: &CTFont, ink: &CGColor, text: &str) -> Option<CFRetained<CFAttributedString>> {
+    // SAFETY: constants of the framework's.
+    let keys = unsafe { [kCTFontAttributeName, kCTForegroundColorAttributeName] };
+    let font: &CFType = font;
+    let ink: &CFType = ink;
+    let attributes = CFDictionary::<CFString, CFType>::from_slices(&keys, &[font, ink]);
+    let text = CFString::from_str(text);
+    // SAFETY: the attributes are a CTFont and a CGColor under their keys.
+    unsafe { CFAttributedString::new(None, Some(&text), Some(attributes.as_opaque())) }
+}
+
+/// A transparent bitmap of `w` × `h` pixels, drawn by `draw`, as an image.
+/// `draw` must not keep the context: the pixels it draws into go when this
+/// returns.
+fn bitmap(w: usize, h: usize, draw: impl FnOnce(&CGContext)) -> Option<CFRetained<CGImage>> {
+    let mut pixels = vec![0u8; w * h * 4];
+    let space = CGColorSpace::new_device_rgb()?;
+    // SAFETY: the buffer has the size the width, height and row length say,
+    // and outlives the context, which is dropped below.
+    let context = unsafe {
+        CGBitmapContextCreate(
+            pixels.as_mut_ptr().cast::<c_void>(),
+            w,
+            h,
+            8,
+            w * 4,
+            Some(&space),
+            CGImageAlphaInfo::PremultipliedLast.0,
+        )
+    }?;
+    draw(&context);
+    let image = CGBitmapContextCreateImage(Some(&context));
+    drop(context);
+    image
+}
+
+/// `text` in `font` and `ink`, its lines as given and wrapped at `wrap`
+/// pixels, as an image with its width and height in pixels. None if Core
+/// Text couldn't lay all of it out: a caption isn't drawn without its words.
+fn text_image(
+    font: &CTFont,
+    ink: &CGColor,
+    text: &str,
+    wrap: CGFloat,
+) -> Option<(CFRetained<CGImage>, usize, usize)> {
+    let string = attributed(font, ink, text)?;
+    let all = CFRange {
+        location: 0,
+        length: string.length(),
+    };
+    // SAFETY: a live string; no frame attributes, and no fit range asked for.
+    let (framesetter, size) = unsafe {
+        let framesetter = CTFramesetter::with_attributed_string(&string);
+        let constraints = CGSize {
+            width: wrap.max(1.0),
+            height: CGFloat::MAX,
+        };
+        let size = framesetter.suggest_frame_size_with_constraints(
+            all,
+            None,
+            constraints,
+            std::ptr::null_mut(),
+        );
+        (framesetter, size)
+    };
+    let (w, h) = (size.width.ceil().max(1.0), size.height.ceil().max(1.0));
+    // SAFETY: no transform is given.
+    let path = unsafe { CGPath::with_rect(rect(0.0, 0.0, w, h), std::ptr::null()) };
+    // SAFETY: the range is the string's, and there are no frame attributes.
+    let frame = unsafe { framesetter.frame(all, &path, None) };
+    // SAFETY: a plain getter on a live frame.
+    let shown: CFIndex = unsafe { frame.visible_string_range() }.length;
+    if shown < all.length {
+        return None;
+    }
+    let (w, h) = (w as usize, h as usize);
+    // SAFETY: the frame and the context are alive.
+    let image = bitmap(w, h, |context| unsafe { frame.draw(context) })?;
+    Some((image, w, h))
+}
+
 impl Glyphs {
     fn new(style: &Style, scale: f64) -> Result<Self, OverlayError> {
-        let size = f64::from(style.font_size) * scale as CGFloat;
-        let font = match style.font {
-            // SAFETY: a UI font of a fixed kind and size, with no language.
-            LabelFont::System => unsafe {
-                CTFont::new_ui_font_for_language(CTFontUIFontType::EmphasizedSystem, size, None)
-            }
-            .ok_or_else(|| OverlayError::Os("no system font".into()))?,
-            LabelFont::Nunito => {
-                let data = CFData::from_static_bytes(NUNITO_EXTRA_BOLD);
-                // SAFETY: the data is a font file, and lives as long as the
-                // program.
-                let descriptor = unsafe { CTFontManagerCreateFontDescriptorFromData(&data) }
-                    .ok_or_else(|| OverlayError::Os("Nunito didn't load".into()))?;
-                // SAFETY: no matrix is given.
-                unsafe { CTFont::with_font_descriptor(&descriptor, size, std::ptr::null()) }
-            }
-        };
+        let font = font(style.font, f64::from(style.font_size) * scale as CGFloat)?;
         // SAFETY: plain getters on a live font.
         let (ascent, descent) = unsafe { (font.ascent(), font.descent()) };
         Ok(Self {
@@ -209,15 +304,7 @@ impl Glyphs {
 
     /// `c` in `ink` on nothing, and its width in points.
     fn draw(&self, c: char, ink: &CGColor) -> Option<(CFRetained<CGImage>, f64)> {
-        // SAFETY: constants of the framework's.
-        let keys = unsafe { [kCTFontAttributeName, kCTForegroundColorAttributeName] };
-        let font: &CFType = &self.font;
-        let ink: &CFType = ink;
-        let attributes = CFDictionary::<CFString, CFType>::from_slices(&keys, &[font, ink]);
-        let text = CFString::from_str(&c.to_string());
-        // SAFETY: the attributes are a CTFont and a CGColor under their keys.
-        let string =
-            unsafe { CFAttributedString::new(None, Some(&text), Some(attributes.as_opaque())) }?;
+        let string = attributed(&self.font, ink, &c.to_string())?;
         // SAFETY: the string is alive, and no bounds are asked for through
         // pointers.
         let (line, advance) = unsafe {
@@ -231,29 +318,12 @@ impl Glyphs {
         };
         let w = advance.ceil().max(1.0) as usize;
         let h = (self.ascent + self.descent).ceil().max(1.0) as usize;
-        let mut pixels = vec![0u8; w * h * 4];
-        let space = CGColorSpace::new_device_rgb()?;
-        // SAFETY: the buffer has the size the width, height and row length
-        // say, and outlives the context, which is dropped below.
-        let context = unsafe {
-            CGBitmapContextCreate(
-                pixels.as_mut_ptr().cast::<c_void>(),
-                w,
-                h,
-                8,
-                w * 4,
-                Some(&space),
-                CGImageAlphaInfo::PremultipliedLast.0,
-            )
-        }?;
         // SAFETY: the line and the context are alive.
-        unsafe {
-            CGContext::set_text_position(Some(&context), 0.0, self.descent);
-            line.draw(&context);
-        }
-        let image = CGBitmapContextCreateImage(Some(&context));
-        drop(context);
-        Some((image?, w as f64 / self.scale))
+        let image = bitmap(w, h, |context| unsafe {
+            CGContext::set_text_position(Some(context), 0.0, self.descent);
+            line.draw(context);
+        })?;
+        Some((image, w as f64 / self.scale))
     }
 }
 
@@ -266,12 +336,206 @@ struct Slot {
     glyphs: [Retained<CALayer>; Label::MAX_LEN],
 }
 
+/// What calibration shows on a panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shown {
+    /// A dot at this point, in the display's pixels, with its caption.
+    Dot(Point),
+    Note,
+}
+
+/// What a panel shows after `shown` was drawn `now`, and since when: the
+/// same dot, still up, keeps its time, as only its caption is new. A note,
+/// or a dot after anything else, is new.
+fn drawn_since(
+    before: Option<(Shown, Timestamp)>,
+    shown: Shown,
+    now: Timestamp,
+) -> (Shown, Timestamp) {
+    match before {
+        Some((Shown::Dot(was), since)) if shown == Shown::Dot(was) => (shown, since),
+        _ => (shown, now),
+    }
+}
+
+/// A layer filled with `fill`, round if given a size with
+/// [`Target::disc`].
+fn filled(fill: &CGColor) -> Retained<CALayer> {
+    let layer = CALayer::layer();
+    layer.setBackgroundColor(Some(fill));
+    layer
+}
+
+/// Calibration's layers on one panel: the dot with its rings, and the
+/// caption's panel with its text, which is also a note's. Made when the
+/// first is shown, inside the panel's `targets`.
+struct Target {
+    /// In the display's pixels.
+    sizes: TargetSizes,
+    scale: f64,
+    /// The labels' keyline round the dot, if they have one.
+    dot_keyline: Option<Retained<CALayer>>,
+    /// The labels' border colour, a ring wider than the dot.
+    dot_ring: Retained<CALayer>,
+    dot: Retained<CALayer>,
+    pupil: Retained<CALayer>,
+    /// The labels' keyline round the caption's panel, if they have one.
+    keyline: Option<Retained<CALayer>>,
+    /// The caption's panel, with the labels' fill and edge.
+    panel: Retained<CALayer>,
+    text: Retained<CALayer>,
+    /// At the caption's size, in pixels.
+    font: CFRetained<CTFont>,
+    ink: CFRetained<CGColor>,
+}
+
+impl Target {
+    /// The labels' colours made opaque, so that a style with faint labels
+    /// can't hide the dot, as on Windows.
+    fn new(style: &Style, scale: f64, targets: &CALayer) -> Result<Self, OverlayError> {
+        let opaque = |[r, g, b, _]: [f32; 4]| color([r, g, b, 1.0]);
+        let (fill, border, ink) = (opaque(style.fill), opaque(style.border), opaque(style.ink));
+        let sizes = TargetSizes::new(style, scale as f32);
+        // First, so that a font that can't load adds no layers.
+        let font = font(style.font, f64::from(sizes.text))?;
+        let keyline = color(style.keyline);
+        let has_keyline = sizes.keyline > 0.0;
+        let dot_keyline = has_keyline.then(|| filled(&keyline));
+        let (dot_ring, dot, pupil) = (filled(&border), filled(&fill), filled(&ink));
+        let caption_keyline = has_keyline.then(|| {
+            let ring = CALayer::layer();
+            ring.setBorderColor(Some(&keyline));
+            ring.setBorderWidth(f64::from(sizes.keyline) / scale);
+            ring.setCornerRadius(f64::from(sizes.radius + sizes.keyline) / scale);
+            ring
+        });
+        let panel = filled(&fill);
+        panel.setBorderColor(Some(&border));
+        panel.setBorderWidth(f64::from(sizes.border) / scale);
+        panel.setCornerRadius(f64::from(sizes.radius) / scale);
+        let text = CALayer::layer();
+        text.setContentsScale(scale);
+        for layer in dot_keyline
+            .iter()
+            .chain([&dot_ring, &dot, &pupil])
+            .chain(caption_keyline.iter())
+            .chain([&panel, &text])
+        {
+            layer.setHidden(true);
+            targets.addSublayer(layer);
+        }
+        Ok(Self {
+            font,
+            sizes,
+            scale,
+            dot_keyline,
+            dot_ring,
+            dot,
+            pupil,
+            keyline: caption_keyline,
+            panel,
+            text,
+            ink,
+        })
+    }
+
+    /// Makes `layer` a disc of `radius` pixels round (x, y), in points from
+    /// the panel's bottom left.
+    fn disc(&self, layer: &CALayer, (x, y): (f64, f64), radius: f32) {
+        let r = f64::from(radius) / self.scale;
+        layer.setFrame(rect(x - r, y - r, 2.0 * r, 2.0 * r));
+        layer.setCornerRadius(r);
+        layer.setHidden(false);
+    }
+
+    /// Lays out the dot at `at`, if any, and `caption`, an image of `w` ×
+    /// `h` pixels, if any, on a display of `size` pixels, `height` points
+    /// high. Inside the caller's transaction.
+    fn place(
+        &self,
+        at: Option<Point>,
+        caption: Option<(&CGImage, usize, usize)>,
+        size: (u32, u32),
+        height: f64,
+    ) {
+        let s = self.sizes;
+        let scale = self.scale;
+        match at {
+            Some(p) => {
+                // Core Animation's y axis points up.
+                let centre = (f64::from(p.x) / scale, height - f64::from(p.y) / scale);
+                if let Some(ring) = &self.dot_keyline {
+                    self.disc(ring, centre, s.dot + s.border + s.keyline);
+                }
+                self.disc(&self.dot_ring, centre, s.dot + s.border);
+                self.disc(&self.dot, centre, s.dot);
+                self.disc(&self.pupil, centre, s.pupil);
+            }
+            None => {
+                for layer in self
+                    .dot_keyline
+                    .iter()
+                    .chain([&self.dot_ring, &self.dot, &self.pupil])
+                {
+                    layer.setHidden(true);
+                }
+            }
+        }
+        let Some((image, w, h)) = caption else {
+            for layer in self.keyline.iter().chain([&self.panel, &self.text]) {
+                layer.setHidden(true);
+            }
+            return;
+        };
+        let (pw, ph) = (w as f32 + 2.0 * s.pad, h as f32 + 2.0 * s.pad);
+        let o = caption_origin(at, (pw, ph), s.gap, size);
+        let (x, y) = (f64::from(o.x) / scale, f64::from(o.y) / scale);
+        let (pw, ph) = (f64::from(pw) / scale, f64::from(ph) / scale);
+        let panel = rect(x, height - y - ph, pw, ph);
+        self.panel.setFrame(panel);
+        self.panel.setHidden(false);
+        if let Some(ring) = &self.keyline {
+            let k = f64::from(s.keyline) / scale;
+            ring.setFrame(rect(
+                panel.origin.x - k,
+                panel.origin.y - k,
+                pw + 2.0 * k,
+                ph + 2.0 * k,
+            ));
+            ring.setHidden(false);
+        }
+        let pad = f64::from(s.pad) / scale;
+        let (tw, th) = (w as f64 / scale, h as f64 / scale);
+        self.text
+            .setFrame(rect(panel.origin.x + pad, panel.origin.y + pad, tw, th));
+        let contents: &AnyObject = image.as_ref();
+        // SAFETY: a CGImage is what a layer's contents take.
+        unsafe { self.text.setContents(Some(contents)) };
+        self.text.setHidden(false);
+    }
+
+    /// Lets the last caption's image go: a report on a Retina display is a
+    /// few MB.
+    fn forget_caption(&self) {
+        // SAFETY: no contents is allowed.
+        unsafe { self.text.setContents(None) };
+    }
+}
+
 /// One display's panel and what is on it.
 struct Panel {
     monitor: Monitor,
     window: Retained<NSPanel>,
     /// Holds the hints and the marker, so that a hide is one change.
     all: Retained<CALayer>,
+    /// Holds calibration's dot and caption, or its note, over the hints.
+    targets: Retained<CALayer>,
+    /// Made with the first dot or note.
+    target: Option<Target>,
+    /// What calibration shows, and when it was first handed to the window
+    /// server: a dot keeps its time when only its caption changes. Some
+    /// exactly while `targets` is visible.
+    showing: Option<(Shown, Timestamp)>,
     slots: Vec<Slot>,
     /// Slots shown since the last show began.
     used: usize,
@@ -348,9 +612,62 @@ impl MacOverlay {
         self.capacity = hints;
     }
 
-    /// Whether hints are up, readable from any thread.
+    /// Whether hints, or calibration's dot or note, are up, readable from
+    /// any thread.
     pub fn shown(&self) -> Arc<AtomicBool> {
         self.shown.clone()
+    }
+
+    /// Calibration's dot at `at`, or its note without one, with `text`, in
+    /// place of whatever `monitor`'s panel showed.
+    fn show_calibration(
+        &mut self,
+        monitor: MonitorId,
+        at: Option<Point>,
+        text: &str,
+    ) -> Result<(), OverlayError> {
+        let index = self.panel(monitor)?;
+        let style = self.style;
+        let p = &mut self.panels[index];
+        let scale = p.glyphs.scale;
+        if p.target.is_none() {
+            p.target = Some(Target::new(&style, scale, &p.targets)?);
+        }
+        let target = p
+            .target
+            .as_ref()
+            .ok_or_else(|| OverlayError::Os("the dot's layers weren't made".into()))?;
+        // Made before anything is drawn: a dot isn't drawn without its
+        // words.
+        let caption = if text.is_empty() {
+            Ok(None)
+        } else {
+            let wrap = f64::from(wrap_width(p.monitor.size_px.0));
+            text_image(&target.font, &target.ink, text, wrap)
+                .map(Some)
+                .ok_or_else(|| OverlayError::Os("the caption couldn't be laid out".into()))
+        };
+        let caption = match caption {
+            Ok(c) => c,
+            // What was up goes too, so that nothing reads as drawn that
+            // isn't what was asked for.
+            Err(e) => {
+                transaction(|| p.hide_targets());
+                return Err(e);
+            }
+        };
+        let caption = caption.as_ref().map(|(image, w, h)| (&**image, *w, *h));
+        let (size, height) = (p.monitor.size_px, p.height);
+        transaction(|| {
+            p.all.setHidden(true);
+            target.place(at, caption, size, height);
+            p.targets.setHidden(false);
+        });
+        p.hints.clear();
+        let shown = at.map_or(Shown::Note, Shown::Dot);
+        p.showing = Some(drawn_since(p.showing, shown, Timestamp::now()));
+        self.shown.store(true, Ordering::Release);
+        Ok(())
     }
 
     fn panel(&self, monitor: MonitorId) -> Result<usize, OverlayError> {
@@ -394,6 +711,10 @@ impl MacOverlay {
         all.setFrame(rect(0.0, 0.0, w, h));
         all.setHidden(true);
         root.addSublayer(&all);
+        let targets = CALayer::layer();
+        targets.setFrame(rect(0.0, 0.0, w, h));
+        targets.setHidden(true);
+        root.addSublayer(&targets);
         let marker = self.marker.then(|| {
             let layer = CALayer::layer();
             let (x, y, side) = MARKER;
@@ -409,6 +730,9 @@ impl MacOverlay {
             monitor: monitor.clone(),
             window,
             all,
+            targets,
+            target: None,
+            showing: None,
             slots: Vec::new(),
             used: 0,
             hints: Vec::new(),
@@ -431,6 +755,17 @@ impl MacOverlay {
 }
 
 impl Panel {
+    /// Hides calibration's dot or note if it is up, and lets its caption's
+    /// image go. Inside the caller's transaction.
+    fn hide_targets(&mut self) {
+        if self.showing.take().is_some() {
+            self.targets.setHidden(true);
+            if let Some(target) = &self.target {
+                target.forget_caption();
+            }
+        }
+    }
+
     /// Makes slots until there are `n`, under the marker.
     fn grow(&mut self, n: usize, style: &Style) {
         let (fill, border) = (color(style.fill), color(style.border));
@@ -593,8 +928,13 @@ impl OverlayRenderer for MacOverlay {
         self.typed.clear();
         let style = self.style;
         let p = &mut self.panels[index];
+        // Calibration's layers are touched only if they are up, so hints
+        // cost what they did before them.
         if hints.is_empty() {
-            transaction(|| p.all.setHidden(true));
+            transaction(|| {
+                p.all.setHidden(true);
+                p.hide_targets();
+            });
             p.hints.clear();
             return Ok(());
         }
@@ -613,6 +953,7 @@ impl OverlayRenderer for MacOverlay {
                 let [r, g, b] = marker_rgb(shows);
                 marker.setBackgroundColor(Some(&CGColor::new_srgb(r, g, b, 1.0)));
             }
+            p.hide_targets();
             p.all.setHidden(false);
         });
         p.shows = shows;
@@ -650,11 +991,41 @@ impl OverlayRenderer for MacOverlay {
         transaction(|| {
             for p in &mut self.panels {
                 p.all.setHidden(true);
+                p.hide_targets();
                 p.hints.clear();
             }
         });
         self.typed.clear();
         self.shown.store(false, Ordering::Release);
+    }
+
+    fn show_target(
+        &mut self,
+        monitor: MonitorId,
+        at: Point,
+        caption: &str,
+    ) -> Result<(), OverlayError> {
+        self.show_calibration(monitor, Some(at), caption)
+    }
+
+    fn show_note(&mut self, monitor: MonitorId, text: &str) -> Result<(), OverlayError> {
+        self.show_calibration(monitor, None, text)
+    }
+
+    fn target_drawn(&self, monitor: MonitorId, at: Point) -> Option<Timestamp> {
+        let p = &self.panels[self.panel(monitor).ok()?];
+        match p.showing? {
+            (Shown::Dot(shown), since) if shown == at => Some(since),
+            _ => None,
+        }
+    }
+
+    fn note_drawn(&self, monitor: MonitorId) -> Option<Timestamp> {
+        let p = &self.panels[self.panel(monitor).ok()?];
+        match p.showing? {
+            (Shown::Note, since) => Some(since),
+            _ => None,
+        }
     }
 }
 
@@ -676,6 +1047,113 @@ mod tests {
             ..Style::default()
         };
         Glyphs::new(&style, 2.0).unwrap()
+    }
+
+    #[test]
+    fn a_caption_keeps_its_lines_and_wraps_long_ones() {
+        let font = font(LabelFont::Nunito, 36.0).unwrap();
+        let ink = color([0.1, 0.1, 0.1, 1.0]);
+        let image = |text: &str, wrap: f64| {
+            let (_, w, h) = text_image(&font, &ink, text, wrap).unwrap();
+            (w, h)
+        };
+        let (w1, h1) = image("Look at the dot", 2000.0);
+        assert!(w1 > 100 && h1 > 30, "{w1} x {h1}");
+        // Two lines as given: as wide as the wider one.
+        let (w2, h2) = image("Look at the dot\nStarting the camera", 2000.0);
+        assert!(h2 >= 2 * h1 - 2, "{h1} {h2}");
+        assert!(w2 > w1);
+        // A long line wraps at the width given, onto more lines.
+        let long =
+            "Calibration stopped: the camera gave no frame in 10 s, so try again from the menu.";
+        let (w3, h3) = image(long, 400.0);
+        assert!(w3 <= 400, "{w3}");
+        assert!(h3 >= 3 * h1 - 3, "{h1} {h3}");
+    }
+
+    #[test]
+    fn a_dot_keeps_its_time_only_while_it_stays() {
+        let (t1, t2) = (Timestamp(1), Timestamp(2));
+        let (a, b) = (
+            Shown::Dot(Point::new(10, 20)),
+            Shown::Dot(Point::new(30, 20)),
+        );
+        // Nothing before, or something else: drawn now.
+        assert_eq!(drawn_since(None, a, t2), (a, t2));
+        assert_eq!(drawn_since(Some((b, t1)), a, t2), (a, t2));
+        assert_eq!(drawn_since(Some((Shown::Note, t1)), a, t2), (a, t2));
+        // The same dot, with a new caption: still the time it came up.
+        assert_eq!(drawn_since(Some((a, t1)), a, t2), (a, t1));
+        // Every note is new.
+        assert_eq!(
+            drawn_since(Some((Shown::Note, t1)), Shown::Note, t2),
+            (Shown::Note, t2)
+        );
+        assert_eq!(
+            drawn_since(Some((a, t1)), Shown::Note, t2),
+            (Shown::Note, t2)
+        );
+    }
+
+    /// A frame's centre, top and bottom, in points from the bottom left.
+    fn centre_top_bottom(layer: &CALayer) -> (f64, f64, f64, f64) {
+        let f = layer.frame();
+        let (x, y, w, h) = (f.origin.x, f.origin.y, f.size.width, f.size.height);
+        (x + w / 2.0, y + h / 2.0, y + h, y)
+    }
+
+    #[test]
+    fn a_dot_and_its_caption_are_placed_in_points_from_the_bottom() {
+        // Committed, as the test's thread has no run loop to do it.
+        transaction(place_a_dot_and_its_caption);
+    }
+
+    fn place_a_dot_and_its_caption() {
+        let near = |a: f64, b: f64| (a - b).abs() <= 1.0;
+        let style = Style::default();
+        let targets = CALayer::layer();
+        // A display of 2560 × 1600 pixels at 2 pixels a point.
+        let (size, height) = ((2560, 1600), 800.0);
+        let t = Target::new(&style, 2.0, &targets).unwrap();
+        let (image, w, h) = text_image(&t.font, &t.ink, "Look at the dot", 2000.0).unwrap();
+        let s = t.sizes;
+        let dot = f64::from(s.dot + s.border) / 2.0;
+
+        // Near the top: the caption goes below the dot.
+        t.place(
+            Some(Point::new(1280, 160)),
+            Some((&image, w, h)),
+            size,
+            height,
+        );
+        let (x, y, ..) = centre_top_bottom(&t.dot);
+        assert!(near(x, 640.0) && near(y, 720.0), "{x} {y}");
+        assert!(near(t.dot_ring.frame().size.width, 2.0 * dot));
+        let (px, _, top, _) = centre_top_bottom(&t.panel);
+        assert!(near(px, 640.0), "{px}");
+        assert!(near(top, 720.0 - f64::from(s.gap) / 2.0), "{top}");
+        // The text sits inside the panel by its padding.
+        let pad = f64::from(s.pad) / 2.0;
+        let (panel, text) = (t.panel.frame(), t.text.frame());
+        assert!(near(text.origin.x, panel.origin.x + pad));
+        assert!(near(text.origin.y, panel.origin.y + pad));
+        assert!(!t.text.isHidden() && !t.dot.isHidden());
+
+        // Near the bottom: above it.
+        t.place(
+            Some(Point::new(1280, 1500)),
+            Some((&image, w, h)),
+            size,
+            height,
+        );
+        let (_, _, _, bottom) = centre_top_bottom(&t.panel);
+        assert!(near(bottom, 50.0 + f64::from(s.gap) / 2.0), "{bottom}");
+
+        // A note: no dot, the caption in the middle.
+        t.place(None, Some((&image, w, h)), size, height);
+        assert!(t.dot.isHidden() && t.pupil.isHidden() && t.dot_ring.isHidden());
+        let (x, y, ..) = centre_top_bottom(&t.panel);
+        assert!(near(x, 640.0) && near(y, 400.0), "{x} {y}");
     }
 
     #[test]

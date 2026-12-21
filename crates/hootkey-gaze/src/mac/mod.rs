@@ -15,6 +15,7 @@ use crate::mac_camera::pick;
 use crate::source::{Gaze, GazeConfig, ModelError, Platform, Timing, check_file};
 use crate::vision::ByVision;
 
+mod access;
 mod camera;
 mod cmio;
 mod displays;
@@ -23,14 +24,16 @@ mod pictures;
 mod vision;
 
 pub use crate::mac_camera::BUILT_IN;
+pub use access::{CameraAccess, NO_REASON, ask_for_camera, camera_access, has_reason};
 pub use displays::monitor_device;
 
 use camera::{CmioCamera, Incoming};
 use vision::AppleVision;
 
 /// Starts the gaze thread, off: the camera isn't opened until
-/// [`crate::GazeControl::set_on`]. It never asks for the Camera permission:
-/// without it, the camera is lost and tried again.
+/// [`crate::GazeControl::set_on`]. It never asks for the Camera permission
+/// ([`ask_for_camera`] does): without it, the camera is lost and tried
+/// again.
 pub fn start(config: GazeConfig) -> std::io::Result<Gaze> {
     Gaze::spawn(MacPlatform::default, config, Timing::DEFAULT)
 }

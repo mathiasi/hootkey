@@ -26,10 +26,9 @@ use std::time::{Duration, Instant};
 
 use objc2::rc::{Retained, autoreleasepool};
 use objc2_av_foundation::{
-    AVAuthorizationStatus, AVCaptureDevice, AVCaptureDeviceDiscoverySession,
-    AVCaptureDevicePosition, AVCaptureDeviceTypeBuiltInWideAngleCamera,
-    AVCaptureDeviceTypeContinuityCamera, AVCaptureDeviceTypeExternal, AVMediaType,
-    AVMediaTypeVideo,
+    AVCaptureDevice, AVCaptureDeviceDiscoverySession, AVCaptureDevicePosition,
+    AVCaptureDeviceTypeBuiltInWideAngleCamera, AVCaptureDeviceTypeContinuityCamera,
+    AVCaptureDeviceTypeExternal, AVMediaType, AVMediaTypeVideo,
 };
 use objc2_core_foundation::CFRetained;
 use objc2_core_media::{
@@ -38,12 +37,13 @@ use objc2_core_media::{
 use objc2_core_video::CVPixelBuffer;
 use objc2_foundation::NSArray;
 
+use super::access::{CameraAccess, camera_access};
 use super::cmio;
 use crate::camera::{Camera, CameraError, CameraInfo, FPS, Mailbox, Waited, Wake};
 use crate::mac_camera::{Device, Kind, Sharing, Size, pick_rate, pick_size, readable};
 use crate::source::{Cadence, Timing};
 
-fn video() -> Result<&'static AVMediaType, CameraError> {
+pub(super) fn video() -> Result<&'static AVMediaType, CameraError> {
     // SAFETY: a constant of the framework's.
     unsafe { AVMediaTypeVideo }.ok_or(CameraError::Missing("media type on this macOS"))
 }
@@ -96,12 +96,7 @@ fn listed(device: Retained<AVCaptureDevice>) -> (Kind, CameraInfo) {
 
 /// Whether the user lets Hootkey use the camera. Doesn't ask them.
 fn allowed() -> Result<bool, CameraError> {
-    let video = video()?;
-    let status = autoreleasepool(|_| {
-        // SAFETY: asks with the media type the call is for.
-        unsafe { AVCaptureDevice::authorizationStatusForMediaType(video) }
-    });
-    Ok(status == AVAuthorizationStatus::Authorized)
+    Ok(camera_access()? == CameraAccess::Allowed)
 }
 
 /// A sample from the camera, with its picture. The picture never leaves
