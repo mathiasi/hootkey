@@ -74,10 +74,13 @@ async function allow() {
   const any = await navigator.mediaDevices.getUserMedia({video: true});
   any.getTracks().forEach(t => t.stop());
   const all = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === "videoinput");
-  // As the trial app chooses: any case, and "built-in" for the Mac's own.
+  // The same camera as the trial app's, or none: Chrome knows only names,
+  // so "built-in" and a name that fits several aren't guessed at.
   const want = NAME.trim().toLowerCase();
-  const own = d => /facetime|macbook|built-in/i.test(d.label);
-  const it = all.find(d => want === "built-in" ? own(d) : d.label.toLowerCase().includes(want));
+  if (want === "built-in") throw new Error("give Chrome the built-in camera's name with --camera");
+  const fits = all.filter(d => d.label.toLowerCase().includes(want));
+  if (fits.length > 1) throw new Error("more than one camera is called " + NAME);
+  const it = fits[0];
   if (!it) throw new Error("Chrome lists no camera called " + NAME);
   id = it.deviceId;
   document.getElementById("say").textContent =
