@@ -125,9 +125,17 @@ pub struct Tick {
     pub sound: Option<Sound>,
 }
 
+/// What Hootkey calls a monitor in what it shows: "display" on the Mac, as
+/// Apple does, and "monitor" on Windows (M4's step 12).
+pub const MONITOR: &str = if cfg!(target_os = "macos") {
+    "display"
+} else {
+    "monitor"
+};
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum FlowError {
-    #[error("gaze needs 2 or more monitors to choose between; there is {0}")]
+    #[error("gaze needs 2 or more {MONITOR}s to choose between; there is {0}")]
     TooFewMonitors(usize),
 }
 
@@ -523,7 +531,7 @@ impl Finished {
                 name(s.b)
             ));
         }
-        lines.push("Each dot's samples put on its own monitor:".to_owned());
+        lines.push(format!("Each dot's samples put on its own {MONITOR}:"));
         for m in 0..self.calibration.monitors.len() {
             let shares: Vec<String> = report
                 .points
@@ -585,7 +593,8 @@ fn left_to_right(a: &Monitor, b: &Monitor) -> std::cmp::Ordering {
 }
 
 /// Each monitor's name as calibration's report has it, such as "the middle
-/// monitor" or "display 6", for the tray (M4's step 7). In any order.
+/// monitor" or "display 6", for the tray (M4's step 7), with "display" for
+/// "monitor" on the Mac ([`MONITOR`]). In any order.
 pub fn monitor_names(monitors: &[Monitor]) -> Vec<(MonitorId, String)> {
     let mut sorted = monitors.to_vec();
     sorted.sort_by(left_to_right);
@@ -610,7 +619,10 @@ fn names(monitors: &[Monitor]) -> Vec<String> {
             .map(|m| format!("display {}", m.id.0))
             .collect()
     } else {
-        places.iter().map(|p| format!("the {p} monitor")).collect()
+        places
+            .iter()
+            .map(|p| format!("the {p} {MONITOR}"))
+            .collect()
     }
 }
 
@@ -627,6 +639,11 @@ mod tests {
 
     use super::*;
     use crate::pose::Angles;
+
+    /// The monitor at `place`, in this system's word.
+    fn the(place: &str) -> String {
+        format!("the {place} {MONITOR}")
+    }
 
     const MS: u64 = 1_000_000;
 
@@ -969,13 +986,13 @@ mod tests {
         assert!(report.points.iter().all(|p| p.right_share() == Some(1.0)));
         let lines = done.lines();
         assert!(
-            lines[0].contains("between the left monitor and the middle monitor"),
+            lines[0].contains(&format!("between {} and {}", the("left"), the("middle"))),
             "{lines:?}"
         );
         assert!(lines[0].contains(": plenty"), "{lines:?}");
         assert_eq!(
             lines[2],
-            "The left monitor: centre 100%, left edge 100%, right edge 100%"
+            format!("The left {MONITOR}: centre 100%, left edge 100%, right edge 100%")
         );
         assert_eq!(lines.len(), 5, "no weak dots: {lines:?}");
     }
@@ -1147,7 +1164,7 @@ mod tests {
         assert_eq!(done.report, Err(FitError::NoSamples(2)));
         assert_eq!(
             done.lines(),
-            ["No face was found at the right monitor's dots."]
+            [format!("No face was found at {}'s dots.", the("right"))]
         );
     }
 
@@ -1162,7 +1179,10 @@ mod tests {
         done.report = Err(FitError::NoSamples(2));
         assert_eq!(
             done.lines(),
-            ["The faces at the right monitor's dots were turned too far from the camera."]
+            [format!(
+                "The faces at {}'s dots were turned too far from the camera.",
+                the("right")
+            )]
         );
     }
 
@@ -1184,9 +1204,10 @@ mod tests {
         let lines = f.finish(1).unwrap().lines();
         let last = lines.last().unwrap();
         assert!(
-            last.starts_with(
-                "The face was found in under 4 of 10 frames at the right monitor's right edge ("
-            ),
+            last.starts_with(&format!(
+                "The face was found in under 4 of 10 frames at {}'s right edge (",
+                the("right")
+            )),
             "{lines:?}"
         );
     }
@@ -1212,7 +1233,7 @@ mod tests {
         let f = Flow::new(&stacked, t(0), FlowTiming::DEFAULT).unwrap();
         assert_eq!(f.names, ["display 1", "display 5", "display 6"]);
         let f = Flow::new(&desk()[..2], t(0), FlowTiming::DEFAULT).unwrap();
-        assert_eq!(f.names, ["the left monitor", "the right monitor"]);
+        assert_eq!(f.names, [the("left"), the("right")]);
     }
 
     #[test]
@@ -1231,12 +1252,12 @@ mod tests {
             FlowTiming::DEFAULT,
         )
         .unwrap();
-        assert_eq!(f.names, ["the left monitor", "the right monitor"]);
+        assert_eq!(f.names, [the("left"), the("right")]);
         // A MacBook left of a display at one pixel a point.
         let ms = [retina(1, 0.0, 2560), monitor(2, 1280.0, 1920)];
         let names = monitor_names(&ms);
-        assert_eq!(names[0].1, "the left monitor");
-        assert_eq!(names[1].1, "the right monitor");
+        assert_eq!(names[0].1, the("left"));
+        assert_eq!(names[1].1, the("right"));
         // Overlapping by more than a point, they aren't side by side.
         let ms = [retina(1, 0.0, 3840), retina(2, 1900.0, 2560)];
         let names = monitor_names(&ms);
@@ -1253,9 +1274,9 @@ mod tests {
                 .find(|(m, _)| *m == MonitorId(id))
                 .map(|(_, n)| n.as_str())
         };
-        assert_eq!(name(1), Some("the left monitor"));
-        assert_eq!(name(6), Some("the middle monitor"));
-        assert_eq!(name(5), Some("the right monitor"));
+        assert_eq!(name(1), Some(the("left").as_str()));
+        assert_eq!(name(6), Some(the("middle").as_str()));
+        assert_eq!(name(5), Some(the("right").as_str()));
         assert_eq!(names.len(), 3);
     }
 }

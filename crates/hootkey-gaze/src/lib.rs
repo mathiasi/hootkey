@@ -79,7 +79,8 @@ pub use classify::{
 pub use face::{FaceBox, FaceShape, HeadPose, LANDMARKS, POSE_LANDMARKS, ShapeError, plausible};
 pub use filter::{AngleFilter, OneEuro, OneEuroParams};
 pub use flow::{
-    CalibrationEvent, Finished, Flow, FlowError, FlowTiming, Sound, Tick, View, monitor_names,
+    CalibrationEvent, Finished, Flow, FlowError, FlowTiming, MONITOR, Sound, Tick, View,
+    monitor_names,
 };
 pub use pose::{Angles, Camera, Pose};
 pub use track::{Tracker, TrackerError, Tuning};

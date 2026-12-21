@@ -15,7 +15,7 @@
 )]
 
 use hootkey_core::{Monitor, MonitorId};
-use hootkey_gaze::{Change, Check, GazeRead, GazeStatus, monitor_names};
+use hootkey_gaze::{Change, Check, GazeRead, GazeStatus, MONITOR, monitor_names};
 
 /// The ask when gaze is on without a calibration.
 pub const CALIBRATE_FIRST: &str = "calibrate the camera to use it";
@@ -52,7 +52,7 @@ pub fn camera_state(
     words.into()
 }
 
-/// The monitor as calibration's report names it.
+/// The monitor as calibration's report names it, a display on the Mac.
 fn monitor_name(id: MonitorId, monitors: &[Monitor]) -> String {
     monitor_names(monitors)
         .into_iter()
@@ -64,7 +64,7 @@ fn monitor_name(id: MonitorId, monitors: &[Monitor]) -> String {
 pub fn ask_again(check: &Check) -> Option<String> {
     let why = match check {
         Check::Missing | Check::Fits | Check::Unchecked(_) => return None,
-        Check::Changed(Change::Monitors) => "the monitors changed",
+        Check::Changed(Change::Monitors) => &format!("the {MONITOR}s changed"),
         Check::Changed(Change::Camera) => "it's another camera",
         Check::Unusable(_) => "gaze.json can't be used",
     };
@@ -164,8 +164,14 @@ mod tests {
         ] {
             assert_eq!(state(true, false, Some(read(status, Newest::None))), words);
         }
-        assert_eq!(state(true, false, tracking(1, true)), "the left monitor");
-        assert_eq!(state(true, false, tracking(5, true)), "the right monitor");
+        assert_eq!(
+            state(true, false, tracking(1, true)),
+            format!("the left {MONITOR}")
+        );
+        assert_eq!(
+            state(true, false, tracking(5, true)),
+            format!("the right {MONITOR}")
+        );
         assert_eq!(state(true, false, tracking(5, false)), "unsure");
         // A monitor the engine doesn't have.
         assert_eq!(state(true, false, tracking(9, true)), "display 9");
@@ -177,8 +183,10 @@ mod tests {
         assert_eq!(ask_again(&Check::Fits), None);
         assert_eq!(ask_again(&Check::Unchecked("COM failed".into())), None);
         assert_eq!(
-            ask_again(&Check::Changed(Change::Monitors)).as_deref(),
-            Some("calibrate the camera again: the monitors changed")
+            ask_again(&Check::Changed(Change::Monitors)),
+            Some(format!(
+                "calibrate the camera again: the {MONITOR}s changed"
+            ))
         );
         assert_eq!(
             ask_again(&Check::Changed(Change::Camera)).as_deref(),
@@ -207,8 +215,10 @@ mod tests {
         );
         assert!(!asks_again(true, Some(&Check::Missing)));
         assert_eq!(
-            calibration_ask(true, Some(&changed)).as_deref(),
-            Some("calibrate the camera again: the monitors changed")
+            calibration_ask(true, Some(&changed)),
+            Some(format!(
+                "calibrate the camera again: the {MONITOR}s changed"
+            ))
         );
         assert!(asks_again(true, Some(&changed)));
         assert!(asks_again(true, Some(&Check::Unusable("version 2".into()))));

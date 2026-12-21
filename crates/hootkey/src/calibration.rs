@@ -29,7 +29,7 @@ use std::path::Path;
 use std::sync::mpsc::Receiver;
 
 use hootkey_core::{Monitor, MonitorId, PhysicalKey, Timestamp};
-use hootkey_gaze::{Calibration, CalibrationEvent, Finished, Flow, Sound, View};
+use hootkey_gaze::{Calibration, CalibrationEvent, Finished, Flow, MONITOR, Sound, View};
 use hootkey_input::HookEvent;
 use hootkey_overlay::OverlayRenderer;
 
@@ -185,7 +185,7 @@ pub fn show_note(
     if fullscreen {
         return Err("not shown, as a full-screen app is in front".to_owned());
     }
-    let monitor = monitor.ok_or_else(|| "there is no monitor".to_owned())?;
+    let monitor = monitor.ok_or_else(|| format!("there is no {MONITOR}"))?;
     overlay.show_note(monitor, text).map_err(|e| e.to_string())
 }
 
@@ -378,9 +378,11 @@ mod tests {
         let note = report_note(&done, &Err("monitor 1 has no samples".into()));
         assert_eq!(
             note,
-            "Not calibrated: try again from the menu.\n\
-             No face was found at the right monitor's dots.\n\
-             Any key closes this."
+            format!(
+                "Not calibrated: try again from the menu.\n\
+                 No face was found at the right {MONITOR}'s dots.\n\
+                 Any key closes this."
+            )
         );
         let path = std::env::temp_dir().join(format!(
             "hootkey-calibration-{}-blind.json",
@@ -438,7 +440,7 @@ mod tests {
         );
         assert_eq!(
             show_note(&mut overlay, None, "Hi", false),
-            Err("there is no monitor".to_owned())
+            Err(format!("there is no {MONITOR}"))
         );
         // Each starts on empty overlays.
         let calls = log.calls();
