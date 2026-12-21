@@ -295,21 +295,28 @@ impl<D: Device> Sharing<D> {
     /// Without it nothing cuts the waits short: putting the old setting back
     /// hangs on them.
     fn alone(&mut self, asks: u32, until: Option<Instant>) -> bool {
-        for _ in 0..asks {
-            if !self.device.in_use() {
-                return true;
-            }
-            match until {
-                None => self.device.wait(ASK_EVERY),
-                Some(t) => {
-                    let left = t.saturating_duration_since(Instant::now());
-                    if left.is_zero() || self.device.wait_unless_woken(ASK_EVERY.min(left)) {
-                        return false;
+        for waits in 0..=asks {
+            if waits > 0 {
+                match until {
+                    None => self.device.wait(ASK_EVERY),
+                    Some(t) => {
+                        let left = t.saturating_duration_since(Instant::now());
+                        self.device.wait_unless_woken(ASK_EVERY.min(left));
                     }
                 }
             }
+            // Before each ask, the first too: a free camera isn't set for
+            // a read that is over.
+            if let Some(t) = until
+                && (Instant::now() >= t || self.device.wait_unless_woken(Duration::ZERO))
+            {
+                return false;
+            }
+            if !self.device.in_use() {
+                return true;
+            }
         }
-        !self.device.in_use()
+        false
     }
 }
 
@@ -639,21 +646,24 @@ mod tests {
         let t = Instant::now();
         let five = t + SECOND * 300;
         let far = Some(five + SECOND * 10);
-        // Alone again by then, once its own stop shows: set, if nothing
-        // cuts the look short.
-        for (woken, until, did) in [
-            (false, far, vec!["stop", "set", "start"]),
-            (true, far, vec!["stop", "start"]),
-            (false, Some(t), vec!["stop", "start"]),
-        ] {
-            let w = Rc::<World>::default();
-            w.joined(Some(30));
-            let mut s = open(&w, t).unwrap();
-            w.others.set(0);
-            w.did();
-            w.woken.set(woken);
-            s.check(five, until).unwrap();
-            assert_eq!(w.did(), did, "{woken} {until:?}");
+        // Alone again by then, at the first ask or once its own stop
+        // shows: set, if nothing cuts the look short.
+        for lag in [0, 10] {
+            for (woken, until, did) in [
+                (false, far, vec!["stop", "set", "start"]),
+                (true, far, vec!["stop", "start"]),
+                (false, Some(t), vec!["stop", "start"]),
+            ] {
+                let w = Rc::<World>::default();
+                w.joined(Some(30));
+                let mut s = open(&w, t).unwrap();
+                w.others.set(0);
+                w.lag.set(Some(lag));
+                w.did();
+                w.woken.set(woken);
+                s.check(five, until).unwrap();
+                assert_eq!(w.did(), did, "{lag} {woken} {until:?}");
+            }
         }
     }
 
