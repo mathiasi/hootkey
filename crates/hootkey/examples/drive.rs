@@ -434,6 +434,8 @@ mod mac {
     const DOCK_LAYER: i64 = 20;
     /// The cursor's own window is above this layer.
     const CURSOR_LAYER: i64 = 2_000_000_000;
+    /// The layer of Hootkey's panels, as `hootkey-a11y` has it.
+    const PANEL_LAYER: i64 = 1000;
 
     #[derive(Clone, Debug)]
     struct Listed {
@@ -492,7 +494,6 @@ mod mac {
         hootkey_a11y::mac::exe_of(pid)
     }
 
-    /// Hootkey's process, by its panels in the window list.
     /// Visible windows above the apps' own and below the Dock's layer,
     /// such as a system alert (layer 8), over an area. Hootkey rightly
     /// leaves out what they cover, so a target under one tests nothing.
@@ -514,13 +515,15 @@ mod mac {
     }
 
     /// What is on top at `p`, but for what never hides a window there:
-    /// Hootkey's panels, the Dock's window and the cursor.
+    /// Hootkey's windows, any other Hootkey's panels, the Dock's window and
+    /// the cursor.
     fn on_top(p: (f64, f64)) -> OnTop {
         let hootkey = hootkey_pid();
         let top = windows().into_iter().find(|w| {
             w.alpha > 0.0
                 && w.frame.holds(p)
                 && Some(w.pid) != hootkey
+                && !is_panel(w)
                 && w.layer != DOCK_LAYER
                 && w.layer < CURSOR_LAYER
         });
@@ -555,18 +558,48 @@ mod mac {
     /// Times a label key wasn't typed because Hootkey's tap was off.
     static TAP_OFF: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+    /// Whether a window is a Hootkey's panel, any Hootkey's: one over each
+    /// display, see-through and ignoring the mouse. `hootkey-a11y` leaves
+    /// them out of its window list the same way.
+    fn is_panel(w: &Listed) -> bool {
+        w.layer == PANEL_LAYER && exe(w.pid) == "hootkey"
+    }
+
+    /// Hootkey's process, by its panels in the window list: the topmost
+    /// one's, if more than one Hootkey runs.
     fn hootkey_pid() -> Option<i32> {
+        windows().iter().find(|w| is_panel(w)).map(|w| w.pid)
+    }
+
+    /// Every running Hootkey's process, by their panels.
+    fn hootkey_pids() -> HashSet<i32> {
         windows()
             .iter()
-            .find(|w| w.layer == 1000 && exe(w.pid) == "hootkey")
+            .filter(|w| is_panel(w))
             .map(|w| w.pid)
+            .collect()
+    }
+
+    /// The one Hootkey running. Two can only run with configs of their
+    /// own, so in different homes: the driver would then check `--measure`
+    /// and watch the keyboard tap of the one it found first, but read the
+    /// config and log in its own home, which may be the other's.
+    fn lone_hootkey() -> Result<i32, String> {
+        let mut pids = hootkey_pids().into_iter();
+        match (pids.next(), pids.next()) {
+            (Some(pid), None) => Ok(pid),
+            (None, _) => Err("Hootkey isn't running (no panels)".into()),
+            (Some(_), Some(_)) => {
+                Err("more than one Hootkey is running, and the driver needs one alone".into())
+            }
+        }
     }
 
     /// Hootkey's process, if the driver can work with it. It must run with
     /// `--measure`, or its log doesn't say when hints are up, and have a
     /// hotkey that the driver can press, and the keys that it types.
     fn measured_hootkey() -> Result<i32, String> {
-        let pid = hootkey_pid().ok_or("Hootkey isn't running (no panels)")?;
+        let pid = lone_hootkey()?;
         if !hotkey_is_known() {
             return Err(
                 "the driver can only press Caps Lock or Cmd+Shift+Space, and Hootkey's config has another hotkey"
@@ -969,6 +1002,10 @@ mod mac {
             Some(pid) => println!("Hootkey: running, pid {pid}"),
             None => println!("Hootkey: no panels in the window list"),
         }
+        let running = hootkey_pids().len();
+        if running > 1 {
+            println!("Hootkeys running: {running}, and a run needs one alone");
+        }
         if let Some(pid) = front_pid() {
             println!("front app: {}", exe(pid));
         }
@@ -1274,15 +1311,14 @@ mod mac {
         }
     }
 
-    /// Hootkey must still be up, and the screen unlocked, before any key
-    /// is pressed: otherwise the keys would reach the app in front.
+    /// Hootkey must still be up, and alone ([`lone_hootkey`]), and the
+    /// screen unlocked, before any key is pressed: otherwise the keys would
+    /// reach the app in front.
     fn safe_to_press() -> Result<(), String> {
         if locked() {
             return Err("the screen is locked".into());
         }
-        if hootkey_pid().is_none() {
-            return Err("Hootkey is no longer running".into());
-        }
+        lone_hootkey()?;
         Ok(())
     }
 
@@ -1322,7 +1358,7 @@ mod mac {
         let mut keys = 0;
         while keys < 3 {
             // A key Hootkey's tap doesn't see goes to the app in front.
-            let pid = hootkey_pid().ok_or("Hootkey is no longer running")?;
+            let pid = lone_hootkey()?;
             if wait_for(ms(500), || hootkey_tap(pid).filter(|t| t.0).map(|_| ())).is_none() {
                 TAP_OFF.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return Err(
@@ -3469,7 +3505,7 @@ mod mac {
     fn type_label_a_move(from: u64) -> Result<Option<Value>, String> {
         for keys in 0..3 {
             safe_to_press()?;
-            let pid = hootkey_pid().ok_or("Hootkey is no longer running")?;
+            let pid = lone_hootkey()?;
             wait_for(ms(500), || hootkey_tap(pid).filter(|t| t.0).map(|_| ()))
                 .ok_or("Hootkey's keyboard tap is off; not typing a label")?;
             if showing() != Some(keys) {
