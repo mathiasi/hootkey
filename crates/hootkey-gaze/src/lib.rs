@@ -79,7 +79,8 @@ pub use classify::{
 pub use face::{FaceBox, FaceShape, HeadPose, LANDMARKS, POSE_LANDMARKS, ShapeError, plausible};
 pub use filter::{AngleFilter, OneEuro, OneEuroParams};
 pub use flow::{
-    CalibrationEvent, Finished, Flow, FlowError, FlowTiming, Sound, Tick, View, monitor_names,
+    CalibrationEvent, Finished, Flow, FlowError, FlowTiming, MONITOR, Sound, Tick, View,
+    monitor_names,
 };
 pub use pose::{Angles, Camera, Pose};
 pub use track::{Tracker, TrackerError, Tuning};
@@ -177,8 +178,10 @@ impl fmt::Debug for MonitorOrder {
 pub enum GazeStatus {
     /// The camera is switched off, the default. It is never opened.
     Off,
-    /// From the tray, while the session is locked or asleep, or after a
-    /// time without input.
+    /// With one monitor; from the tray or the menu, or while the Mac's hints
+    /// can't run; while the session is locked, the computer or the Mac's
+    /// displays asleep, in Low Power Mode or while the Mac is hot; or after
+    /// a time without input.
     Paused,
     /// Switched on, before the first frame.
     Starting,

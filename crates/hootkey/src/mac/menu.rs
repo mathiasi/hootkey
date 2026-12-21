@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The menu bar item: Windows' tray menu, with a line at the top for each
-//! permission that is off: Accessibility, and Screen Recording while vision
-//! is wanted. The second is optional, so the owl says nothing of it.
+//! permission that is off: Accessibility, Screen Recording while vision is
+//! wanted, and the camera once it was refused for gaze. The last two are
+//! optional, so the owl says nothing of them.
+//!
+//! "Camera" switches gaze and says what it is doing, in Windows' words
+//! (M4's step 12, [`CameraView`]). While gaze is on and asks for a
+//! calibration, the owl has its dot.
 //! tray-icon draws the item as an `NSStatusItem`; it needs only AppKit's run
 //! loop to be running (M3 step 6).
 //!
@@ -19,6 +24,7 @@ use std::sync::Arc;
 use tray_icon::menu::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
+use crate::gaze::CALIBRATE;
 use crate::icons::{self, Look};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +33,8 @@ pub enum Command {
     TogglePause,
     /// The vision item was clicked; its check mark says which way.
     ToggleVision,
+    /// "Camera": gaze on or off, written to the config (M4 step 12).
+    ToggleCamera,
     /// "Calibrate camera" (M4 step 11).
     Calibrate,
     OpenConfig,
@@ -41,12 +49,37 @@ pub enum Command {
     ShowAccess,
     /// The Screen Recording line was clicked.
     ShowRecording,
+    /// The camera's line was clicked.
+    ShowCamera,
 }
 
 /// The line at the top of the menu while Accessibility is off.
 pub const ACCESS_LINE: &str = "Accessibility is off. Switch it on…";
 /// And the one while vision lacks Screen Recording.
 pub const RECORDING_LINE: &str = "Vision needs Screen Recording. Switch it on…";
+/// And the one once the camera was refused.
+pub const CAMERA_LINE: &str = "Gaze needs the camera. Switch it on…";
+
+/// What the menu shows of gaze (M4 step 12).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CameraView {
+    /// Gaze is switched on: the item's tick.
+    pub on: bool,
+    /// What gaze is doing, after "Camera: ".
+    pub words: String,
+    /// The switch can be clicked: not while macOS asks for the camera.
+    pub can_switch: bool,
+    /// "Calibrate camera" can start.
+    pub can_calibrate: bool,
+    /// Its words: "Calibrate camera", "again", or, with one display, that
+    /// it needs two.
+    pub calibrate: String,
+    /// What gaze asks of the user, such as a calibration: the owl's dot,
+    /// and the tooltip.
+    pub ask: Option<String>,
+    /// The camera was refused: the line at the top of the menu.
+    pub refused: bool,
+}
 
 /// What the menu bar item shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,17 +102,23 @@ pub struct State {
 
 impl State {
     /// The lines at the top of the menu.
-    fn lines(self) -> Lines {
+    fn lines(self, camera: &CameraView) -> Lines {
         Lines {
             access: !self.trusted,
             recording: self.needs_recording,
+            camera: camera.refused,
         }
     }
 
     /// What the owl shows: a dot when the user has something to do, closed
     /// eyes when the hotkey can't work, filled in while hints are up.
-    pub fn look(self) -> Look {
-        if !self.trusted || self.failed || self.worker_panicked || self.bad_config {
+    pub fn look(self, camera: &CameraView) -> Look {
+        if !self.trusted
+            || self.failed
+            || self.worker_panicked
+            || self.bad_config
+            || camera.ask.is_some()
+        {
             Look::Attention
         } else if self.paused || self.secure_input {
             Look::Off
@@ -90,8 +129,9 @@ impl State {
         }
     }
 
-    pub fn tooltip(self) -> &'static str {
-        if !self.trusted {
+    /// A problem first, then gaze's ask, the pause, and what gaze is doing.
+    pub fn tooltip(self, camera: &CameraView) -> String {
+        let fixed = if !self.trusted {
             "Hootkey: Accessibility is off"
         } else if self.failed {
             "Hootkey: the hints couldn't start; the log says why"
@@ -99,13 +139,18 @@ impl State {
             "Hootkey: part of it stopped working; \"Reload config\" starts it again"
         } else if self.bad_config {
             "Hootkey: a value in config.toml is wrong; the log says which"
+        } else if let Some(ask) = &camera.ask {
+            return format!("Hootkey: {ask}");
         } else if self.secure_input {
             "Hootkey: secure input is on, so the hotkey can't work"
         } else if self.paused {
             "Hootkey (paused)"
+        } else if camera.on {
+            return format!("Hootkey. Camera: {}", camera.words);
         } else {
             "Hootkey"
-        }
+        };
+        fixed.into()
     }
 }
 
@@ -114,11 +159,12 @@ impl State {
 struct Lines {
     access: bool,
     recording: bool,
+    camera: bool,
 }
 
 impl Lines {
     fn any(self) -> bool {
-        self.access || self.recording
+        self.access || self.recording || self.camera
     }
 }
 
@@ -127,16 +173,22 @@ pub struct MenuBar {
     menu: Menu,
     pause: CheckMenuItem,
     vision: CheckMenuItem,
+    /// "Camera", ticked while gaze is on.
+    camera: CheckMenuItem,
     /// "Calibrate camera", greyed while it can't start.
     calibrate: MenuItem,
-    calibrate_enabled: bool,
     save: CheckMenuItem,
     access: MenuItem,
     recording: MenuItem,
+    camera_line: MenuItem,
     separator: PredefinedMenuItem,
+    /// What was last shown.
+    state: State,
+    camera_view: CameraView,
     /// The lines in the menu now.
     lines: Lines,
     look: Look,
+    tooltip: String,
 }
 
 impl std::fmt::Debug for MenuBar {
@@ -162,7 +214,8 @@ impl MenuBar {
     ) -> Result<Self, String> {
         let pause = CheckMenuItem::new("Pause hints", true, false, None);
         let vision = CheckMenuItem::new("Pause vision", true, false, None);
-        let calibrate = MenuItem::new("Calibrate camera", true, None);
+        let camera = CheckMenuItem::new(camera_text("off"), true, false, None);
+        let calibrate = MenuItem::new(CALIBRATE, true, None);
         let open_config = MenuItem::new("Open config file", true, None);
         let reload = MenuItem::new("Reload config", true, None);
         let open_logs = MenuItem::new("Open log folder", true, None);
@@ -170,10 +223,12 @@ impl MenuBar {
         let quit = MenuItem::new("Quit Hootkey", true, None);
         let access = MenuItem::new(ACCESS_LINE, true, None);
         let recording = MenuItem::new(RECORDING_LINE, true, None);
+        let camera_line = MenuItem::new(CAMERA_LINE, true, None);
         let menu = Menu::new();
         menu.append_items(&[
             &pause,
             &vision,
+            &camera,
             &calibrate,
             &PredefinedMenuItem::separator(),
             &open_config,
@@ -188,6 +243,7 @@ impl MenuBar {
         let ids = [
             (pause.id().clone(), Command::TogglePause),
             (vision.id().clone(), Command::ToggleVision),
+            (camera.id().clone(), Command::ToggleCamera),
             (calibrate.id().clone(), Command::Calibrate),
             (open_config.id().clone(), Command::OpenConfig),
             (reload.id().clone(), Command::ReloadConfig),
@@ -196,6 +252,7 @@ impl MenuBar {
             (quit.id().clone(), Command::Quit),
             (access.id().clone(), Command::ShowAccess),
             (recording.id().clone(), Command::ShowRecording),
+            (camera_line.id().clone(), Command::ShowCamera),
         ];
         MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
             if let Some((_, c)) = ids.iter().find(|(id, _)| *id == e.id) {
@@ -205,10 +262,19 @@ impl MenuBar {
         // Clicks and mouse moves over the icon would queue up unread.
         TrayIconEvent::set_event_handler(Some(|_: TrayIconEvent| {}));
 
+        let camera_view = CameraView {
+            words: "off".into(),
+            can_switch: true,
+            can_calibrate: true,
+            calibrate: CALIBRATE.into(),
+            ..CameraView::default()
+        };
+        let tooltip = state.tooltip(&camera_view);
+        let look = state.look(&camera_view);
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu.clone()))
-            .with_tooltip(state.tooltip())
-            .with_icon_templated(icon(state.look())?)
+            .with_tooltip(&tooltip)
+            .with_icon_templated(icon(look)?)
             .build()
             .map_err(err)?;
         let mut bar = Self {
@@ -216,24 +282,64 @@ impl MenuBar {
             menu,
             pause,
             vision,
+            camera,
             calibrate,
-            calibrate_enabled: true,
             save,
             access,
             recording,
+            camera_line,
             separator: PredefinedMenuItem::separator(),
+            state,
+            camera_view,
             lines: Lines::default(),
-            look: state.look(),
+            look,
+            tooltip,
         };
         bar.show(state);
         Ok(bar)
     }
 
     pub fn show(&mut self, state: State) {
+        self.state = state;
         self.pause.set_checked(state.paused);
-        let _ = self.icon.set_tooltip(Some(state.tooltip()));
-        if state.look() != self.look {
-            self.look = state.look();
+        self.refresh();
+    }
+
+    /// Shows what gaze is doing (M4 step 12). The item's tick is looked at
+    /// each time, as a click ticks or unticks it by itself, also when the
+    /// app keeps the switch as it was.
+    pub fn show_camera(&mut self, view: CameraView) {
+        if self.camera.is_checked() != view.on {
+            self.camera.set_checked(view.on);
+        }
+        let old = &self.camera_view;
+        if view.words != old.words {
+            self.camera.set_text(camera_text(&view.words));
+        }
+        if view.can_switch != old.can_switch {
+            self.camera.set_enabled(view.can_switch);
+        }
+        if view.can_calibrate != old.can_calibrate {
+            self.calibrate.set_enabled(view.can_calibrate);
+        }
+        if view.calibrate != old.calibrate {
+            self.calibrate.set_text(&view.calibrate);
+        }
+        self.camera_view = view;
+        self.refresh();
+    }
+
+    /// The owl, its tooltip and the lines at the top, for what was last
+    /// shown: each set only when it changed.
+    fn refresh(&mut self) {
+        let (state, camera) = (self.state, &self.camera_view);
+        let tooltip = state.tooltip(camera);
+        if tooltip != self.tooltip && self.icon.set_tooltip(Some(&tooltip)).is_ok() {
+            self.tooltip = tooltip;
+        }
+        let look = state.look(camera);
+        if look != self.look {
+            self.look = look;
             match icon(self.look) {
                 Ok(icon) => {
                     let _ = self.icon.set_icon_templated(Some(icon));
@@ -241,8 +347,9 @@ impl MenuBar {
                 Err(e) => tracing::warn!("the menu bar icon: {e}"),
             }
         }
-        if state.lines() != self.lines
-            && let Err(e) = self.show_lines(state.lines())
+        let lines = state.lines(camera);
+        if lines != self.lines
+            && let Err(e) = self.show_lines(lines)
         {
             tracing::warn!("the lines at the top of the menu: {e}");
         }
@@ -261,16 +368,6 @@ impl MenuBar {
         self.save.set_checked(on);
     }
 
-    /// Greys "Calibrate camera" while it can't start: without hints or
-    /// while its dots are up, as Windows' tray does, and while macOS asks
-    /// for the camera.
-    pub fn show_calibrate(&mut self, enabled: bool) {
-        if enabled != self.calibrate_enabled {
-            self.calibrate.set_enabled(enabled);
-            self.calibrate_enabled = enabled;
-        }
-    }
-
     /// Takes the lines that are there out, and puts `lines` at the top with
     /// a separator under them.
     fn show_lines(&mut self, lines: Lines) -> Result<(), String> {
@@ -281,6 +378,9 @@ impl MenuBar {
             }
             if l.recording {
                 items.push(&self.recording);
+            }
+            if l.camera {
+                items.push(&self.camera_line);
             }
             if l.any() {
                 items.push(&self.separator);
@@ -298,6 +398,11 @@ impl MenuBar {
     }
 }
 
+/// The camera item's words.
+fn camera_text(state: &str) -> String {
+    format!("Camera: {state}")
+}
+
 fn icon(look: Look) -> Result<Icon, String> {
     let side = icons::MENU_BAR_SIDE;
     Icon::from_rgba(icons::menu_bar(look)?, side, side).map_err(err)
@@ -306,6 +411,16 @@ fn icon(look: Look) -> Result<Icon, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const OFF: CameraView = CameraView {
+        on: false,
+        words: String::new(),
+        can_switch: true,
+        can_calibrate: true,
+        calibrate: String::new(),
+        ask: None,
+        refused: false,
+    };
 
     #[test]
     fn every_look_has_an_icon() {
@@ -326,48 +441,48 @@ mod tests {
             showing: false,
             needs_recording: false,
         };
-        assert_eq!(fine.look(), Look::On);
-        assert_eq!(fine.tooltip(), "Hootkey");
-        assert!(!fine.lines().any());
+        assert_eq!(fine.look(&OFF), Look::On);
+        assert_eq!(fine.tooltip(&OFF), "Hootkey");
+        assert!(!fine.lines(&OFF).any());
 
         let no_vision = State {
             needs_recording: true,
             ..fine
         };
-        assert_eq!(no_vision.look(), Look::On, "it's optional, so no dot");
-        assert_eq!(no_vision.tooltip(), "Hootkey");
-        assert!(no_vision.lines().recording && !no_vision.lines().access);
+        assert_eq!(no_vision.look(&OFF), Look::On, "it's optional, so no dot");
+        assert_eq!(no_vision.tooltip(&OFF), "Hootkey");
+        assert!(no_vision.lines(&OFF).recording && !no_vision.lines(&OFF).access);
 
         let showing = State {
             showing: true,
             ..fine
         };
-        assert_eq!(showing.look(), Look::Hints);
-        assert_eq!(showing.tooltip(), "Hootkey");
+        assert_eq!(showing.look(&OFF), Look::Hints);
+        assert_eq!(showing.tooltip(&OFF), "Hootkey");
 
         let paused = State {
             paused: true,
             ..fine
         };
-        assert_eq!(paused.look(), Look::Off);
-        assert_eq!(paused.tooltip(), "Hootkey (paused)");
+        assert_eq!(paused.look(&OFF), Look::Off);
+        assert_eq!(paused.tooltip(&OFF), "Hootkey (paused)");
 
         let secure = State {
             secure_input: true,
             ..paused
         };
-        assert_eq!(secure.look(), Look::Off);
+        assert_eq!(secure.look(&OFF), Look::Off);
         assert_eq!(
             State {
                 showing: true,
                 ..secure
             }
-            .look(),
+            .look(&OFF),
             Look::Off,
             "closed eyes win over hints"
         );
         assert_eq!(
-            secure.tooltip(),
+            secure.tooltip(&OFF),
             "Hootkey: secure input is on, so the hotkey can't work"
         );
 
@@ -375,9 +490,9 @@ mod tests {
             bad_config: true,
             ..secure
         };
-        assert_eq!(bad_config.look(), Look::Attention, "the dot wins too");
+        assert_eq!(bad_config.look(&OFF), Look::Attention, "the dot wins too");
         assert_eq!(
-            bad_config.tooltip(),
+            bad_config.tooltip(&OFF),
             "Hootkey: a value in config.toml is wrong; the log says which"
         );
 
@@ -385,9 +500,9 @@ mod tests {
             worker_panicked: true,
             ..bad_config
         };
-        assert_eq!(worker_panicked.look(), Look::Attention);
+        assert_eq!(worker_panicked.look(&OFF), Look::Attention);
         assert_eq!(
-            worker_panicked.tooltip(),
+            worker_panicked.tooltip(&OFF),
             "Hootkey: part of it stopped working; \"Reload config\" starts it again"
         );
         assert_eq!(
@@ -395,7 +510,7 @@ mod tests {
                 worker_panicked: true,
                 ..fine
             }
-            .look(),
+            .look(&OFF),
             Look::Attention
         );
 
@@ -403,9 +518,9 @@ mod tests {
             failed: true,
             ..worker_panicked
         };
-        assert_eq!(failed.look(), Look::Attention);
+        assert_eq!(failed.look(&OFF), Look::Attention);
         assert_eq!(
-            failed.tooltip(),
+            failed.tooltip(&OFF),
             "Hootkey: the hints couldn't start; the log says why"
         );
         assert_eq!(
@@ -413,7 +528,7 @@ mod tests {
                 failed: true,
                 ..fine
             }
-            .look(),
+            .look(&OFF),
             Look::Attention
         );
 
@@ -421,8 +536,62 @@ mod tests {
             trusted: false,
             ..failed
         };
-        assert_eq!(off.look(), Look::Attention);
-        assert_eq!(off.tooltip(), "Hootkey: Accessibility is off");
-        assert!(off.lines().access && !off.lines().recording);
+        assert_eq!(off.look(&OFF), Look::Attention);
+        assert_eq!(off.tooltip(&OFF), "Hootkey: Accessibility is off");
+        assert!(off.lines(&OFF).access && !off.lines(&OFF).recording);
+    }
+
+    #[test]
+    fn gaze_shows_in_the_tooltip_and_its_ask_puts_a_dot_on_the_owl() {
+        let fine = State {
+            paused: false,
+            trusted: true,
+            secure_input: false,
+            failed: false,
+            bad_config: false,
+            worker_panicked: false,
+            showing: false,
+            needs_recording: false,
+        };
+        let on = CameraView {
+            on: true,
+            words: "the left display".into(),
+            ..OFF
+        };
+        assert_eq!(fine.look(&on), Look::On);
+        assert_eq!(fine.tooltip(&on), "Hootkey. Camera: the left display");
+        let paused = State {
+            paused: true,
+            ..fine
+        };
+        assert_eq!(paused.tooltip(&on), "Hootkey (paused)");
+
+        let ask = CameraView {
+            ask: Some("calibrate the camera to use it".into()),
+            ..on.clone()
+        };
+        assert_eq!(fine.look(&ask), Look::Attention);
+        assert_eq!(
+            fine.tooltip(&ask),
+            "Hootkey: calibrate the camera to use it"
+        );
+        assert_eq!(paused.look(&ask), Look::Attention, "the dot wins");
+        let off = State {
+            trusted: false,
+            ..fine
+        };
+        assert_eq!(off.tooltip(&ask), "Hootkey: Accessibility is off");
+
+        // A refused camera has its line, and no dot: gaze is optional.
+        let refused = CameraView {
+            refused: true,
+            words: "not allowed".into(),
+            ..OFF
+        };
+        assert_eq!(fine.look(&refused), Look::On);
+        assert_eq!(fine.tooltip(&refused), "Hootkey");
+        let lines = fine.lines(&refused);
+        assert!(lines.camera && !lines.access && !lines.recording);
+        assert!(!fine.lines(&on).any());
     }
 }

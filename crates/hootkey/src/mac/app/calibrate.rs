@@ -1,18 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Calibrating the camera on the Mac (M4 step 11), from the menu's
 //! "Calibrate camera": the Mac's part. What both apps say and decide is in
-//! [`crate::calibration`]; here are the menu, the Camera permission, the
-//! timers, the sounds and the tap.
+//! [`crate::calibration`]; here are the menu item, the timers, the sounds
+//! and the tap. Asking macOS for the camera is shared with gaze's switch.
 //!
-//! The first calibration asks macOS for the camera, which shows its dialog
-//! once; the dots start when the user allows it. A refusal is only changed
-//! in System Settings, so the note says where. It asks only once the dots
-//! could start: a refusal given while, say, only one display was there
+//! The first calibration asks macOS for the camera, unless switching gaze on
+//! did ([`super::gaze`]); macOS shows its dialog once, and the dots start
+//! when the user allows it. A refusal is only changed in System Settings,
+//! so the note says where, as does the menu's line. It asks only once the
+//! dots could start: a refusal given while, say, only one display was there
 //! would outlast it.
 //!
-//! The gaze thread starts with the first calibration and stays, with the
-//! camera closed, as gaze isn't switched on on the Mac yet (step 12). Its
-//! camera is the config's `camera`, the Mac's own by default.
+//! The gaze thread starts with the first calibration, if gaze didn't start
+//! it, and stays. Its camera is the config's `camera`, the Mac's own by
+//! default.
 //!
 //! The timers are blocks on the main queue, which can't be called back:
 //! each carries the number of the calibration's state it was set in, and
@@ -25,9 +26,9 @@
 //! full-screen app coming to the front, the lock, the displays' sleep and a
 //! keyboard let go while it was grabbed. App Nap is kept away while the
 //! dots are up, so their ticks come on time. All of these but the
-//! keyboard also retire macOS's question about the camera while it is
-//! open: its answer then starts nothing, and a refusal's note waits for
-//! the next try.
+//! keyboard also take the dots out of macOS's question about the camera
+//! while it is open: its answer then starts none, and a refusal's note
+//! waits for the next try. A switch of gaze in the same question holds.
 
 #![allow(unsafe_code, reason = "ending the activity that keeps App Nap away")]
 
@@ -35,8 +36,8 @@ use std::sync::mpsc::channel;
 
 use dispatch2::{DispatchQueue, DispatchTime};
 use hootkey_core::{Monitor, Timestamp};
-use hootkey_gaze::mac::{CameraAccess, ask_for_camera, camera_access, monitor_device};
-use hootkey_gaze::{Calibration, Flow, FlowTiming, GazeConfig, Sound, calibrated_monitors};
+use hootkey_gaze::mac::{CameraAccess, camera_access, monitor_device};
+use hootkey_gaze::{Calibration, Flow, FlowTiming, Sound, calibrated_monitors};
 use hootkey_input::{HookEvent, KeyboardGrab};
 use hootkey_overlay::OverlayRenderer;
 use hootkey_overlay::mac::monitors;
@@ -46,7 +47,8 @@ use objc2::runtime::ProtocolObject;
 use objc2_app_kit::NSSound;
 use objc2_foundation::{NSActivityOptions, NSObjectProtocol, NSProcessInfo, ns_string};
 
-use super::{APP, App, input_idle};
+use super::gaze::{Asked, Refusal};
+use super::{APP, App};
 use crate::calibration::{
     self, Dots, End, Input, NOTE_DRAWN_MS, NOTE_FOR_MS, TICK_MS, note_monitor, report_note,
     stopped_note,
@@ -56,16 +58,6 @@ use crate::invokes::Ending;
 
 /// Calibrating, or its note on screen.
 pub type Calibrate = calibration::Calibrate<Start>;
-
-/// macOS's question about the camera, while its dialog is open.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Asking {
-    /// An allow starts the dots, if they still can.
-    ForDots,
-    /// What would have ended the dots came first, so the answer only
-    /// frees the menu item.
-    Retired,
-}
 
 /// What the dots hold while they are up.
 pub struct Start {
@@ -116,14 +108,14 @@ fn play(s: Sound) {
 }
 
 /// Calls `f` with the app and `a` on the main thread `ms` from now.
-fn later<A: Copy + Send + 'static>(ms: u32, f: fn(&mut App, A), a: A) {
+fn later<A: Send + 'static>(ms: u32, f: fn(&mut App, A), a: A) {
     let when = DispatchTime::NOW.time(i64::from(ms) * 1_000_000);
     let _ = DispatchQueue::main().after(when, move || with_app_or_later(f, a));
 }
 
 /// Calls `f` with the app and `a`, or a moment later if the app is busy
 /// further up the main thread's stack.
-fn with_app_or_later<A: Copy + Send + 'static>(f: fn(&mut App, A), a: A) {
+pub(super) fn with_app_or_later<A: Send + 'static>(f: fn(&mut App, A), a: A) {
     APP.with(|cell| match cell.try_borrow_mut() {
         Ok(mut app) => {
             if let Some(app) = app.as_mut() {
@@ -148,7 +140,7 @@ impl App {
     /// The menu's "Calibrate camera": looks at whether the dots could
     /// start, then asks for the camera if macOS hasn't yet.
     pub(super) fn calibrate_from_menu(&mut self) {
-        if matches!(self.calibrate, Some(Calibrate::Dots(_))) || self.asking_camera.is_some() {
+        if matches!(self.calibrate, Some(Calibrate::Dots(_))) || self.asking.is_some() {
             return;
         }
         // What would stop the dots is looked at before macOS asks.
@@ -157,30 +149,15 @@ impl App {
         };
         match camera_access() {
             Ok(CameraAccess::Allowed) => self.start_dots(flow),
-            Ok(CameraAccess::NotAsked) => {
-                let answered = |allowed: bool| {
-                    DispatchQueue::main().exec_async(move || {
-                        with_app_or_later(App::camera_answered, allowed);
-                    });
-                };
-                match ask_for_camera(answered) {
-                    Ok(()) => {
-                        tracing::info!("gaze: asking macOS for the camera");
-                        self.asking_camera = Some(Asking::ForDots);
-                        self.show_calibrate();
-                    }
-                    Err(why) => {
-                        tracing::warn!("gaze: can't ask for the camera: {why}");
-                        self.show_calibration_note(&stopped_note(&why));
-                    }
-                }
-            }
+            Ok(CameraAccess::NotAsked) => self.ask_for_camera(Asked::CALIBRATE),
             Ok(CameraAccess::Refused) => {
                 tracing::warn!("gaze: can't calibrate: the camera was refused");
+                self.refusal = Some(Refusal::Refused);
                 self.show_calibration_note(&stopped_note(REFUSED));
             }
             Ok(CameraAccess::Restricted) => {
                 tracing::warn!("gaze: can't calibrate: the camera is blocked on this Mac");
+                self.refusal = Some(Refusal::Restricted);
                 self.show_calibration_note(&stopped_note(RESTRICTED));
             }
             Err(e) => {
@@ -190,15 +167,14 @@ impl App {
         }
     }
 
-    /// The user answered macOS's question about the camera. The dots start
-    /// if they still can, and nothing ended them while macOS asked.
-    fn camera_answered(&mut self, allowed: bool) {
-        tracing::info!(allowed, "gaze: the camera was asked for");
-        let for_dots = self.asking_camera.take() == Some(Asking::ForDots);
-        self.show_calibrate();
-        if !for_dots {
-            return;
-        }
+    /// macOS couldn't be asked for the camera: the note says why.
+    pub(super) fn calibration_unasked(&mut self, why: &str) {
+        self.show_calibration_note(&stopped_note(why));
+    }
+
+    /// The user answered macOS's question about the camera, asked for a
+    /// calibration. The dots start if they still can.
+    pub(super) fn calibration_answered(&mut self, allowed: bool) {
         if !allowed {
             self.show_calibration_note(&stopped_note(REFUSED));
         } else if !matches!(self.calibrate, Some(Calibrate::Dots(_)))
@@ -275,7 +251,7 @@ impl App {
         };
         self.calibrate = Some(Calibrate::Dots(Box::new(Dots::new(flow, events, start))));
         self.calibration_n += 1;
-        self.show_calibrate();
+        self.show_camera();
         self.calibration_tick(self.calibration_n);
     }
 
@@ -339,10 +315,11 @@ impl App {
             displays_unchanged(mtm, &drawn_on, c)
         });
         calibration::log_report(&finished, &ids, &saved);
-        if saved.is_ok()
-            && let Some(g) = &self.gaze
-        {
-            g.control().reload_calibration();
+        if saved.is_ok() {
+            if let Some(g) = &self.gaze {
+                g.control().reload_calibration();
+            }
+            self.calibration_saved();
         }
         self.show_calibration_note(&report_note(&finished, &saved));
     }
@@ -357,18 +334,7 @@ impl App {
         if let Some(r) = self.running.as_mut() {
             r.engine.parts_mut().overlay.hide_all();
         }
-        self.show_calibrate();
-    }
-
-    /// Greys "Calibrate camera" while it can't start, and while macOS asks
-    /// for the camera.
-    pub(super) fn show_calibrate(&mut self) {
-        let enabled = self.running.is_some()
-            && self.asking_camera.is_none()
-            && !matches!(self.calibrate, Some(Calibrate::Dots(_)));
-        if let Some(menu) = &mut self.menu {
-            menu.show_calibrate(enabled);
-        }
+        self.show_camera();
     }
 
     /// Shows `text` on the primary display, with the keyboard grabbed so
@@ -441,11 +407,14 @@ impl App {
     }
 
     /// Ends calibration and its note at once, as Esc does, or as stopping
-    /// hints must, and retires an open question about the camera.
+    /// hints must, and takes the dots out of an open question about the
+    /// camera.
     pub(super) fn cancel_calibration(&mut self, why: &str) {
-        if self.asking_camera == Some(Asking::ForDots) {
+        if let Some(asked) = &mut self.asking
+            && asked.calibrate
+        {
             tracing::info!("gaze: the camera's answer won't start calibration: {why}");
-            self.asking_camera = Some(Asking::Retired);
+            asked.calibrate = false;
         }
         match self.calibrate {
             Some(Calibrate::Dots(_)) => {
@@ -483,56 +452,6 @@ impl App {
     fn grab(&self, on: bool) {
         if let Some(r) = &self.running {
             r.engine.parts().keyboard.set_grabbed(on);
-        }
-    }
-
-    fn gaze_config(&self) -> GazeConfig {
-        GazeConfig {
-            camera: self.settings.camera.clone(),
-            ..GazeConfig::new(self.paths.gaze())
-        }
-    }
-
-    /// Starts the gaze thread if it isn't running. It is told everything
-    /// at once.
-    fn ensure_gaze(&mut self) -> Result<(), String> {
-        if self.gaze.is_some() {
-            return Ok(());
-        }
-        let gaze = hootkey_gaze::mac::start(self.gaze_config()).map_err(|e| e.to_string())?;
-        tracing::info!(camera = %self.settings.camera, "gaze: started");
-        self.gaze = Some(gaze);
-        self.feed_gaze();
-        Ok(())
-    }
-
-    /// Tells the gaze thread the displays and what pauses it: at its start,
-    /// on the one-second tick, and when the power signals change. Only a
-    /// change wakes it. Gaze stays off on the Mac until step 12, so only a
-    /// calibration opens the camera.
-    pub(super) fn feed_gaze(&self) {
-        let Some(g) = &self.gaze else {
-            return;
-        };
-        let c = g.control();
-        if let Some(r) = &self.running {
-            c.set_monitors(r.engine.monitors().to_vec());
-        }
-        c.set_paused(self.state.paused);
-        c.set_locked(self.power.locked);
-        c.set_asleep(self.power.asleep);
-        c.set_input_idle(input_idle(
-            hootkey_a11y::mac::seconds_since_input(),
-            self.used,
-            Timestamp::now(),
-        ));
-        c.set_on(false);
-    }
-
-    /// Ends the gaze thread, on a thread of its own: it joins the camera's.
-    pub(super) fn drop_gaze(&mut self) {
-        if let Some(gaze) = self.gaze.take() {
-            self.end_aside("hootkey-gaze-stop", gaze);
         }
     }
 }

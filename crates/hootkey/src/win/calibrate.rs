@@ -5,7 +5,8 @@
 //! here.
 //!
 //! When the camera or the monitors change, a saved calibration no longer
-//! fits: while gaze is on, the tray asks for another ([`ask_again`]).
+//! fits: while gaze is on with more than one monitor, the tray asks for
+//! another ([`crate::gaze::calibration_ask`]).
 //! That is checked off the main thread at each start of hints, as listing
 //! the cameras takes a moment.
 //!
@@ -21,7 +22,7 @@ use std::thread;
 
 use hootkey_core::{Monitor, Timestamp};
 use hootkey_gaze::win::monitor_device;
-use hootkey_gaze::{Calibration, Change, Check, Flow, FlowTiming, Sound, calibrated_monitors};
+use hootkey_gaze::{Calibration, Check, Flow, FlowTiming, Sound, calibrated_monitors};
 use hootkey_input::{HookEvent, KeyboardGrab};
 use hootkey_overlay::OverlayRenderer;
 use hootkey_overlay::win::monitors;
@@ -32,6 +33,7 @@ use crate::calibration::{
     stopped_note,
 };
 use crate::exits;
+use crate::gaze::{log_check, one_monitor};
 use crate::invokes::Ending;
 
 /// Calibrating, or its note on screen.
@@ -54,18 +56,6 @@ pub fn tone(s: Sound) -> (u32, u32) {
         Sound::Start => (880, 120),
         Sound::End => (660, 200),
     }
-}
-
-/// The tray's words asking for a new calibration, if this check calls for
-/// one: after the words "Hootkey: " in its tooltip.
-pub fn ask_again(check: &Check) -> Option<String> {
-    let why = match check {
-        Check::Missing | Check::Fits | Check::Unchecked(_) => return None,
-        Check::Changed(Change::Monitors) => "the monitors changed",
-        Check::Changed(Change::Camera) => "it's another camera",
-        Check::Unusable(_) => "gaze.json can't be used",
-    };
-    Some(format!("calibrate the camera again: {why}"))
 }
 
 impl App {
@@ -370,6 +360,17 @@ impl App {
     pub(super) fn check_calibration(&mut self) {
         let path = self.paths.gaze();
         self.checks += 1;
+        // No calibration is for one monitor, and none is asked for, also
+        // once hints are paused and the monitors aren't known: back at the
+        // desk, the check runs again.
+        if self
+            .running
+            .as_ref()
+            .is_some_and(|r| one_monitor(r.engine.monitors()))
+        {
+            self.gaze_check = None;
+            return;
+        }
         // Only a file that isn't there is missing: one that can't be read,
         // or a folder in its place, is the check's to call unusable.
         if matches!(path.try_exists(), Ok(false)) {
@@ -395,23 +396,30 @@ impl App {
         }
     }
 
+    /// The monitors changed and hints don't run, paused or not started
+    /// again: the gaze thread is told them, so that one pauses it and two
+    /// let it go on, as with hints running. With one, nothing asks for a
+    /// calibration either, and a check still on its way is let go. Hints
+    /// check again as they start.
+    pub(super) fn monitors_changed_unrun(&mut self, now: &[Monitor]) {
+        if let Some(g) = &self.gaze {
+            g.control().set_monitors(now.to_vec());
+        }
+        if one_monitor(now) {
+            self.checks += 1;
+            if self.gaze_check.take().is_some() {
+                self.show_state();
+            }
+        }
+    }
+
     /// A check's answer, if it is the newest. The tray asks for a
     /// calibration from it while gaze is on.
     pub(super) fn apply_check(&mut self, n: u64, check: Check) {
         if n != self.checks || self.gaze_check.as_ref() == Some(&check) {
             return;
         }
-        match (&check, ask_again(&check)) {
-            (Check::Unusable(why), Some(ask)) => tracing::warn!("gaze: {ask}: {why}"),
-            (_, Some(ask)) => tracing::warn!("gaze: {ask}"),
-            (Check::Missing, None) => tracing::info!("gaze: no calibration yet"),
-            // No ask: gaze checks the file again as it opens the camera,
-            // and the camera item says if it can't be used.
-            (Check::Unchecked(why), None) => {
-                tracing::warn!("gaze: the calibration's camera wasn't checked: {why}");
-            }
-            (_, None) => tracing::info!("gaze: the calibration fits"),
-        }
+        log_check(&check);
         self.gaze_check = Some(check);
         self.show_state();
     }
@@ -428,31 +436,6 @@ fn displays_unchanged(c: &Calibration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_tray_asks_again_only_when_something_changed() {
-        assert_eq!(ask_again(&Check::Missing), None);
-        assert_eq!(ask_again(&Check::Fits), None);
-        assert_eq!(ask_again(&Check::Unchecked("COM failed".into())), None);
-        assert_eq!(
-            ask_again(&Check::Changed(Change::Monitors)).as_deref(),
-            Some("calibrate the camera again: the monitors changed")
-        );
-        assert_eq!(
-            ask_again(&Check::Changed(Change::Camera)).as_deref(),
-            Some("calibrate the camera again: it's another camera")
-        );
-        let unusable = ask_again(&Check::Unusable("version 2".into())).unwrap();
-        assert!(unusable.ends_with("gaze.json can't be used"));
-        // It fits the tooltip after "Hootkey: ".
-        for c in [
-            Check::Changed(Change::Monitors),
-            Check::Changed(Change::Camera),
-        ] {
-            let ask = ask_again(&c).unwrap();
-            assert!(ask.len() <= super::super::tray::PROBLEM_MAX, "{ask}");
-        }
-    }
 
     #[test]
     fn the_samples_start_higher_than_they_end() {

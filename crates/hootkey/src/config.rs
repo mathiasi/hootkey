@@ -37,13 +37,17 @@ macro_rules! by_platform {
     (alt) => {
         "Option"
     };
-    // Gaze's switch comes to the Mac with M4's step 12; calibrating it
-    // came with step 11.
     (gaze) => {
         r##"
-# The camera that "Calibrate camera" in the menu reads (M4): "built-in" for
-# the Mac's own, or a part of its name, or its device ID. Frames stay in
-# memory and are never saved.
+# The camera: the display you face gets the shortest labels (M4). "off",
+# the default, doesn't use it for labels: only "Calibrate camera" in the menu
+# opens it then, while its dots are up. "on" reads it 5 times a second while
+# you work, once that has run. Frames stay in memory and are never saved.
+# The menu's "Camera" switches this and writes it here.
+gaze = "off"
+
+# Which camera: "built-in" for the Mac's own, or a part of its name, or its
+# device ID.
 camera = "built-in"
 "##
     };
@@ -307,10 +311,10 @@ pub struct Settings {
     pub engine: hootkey_engine::Config,
     pub style: HintStyle,
     pub vision: VisionMode,
-    /// The camera's switch (M4): off by default, and always off on the Mac.
+    /// The camera's switch (M4): off by default.
     #[cfg_attr(
-        not(windows),
-        allow(dead_code, reason = "gaze comes to the Mac in M4's Part B")
+        not(any(windows, target_os = "macos")),
+        allow(dead_code, reason = "only Windows and the Mac read a camera")
     )]
     pub gaze: bool,
     /// Which camera gaze reads: a part of its name, or its device ID, or
@@ -424,14 +428,9 @@ fn parse_vision(s: &str) -> Result<VisionMode, String> {
     }
 }
 
-/// `gaze`: "on" or "off". The Mac has no gaze yet, so "on" there is a note.
+/// `gaze`: "on" or "off".
 fn parse_gaze(s: &str) -> Result<bool, String> {
-    parse_gaze_on(s, cfg!(target_os = "macos"))
-}
-
-fn parse_gaze_on(s: &str, mac: bool) -> Result<bool, String> {
     match s.trim().to_ascii_lowercase().as_str() {
-        "on" if mac => Err("the camera works on Windows only, so far".into()),
         "on" => Ok(true),
         "off" => Ok(false),
         _ => Err(format!("{s:?} is not \"on\" or \"off\"")),
@@ -700,8 +699,8 @@ fn insertions<'a>(text: &'a str, line: &'a str) -> impl Iterator<Item = String> 
 /// [`replace`]). The result must be one Hootkey reads `gaze` back from
 /// (see [`gaze_reads_back`]), so the switch holds.
 #[cfg_attr(
-    not(windows),
-    allow(dead_code, reason = "gaze comes to the Mac in M4's Part B")
+    not(any(windows, target_os = "macos")),
+    allow(dead_code, reason = "only Windows and the Mac read a camera")
 )]
 pub fn write_gaze(path: &Path, on: bool) -> Result<(), String> {
     let read = match fs::read_to_string(path) {
@@ -725,8 +724,8 @@ pub fn write_gaze(path: &Path, on: bool) -> Result<(), String> {
 /// another value doesn't matter here, as that value alone takes its
 /// default (D-074).
 #[cfg_attr(
-    not(windows),
-    allow(dead_code, reason = "gaze comes to the Mac in M4's Part B")
+    not(any(windows, target_os = "macos")),
+    allow(dead_code, reason = "only Windows and the Mac read a camera")
 )]
 fn gaze_reads_back(text: &str, wanted: &str) -> Result<(), String> {
     let (file, notes) =
@@ -749,8 +748,8 @@ fn gaze_reads_back(text: &str, wanted: &str) -> Result<(), String> {
 /// rename; it can't close it, as an editor takes no lock Hootkey could
 /// share.
 #[cfg_attr(
-    not(windows),
-    allow(dead_code, reason = "gaze comes to the Mac in M4's Part B")
+    not(any(windows, target_os = "macos")),
+    allow(dead_code, reason = "only Windows and the Mac read a camera")
 )]
 fn replace(path: &Path, read: Option<&str>, out: &str) -> Result<(), String> {
     let staged = Staged::new(path, out.as_bytes(), Flush::Later).map_err(|e| e.to_string())?;
@@ -1115,26 +1114,17 @@ mod tests {
     }
 
     #[test]
-    fn gaze_is_off_by_default_and_on_only_on_windows() {
+    fn gaze_is_off_by_default() {
         let d = Settings::default();
         assert!(!d.gaze);
         assert_eq!(d.camera, DEFAULT_CAMERA);
-        assert_eq!(parse_gaze_on("On", false), Ok(true));
-        assert_eq!(parse_gaze_on("off", true), Ok(false));
-        assert_eq!(
-            parse_gaze_on("on", true),
-            Err("the camera works on Windows only, so far".into())
-        );
-        assert!(parse_gaze_on("yes", false).is_err());
+        assert_eq!(parse_gaze("On"), Ok(true));
+        assert_eq!(parse_gaze(" off"), Ok(false));
+        assert!(parse_gaze("yes").is_err());
         let (settings, problems) = parse("gaze = \"on\"\ncamera = \" Integrated Camera \"\n");
         assert_eq!(settings.camera, "Integrated Camera");
-        if cfg!(target_os = "macos") {
-            assert!(!settings.gaze);
-            assert_eq!(problems.len(), 1, "{problems:?}");
-        } else {
-            assert!(settings.gaze);
-            assert!(problems.is_empty(), "{problems:?}");
-        }
+        assert!(settings.gaze);
+        assert!(problems.is_empty(), "{problems:?}");
         let (settings, problems) = parse("camera = \"\"\n");
         assert_eq!(settings.camera, DEFAULT_CAMERA);
         assert_eq!(problems, ["camera: it is empty; using the default"]);
@@ -1158,14 +1148,8 @@ mod tests {
             .zip(on.lines())
             .filter(|(a, b)| a != b)
             .collect();
-        if cfg!(target_os = "macos") {
-            // No gaze line in the Mac's file: one goes in before [actions].
-            assert_eq!(on.lines().count(), DEFAULT_FILE.lines().count() + 2);
-            assert!(on.contains("gaze = \"on\"\n\n[actions]"), "{on}");
-        } else {
-            assert_eq!(changed, [("gaze = \"off\"", "gaze = \"on\"")]);
-            assert!(on.ends_with('\n'));
-        }
+        assert_eq!(changed, [("gaze = \"off\"", "gaze = \"on\"")]);
+        assert!(on.ends_with('\n'));
         let off = set_top_level(&on, "gaze", "\"off\"").unwrap();
         assert_eq!(read_ok(&off).gaze, "off");
     }

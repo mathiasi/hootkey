@@ -13,8 +13,14 @@
 //!   let go.
 //! - **Paused** from the tray, while the session is locked or asleep, and
 //!   after [`Timing::idle`] without input. The app tells [`GazeControl`].
-//!   A read waiting for a frame is ended at once, and the camera closed
-//!   (D-071): within the close, after the models if they are on a frame.
+//!   On the Mac, from the menu or while the hints can't run, while the
+//!   displays are asleep, and also in Low Power Mode and while it is hot
+//!   (M4's open question 11). A read waiting for a frame is ended at once,
+//!   and the camera closed (D-071): within the close, after the models if
+//!   they are on a frame.
+//! - **Paused with one monitor** too, as when a laptop leaves the desk
+//!   (M4's step 12): there is nothing to choose between, so the camera isn't
+//!   even looked for. Back at the desk, the calibration fits again.
 //! - **Uncalibrated:** no `gaze.json` for this camera and these monitors,
 //!   or one made on the other system's points of the face. The camera isn't
 //!   opened, so its light stays off, until a calibration
@@ -54,7 +60,7 @@ use crate::calibration::{
     CalibratedMonitor, Calibration, Change, Check, FacePoints, FileError, calibrated_monitor,
 };
 use crate::camera::{Camera, CameraError, CameraInfo};
-use crate::flow::CalibrationEvent;
+use crate::flow::{CalibrationEvent, MONITOR};
 use crate::pose::Pose;
 use crate::slot::Slot;
 use crate::stats::{Every, Minute};
@@ -277,19 +283,30 @@ impl Cadence {
 /// Why gaze is paused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Pause {
+    /// Only one monitor is known: gaze needs two to choose between.
+    OneMonitor,
     Tray,
     Locked,
     Asleep,
+    /// Low Power Mode, on the Mac.
+    LowPower,
+    /// The Mac's thermal state is serious or critical.
+    Hot,
     Idle,
 }
 
 impl Pause {
-    fn words(self) -> &'static str {
+    fn words(self) -> String {
         match self {
-            Self::Tray => "from the tray",
-            Self::Locked => "the session is locked",
-            Self::Asleep => "the computer is going to sleep",
-            Self::Idle => "no input for 5 minutes",
+            Self::OneMonitor => format!("only one {MONITOR}"),
+            Self::Tray if cfg!(target_os = "macos") => "the hints are paused or stopped".into(),
+            Self::Tray => "from the tray".into(),
+            Self::Locked => "the session is locked".into(),
+            Self::Asleep if cfg!(target_os = "macos") => "the displays are asleep".into(),
+            Self::Asleep => "the computer is going to sleep".into(),
+            Self::LowPower => "Low Power Mode is on".into(),
+            Self::Hot => "the computer is hot".into(),
+            Self::Idle => "no input for 5 minutes".into(),
         }
     }
 }
@@ -298,9 +315,14 @@ impl Pause {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Inputs {
     on: bool,
+    /// Exactly one monitor is known. None, before the app has said, isn't
+    /// one: the calibration then says that they aren't known yet.
+    one_monitor: bool,
     paused: bool,
     locked: bool,
     asleep: bool,
+    low_power: bool,
+    hot: bool,
     idle: bool,
     calibrating: bool,
 }
@@ -315,8 +337,10 @@ enum Want {
 
 fn want(i: &Inputs) -> Want {
     // The user asked to calibrate: the camera is read whether gaze is on
-    // or not, through the tray's pause and the idle one. Not while the
-    // session is locked or the computer sleeps.
+    // or not, through the tray's pause, Low Power Mode, heat and the idle
+    // one. Not while the session is locked or the computer sleeps. The
+    // apps don't start the dots with one monitor, and a calibration that
+    // is running when one goes ends with the hints that it is drawn on.
     if i.calibrating {
         return if i.locked {
             Want::Paused(Pause::Locked)
@@ -327,9 +351,12 @@ fn want(i: &Inputs) -> Want {
         };
     }
     let pause = [
+        (i.one_monitor, Pause::OneMonitor),
         (i.paused, Pause::Tray),
         (i.locked, Pause::Locked),
         (i.asleep, Pause::Asleep),
+        (i.low_power, Pause::LowPower),
+        (i.hot, Pause::Hot),
         (i.idle, Pause::Idle),
     ]
     .into_iter()
@@ -730,9 +757,10 @@ impl Shared {
     }
 }
 
-/// Switches and pauses the source. Cheap to clone. Step 7's app calls it:
-/// from the config and the tray, from the session's lock and sleep, and
-/// with the time since the last input on its one-second tick.
+/// Switches and pauses the source. Cheap to clone. The apps call it: from
+/// the config and the tray or the menu, from the session's lock and sleep,
+/// from the Mac's power signals, and with the time since the last input on
+/// their one-second tick.
 #[derive(Clone, Debug)]
 pub struct GazeControl(Arc<Shared>);
 
@@ -745,7 +773,7 @@ impl GazeControl {
         });
     }
 
-    /// The tray's pause.
+    /// The tray's pause. On the Mac, the menu's, or the hints can't run.
     pub fn set_paused(&self, paused: bool) {
         self.0.update(|c| {
             c.inputs.paused = paused;
@@ -760,10 +788,22 @@ impl GazeControl {
         });
     }
 
-    /// True when the computer is about to sleep, false when it wakes.
+    /// True when the computer is about to sleep, false when it wakes. On the
+    /// Mac, while the displays are asleep.
     pub fn set_asleep(&self, asleep: bool) {
         self.0.update(|c| {
             c.inputs.asleep = asleep;
+            false
+        });
+    }
+
+    /// Low Power Mode, and whether the computer is hot: the Mac pauses gaze
+    /// for both, as it pauses vision's background work (M4's open question
+    /// 11). Windows doesn't call it.
+    pub fn set_power(&self, low_power: bool, hot: bool) {
+        self.0.update(|c| {
+            c.inputs.low_power = low_power;
+            c.inputs.hot = hot;
             false
         });
     }
@@ -780,10 +820,12 @@ impl GazeControl {
     }
 
     /// The monitors now, as the engine has them. A calibration must be for
-    /// these.
+    /// these. With only one, gaze pauses: there is nothing to choose
+    /// between.
     pub fn set_monitors(&self, monitors: Vec<Monitor>) {
         self.0.update(|c| {
             let changed = c.monitors != monitors;
+            c.inputs.one_monitor = monitors.len() == 1;
             c.monitors = monitors;
             changed
         });
@@ -1069,7 +1111,7 @@ impl<P: Platform> Worker<P> {
                 }
                 Want::Paused(why) => {
                     self.retry.reset();
-                    self.say(GazeStatus::Paused, why.words().into());
+                    self.say(GazeStatus::Paused, why.words());
                     self.sleep(GazeStatus::Paused, snap.generation, None);
                 }
                 Want::Run | Want::Calibrate => {
