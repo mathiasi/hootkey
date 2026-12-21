@@ -377,7 +377,7 @@ impl App {
 
     fn show_state(&self) {
         let on = self.settings.gaze;
-        let ask = gaze::calibration_ask(on, self.gaze_check.as_ref());
+        let ask = crate::gaze::calibration_ask(on, self.gaze_check.as_ref());
         let stopped = self.running.as_ref().is_some_and(|r| r.worker_panicked);
         let problem = self
             .problem
@@ -395,7 +395,7 @@ impl App {
         self.tray.show_vision(self.vision_paused, off);
         let can_calibrate =
             self.running.is_some() && !matches!(self.calibrate, Some(Calibrate::Dots(_)));
-        let again = gaze::asks_again(on, self.gaze_check.as_ref());
+        let again = crate::gaze::asks_again(on, self.gaze_check.as_ref());
         self.tray.show_calibrate(can_calibrate, again);
     }
 
@@ -1070,7 +1070,7 @@ impl App {
         }
         self.check_workers();
         let status = self.gaze.as_ref().map(|g| g.read().status);
-        if gaze::check_again(self.gaze_check.as_ref(), status) {
+        if crate::gaze::check_again(self.gaze_check.as_ref(), status) {
             self.check_calibration();
         }
     }

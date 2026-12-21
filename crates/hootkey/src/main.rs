@@ -34,6 +34,9 @@ mod displays;
 mod dump;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod exits;
+// What both apps say about gaze, and tested everywhere.
+#[cfg(any(windows, target_os = "macos", test))]
+mod gaze;
 // The tray's and the menu bar's owl, platform-free so that it is tested
 // everywhere.
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
