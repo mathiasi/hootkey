@@ -13,6 +13,7 @@ pub mod mock;
 // Platform-free, so that it is tested everywhere.
 #[cfg(any(test, windows))]
 mod recovery;
+mod target;
 #[cfg(windows)]
 pub mod win;
 

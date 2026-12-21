@@ -51,6 +51,7 @@ use windows::core::HRESULT;
 use windows_numerics::Vector2;
 
 use crate::recovery::{Failures, Rebuilds};
+use crate::target::{TargetSizes, caption_origin, wrap_width};
 use crate::{
     Hint, OverlayError, OverlayRenderer, Presented, SHADOW_BLUR, SHADOW_OFFSET, label_origin,
 };
@@ -593,17 +594,6 @@ impl OverlayRenderer for WinOverlay {
             .map(|d| d.when)
     }
 }
-
-/// Calibration's caption and note text, in logical pixels.
-const CAPTION_SIZE: f32 = 18.0;
-/// The space round a caption's text, in logical pixels.
-const CAPTION_PAD: f32 = 10.0;
-/// From the dot's edge to its caption, in logical pixels.
-const CAPTION_GAP: f32 = 16.0;
-/// The dot's radius, without its ring, in logical pixels.
-const DOT_RADIUS: f32 = 14.0;
-/// The dark middle of the dot, for the eye to rest on.
-const DOT_PUPIL: f32 = 3.0;
 
 /// Calibration's brushes: the labels' fill, border and ink, opaque.
 struct Solid {
@@ -1148,9 +1138,9 @@ impl Renderer {
     /// it if they have one.
     fn render_target(&mut self, at: Option<Point>, text: &str) -> Result<(), GpuError> {
         let d = self.drawing.as_mut().map_err(|e| *e)?;
-        let s = self.scale;
+        let sizes = TargetSizes::new(&self.style, self.scale);
         if self.captions.is_none() {
-            self.captions = Some(Text::new(CAPTION_SIZE * s, self.style.font)?);
+            self.captions = Some(Text::new(sizes.text, self.style.font)?);
         }
         if d.solid.is_none() {
             let opaque = |[r, g, b, _]: [f32; 4]| [r, g, b, 1.0];
@@ -1160,12 +1150,11 @@ impl Renderer {
                 ink: d.canvas.brush(opaque(self.style.ink))?,
             });
         }
-        let keyline_w = self.style.keyline_width() * s;
-        let (mw, mh) = (self.size.0 as f32, self.size.1 as f32);
+        let keyline_w = sizes.keyline;
         let layout = self
             .captions
             .as_ref()
-            .and_then(|t| t.wrapped_layout(text, mw * 0.8));
+            .and_then(|t| t.wrapped_layout(text, wrap_width(self.size.0)));
         // A caption that can't be laid out isn't drawn without its text: a
         // dot would be taken as drawn without the words that go with it.
         if !text.is_empty() && layout.as_ref().and_then(Layout::size).is_none() {
@@ -1174,37 +1163,15 @@ impl Renderer {
                 code: E_FAIL,
             });
         }
-        let pad = CAPTION_PAD * s;
-        let radius = self.style.radius * s;
-        let border_w = (self.style.border_width * s).max(1.0);
-        let dot_r = DOT_RADIUS * s;
-        let gap = dot_r + border_w + CAPTION_GAP * s;
+        let pad = sizes.pad;
+        let radius = sizes.radius;
+        let border_w = sizes.border;
+        let dot_r = sizes.dot;
         let panel = layout
             .as_ref()
             .and_then(Layout::size)
             .map(|(w, h)| (w + 2.0 * pad, h + 2.0 * pad));
-        let origin = panel.map(|(w, h)| {
-            let (x, y) = match at {
-                Some(p) => {
-                    let below = p.y as f32 + gap;
-                    let y = if below + h <= mh {
-                        below
-                    } else {
-                        p.y as f32 - gap - h
-                    };
-                    (p.x as f32 - w / 2.0, y)
-                }
-                None => ((mw - w) / 2.0, (mh - h) / 2.0),
-            };
-            let size = (w.ceil() as u32, h.ceil() as u32);
-            label_origin(
-                Point::new(x as i32, y as i32),
-                size.0,
-                size.1,
-                self.size.0,
-                self.size.1,
-            )
-        });
+        let origin = panel.map(|size| caption_origin(at, size, sizes.gap, self.size));
         d.canvas.frame(|frame| {
             if let Some(p) = at {
                 let circle = |r: f32| D2D1_ROUNDED_RECT {
@@ -1223,7 +1190,7 @@ impl Renderer {
                 if let Some(solid) = &d.solid {
                     frame.fill_rounded(&circle(dot_r + border_w), &solid.border);
                     frame.fill_rounded(&circle(dot_r), &solid.fill);
-                    frame.fill_rounded(&circle(DOT_PUPIL * s), &solid.ink);
+                    frame.fill_rounded(&circle(sizes.pupil), &solid.ink);
                 }
             }
             if let (Some(layout), Some((w, h)), Some(o)) = (&layout, panel, origin) {
