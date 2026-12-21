@@ -402,7 +402,7 @@ mod live {
     use hootkey_a11y::geom::ScreenRect;
     use hootkey_a11y::mac::{
         Composed, Config as A11yConfig, DrillTargets, Freshness, MacA11y, WalkOutcome, WalkReport,
-        What, drill_targets, is_trusted, menu_windows, process_cycles,
+        What, drill_targets, menu_windows, process_cycles,
     };
     use hootkey_core::{DEFAULT_ALPHABET, GlobalPoint, MonitorId, Timestamp};
     use hootkey_engine::{Config, Engine, Outcome, Parts};
@@ -608,13 +608,14 @@ mod live {
             .init();
 
         let mtm = MainThreadMarker::new().ok_or("not on the main thread")?;
-        if !is_trusted() {
-            // Lists this app under Accessibility, switched off, for you to
-            // switch on.
+        // Since macOS 27.3, some apps only isn't enough (D-hht88).
+        if !hootkey_input::mac::accessibility_trusted() {
+            // May list this app under Accessibility, switched off, for you
+            // to switch on.
             hootkey_input::mac::ask_for_accessibility();
             return Err(
-                "this app isn't allowed under Accessibility; it is listed now, under \
-                        Privacy & Security, Accessibility, to be switched on"
+                "this app may not control the whole Mac: allow it under Privacy & Security, \
+                        Accessibility (System & App Protection Override since macOS 27.3)"
                     .into(),
             );
         }

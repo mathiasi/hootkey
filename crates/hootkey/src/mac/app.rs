@@ -54,8 +54,8 @@ use hootkey_engine::vision::{Options as VisionOptions, Params as VisionParams, V
 use hootkey_engine::{Action, Engine, InvokeStats, Outcome, Parts};
 use hootkey_gaze::NoGaze;
 use hootkey_input::mac::{
-    ClickSeen, ClickWatch, GrabRelease, MacInjector, MacKeyboard, MacLayout, TapState,
-    accessibility_trusted, secure_input,
+    Access, ClickSeen, ClickWatch, GrabRelease, MacInjector, MacKeyboard, MacLayout, TapState,
+    accessibility, secure_input,
 };
 use hootkey_input::{HookEvent, InputError, KeyboardGrab, KeyboardLayout, macremap};
 use hootkey_overlay::mac::{MacOverlay, monitors};
@@ -196,6 +196,8 @@ struct App {
     access: AccessWindow,
     /// What the window asks for now: nothing while it's away.
     asks: Asks,
+    /// What Hootkey may control, as last logged: some apps only is off too.
+    allowed: Access,
     settle: Settle,
     _displays: Watch,
     /// Another app or Space coming to the front ends the hints (D-064).
@@ -1071,14 +1073,18 @@ impl App {
         // Before the state is copied: taking hints down changes it.
         self.released();
         self.tap_switched_off();
+        let access = accessibility();
         let mut now = State {
-            trusted: accessibility_trusted(),
+            trusted: access == Access::WholeMac,
             secure_input: secure_input(),
             worker_panicked: self.running.as_ref().is_some_and(|r| r.worker_panicked),
             ..self.state
         };
+        if access != self.allowed {
+            tracing::info!(on = now.trusted, ?access, "Accessibility");
+            self.allowed = access;
+        }
         if now.trusted != self.state.trusted {
-            tracing::info!(on = now.trusted, "Accessibility");
             // A start that failed is tried again.
             now.failed = false;
         }
@@ -1428,9 +1434,10 @@ pub fn run(measure: bool) -> ExitCode {
 
     let ns_app = NSApplication::sharedApplication(mtm);
     ns_app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    let access = accessibility();
     let state = State {
         paused: false,
-        trusted: accessibility_trusted(),
+        trusted: access == Access::WholeMac,
         secure_input: secure_input(),
         failed: false,
         bad_config,
@@ -1438,7 +1445,7 @@ pub fn run(measure: bool) -> ExitCode {
         showing: false,
         needs_recording: false,
     };
-    tracing::info!(on = state.trusted, "Accessibility");
+    tracing::info!(on = state.trusted, ?access, "Accessibility");
     let recording = Recording::new(capture::allowed());
     tracing::info!(on = recording.on(), "Screen Recording");
     // Watched first, so no change is missed in between.
@@ -1462,6 +1469,7 @@ pub fn run(measure: bool) -> ExitCode {
         menu: None,
         access: AccessWindow::new(mtm, on_answered),
         asks: Asks::default(),
+        allowed: access,
         settle: Settle::default(),
         _displays: Watch::new(mtm, on_screens_changed),
         _front: front::Watch::new(mtm, on_front_changed),

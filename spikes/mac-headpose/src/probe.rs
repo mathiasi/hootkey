@@ -17,9 +17,12 @@ use crate::live;
 use crate::log::{Log, ms_since, now_ns, r2};
 use crate::minute;
 use crate::pass;
+use crate::scroll;
 use crate::share;
 use crate::sizes;
 use crate::source;
+use crate::tap;
+use crate::tilt::Curve;
 use crate::ways;
 
 const USAGE: &str = "usage: mac-headpose list
@@ -32,6 +35,7 @@ const USAGE: &str = "usage: mac-headpose list
        mac-headpose share --log DIR --commands FILE [CAMERA]
        mac-headpose sizes --log DIR [CAMERA]
        mac-headpose source --log DIR --commands FILE [CAMERA]
+       mac-headpose scroll --log DIR [--secs 60] [--fps 5] [--dead 5] [--speed 2000] [--unseen yes] [CAMERA]
        mac-headpose idle --log DIR [--pixels nv12|native|nothing] [CAMERA]
        mac-headpose ways --log DIR [--rounds N] [--fps 5] [--name WAY,WAY]
        mac-headpose bench
@@ -58,8 +62,10 @@ pub struct Opts {
     /// For `pass`: some of the postures, and panels that can't be seen.
     pub postures: Option<String>,
     pub unseen: bool,
-    /// For `cost`: how long it measures.
+    /// For `cost`: how long it measures. For `scroll`: when it ends by itself.
     pub secs: u64,
+    /// For `scroll`: how a tilt becomes a speed.
+    pub curve: Curve,
     pub log: Option<PathBuf>,
     pub commands: Option<PathBuf>,
 }
@@ -84,6 +90,7 @@ impl Opts {
             postures: None,
             unseen: false,
             secs: 60,
+            curve: Curve::default(),
             log: None,
             commands: None,
         };
@@ -138,6 +145,20 @@ impl Opts {
                             .ok_or_else(bad)?,
                     );
                 }
+                "--dead" => {
+                    o.curve.dead = v
+                        .parse()
+                        .ok()
+                        .filter(|d| (0.0..o.curve.full).contains(d))
+                        .ok_or_else(bad)?;
+                }
+                "--speed" => {
+                    o.curve.most = v
+                        .parse()
+                        .ok()
+                        .filter(|s| (100.0..=20_000.0).contains(s))
+                        .ok_or_else(bad)?;
+                }
                 "--unseen" => o.unseen = v == "yes",
                 "--name" => o.name = Some(v.clone()),
                 "--log" => o.log = Some(v.into()),
@@ -175,6 +196,7 @@ pub fn run(o: &Opts) -> Result<(), String> {
         "share" => share::share(o),
         "sizes" => sizes::sizes(o),
         "source" => source::source(o),
+        "scroll" => scroll::scroll(o),
         "bench" => live::bench(),
         "ways" => ways::ways(o),
         "way" => ways::way(o),
@@ -192,6 +214,7 @@ fn list() -> Result<(), String> {
         "Info.plist says why it wants the camera: {}",
         yes(cam::says_why())
     );
+    println!("May control the whole Mac: {}", yes(tap::allowed()));
     for c in cam::list()? {
         // SAFETY: a plain getter.
         let other = unsafe { c.device.isInUseByAnotherApplication() };

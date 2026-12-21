@@ -173,21 +173,19 @@ mod mac {
         CFString::from_str(s)
     }
 
+    /// Allowed for the whole Mac: some apps only isn't enough (D-hht88).
     fn trusted() -> bool {
-        // SAFETY: takes nothing and reads a permission.
-        unsafe { objc2_application_services::AXIsProcessTrusted() }
+        hootkey_input::mac::accessibility_trusted()
     }
 
-    /// Asks macOS to list this app under Accessibility, switched off.
-    fn ask_for_trust() -> bool {
-        // SAFETY: a CFString constant that lives as long as the process.
-        let prompt: &CFString = unsafe { objc2_application_services::kAXTrustedCheckOptionPrompt };
-        let options =
-            CFDictionary::<CFString, CFBoolean>::from_slices(&[prompt], &[CFBoolean::new(true)]);
-        // SAFETY: the options hold the prompt key with a CFBoolean.
-        unsafe {
-            objc2_application_services::AXIsProcessTrustedWithOptions(Some(options.as_opaque()))
-        }
+    /// Where to allow drive.app, for the messages.
+    const ALLOW: &str = "allow drive.app under System Settings, Privacy & Security, \
+        Accessibility (since macOS 27.3, System & App Protection Override, with Override \
+        System Protections)";
+
+    /// Asks macOS, which may list this app under Accessibility, switched off.
+    fn ask_for_trust() {
+        hootkey_input::mac::ask_for_accessibility();
     }
 
     impl El {
@@ -958,9 +956,7 @@ mod mac {
         );
         if !ok {
             ask_for_trust();
-            println!(
-                "drive.app is now listed under System Settings, Privacy & Security, Accessibility: switch it on there."
-            );
+            println!("drive.app may not control the whole Mac: {ALLOW}.");
         }
         println!("locked: {}", locked());
         for d in displays()? {
@@ -997,7 +993,7 @@ mod mac {
         let name = args.first().ok_or(USAGE)?;
         let depth: usize = args.get(1).and_then(|d| d.parse().ok()).unwrap_or(12);
         if !trusted() {
-            return Err("not allowed under Accessibility".into());
+            return Err(format!("not allowed to control the whole Mac: {ALLOW}"));
         }
         let pids: Vec<i32> = {
             let mut seen = HashSet::new();
@@ -2952,7 +2948,7 @@ mod mac {
         let o = options(args)?;
         if !trusted() {
             ask_for_trust();
-            return Err("drive.app isn't allowed under Accessibility; switch it on in System Settings, Privacy & Security, Accessibility".into());
+            return Err(format!("drive.app may not control the whole Mac: {ALLOW}"));
         }
         if locked() {
             return Err("the screen is locked".into());
@@ -3508,7 +3504,7 @@ mod mac {
         }
         if !trusted() {
             ask_for_trust();
-            return Err("drive.app isn't allowed under Accessibility".into());
+            return Err(format!("drive.app may not control the whole Mac: {ALLOW}"));
         }
         if locked() {
             return Err("the screen is locked".into());

@@ -49,6 +49,16 @@
 #                                            can work on. --camera nosuch tries
 #                                            it with no camera and no window;
 #                                            add --speed 20 to make that 40 s
+#   spikes/mac-headpose/run.sh scroll [ARGS] scrolling by tilting the head while
+#                                            right Command is held, beside J and
+#                                            K with it; up to 10 minutes with
+#                                            someone at the desk, ended with
+#                                            right Command and Esc. --speed 1200
+#                                            and --dead 7 make it calmer, and
+#                                            --fps 30 quicker to follow.
+#                                            --camera drawn --unseen yes tries it
+#                                            with no camera, no keys and nothing
+#                                            to see
 #   spikes/mac-headpose/run.sh idle [ARGS]   what the open camera costs; with
 #                                            INSIDE=FILE it also samples the
 #                                            app's threads into that file
@@ -69,17 +79,19 @@ here="$(cd "$(dirname "$0")" && pwd -P)"
 id=dev.hootkey.mac-headpose
 app="$(cd "$here/../.." && pwd -P)/out/macos/mac-headpose.app"
 pane="x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
+accessibility="x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
 
 what="${1:-}"
 [[ $# -eq 0 ]] || shift
 case "$what" in
-    list | permission | times | live | pass | try | cost | share | sizes | source | idle | ways | bench) ;;
+    list | permission | times | live | pass | try | cost | share | sizes | source | scroll | idle | ways | bench) ;;
     --forget)
         tccutil reset Camera "$id"
+        tccutil reset Accessibility "$id"
         exit
         ;;
     *)
-        sed -n '9,60p' "$0" >&2
+        sed -n '9,70p' "$0" >&2
         exit 2
         ;;
 esac
@@ -112,6 +124,25 @@ keep() {
     fi
     cat "$said"
     rm -rf "$out"
+}
+
+# For `scroll`: after Ctrl-C or a closed terminal, the app goes on, since
+# it isn't this shell's child. So it's told to end as Command and Esc end it,
+# also if `open` is only starting it, and its log is kept once it has. `open
+# -W` lasts as long as the app does.
+stop_trial() {
+    local pid left=50
+    while ((left-- > 0)); do
+        pid="$(pgrep -f "$app/Contents/MacOS/mac-headpose")" || true
+        if [[ -z "$pid" ]] && ! { [[ -n "${trial:-}" ]] && kill -0 "$trial" 2>/dev/null; }; then
+            keep
+            return
+        fi
+        # shellcheck disable=SC2086 # one ID a line
+        [[ -z "$pid" ]] || kill -TERM $pid 2>/dev/null || true
+        sleep 0.1
+    done
+    echo "mac-headpose didn't end within 5 s; its log stays in $out" >&2
 }
 
 # step TEXT: waits until Next is clicked; Stop ends the run.
@@ -222,6 +253,8 @@ Click Next to start."
     args=("$what")
     # As Spike N's passes, whose analysis gets 5 fps from every other frame.
     [[ "$what" != pass ]] || args+=(--fps 10)
+    # The camera's 10 frames a second are all read here, not every other one.
+    [[ "$what" != scroll ]] || args+=(--fps 10 --secs 600)
     [[ "$what" == list || "$what" == bench ]] || args+=(--log "$out" "$@")
     [[ "$what" != live || "$*" == *drawn* ]] || step "This takes a minute. Sit as you usually do, and turn your head as you normally would.
 
@@ -244,6 +277,43 @@ Look at each dot as you naturally would, until it moves. A banner on the main di
 You don't need the mouse or the keyboard. Esc stops it. The picture stays in memory and is never saved.
 
 Click Next to start."
+    [[ "$what" != scroll || "$*" == *drawn* ]] || step "This is a trial of scrolling by tilting your head. It runs for 10 minutes, or until you press RIGHT COMMAND and ESC together.
+
+Open a long page first and leave the mouse over it: what is under the mouse scrolls.
+
+1. Hold RIGHT COMMAND and tilt your head down or up. Further is faster. Back to where you started is a stop, and so is letting go of the key.
+2. To compare, hold RIGHT COMMAND and press J for down or K for up. Add SHIFT to go faster. Your head then does nothing until you let go of Command.
+
+The first time, System Settings opens. Click mac-headpose there and switch on "Styre hele din Mac og alle apps" (Control Your Entire Mac and All Apps). Allowing it for single apps isn't enough: its keys don't work then. You can switch it off again after the trial.
+
+A sound tells you that it's ready. The StreamCam is on all the time, so please start no calls. The picture stays in memory and is never saved.
+
+Click Next to start."
+    if [[ "$what" == scroll ]]; then
+        trap stop_trial EXIT
+        # Twice at most: once it's allowed, it has to start afresh.
+        for round in 1 2; do
+            ended=0
+            : >"$said"
+            # In the background, so that the page stays in front.
+            open -g -W -n --stdout "$said" --stderr "$said" "$app" --args "${args[@]}" &
+            trial=$!
+            until [[ -s "$said" ]] || ! kill -0 "$trial" 2>/dev/null; do sleep 0.2; done
+            # macOS doesn't always ask: on 2026-12-20 its log had the question
+            # as "noShow, recentlyDenied". So the switch is brought up here.
+            if [[ "$round" == 1 ]] && grep -q '^waiting for' "$said"; then
+                open "$accessibility"
+            fi
+            wait "$trial" || ended=$?
+            grep -q '^switched on' "$said" || break
+        done
+        # `open` doesn't pass the app's own exit code on. Without its last
+        # line, it ended with an error.
+        ! grep -q '^WRONG' "$said" || ended=1
+        grep -q '^ended:' "$said" || ended=1
+        [[ "$*" == *drawn* ]] || afplay /System/Library/Sounds/Glass.aiff
+        exit "$ended"
+    fi
     if [[ "$what" == pass ]]; then
         # Nobody touches the Mac for minutes: the displays must stay on.
         caffeinate -d open -W -n --stdout "$said" --stderr "$said" "$app" --args "${args[@]}"

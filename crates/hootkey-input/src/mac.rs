@@ -43,7 +43,10 @@
 //!   active tap runs. Whether a second is soon enough isn't known: that
 //!   freeze isn't tested, as agreed in the spike plan. The check asks
 //!   another process and took up to 55 ms, which is why it isn't on the
-//!   tap's thread.
+//!   tap's thread. Since macOS 27.3 it asks about the whole Mac: 4 µs at
+//!   the median, 4–12 µs at the 99th percentile and 0.35 ms at most, in two
+//!   processes of 2 × 2,000 calls with nothing allowed. Each process's first
+//!   call, which was `AXIsProcessTrusted`'s, took 29–52 ms (D-hht88).
 //! - Carbon's keyboard calls abort the process off the main thread (Spike
 //!   I), so [`MacKeyboard::new`] and [`MacLayout`] check that they're on it.
 //!
@@ -66,13 +69,13 @@
 )]
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::ffi::c_void;
+use std::ffi::{CStr, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -83,7 +86,7 @@ use objc2_application_services::{
 };
 use objc2_core_foundation::{
     CFBoolean, CFDictionary, CFMachPort, CFRetained, CFRunLoop, CFRunLoopSource,
-    CFRunLoopSourceContext, CFString, kCFRunLoopDefaultMode,
+    CFRunLoopSourceContext, CFString, CFType, kCFRunLoopDefaultMode,
 };
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventMask, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
@@ -153,15 +156,52 @@ const DISPLAY: u16 = 3;
 /// `kUCKeyTranslateNoDeadKeysMask`.
 const NO_DEAD_KEYS: u32 = 1;
 
-/// Whether Hootkey is allowed under Privacy & Security, Accessibility.
-pub fn accessibility_trusted() -> bool {
-    // SAFETY: takes nothing and reads a permission.
-    unsafe { AXIsProcessTrusted() }
+/// What someone let Hootkey control, under Privacy & Security. The list is
+/// Accessibility, which macOS 27.3 calls System & App Protection Override.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Off,
+    /// Single apps only, which macOS 27.3 offers. A tap can be made then, but
+    /// none of the keys typed in two trials reached it (D-hht88).
+    SomeApps,
+    /// What the tap and the clicks need.
+    WholeMac,
 }
 
-/// Like [`accessibility_trusted`], but when Hootkey isn't allowed, macOS
-/// lists it under Accessibility, switched off, and may show its own alert.
+impl Access {
+    /// From macOS's answer about the whole Mac, which is None before 27.3,
+    /// and `AXIsProcessTrusted`'s. Since 27.3 the latter is also yes when a
+    /// single app is allowed; before, it can only mean the whole Mac.
+    fn of(whole_mac: Option<bool>, trusted: impl Fn() -> bool) -> Self {
+        match whole_mac {
+            Some(true) => Self::WholeMac,
+            Some(false) if trusted() => Self::SomeApps,
+            None if trusted() => Self::WholeMac,
+            _ => Self::Off,
+        }
+    }
+}
+
+/// What Hootkey is allowed to control now.
+pub fn accessibility() -> Access {
+    // SAFETY: takes nothing and reads a permission.
+    Access::of(whole_mac(false), || unsafe { AXIsProcessTrusted() })
+}
+
+/// Whether Hootkey may control the whole Mac. Allowed for some apps only,
+/// the answer is no.
+pub fn accessibility_trusted() -> bool {
+    accessibility() == Access::WholeMac
+}
+
+/// Like [`accessibility_trusted`], but when Hootkey isn't allowed, macOS may
+/// ask the user, or list it, switched off. It may also do neither, as on
+/// macOS 27.3, which logged `notEntitled` and showed nothing (D-hht88), so the
+/// user needs a way to the switch as well.
 pub fn ask_for_accessibility() -> bool {
+    if let Some(allowed) = whole_mac(true) {
+        return allowed;
+    }
     // SAFETY: a CFString constant that lives as long as the process.
     let prompt: &CFString = unsafe { kAXTrustedCheckOptionPrompt };
     let options =
@@ -169,6 +209,58 @@ pub fn ask_for_accessibility() -> bool {
     // SAFETY: the options hold what the call reads: the prompt key, with a
     // CFBoolean.
     unsafe { AXIsProcessTrustedWithOptions(Some(options.as_opaque())) }
+}
+
+/// Whether macOS can allow an app for some apps only, so that the user has
+/// to choose the whole Mac: since 27.3.
+pub fn can_allow_some_apps() -> bool {
+    some_apps_option().is_some()
+}
+
+/// Asks about the whole Mac. None before macOS 27.3, which has no such
+/// question.
+fn whole_mac(prompt: bool) -> Option<bool> {
+    let SomeApps(target, all_apps) = some_apps_option()?;
+    // SAFETY: a CFString constant that lives as long as the process.
+    let ask: &CFString = unsafe { kAXTrustedCheckOptionPrompt };
+    let values: [&CFType; 2] = [all_apps.as_ref(), CFBoolean::new(prompt).as_ref()];
+    let options = CFDictionary::<CFString, CFType>::from_slices(&[target, ask], &values);
+    // SAFETY: the options hold what the call reads: the target key, with a
+    // CFString, and the prompt key, with a CFBoolean.
+    Some(unsafe { AXIsProcessTrustedWithOptions(Some(options.as_opaque())) })
+}
+
+/// `kAXTrustedCheckOptionTargetBundleIdentifier` and its value for every
+/// app, `kAXTrustedCheckTargetAllApplications`.
+#[derive(Clone, Copy)]
+struct SomeApps(&'static CFString, &'static CFString);
+
+// SAFETY: CFString isn't marked Send or Sync, since a CFMutableString is
+// one too, but these two are constants of HIServices that never change and
+// live as long as the process, and Core Foundation objects that nobody
+// changes may be read from any thread.
+unsafe impl Send for SomeApps {}
+// SAFETY: as for Send.
+unsafe impl Sync for SomeApps {}
+
+/// The constants, looked up by name once: linked against, they would keep
+/// Hootkey from starting before macOS 27.3, and each lookup searches every
+/// library that is loaded.
+fn some_apps_option() -> Option<SomeApps> {
+    static FOUND: OnceLock<Option<SomeApps>> = OnceLock::new();
+    *FOUND.get_or_init(|| {
+        let constant = |name: &CStr| {
+            // SAFETY: looks a name up in the libraries that are loaded.
+            let at = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+            // SAFETY: both names are CFStringRef constants of HIServices,
+            // which live as long as the process; a missing one is null.
+            unsafe { at.cast::<*const CFString>().as_ref()?.as_ref() }
+        };
+        Some(SomeApps(
+            constant(c"kAXTrustedCheckOptionTargetBundleIdentifier")?,
+            constant(c"kAXTrustedCheckTargetAllApplications")?,
+        ))
+    })
 }
 
 /// Whether secure input is on: a password field (or an app that asked for
@@ -1871,6 +1963,22 @@ mod tests {
             panicked: Cell::new(false),
         };
         (ctx, reported)
+    }
+
+    /// `AXIsProcessTrusted` says yes there too, so Hootkey's tap ran and got
+    /// no keys.
+    #[test]
+    fn some_apps_are_not_the_whole_mac() {
+        assert_eq!(Access::of(Some(false), || true), Access::SomeApps);
+        assert_eq!(Access::of(Some(true), || true), Access::WholeMac);
+        assert_eq!(Access::of(Some(false), || false), Access::Off);
+    }
+
+    /// There, macOS has no question about the whole Mac.
+    #[test]
+    fn before_macos_27_3_its_one_answer_counts() {
+        assert_eq!(Access::of(None, || true), Access::WholeMac);
+        assert_eq!(Access::of(None, || false), Access::Off);
     }
 
     #[test]

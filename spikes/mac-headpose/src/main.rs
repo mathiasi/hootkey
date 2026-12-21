@@ -13,6 +13,7 @@
 //!   mac-headpose share --log DIR --commands FILE [CAMERA]
 //!   mac-headpose sizes --log DIR [CAMERA]
 //!   mac-headpose source --log DIR --commands FILE [CAMERA]
+//!   mac-headpose scroll --log DIR [--secs 60] [--fps 5] [--dead 5] [--speed 2000] [--unseen yes] [CAMERA]
 //!   mac-headpose idle --log DIR [--pixels nv12|native|nothing] [CAMERA]
 //!   mac-headpose ways --log DIR [--rounds N] [--fps 5]
 //!   mac-headpose bench
@@ -44,6 +45,10 @@
 //!   camera, and says what each costs and whether its angles stay the same.
 //! - `bench` runs both on a drawn face, with no camera.
 //!
+//! `scroll` came later (2026-12-20) and isn't part of Spike O: a trial of
+//! scrolling by tilting the head while a key is held, beside J and K. It
+//! needs the Accessibility permission too, for its keys and to scroll.
+//!
 //! It's an app of its own, so its Camera permission is its own too. `run.sh`
 //! starts it. Frames stay in memory, and the log holds numbers, states and
 //! the camera's name.
@@ -62,6 +67,8 @@ mod direct;
 mod draw;
 #[cfg(target_os = "macos")]
 mod esc;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod keys;
 #[cfg(target_os = "macos")]
 mod live;
 #[cfg(target_os = "macos")]
@@ -79,6 +86,8 @@ mod points;
 #[cfg(target_os = "macos")]
 mod probe;
 #[cfg(target_os = "macos")]
+mod scroll;
+#[cfg(target_os = "macos")]
 mod share;
 #[cfg(target_os = "macos")]
 mod sizes;
@@ -86,6 +95,10 @@ mod sizes;
 mod source;
 #[cfg(target_os = "macos")]
 mod stage;
+#[cfg(target_os = "macos")]
+mod tap;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod tilt;
 #[cfg(target_os = "macos")]
 mod vision;
 #[cfg(target_os = "macos")]
@@ -103,6 +116,10 @@ fn main() {
     use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // `scroll` asks itself this way, in a new process.
+    if args == ["allowed"] {
+        std::process::exit(i32::from(!tap::allowed()));
+    }
     let opts = probe::Opts::parse(&args).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(2);
