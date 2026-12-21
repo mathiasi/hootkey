@@ -13,6 +13,7 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use super::sys;
 use crate::config;
+use crate::gaze::CALIBRATE;
 use crate::icons::{self, Look};
 
 /// The message Explorer sends tray-icon's window for clicks on the icon:
@@ -55,12 +56,8 @@ pub struct Tray {
     /// changed.
     tooltip: RefCell<String>,
     camera_shown: RefCell<Option<(bool, String)>>,
-    calibrate_shown: Cell<Option<(bool, bool)>>,
+    calibrate_shown: RefCell<Option<(bool, String)>>,
 }
-
-/// The calibration item's words, and when asked to calibrate again.
-const CALIBRATE: &str = "Calibrate camera";
-const CALIBRATE_AGAIN: &str = "Calibrate camera again";
 
 fn err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
@@ -131,7 +128,7 @@ impl Tray {
             look: Cell::new(Look::On),
             tooltip: RefCell::new("Hootkey".into()),
             camera_shown: RefCell::new(None),
-            calibrate_shown: Cell::new(None),
+            calibrate_shown: RefCell::new(None),
         })
     }
 
@@ -150,15 +147,16 @@ impl Tray {
     }
 
     /// The calibration item: greyed while it can't start, as when hints are
-    /// paused or it is already running, and worded to ask when the camera
-    /// or the monitors changed since the last calibration.
-    pub fn show_calibrate(&self, enabled: bool, again: bool) {
-        if self.calibrate_shown.replace(Some((enabled, again))) == Some((enabled, again)) {
+    /// paused or it is already running, and in `words` (from
+    /// [`crate::gaze::calibrate_words`]) why with one monitor, or the ask
+    /// when the camera or the monitors changed since the last calibration.
+    pub fn show_calibrate(&self, enabled: bool, words: &str) {
+        let shown = Some((enabled, words.to_owned()));
+        if self.calibrate_shown.replace(shown.clone()) == shown {
             return;
         }
         self.calibrate.set_enabled(enabled);
-        self.calibrate
-            .set_text(if again { CALIBRATE_AGAIN } else { CALIBRATE });
+        self.calibrate.set_text(words);
     }
 
     /// The camera item: checked while gaze is on, and what gaze is doing

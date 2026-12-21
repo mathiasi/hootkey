@@ -397,7 +397,8 @@ impl App {
         let calibrating = matches!(self.calibrate, Some(Calibrate::Dots(_)));
         let can = crate::gaze::can_calibrate(self.running.is_some(), calibrating, monitors);
         let again = crate::gaze::asks_again(on, monitors, self.gaze_check.as_ref());
-        self.tray.show_calibrate(can, again);
+        self.tray
+            .show_calibrate(can, &crate::gaze::calibrate_words(again, monitors));
     }
 
     /// The monitors the hints run on; none while they don't.
