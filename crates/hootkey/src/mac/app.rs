@@ -825,6 +825,8 @@ impl App {
         if let Some(a11y) = self.stop() {
             self.retire(a11y);
         }
+        // Nothing reads gaze now: it pauses at once, not at the next tick.
+        self.feed_gaze();
     }
 
     /// Starts the hints again, with the same provider unless its worker
@@ -835,6 +837,12 @@ impl App {
             self.retire(dead);
         }
         self.start(kept);
+        // Started, they told gaze. If they couldn't, nothing reads gaze: it
+        // pauses at once, not at the next tick. Not in `stop`, which would
+        // close the camera for a moment at each restart that works.
+        if self.running.is_none() {
+            self.feed_gaze();
+        }
     }
 
     /// Ends a provider on a thread of its own: its worker may be in the
