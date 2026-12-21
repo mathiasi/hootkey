@@ -40,7 +40,8 @@ use super::calibrate::{Calibrate, with_app_or_later};
 use super::{App, input_idle};
 use crate::config;
 use crate::gaze::{
-    asks_again, calibration_ask, camera_state, can_calibrate, check_again, log_check, one_monitor,
+    asks_again, calibrate_words, calibration_ask, camera_state, can_calibrate, check_again,
+    log_check, one_monitor,
 };
 use crate::mac::menu::CameraView;
 
@@ -498,7 +499,7 @@ impl App {
             words,
             can_switch: !asking,
             can_calibrate: can_calibrate(self.running.is_some(), calibrating, monitors) && !asking,
-            again: asks_again(on, monitors, check),
+            calibrate: calibrate_words(asks_again(on, monitors, check), monitors),
             ask: self
                 .gaze_unsaved
                 .clone()

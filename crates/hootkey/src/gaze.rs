@@ -10,8 +10,10 @@
 //!
 //! With one monitor, as when a laptop leaves the desk, there is nothing to
 //! choose between ([`one_monitor`]): the gaze thread keeps the camera
-//! closed, the item says that gaze needs two, and no calibration is asked
-//! for, as none can be made. Back at the desk, the old one fits again.
+//! closed, the camera's item says that gaze needs two while it is on, and
+//! no calibration is asked for, as none can be made. The calibration item
+//! is greyed, and says that it needs two too. Back at the desk, the old one
+//! fits again.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -24,6 +26,9 @@ use hootkey_gaze::{Change, Check, GazeRead, GazeStatus, MONITOR, monitor_names};
 
 /// The ask when gaze is on without a calibration.
 pub const CALIBRATE_FIRST: &str = "calibrate the camera to use it";
+
+/// The calibration item's words.
+pub const CALIBRATE: &str = "Calibrate camera";
 
 /// Exactly one monitor: gaze has nothing to choose between. None, as while
 /// hints are paused, isn't one: nothing is known.
@@ -107,6 +112,18 @@ pub fn can_calibrate(running: bool, calibrating: bool, monitors: &[Monitor]) -> 
     running && !calibrating && !one_monitor(monitors)
 }
 
+/// The calibration item's words: with one monitor, why it is greyed, whether
+/// gaze is on or not; else "again" when [`asks_again`] says so.
+pub fn calibrate_words(again: bool, monitors: &[Monitor]) -> String {
+    if one_monitor(monitors) {
+        format!("{CALIBRATE} (needs two {MONITOR}s)")
+    } else if again {
+        format!("{CALIBRATE} again")
+    } else {
+        CALIBRATE.into()
+    }
+}
+
 /// Logs a check of `gaze.json`, once it is the newest and differs from the
 /// last.
 pub fn log_check(check: &Check) {
@@ -138,10 +155,13 @@ mod tests {
     #[test]
     fn the_mac_says_display_and_windows_monitor() {
         let words = camera_state(true, false, None, &desk()[..1]);
+        let item = calibrate_words(false, &desk()[..1]);
         if cfg!(target_os = "macos") {
             assert_eq!(words, "needs two displays");
+            assert_eq!(item, "Calibrate camera (needs two displays)");
         } else {
             assert_eq!(words, "needs two monitors");
+            assert_eq!(item, "Calibrate camera (needs two monitors)");
         }
     }
 
@@ -304,6 +324,20 @@ mod tests {
             calibration_ask(true, &desk, Some(&Check::Missing)).as_deref(),
             Some(CALIBRATE_FIRST)
         );
+    }
+
+    #[test]
+    fn the_calibration_item_says_again_and_why_it_is_greyed() {
+        let desk = desk();
+        let needs_two = format!("Calibrate camera (needs two {MONITOR}s)");
+        // Gaze on or off: the item is greyed either way, so it says why.
+        for again in [false, true] {
+            assert_eq!(calibrate_words(again, &desk[..1]), needs_two);
+        }
+        assert_eq!(calibrate_words(false, &desk), "Calibrate camera");
+        assert_eq!(calibrate_words(true, &desk), "Calibrate camera again");
+        // Hints not running: no displays are known, and other words say why.
+        assert_eq!(calibrate_words(false, &[]), "Calibrate camera");
     }
 
     #[test]

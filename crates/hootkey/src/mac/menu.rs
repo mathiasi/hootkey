@@ -24,6 +24,7 @@ use std::sync::Arc;
 use tray_icon::menu::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
+use crate::gaze::CALIBRATE;
 use crate::icons::{self, Look};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,10 +60,6 @@ pub const RECORDING_LINE: &str = "Vision needs Screen Recording. Switch it on…
 /// And the one once the camera was refused.
 pub const CAMERA_LINE: &str = "Gaze needs the camera. Switch it on…";
 
-/// The calibration item's words, and when asked to calibrate again.
-const CALIBRATE: &str = "Calibrate camera";
-const CALIBRATE_AGAIN: &str = "Calibrate camera again";
-
 /// What the menu shows of gaze (M4 step 12).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CameraView {
@@ -74,8 +71,9 @@ pub struct CameraView {
     pub can_switch: bool,
     /// "Calibrate camera" can start.
     pub can_calibrate: bool,
-    /// It says "Calibrate camera again".
-    pub again: bool,
+    /// Its words: "Calibrate camera", "again", or, with one display, that
+    /// it needs two.
+    pub calibrate: String,
     /// What gaze asks of the user, such as a calibration: the owl's dot,
     /// and the tooltip.
     pub ask: Option<String>,
@@ -268,6 +266,7 @@ impl MenuBar {
             words: "off".into(),
             can_switch: true,
             can_calibrate: true,
+            calibrate: CALIBRATE.into(),
             ..CameraView::default()
         };
         let tooltip = state.tooltip(&camera_view);
@@ -323,12 +322,8 @@ impl MenuBar {
         if view.can_calibrate != old.can_calibrate {
             self.calibrate.set_enabled(view.can_calibrate);
         }
-        if view.again != old.again {
-            self.calibrate.set_text(if view.again {
-                CALIBRATE_AGAIN
-            } else {
-                CALIBRATE
-            });
+        if view.calibrate != old.calibrate {
+            self.calibrate.set_text(&view.calibrate);
         }
         self.camera_view = view;
         self.refresh();
@@ -422,7 +417,7 @@ mod tests {
         words: String::new(),
         can_switch: true,
         can_calibrate: true,
-        again: false,
+        calibrate: String::new(),
         ask: None,
         refused: false,
     };
