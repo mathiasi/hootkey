@@ -11,9 +11,9 @@
 //!
 //! - **Off,** the default: the camera is never opened, and the models are
 //!   let go.
-//! - **Paused** from the tray, while the session is locked or asleep, and
-//!   after [`Timing::idle`] without input. The app tells [`GazeControl`].
-//!   On the Mac, from the menu or while the hints can't run, while the
+//! - **Paused** from the tray or the menu, while the hints can't run,
+//!   while the session is locked or asleep, and after [`Timing::idle`]
+//!   without input. The app tells [`GazeControl`]. On the Mac, while the
 //!   displays are asleep, and also in Low Power Mode and while it is hot
 //!   (M4's open question 11). A read waiting for a frame is ended at once,
 //!   and the camera closed (D-071): within the close, after the models if
@@ -285,7 +285,8 @@ impl Cadence {
 pub enum Pause {
     /// Only one monitor is known: gaze needs two to choose between.
     OneMonitor,
-    Tray,
+    /// From the tray or the menu, or the hints can't run.
+    Hints,
     Locked,
     Asleep,
     /// Low Power Mode, on the Mac.
@@ -299,8 +300,7 @@ impl Pause {
     fn words(self) -> String {
         match self {
             Self::OneMonitor => format!("only one {MONITOR}"),
-            Self::Tray if cfg!(target_os = "macos") => "the hints are paused or stopped".into(),
-            Self::Tray => "from the tray".into(),
+            Self::Hints => "the hints are paused or stopped".into(),
             Self::Locked => "the session is locked".into(),
             Self::Asleep if cfg!(target_os = "macos") => "the displays are asleep".into(),
             Self::Asleep => "the computer is going to sleep".into(),
@@ -337,7 +337,7 @@ enum Want {
 
 fn want(i: &Inputs) -> Want {
     // The user asked to calibrate: the camera is read whether gaze is on
-    // or not, through the tray's pause, Low Power Mode, heat and the idle
+    // or not, through the hints' pause, Low Power Mode, heat and the idle
     // one. Not while the session is locked or the computer sleeps. The
     // apps don't start the dots with one monitor, and a calibration that
     // is running when one goes ends with the hints that it is drawn on.
@@ -352,7 +352,7 @@ fn want(i: &Inputs) -> Want {
     }
     let pause = [
         (i.one_monitor, Pause::OneMonitor),
-        (i.paused, Pause::Tray),
+        (i.paused, Pause::Hints),
         (i.locked, Pause::Locked),
         (i.asleep, Pause::Asleep),
         (i.low_power, Pause::LowPower),
@@ -773,7 +773,7 @@ impl GazeControl {
         });
     }
 
-    /// The tray's pause. On the Mac, the menu's, or the hints can't run.
+    /// The hints are paused, from the tray or the menu, or can't run.
     pub fn set_paused(&self, paused: bool) {
         self.0.update(|c| {
             c.inputs.paused = paused;

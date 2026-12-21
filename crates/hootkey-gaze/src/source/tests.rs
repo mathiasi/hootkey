@@ -720,7 +720,7 @@ fn each_pause_closes_the_camera_and_stops_reading() {
     let (gaze, control, world, _file) = start("pause");
     control.set_on(true);
     let pauses: [(&str, &dyn Fn(bool)); 6] = [
-        ("tray", &|p| control.set_paused(p)),
+        ("hints", &|p| control.set_paused(p)),
         ("lock", &|p| control.set_locked(p)),
         ("sleep", &|p| control.set_asleep(p)),
         ("low power", &|p| control.set_power(p, false)),
@@ -2304,7 +2304,7 @@ fn pauses_rank_below_off() {
             one_monitor: false,
             ..all
         }),
-        Want::Paused(Pause::Tray)
+        Want::Paused(Pause::Hints)
     );
     assert_eq!(want(&Inputs { on: false, ..all }), Want::Off);
     assert_eq!(
@@ -2322,7 +2322,7 @@ fn pauses_rank_below_off() {
         want(&Inputs { hot: true, ..base }),
         Want::Paused(Pause::Hot)
     );
-    // Calibrating goes through off, the tray, Low Power Mode, heat and
+    // Calibrating goes through off, the hints' pause, Low Power Mode, heat and
     // idle; not the lock or sleep.
     let calibrating = Inputs {
         calibrating: true,

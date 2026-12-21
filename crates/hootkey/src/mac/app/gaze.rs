@@ -40,7 +40,8 @@ use super::calibrate::{Calibrate, with_app_or_later};
 use super::{App, input_idle};
 use crate::config;
 use crate::gaze::{
-    asks_again, calibration_ask, camera_state, can_calibrate, check_again, log_check, one_monitor,
+    asks_again, calibration_ask, camera_state, can_calibrate, check_again, hints_pause, log_check,
+    one_monitor,
 };
 use crate::mac::menu::CameraView;
 
@@ -216,7 +217,11 @@ impl App {
         }
         // The hints can't run, as without Accessibility: nothing would read
         // gaze. A restart stops and starts them before this is called.
-        c.set_paused(self.state.paused || self.running.is_none());
+        c.set_paused(hints_pause(
+            self.state.paused,
+            self.running.is_some(),
+            self.power.locked,
+        ));
         c.set_locked(self.power.locked);
         c.set_asleep(self.power.asleep);
         c.set_power(self.power.low_power, self.power.hot);

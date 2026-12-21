@@ -101,6 +101,14 @@ pub fn asks_again(on: bool, monitors: &[Monitor], check: Option<&Check>) -> bool
     on && !one_monitor(monitors) && matches!(check, Some(Check::Changed(_) | Check::Unusable(_)))
 }
 
+/// Whether the hints pause gaze: they are paused, or can't run, as after a
+/// start that failed. Nothing would read gaze then. Hints the session's lock
+/// stopped, as on Windows, leave it to the lock, which gaze is told too: so
+/// the log says it was the lock.
+pub fn hints_pause(paused: bool, running: bool, locked: bool) -> bool {
+    paused || !(running || locked)
+}
+
 /// Whether the calibration item can start the dots: with hints running,
 /// none up already, and more than one monitor.
 pub fn can_calibrate(running: bool, calibrating: bool, monitors: &[Monitor]) -> bool {
@@ -304,6 +312,19 @@ mod tests {
             calibration_ask(true, &desk, Some(&Check::Missing)).as_deref(),
             Some(CALIBRATE_FIRST)
         );
+    }
+
+    #[test]
+    fn hints_that_cant_run_pause_gaze() {
+        // (paused, running, locked)
+        assert!(!hints_pause(false, true, false), "the hints run");
+        assert!(hints_pause(false, false, false), "they failed to start");
+        assert!(hints_pause(true, false, false), "paused, which stops them");
+        assert!(hints_pause(true, false, true), "paused, then locked");
+        // Windows stops them for the lock: gaze pauses for the lock itself.
+        assert!(!hints_pause(false, false, true));
+        // The Mac's run through the lock.
+        assert!(!hints_pause(false, true, true));
     }
 
     #[test]

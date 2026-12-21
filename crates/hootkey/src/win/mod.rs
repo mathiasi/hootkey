@@ -484,6 +484,9 @@ impl App {
             Err(e) => {
                 tracing::error!("couldn't start: {e}");
                 self.problem = Some(e);
+                // Nothing would read gaze, so it pauses, also after a stop
+                // for new displays or a worker's panic.
+                self.feed_gaze();
             }
         }
         self.show_state();
