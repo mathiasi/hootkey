@@ -34,9 +34,11 @@
 //! second, and "Pause vision" is in the menu.
 //!
 //! "Calibrate camera" in the menu calibrates the camera for gaze on the
-//! hints' panels, with the gaze thread ([`calibrate`]).
+//! hints' panels, with the gaze thread ([`calibrate`]). "Camera" switches
+//! gaze: the display you face gets the shortest labels ([`gaze`]).
 
 mod calibrate;
+mod gaze;
 
 use std::cell::RefCell;
 use std::path::Path;
@@ -57,7 +59,7 @@ use hootkey_core::{GlobalPoint, Monitor, MonitorId, Scale, Timestamp};
 use hootkey_engine::power::{PowerInputs, VisionMode};
 use hootkey_engine::vision::{Options as VisionOptions, Params as VisionParams, Vision};
 use hootkey_engine::{Action, Choice, Engine, InvokeStats, Outcome, Parts};
-use hootkey_gaze::{Gaze, GazeReader};
+use hootkey_gaze::{Check, Gaze, GazeReader};
 use hootkey_input::mac::{
     Access, ClickSeen, ClickWatch, GrabRelease, MacInjector, MacKeyboard, MacLayout, TapState,
     accessibility, secure_input,
@@ -72,7 +74,8 @@ use objc2_app_kit::{
 };
 use objc2_foundation::NSPoint;
 
-use self::calibrate::{Asking, Calibrate};
+use self::calibrate::Calibrate;
+use self::gaze::Asked;
 use super::access::{AccessWindow, Answer};
 use super::clicks::{self, Checks};
 use super::displays::{SETTLE, Settle, Watch};
@@ -278,10 +281,23 @@ struct App {
     /// Counts calibration's changes: a timer set before the last one does
     /// nothing.
     calibration_n: u64,
-    /// The gaze thread, from the first calibration on.
+    /// The gaze thread, from gaze's switch or the first calibration on.
     gaze: Option<Gaze>,
-    /// macOS is asking the user for the camera.
-    asking_camera: Option<Asking>,
+    /// What macOS is asking the user for the camera for.
+    asking: Option<Asked>,
+    /// Why macOS keeps the camera, once found this run: the menu says so.
+    refusal: Option<gaze::Refusal>,
+    /// Whether `gaze.json` fits the camera and these displays, once
+    /// checked: the menu asks for a calibration while gaze is on.
+    gaze_check: Option<Check>,
+    /// Checks of `gaze.json` started, so only the newest one's answer counts.
+    gaze_checks: u64,
+    /// Why gaze is on and couldn't start, for the owl's dot.
+    gaze_problem: Option<String>,
+    /// Why the menu's last camera switch wasn't written to the config.
+    gaze_unsaved: Option<String>,
+    /// What the config's `gaze` says, as last read or written.
+    file_gaze: bool,
 }
 
 /// Logs what was done with each remap of Caps Lock left over. Says whether
@@ -367,7 +383,7 @@ impl App {
         match MenuBar::new(commands, self.state) {
             Ok(menu) => {
                 self.menu = Some(menu);
-                self.show_calibrate();
+                self.show_camera();
             }
             Err(e) => {
                 tracing::error!("couldn't create the menu bar item: {e}");
@@ -385,6 +401,9 @@ impl App {
         );
         self.ask_for(asks);
         self.start(None);
+        // After the start, so that gaze has the displays before it opens the
+        // camera.
+        self.apply_gaze();
     }
 
     /// Shows the window for `asks`, unless there is nothing to ask.
@@ -537,7 +556,9 @@ impl App {
         match built {
             Ok(r) => {
                 self.running = Some(r);
-                self.show_calibrate();
+                self.feed_gaze();
+                self.check_calibration();
+                self.show_camera();
                 self.apply_power(false);
                 self.set_state(State {
                     failed: false,
@@ -707,7 +728,7 @@ impl App {
         // streams tell.
         self.follow_indicator();
         let r = self.running.take()?;
-        self.show_calibrate();
+        self.show_camera();
         // The panels and the tap go with the engine.
         drop(r.engine);
         drop(r.measure);
@@ -1101,20 +1122,21 @@ impl App {
         let now = monitors(self.mtm);
         let drawn_on = self.running.as_ref().map(|r| r.engine.monitors());
         let allowed = !self.state.paused && self.state.trusted;
-        if !starts_again(drawn_on, &now, allowed) {
+        if starts_again(drawn_on, &now, allowed) {
+            let displays = now.len();
             if drawn_on.is_some() {
-                tracing::info!("the screens changed, but the displays are the same");
+                tracing::info!(displays, "the displays changed; starting again");
+            } else {
+                // Nothing to compare with, so they may be the same.
+                tracing::info!(displays, "the hints weren't running; trying them again");
             }
-            return;
+            self.restart();
+        } else if drawn_on.is_some() {
+            tracing::info!("the screens changed, but the displays are the same");
         }
-        let displays = now.len();
-        if drawn_on.is_some() {
-            tracing::info!(displays, "the displays changed; starting again");
-        } else {
-            // Nothing to compare with, so they may be the same.
-            tracing::info!(displays, "the hints weren't running; trying them again");
+        if self.running.is_none() {
+            self.displays_changed_unrun(&now);
         }
-        self.restart();
     }
 
     /// Once a second: Accessibility, Screen Recording and secure input, as
@@ -1162,7 +1184,8 @@ impl App {
         self.check_fullscreen();
         self.apply_power(false);
         self.feed_gaze();
-        self.show_calibrate();
+        self.follow_refusal();
+        self.show_camera();
         self.ticks += 1;
         if self.ticks.is_multiple_of(60) {
             self.minute();
@@ -1196,7 +1219,7 @@ impl App {
         if r.engine.is_showing()
             || r.grab.is_grabbed()
             || self.calibrate.is_some()
-            || self.asking_camera == Some(Asking::ForDots)
+            || self.asking.is_some_and(|a| a.calibrate)
         {
             return;
         }
@@ -1243,6 +1266,7 @@ impl App {
             tracing::warn!("can't update run.json: {e}");
         }
         self.check_workers();
+        self.recheck_calibration();
     }
 
     fn log_walks(&mut self) {
@@ -1274,6 +1298,9 @@ impl App {
                 } else {
                     self.start(None);
                 }
+                // At once, as the camera is released from the click.
+                self.feed_gaze();
+                self.show_camera();
             }
             Command::ToggleVision => {
                 // The other way from what the menu showed. A stop from the
@@ -1290,6 +1317,7 @@ impl App {
                 self.apply_power(false);
                 self.show_vision();
             }
+            Command::ToggleCamera => self.toggle_camera(),
             Command::Calibrate => self.calibrate_from_menu(),
             Command::OpenConfig => open(&self.paths.config, true),
             Command::ReloadConfig => {
@@ -1299,9 +1327,11 @@ impl App {
                 if settings.log != self.settings.log {
                     tracing::info!("the log setting applies from the next start");
                 }
-                // The next calibration starts a thread for the new camera.
+                // Gaze's camera is chosen when its thread starts.
                 let camera_changed = settings.camera != self.settings.camera;
                 self.settings = settings;
+                // The file says whether gaze is on now.
+                self.gaze_unsaved = None;
                 tracing::info!("config reloaded");
                 self.show_vision();
                 self.follow_recording();
@@ -1310,10 +1340,11 @@ impl App {
                     bad_config,
                     ..self.state
                 });
-                self.restart();
                 if camera_changed {
                     self.drop_gaze();
                 }
+                self.restart();
+                self.apply_gaze();
             }
             Command::OpenLogs => open(&self.paths.logs, false),
             Command::SaveHints => {
@@ -1332,6 +1363,7 @@ impl App {
                 recording: true,
                 ..self.asks
             }),
+            Command::ShowCamera => self.show_camera_settings(),
         }
     }
 
@@ -1573,7 +1605,13 @@ pub fn run(measure: bool) -> ExitCode {
         calibrate: None,
         calibration_n: 0,
         gaze: None,
-        asking_camera: None,
+        asking: None,
+        refusal: None,
+        gaze_check: None,
+        gaze_checks: 0,
+        gaze_problem: None,
+        gaze_unsaved: None,
+        file_gaze: false,
     };
     APP.with(|a| *a.borrow_mut() = Some(app));
 

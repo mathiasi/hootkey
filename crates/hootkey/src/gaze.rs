@@ -15,8 +15,8 @@
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
-    not(windows),
-    allow(dead_code, reason = "the Mac app reads gaze from M4's step 12")
+    not(any(windows, target_os = "macos")),
+    allow(dead_code, reason = "only the apps on Windows and the Mac read gaze")
 )]
 
 use hootkey_core::{Monitor, MonitorId};
@@ -107,6 +107,22 @@ pub fn can_calibrate(running: bool, calibrating: bool, monitors: &[Monitor]) -> 
     running && !calibrating && !one_monitor(monitors)
 }
 
+/// Logs a check of `gaze.json`, once it is the newest and differs from the
+/// last.
+pub fn log_check(check: &Check) {
+    match (check, ask_again(check)) {
+        (Check::Unusable(why), Some(ask)) => tracing::warn!("gaze: {ask}: {why}"),
+        (_, Some(ask)) => tracing::warn!("gaze: {ask}"),
+        (Check::Missing, None) => tracing::info!("gaze: no calibration yet"),
+        // No ask: gaze checks the file again as it opens the camera, and
+        // the camera item says if it can't be used.
+        (Check::Unchecked(why), None) => {
+            tracing::warn!("gaze: the calibration's camera wasn't checked: {why}");
+        }
+        (_, None) => tracing::info!("gaze: the calibration fits"),
+    }
+}
+
 /// The check found a file it couldn't use, but gaze reads the camera with
 /// it: the file could only not be read just then, so the ask may be out of
 /// date.
@@ -117,6 +133,18 @@ pub fn check_again(check: Option<&Check>, gaze: Option<GazeStatus>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    // The words each system uses, written out: the other tests build them
+    // from `MONITOR`.
+    #[test]
+    fn the_mac_says_display_and_windows_monitor() {
+        let words = camera_state(true, false, None, &desk()[..1]);
+        if cfg!(target_os = "macos") {
+            assert_eq!(words, "needs two displays");
+        } else {
+            assert_eq!(words, "needs two monitors");
+        }
+    }
+
     use hootkey_core::{GlobalPoint, Timestamp};
     use hootkey_gaze::{GazeEstimate, MonitorOrder, Newest};
 

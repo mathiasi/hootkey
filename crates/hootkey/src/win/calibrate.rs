@@ -5,8 +5,8 @@
 //! here.
 //!
 //! When the camera or the monitors change, a saved calibration no longer
-//! fits: while gaze is on, the tray asks for another
-//! ([`crate::gaze::ask_again`]).
+//! fits: while gaze is on with more than one monitor, the tray asks for
+//! another ([`crate::gaze::calibration_ask`]).
 //! That is checked off the main thread at each start of hints, as listing
 //! the cameras takes a moment.
 //!
@@ -33,7 +33,7 @@ use crate::calibration::{
     stopped_note,
 };
 use crate::exits;
-use crate::gaze::{ask_again, one_monitor};
+use crate::gaze::{log_check, one_monitor};
 use crate::invokes::Ending;
 
 /// Calibrating, or its note on screen.
@@ -415,17 +415,7 @@ impl App {
         if n != self.checks || self.gaze_check.as_ref() == Some(&check) {
             return;
         }
-        match (&check, ask_again(&check)) {
-            (Check::Unusable(why), Some(ask)) => tracing::warn!("gaze: {ask}: {why}"),
-            (_, Some(ask)) => tracing::warn!("gaze: {ask}"),
-            (Check::Missing, None) => tracing::info!("gaze: no calibration yet"),
-            // No ask: gaze checks the file again as it opens the camera,
-            // and the camera item says if it can't be used.
-            (Check::Unchecked(why), None) => {
-                tracing::warn!("gaze: the calibration's camera wasn't checked: {why}");
-            }
-            (_, None) => tracing::info!("gaze: the calibration fits"),
-        }
+        log_check(&check);
         self.gaze_check = Some(check);
         self.show_state();
     }

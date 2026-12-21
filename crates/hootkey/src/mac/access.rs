@@ -157,7 +157,20 @@ impl Target {
 }
 
 fn open_pane(part: &Part) {
-    let opened = NSURL::URLWithString(&NSString::from_str(part.pane))
+    open_settings(part.pane);
+}
+
+/// The Camera pane of System Settings, under Privacy & Security, for the
+/// menu's line once the camera was refused (M4 step 12).
+const CAMERA_PANE: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera";
+
+/// Opens System Settings at Privacy & Security, Camera.
+pub fn open_camera_settings() {
+    open_settings(CAMERA_PANE);
+}
+
+fn open_settings(pane: &str) {
+    let opened = NSURL::URLWithString(&NSString::from_str(pane))
         .is_some_and(|url| NSWorkspace::sharedWorkspace().openURL(&url));
     if !opened {
         tracing::warn!("couldn't open System Settings");

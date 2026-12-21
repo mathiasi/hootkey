@@ -2,7 +2,9 @@
 //! The Camera permission: whether Hootkey may use the camera, and asking
 //! for it. macOS asks the user once, with the reason in the app's
 //! Info.plist, and remembers the answer. Calibrating asks for it (M4 step
-//! 11); nothing does at Hootkey's start (open question 9).
+//! 11), and so does switching gaze on (step 12): from the menu, or with
+//! `gaze = "on"` in the config, which asks as Hootkey starts or the config
+//! is reloaded. Nothing else does (open question 9).
 //!
 //! macOS ends an app that asks without that reason
 //! (`NSCameraUsageDescription`), so [`has_reason`] is looked at first: a bare

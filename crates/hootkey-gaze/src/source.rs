@@ -13,10 +13,11 @@
 //!   let go.
 //! - **Paused** from the tray, while the session is locked or asleep, and
 //!   after [`Timing::idle`] without input. The app tells [`GazeControl`].
-//!   On the Mac, also in Low Power Mode and while it is hot (M4's open
-//!   question 11). A read waiting for a frame is ended at once, and the
-//!   camera closed (D-071): within the close, after the models if they are
-//!   on a frame.
+//!   On the Mac, from the menu or while the hints can't run, while the
+//!   displays are asleep, and also in Low Power Mode and while it is hot
+//!   (M4's open question 11). A read waiting for a frame is ended at once,
+//!   and the camera closed (D-071): within the close, after the models if
+//!   they are on a frame.
 //! - **Paused with one monitor** too, as when a laptop leaves the desk
 //!   (M4's step 12): there is nothing to choose between, so the camera isn't
 //!   even looked for. Back at the desk, the calibration fits again.
@@ -298,9 +299,10 @@ impl Pause {
     fn words(self) -> String {
         match self {
             Self::OneMonitor => format!("only one {MONITOR}"),
-            Self::Tray if cfg!(target_os = "macos") => "from the menu".into(),
+            Self::Tray if cfg!(target_os = "macos") => "the hints are paused or stopped".into(),
             Self::Tray => "from the tray".into(),
             Self::Locked => "the session is locked".into(),
+            Self::Asleep if cfg!(target_os = "macos") => "the displays are asleep".into(),
             Self::Asleep => "the computer is going to sleep".into(),
             Self::LowPower => "Low Power Mode is on".into(),
             Self::Hot => "the computer is hot".into(),
@@ -755,9 +757,10 @@ impl Shared {
     }
 }
 
-/// Switches and pauses the source. Cheap to clone. Step 7's app calls it:
-/// from the config and the tray, from the session's lock and sleep, and
-/// with the time since the last input on its one-second tick.
+/// Switches and pauses the source. Cheap to clone. The apps call it: from
+/// the config and the tray or the menu, from the session's lock and sleep,
+/// from the Mac's power signals, and with the time since the last input on
+/// their one-second tick.
 #[derive(Clone, Debug)]
 pub struct GazeControl(Arc<Shared>);
 
@@ -770,7 +773,7 @@ impl GazeControl {
         });
     }
 
-    /// The tray's pause.
+    /// The tray's pause. On the Mac, the menu's, or the hints can't run.
     pub fn set_paused(&self, paused: bool) {
         self.0.update(|c| {
             c.inputs.paused = paused;
@@ -785,7 +788,8 @@ impl GazeControl {
         });
     }
 
-    /// True when the computer is about to sleep, false when it wakes.
+    /// True when the computer is about to sleep, false when it wakes. On the
+    /// Mac, while the displays are asleep.
     pub fn set_asleep(&self, asleep: bool) {
         self.0.update(|c| {
             c.inputs.asleep = asleep;
