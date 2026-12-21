@@ -690,6 +690,9 @@ impl MacOverlay {
         );
         // SAFETY: the panel is kept in a Retained, so closing must not free it.
         unsafe { window.setReleasedWhenClosed(false) };
+        // Other Hootkeys find these panels by this level, 1000, and leave
+        // them out of their window lists (`hootkey-a11y`'s `desk::what_of`),
+        // and so does the `drive` example: change it there too.
         window.setLevel(NSScreenSaverWindowLevel);
         window.setCollectionBehavior(
             NSWindowCollectionBehavior::CanJoinAllSpaces

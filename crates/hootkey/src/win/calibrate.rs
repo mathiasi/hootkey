@@ -397,10 +397,14 @@ impl App {
     }
 
     /// The monitors changed and hints don't run, paused or not started
-    /// again: with one, nothing asks for a calibration, as with hints
-    /// running, and a check still on its way is let go. Hints check again
-    /// as they start.
+    /// again: the gaze thread is told them, so that one pauses it and two
+    /// let it go on, as with hints running. With one, nothing asks for a
+    /// calibration either, and a check still on its way is let go. Hints
+    /// check again as they start.
     pub(super) fn monitors_changed_unrun(&mut self, now: &[Monitor]) {
+        if let Some(g) = &self.gaze {
+            g.control().set_monitors(now.to_vec());
+        }
         if one_monitor(now) {
             self.checks += 1;
             if self.gaze_check.take().is_some() {
