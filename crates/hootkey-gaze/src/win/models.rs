@@ -24,10 +24,7 @@ use crate::follow::{FaceModels, Landmarks};
 use crate::frame::{Crop, Frame, crop_rgb, half_bgr, half_size};
 use crate::landmarks::{Face3dmm, Npy, SIZE, npy_f32};
 use crate::source::ModelError;
-
-/// Microsoft's permalink to the newest Visual C++ runtime for x64, whose
-/// `MSVCP140.dll` and three more ONNX Runtime's DLL imports (docs/MODELS.md).
-const VC_RUNTIME: &str = "https://aka.ms/vc14/vc_redist.x64.exe";
+use crate::win::vcruntime::{self, DOWNLOAD};
 
 /// The process's one environment: `ort` allows one, ever, so it is kept
 /// once built.
@@ -44,7 +41,7 @@ fn not_loaded(e: &LoadDynamicError) -> ModelError {
                 .map_or_else(|| error.to_string(), ToString::to_string);
             format!(
                 "ONNX Runtime didn't load: {why}, {}. It needs Microsoft's \
-                 newest Visual C++ runtime for x64, {VC_RUNTIME}",
+                 newest Visual C++ runtime for x64, {DOWNLOAD}",
                 path.display()
             )
         }
@@ -57,6 +54,7 @@ fn environment(runtime: &Path) -> Result<Environment, ModelError> {
     if let Some(e) = env.as_ref() {
         return Ok(e.clone());
     }
+    vcruntime::check().map_err(|why| ModelError(format!("ONNX Runtime didn't load: {why}")))?;
     let built = ort::init_from(runtime)
         .map_err(|e| not_loaded(&e))?
         .with_name("hootkey-gaze")
@@ -211,6 +209,23 @@ impl FaceModels for OrtModels {
 mod tests {
     use super::*;
     use crate::frame::PixelFormat;
+
+    #[test]
+    fn a_dll_windows_wont_load_says_why_and_what_it_needs() {
+        let dir = std::env::temp_dir().join(format!("hootkey-not-a-dll-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("onnxruntime.dll");
+        std::fs::write(&file, "not a DLL").unwrap();
+        // `ort` keeps the first DLL that loads and then never looks at
+        // another, so this can't run in one process with the ignored tests.
+        let loaded = ort::init_from(&file).map(|_| ());
+        std::fs::remove_dir_all(&dir).unwrap();
+        let error = loaded.expect_err("an ignored test loaded ONNX Runtime first");
+        let ModelError(words) = not_loaded(&error);
+        // ERROR_BAD_EXE_FORMAT, whatever language Windows speaks.
+        assert!(words.contains("os error 193"), "{words}");
+        assert!(words.contains(DOWNLOAD), "{words}");
+    }
 
     /// The real models, from the folder in `HOOTKEY_MODELS`, on a grey
     /// frame: no face. Run with `cargo test -p hootkey-gaze
