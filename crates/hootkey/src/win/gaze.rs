@@ -2,10 +2,11 @@
 //! Gaze in the app (M4's step 7). With `gaze = "on"` in the config, or the
 //! tray's "Camera" checked, which writes it there, the gaze thread runs and
 //! the engine reads its estimate at each hotkey. The app tells it what
-//! pauses it: the tray's pause, the session's lock, sleep, and the time
-//! since the last input, on the one-second tick. Calibrating starts the
-//! same thread when gaze is off, and reads the camera through "off", the
-//! tray's pause and idle, not through the lock or sleep.
+//! pauses it: the tray's pause or hints that can't run, the session's
+//! lock, sleep, and the time since the last input, at each change and on
+//! the one-second tick. Calibrating starts the same thread when gaze is
+//! off, and reads the camera through "off", the tray's pause and idle, not
+//! through the lock or sleep.
 //!
 //! With one monitor, gaze pauses itself and the tray asks for nothing
 //! ([`crate::gaze`]).
@@ -26,7 +27,7 @@ use hootkey_gaze::{GazeConfig, GazeSource};
 use super::calibrate::Calibrate;
 use super::{ASLEEP, App, sys};
 use crate::config;
-use crate::gaze::camera_state;
+use crate::gaze::{camera_state, hints_pause};
 
 impl App {
     /// The gaze thread's settings: the config's camera, and `gaze.json`.
@@ -68,8 +69,10 @@ impl App {
     }
 
     /// Tells the gaze thread the monitors, what pauses it, and the switch:
-    /// at a start, on the one-second tick, and when the lock, sleep or the
-    /// tray's pause change. Only a change wakes the thread.
+    /// at its start, at each start of the hints, whether it works or not,
+    /// on the one-second tick, and when the lock, sleep or the tray's pause
+    /// change. Only a change wakes the thread. A restart stops and starts
+    /// the hints before this is called, so working ones don't pause it.
     pub(super) fn feed_gaze(&self) {
         let Some(g) = &self.gaze else {
             return;
@@ -78,7 +81,11 @@ impl App {
         if let Some(r) = &self.running {
             c.set_monitors(r.engine.monitors().to_vec());
         }
-        c.set_paused(self.paused);
+        c.set_paused(hints_pause(
+            self.paused,
+            self.running.is_some(),
+            self.locked,
+        ));
         c.set_locked(self.locked);
         c.set_asleep(ASLEEP.load(Ordering::Relaxed));
         c.set_input_idle(sys::input_idle());
