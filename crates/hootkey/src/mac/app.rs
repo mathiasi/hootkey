@@ -72,7 +72,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::NSPoint;
 
-use self::calibrate::Calibrate;
+use self::calibrate::{Asking, Calibrate};
 use super::access::{AccessWindow, Answer};
 use super::clicks::{self, Checks};
 use super::displays::{SETTLE, Settle, Watch};
@@ -269,7 +269,7 @@ struct App {
     /// The gaze thread, from the first calibration on.
     gaze: Option<Gaze>,
     /// macOS is asking the user for the camera.
-    asking_camera: bool,
+    asking_camera: Option<Asking>,
 }
 
 /// Logs what was done with each remap of Caps Lock left over. Says whether
@@ -921,7 +921,9 @@ impl App {
     /// it.
     fn released(&mut self) {
         let released = self.running.as_ref().is_some_and(|r| !r.grab.is_grabbed());
-        if released {
+        // Only calibration's dots or note: this runs every second, and an
+        // open question about the camera has no grab to lose.
+        if released && self.calibrate.is_some() {
             self.cancel_calibration("the keyboard was let go");
         }
         if released && self.take_down(Ending::Released) {
@@ -1177,8 +1179,14 @@ impl App {
         }
         // A restart would take them down, and the rest of a label would go to
         // the app in front. The grab says it from the hotkey on, before the
-        // engine has heard of the press. The next minute does it.
-        if r.engine.is_showing() || r.grab.is_grabbed() || self.calibrate.is_some() {
+        // engine has heard of the press. It would also end calibration, or
+        // the dots that macOS's question about the camera is to start. The
+        // next minute does it.
+        if r.engine.is_showing()
+            || r.grab.is_grabbed()
+            || self.calibrate.is_some()
+            || self.asking_camera == Some(Asking::ForDots)
+        {
             return;
         }
         match self.restarts.panicked(Instant::now()) {
@@ -1554,7 +1562,7 @@ pub fn run(measure: bool) -> ExitCode {
         calibrate: None,
         calibration_n: 0,
         gaze: None,
-        asking_camera: false,
+        asking_camera: None,
     };
     APP.with(|a| *a.borrow_mut() = Some(app));
 

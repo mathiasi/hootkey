@@ -24,7 +24,10 @@
 //! Stopping them, for a pause, a reload or new displays, ends it, as do a
 //! full-screen app coming to the front, the lock, the displays' sleep and a
 //! keyboard let go while it was grabbed. App Nap is kept away while the
-//! dots are up, so their ticks come on time.
+//! dots are up, so their ticks come on time. All of these but the
+//! keyboard also retire macOS's question about the camera while it is
+//! open: its answer then starts nothing, and a refusal's note waits for
+//! the next try.
 
 #![allow(unsafe_code, reason = "ending the activity that keeps App Nap away")]
 
@@ -53,6 +56,16 @@ use crate::invokes::Ending;
 
 /// Calibrating, or its note on screen.
 pub type Calibrate = calibration::Calibrate<Start>;
+
+/// macOS's question about the camera, while its dialog is open.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Asking {
+    /// An allow starts the dots, if they still can.
+    ForDots,
+    /// What would have ended the dots came first, so the answer only
+    /// frees the menu item.
+    Retired,
+}
 
 /// What the dots hold while they are up.
 pub struct Start {
@@ -135,7 +148,7 @@ impl App {
     /// The menu's "Calibrate camera": looks at whether the dots could
     /// start, then asks for the camera if macOS hasn't yet.
     pub(super) fn calibrate_from_menu(&mut self) {
-        if matches!(self.calibrate, Some(Calibrate::Dots(_))) || self.asking_camera {
+        if matches!(self.calibrate, Some(Calibrate::Dots(_))) || self.asking_camera.is_some() {
             return;
         }
         // What would stop the dots is looked at before macOS asks.
@@ -153,7 +166,7 @@ impl App {
                 match ask_for_camera(answered) {
                     Ok(()) => {
                         tracing::info!("gaze: asking macOS for the camera");
-                        self.asking_camera = true;
+                        self.asking_camera = Some(Asking::ForDots);
                         self.show_calibrate();
                     }
                     Err(why) => {
@@ -178,11 +191,14 @@ impl App {
     }
 
     /// The user answered macOS's question about the camera. The dots start
-    /// if they still can.
+    /// if they still can, and nothing ended them while macOS asked.
     fn camera_answered(&mut self, allowed: bool) {
         tracing::info!(allowed, "gaze: the camera was asked for");
-        self.asking_camera = false;
+        let for_dots = self.asking_camera.take() == Some(Asking::ForDots);
         self.show_calibrate();
+        if !for_dots {
+            return;
+        }
         if !allowed {
             self.show_calibration_note(&stopped_note(REFUSED));
         } else if !matches!(self.calibrate, Some(Calibrate::Dots(_)))
@@ -348,7 +364,7 @@ impl App {
     /// for the camera.
     pub(super) fn show_calibrate(&mut self) {
         let enabled = self.running.is_some()
-            && !self.asking_camera
+            && self.asking_camera.is_none()
             && !matches!(self.calibrate, Some(Calibrate::Dots(_)));
         if let Some(menu) = &mut self.menu {
             menu.show_calibrate(enabled);
@@ -425,8 +441,12 @@ impl App {
     }
 
     /// Ends calibration and its note at once, as Esc does, or as stopping
-    /// hints must.
+    /// hints must, and retires an open question about the camera.
     pub(super) fn cancel_calibration(&mut self, why: &str) {
+        if self.asking_camera == Some(Asking::ForDots) {
+            tracing::info!("gaze: the camera's answer won't start calibration: {why}");
+            self.asking_camera = Some(Asking::Retired);
+        }
         match self.calibrate {
             Some(Calibrate::Dots(_)) => {
                 tracing::info!("gaze: calibration cancelled: {why}");
