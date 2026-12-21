@@ -2,7 +2,7 @@
 //! Microsoft's Visual C++ runtime, looked at before ONNX Runtime's DLL is
 //! loaded (D-gvex5). That DLL uses the computer's `MSVCP140.dll`, and with an
 //! old one the whole process crashes, so Hootkey refuses it and says what to
-//! install. A missing one is left to the DLL's own load, which then fails.
+//! install. If Windows finds none, the DLL's own load fails next, and says so.
 
 #![allow(
     unsafe_code,
@@ -18,10 +18,8 @@ use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
 };
-use windows::Win32::System::LibraryLoader::{
-    GetModuleFileNameW, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LoadLibraryExW,
-};
-use windows::core::{Owned, PCWSTR, w};
+use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, LoadLibraryW};
+use windows::core::{HSTRING, Owned, w};
 
 /// Microsoft's permalink to the newest one for x64.
 pub const DOWNLOAD: &str = "https://aka.ms/vc14/vc_redist.x64.exe";
@@ -48,73 +46,81 @@ impl fmt::Display for Version {
 /// One that passes stays loaded for the rest of the process, so it is the
 /// very one ONNX Runtime's DLL then gets.
 pub fn check() -> Result<(), String> {
-    // SAFETY: a null-terminated literal. The search takes the program's
-    // folder, then System32, the first two places Windows looks for the
-    // DLL's own imports, and never the current folder. The module's start-up
-    // code is Microsoft's.
-    let loaded =
-        unsafe { LoadLibraryExW(w!("MSVCP140.dll"), None, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) };
-    let Ok(module) = loaded else {
+    // By its bare name, so that Windows looks where it looks for the imports
+    // of ONNX Runtime's DLL, which `ort` loads without flags: the program's
+    // folder and System32 first, and the PATH last. Looking in fewer places
+    // could miss an old one that is loaded a moment later.
+    // SAFETY: a null-terminated literal. The start-up code it runs is what
+    // loading ONNX Runtime's DLL would run anyway.
+    let Ok(module) = (unsafe { LoadLibraryW(w!("MSVCP140.dll")) }) else {
         return Ok(());
     };
     // SAFETY: the handle is this call's own reference to the module.
     let module = unsafe { Owned::new(module) };
-    match version(*module) {
-        // Let go again, so that the newest can be installed and tried
-        // without quitting Hootkey.
-        Some(v) if v < OLDEST => return Err(too_old(v)),
-        Some(_) => {}
-        None => tracing::warn!("gaze: the version of MSVCP140.dll can't be read"),
-    }
+    let file = file(*module);
+    // A refused one is let go here, and the next try looks again.
+    judge(version(&file), &file)?;
     mem::forget(module);
     Ok(())
 }
 
-fn too_old(v: Version) -> String {
-    format!(
-        "Microsoft's Visual C++ runtime is {v} here, which is too old. \
-         Install the newest one for x64, {DOWNLOAD}"
-    )
+/// Whether the runtime in `file` will do. The words name the file: a copy
+/// beside the program comes before the installed one, and installing the
+/// newest doesn't replace it.
+fn judge(version: Option<Version>, file: &HSTRING) -> Result<(), String> {
+    match version {
+        Some(v) if v < OLDEST => Err(format!(
+            "Microsoft's Visual C++ runtime is {v} here, which is too old. \
+             Install the newest one for x64, {DOWNLOAD}, then start Hootkey \
+             again. The old one is {file}"
+        )),
+        Some(_) => Ok(()),
+        None => {
+            tracing::warn!("gaze: can't read the version of MSVCP140.dll ({file})");
+            Ok(())
+        }
+    }
 }
 
-/// The version in a loaded module's file.
-fn version(module: HMODULE) -> Option<Version> {
+/// A loaded module's file; empty if Windows doesn't say, or if its path is
+/// longer than the buffer.
+fn file(module: HMODULE) -> HSTRING {
     // Longer than MAX_PATH, as a program's folder can be.
     let mut path = [0u16; 1024];
     // SAFETY: a loaded module, and a buffer whose length goes with it.
     let len = unsafe { GetModuleFileNameW(Some(module), &mut path) } as usize;
     // Zero is a failure, and a full buffer a path cut short.
-    if len == 0 || len >= path.len() {
+    match path.get(..len) {
+        Some(p) if len < path.len() => HSTRING::from_wide(p),
+        _ => HSTRING::new(),
+    }
+}
+
+/// The version in a file.
+fn version(file: &HSTRING) -> Option<Version> {
+    if file.is_empty() {
         return None;
     }
-    let path = PCWSTR(path.as_ptr());
-    // SAFETY: a null-terminated path that outlives the call.
-    let size = unsafe { GetFileVersionInfoSizeW(path, None) };
+    // SAFETY: an HSTRING is null-terminated, and outlives the call.
+    let size = unsafe { GetFileVersionInfoSizeW(file, None) };
     if size == 0 {
         return None;
     }
-    // u32s, so that the block is aligned for the struct read from it.
-    let mut block = vec![0u32; (size as usize).div_ceil(size_of::<u32>())];
-    // SAFETY: as above, and a buffer of at least `size` bytes.
-    unsafe { GetFileVersionInfoW(path, None, size, block.as_mut_ptr().cast::<c_void>()) }.ok()?;
+    let mut block = vec![0u8; size as usize];
+    // SAFETY: as above, and a buffer of `size` bytes.
+    unsafe { GetFileVersionInfoW(file, None, size, block.as_mut_ptr().cast()) }.ok()?;
     let mut info: *mut c_void = ptr::null_mut();
     let mut bytes = 0u32;
     // SAFETY: the block just filled in, a null-terminated literal, and two
     // places to write to.
-    let found = unsafe {
-        VerQueryValueW(
-            block.as_ptr().cast::<c_void>(),
-            w!("\\"),
-            &mut info,
-            &mut bytes,
-        )
-    };
-    if !found.as_bool() || info.is_null() || (bytes as usize) < size_of::<VS_FIXEDFILEINFO>() {
+    let found =
+        unsafe { VerQueryValueW(block.as_ptr().cast(), w!("\\"), &mut info, &mut bytes) }.as_bool();
+    if !found || info.is_null() || (bytes as usize) < size_of::<VS_FIXEDFILEINFO>() {
         return None;
     }
     // SAFETY: Windows says that this many bytes at `info`, inside `block`,
-    // are the struct, and `block` is still alive. Read without counting on
-    // its alignment.
+    // are the struct, and `block` is still alive. `read_unaligned`, as a
+    // `Vec<u8>` promises no alignment.
     let fixed = unsafe { ptr::read_unaligned(info.cast::<VS_FIXEDFILEINFO>()) };
     let ms = fixed.dwFileVersionMS;
     Some(Version((ms >> 16) as u16, (ms & 0xffff) as u16))
@@ -132,9 +138,23 @@ mod tests {
         assert!(Version(12, 40) < OLDEST);
         assert!(Version(14, 38) >= OLDEST);
         assert!(Version(15, 0) >= OLDEST);
-        let words = too_old(Version(14, 30));
+    }
+
+    #[test]
+    fn only_a_version_known_to_be_too_old_is_refused() {
+        let file = HSTRING::from(r"C:\old\msvcp140.dll");
+        let words = judge(Some(Version(14, 30)), &file).unwrap_err();
         assert!(words.contains("is 14.30 here"), "{words}");
         assert!(words.contains(DOWNLOAD), "{words}");
+        assert!(words.ends_with(r"C:\old\msvcp140.dll"), "{words}");
+        assert_eq!(judge(Some(Version(14, 38)), &file), Ok(()));
+        assert_eq!(judge(None, &HSTRING::new()), Ok(()));
+    }
+
+    /// Fails on a computer whose runtime gaze refuses, and says so.
+    #[test]
+    fn this_computers_runtime_will_do() {
+        assert_eq!(check(), Ok(()));
     }
 
     #[test]
@@ -144,9 +164,10 @@ mod tests {
         // depend on which Windows the program's manifest names.
         // SAFETY: a null-terminated literal.
         let module = unsafe { GetModuleHandleW(w!("VCRUNTIME140.dll")) }.unwrap();
-        let v = version(module).unwrap();
+        let v = version(&file(module)).unwrap();
         // The 140 in its name is toolset 14, whose minor version was 0 only
         // in 2015.
         assert!(v > Version(14, 0) && v < Version(15, 0), "{v}");
+        assert_eq!(version(&HSTRING::from(r"C:\no\such.dll")), None);
     }
 }
