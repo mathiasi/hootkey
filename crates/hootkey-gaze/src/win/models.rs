@@ -10,6 +10,7 @@
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
+use ort::LoadDynamicError;
 use ort::environment::Environment;
 use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
@@ -23,6 +24,10 @@ use crate::frame::{Crop, Frame, crop_rgb, half_bgr, half_size};
 use crate::landmarks::{Face3dmm, Npy, SIZE, npy_f32};
 use crate::source::ModelError;
 
+/// Microsoft's permalink to the newest Visual C++ runtime for x64, whose
+/// `MSVCP140.dll` and three more ONNX Runtime's DLL imports (docs/MODELS.md).
+const VC_RUNTIME: &str = "https://aka.ms/vc14/vc_redist.x64.exe";
+
 /// The process's one environment: `ort` allows one, ever, so it is kept
 /// once built.
 static ENV: Mutex<Option<Environment>> = Mutex::new(None);
@@ -33,7 +38,17 @@ fn environment(runtime: &Path) -> Result<Environment, ModelError> {
         return Ok(e.clone());
     }
     let built = ort::init_from(runtime)
-        .map_err(|e| ModelError(format!("ONNX Runtime ({}): {e}", runtime.display())))?
+        .map_err(|e| {
+            // The DLL was found, so if Windows won't load it, it most likely
+            // lacks the Visual C++ runtime. The error doesn't say so.
+            let hint = match e {
+                LoadDynamicError::Dlopen { .. } => {
+                    format!("install Microsoft's newest Visual C++ runtime for x64, {VC_RUNTIME}: ")
+                }
+                _ => String::new(),
+            };
+            ModelError(format!("ONNX Runtime: {hint}{e}"))
+        })?
         .with_name("hootkey-gaze")
         .with_telemetry(false)
         .build()

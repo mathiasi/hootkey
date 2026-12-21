@@ -20,7 +20,9 @@ The name is "hotkey" plus an owl's hoot. Owls hunt mice.
 
 Download the zip for your system from [Releases](https://github.com/mathiasi/hootkey/releases). Windows and macOS on Apple silicon have builds; Linux comes later.
 
-- **Windows:** unzip it anywhere and run `hootkey.exe`. Hootkey isn't code-signed yet, so the first time, SmartScreen may say "Windows protected your PC": choose **More info**, then **Run anyway**.
+- **Windows:** unzip all of it anywhere and run `hootkey.exe`. Hootkey isn't code-signed yet, so the first time, SmartScreen may say "Windows protected your PC": choose **More info**, then **Run anyway**.
+  - **Keep the `models` folder beside `hootkey.exe`,** and replace both when you update. "Camera" in the tray needs it. It's off until you switch it on: with two or more monitors and a webcam, the monitor your head is turned to gets the shortest labels. It looks for a webcam with "C920" in its name; for another one, set `camera` in the config to a part of its name.
+  - **Hootkey needs Microsoft's Visual C++ runtime,** which many other programs install. If Windows says that `VCRUNTIME140.dll` was not found, or Hootkey closes when you calibrate the camera, install [the newest one for x64](https://aka.ms/vc14/vc_redist.x64.exe).
   - **Apps running as administrator** get no hints from this build, and the hotkey does nothing while one is in front. Windows keeps normal programs out of them. A second build that you sign yourself gets them, and [CONTRIBUTING.md](CONTRIBUTING.md#the-uiaccess-build-on-windows) shows how.
 - **macOS 14 or later:** unzip it and move `Hootkey.app` to Applications. Hootkey isn't notarised yet, so the first time you open it, macOS refuses. Then go to System Settings → Privacy & Security, choose **Open Anyway**, and open it again. Hootkey then asks for Accessibility, which it can't do without (macOS 27.3 calls it System & App Protection Override: add Hootkey there with **+** and choose **Override System Protections**, since single apps aren't enough; if it's listed for single apps, remove it first), and once for Screen Recording, which is optional: with it, Hootkey also finds buttons that an app doesn't describe, by looking at the screen. What it sees stays in memory. Switching "Camera" on, in the menu or with `gaze = "on"` in the config, or calibrating it, asks once for the camera. An update keeps the permissions you gave the version before.
 
@@ -45,7 +47,7 @@ Hootkey writes its settings to `config.toml` on first start: `%APPDATA%\Hootkey\
 
 ## Status
 
-Hootkey is early. Windows comes first, macOS is close behind, and Linux comes later. Releases start at 0.1.0; until the first one is out, build Hootkey from source. Each release's notes, and `CHANGELOG.md`, list what it changed. One milestone is under way: choosing the monitor by where your head turns, with a webcam, first on Windows and then on macOS ([docs/plans/M4.md](docs/plans/M4.md)). The last one done is vision on macOS ([docs/plans/M3.md](docs/plans/M3.md)).
+Hootkey is early. Windows comes first, macOS is close behind, and Linux comes later. The first release was 0.1.0, on 2026-12-09. Each release's notes, and `CHANGELOG.md`, list what it changed. One milestone is under way: choosing the monitor by where your head turns, with a webcam, first on Windows and then on macOS ([docs/plans/M4.md](docs/plans/M4.md)). The last one done is vision on macOS ([docs/plans/M3.md](docs/plans/M3.md)).
 
 ## The owl
 

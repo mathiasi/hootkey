@@ -15,6 +15,7 @@ on:
       - .github/workflows/release.yml
       - .release-please-manifest.json
       - release-please-config.json
+      - scripts/fetch-models.ps1
       - scripts/mac-build.sh
       - scripts/mac-bundle.sh
   workflow_dispatch:
@@ -98,7 +99,16 @@ jobs:
         run: |
           $stage = New-Item -ItemType Directory -Force dist/stage
           Copy-Item target/release/hootkey.exe, LICENSE, THIRD_PARTY_NOTICES.md $stage
-          Compress-Archive -Path "$stage/*" -DestinationPath "dist/hootkey-$env:VERSION-windows-x64.zip"
+          # Gaze's ONNX Runtime and face models, in `models` beside the
+          # program, where it looks first (docs/MODELS.md). A download that
+          # fails or doesn't match its SHA-256 throws, which fails the build.
+          scripts/fetch-models.ps1 -Dest "$stage/models"
+          $zip = "dist/hootkey-$env:VERSION-windows-x64.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zip
+          # The zip itself, unpacked: every file there, with the right sum.
+          Expand-Archive -Path $zip -DestinationPath dist/unzipped
+          pwsh -NoProfile -File scripts/fetch-models.ps1 -Check -Dest dist/unzipped/models
+          if ($LASTEXITCODE -ne 0) { throw "$zip doesn't hold gaze's files as they should be" }
 
       # The version .devcontainer/mac.Dockerfile pins.
       - name: Install rcodesign
