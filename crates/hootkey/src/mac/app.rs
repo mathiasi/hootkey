@@ -56,8 +56,8 @@ use hootkey_capture::{Capture, Refusal};
 use hootkey_core::{GlobalPoint, Monitor, MonitorId, Scale, Timestamp};
 use hootkey_engine::power::{PowerInputs, VisionMode};
 use hootkey_engine::vision::{Options as VisionOptions, Params as VisionParams, Vision};
-use hootkey_engine::{Action, Engine, InvokeStats, Outcome, Parts};
-use hootkey_gaze::{Gaze, NoGaze};
+use hootkey_engine::{Action, Choice, Engine, InvokeStats, Outcome, Parts};
+use hootkey_gaze::{Gaze, GazeReader};
 use hootkey_input::mac::{
     Access, ClickSeen, ClickWatch, GrabRelease, MacInjector, MacKeyboard, MacLayout, TapState,
     accessibility, secure_input,
@@ -89,13 +89,14 @@ use super::{qos, signals, timer};
 use crate::config::{self, Settings};
 use crate::displays::starts_again;
 use crate::exits::{self, RunFile};
-use crate::invokes::{Composing, Ending, Invoke, Lines, MarkerSeen, Target};
+use crate::invokes::{ChoiceRecord, Composing, Ending, Invoke, Lines, MarkerSeen, Target};
 use crate::lifecycle::{Finished, Lifecycle, Pending};
 use crate::paths::Paths;
 use crate::workers::{Next, Restarts};
 use crate::{instance, logging, vision};
 
-type MacEngine = Engine<Arc<MacA11y>, MacInjector, MacOverlay, MacKeyboard, NoGaze, MacLayout>;
+type MacEngine =
+    Engine<Arc<MacA11y>, MacInjector, MacOverlay, MacKeyboard, Option<GazeReader>, MacLayout>;
 
 /// Labels this long or shorter get their glyphs made before the first show.
 const LABEL_LEN_WARMED: usize = 3;
@@ -175,9 +176,17 @@ struct Running {
     worker_panicked: bool,
 }
 
+/// What is kept with an invoke while its hints are up.
+struct Kept {
+    /// What was composed at its hotkey.
+    composed: Option<Arc<Composed>>,
+    /// What chose its display, for its line (M4's step 12).
+    choice: Choice,
+}
+
 /// The invoke `stats` describes, just handled by `r`, from what is in front
 /// `now`. What was composed at its hotkey is kept with it.
-fn pending(stats: InvokeStats, r: &Running, now: Timestamp) -> Pending<Option<Arc<Composed>>> {
+fn pending(stats: InvokeStats, r: &Running, now: Timestamp) -> Pending<Kept> {
     let invoke = Invoke::new(stats, now, front_exe);
     let composed = r.a11y.last_composed();
     Pending {
@@ -189,7 +198,10 @@ fn pending(stats: InvokeStats, r: &Running, now: Timestamp) -> Pending<Option<Ar
             unwalked: c.unwalked,
         }),
         vision: r.vision.as_ref().is_some_and(Vision::hotkey),
-        kept: composed,
+        kept: Kept {
+            composed,
+            choice: stats.choice,
+        },
     }
 }
 
@@ -238,7 +250,7 @@ struct App {
     running: Option<Running>,
     /// The invoke whose hints are up, if any, with what was composed at its
     /// hotkey.
-    invoke: Lifecycle<Option<Arc<Composed>>>,
+    invoke: Lifecycle<Kept>,
     /// "Save hints at each hotkey" is ticked: each hotkey's hints and the
     /// front window's elements are saved (`crate::dump`).
     save_hints: bool,
@@ -623,7 +635,7 @@ impl App {
             injector,
             overlay,
             keyboard,
-            gaze: NoGaze,
+            gaze: self.gaze.as_ref().map(Gaze::reader),
             layout,
         };
         let mut engine = Engine::new(self.settings.engine.clone(), monitors, parts)
@@ -864,7 +876,7 @@ impl App {
                     hints: r.engine.hints_up(),
                     monitors: r.engine.monitors().to_vec(),
                     exe: p.invoke.exe.clone(),
-                    front: p.kept.as_ref().and_then(|c| c.front),
+                    front: p.kept.composed.as_ref().and_then(|c| c.front),
                     hotkey: stats.at,
                     unix_ms: p.invoke.unix_ms,
                 };
@@ -1014,20 +1026,19 @@ impl App {
     /// Logs an invoke that ended, and appends its line to `invokes.jsonl`. A
     /// click's line, `check` being when it was sent after and where, waits
     /// for what reached the apps.
-    fn log_invoke(
-        &mut self,
-        ended: Finished<Option<Arc<Composed>>>,
-        check: Option<(Timestamp, GlobalPoint)>,
-    ) {
+    fn log_invoke(&mut self, ended: Finished<Kept>, check: Option<(Timestamp, GlobalPoint)>) {
         self.set_state(State {
             showing: false,
             ..self.state
         });
-        let record = ended.record;
-        let c = ended.kept.as_deref();
+        let Finished { record, kept } = ended;
+        let c = kept.composed.as_deref();
+        let choice = ChoiceRecord::new(&kept.choice);
         tracing::info!(
             exe = %record.exe,
             hints = record.hints,
+            monitor = record.monitor,
+            by = kept.choice.by.name(),
             menus = c.map(|c| c.menus),
             menus_walked = c.map(|c| c.menus_walked),
             thumbnails = c.map(|c| c.thumbnails).filter(|&n| n > 0),
@@ -1040,13 +1051,13 @@ impl App {
         );
         match check {
             Some((from, at)) => {
-                self.checks.add(record, from, at);
+                self.checks.add(record, choice, from, at);
                 let wait = clicks::WAIT + Duration::from_millis(20);
                 let when =
                     DispatchTime::NOW.time(i64::try_from(wait.as_nanos()).unwrap_or(i64::MAX));
                 let _ = DispatchQueue::main().after(when, settle);
             }
-            None => self.invokes.write(&record.to_line()),
+            None => self.invokes.write(&record.to_line_with(&choice)),
         }
     }
 
@@ -1054,7 +1065,7 @@ impl App {
     /// the apps.
     fn settle_clicks(&mut self, all: bool) {
         let new: Vec<ClickSeen> = self.clicks_rx.try_iter().collect();
-        for record in self.checks.settle(new, Timestamp::now(), all, exe_of) {
+        for (record, choice) in self.checks.settle(new, Timestamp::now(), all, exe_of) {
             if let Some(s) = &record.target.click_seen {
                 tracing::info!(
                     downs = s.downs,
@@ -1065,7 +1076,7 @@ impl App {
                     "click seen"
                 );
             }
-            self.invokes.write(&record.to_line());
+            self.invokes.write(&record.to_line_with(&choice));
         }
     }
 

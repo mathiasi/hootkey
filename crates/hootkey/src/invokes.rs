@@ -2,8 +2,9 @@
 //! `invokes.jsonl`: one line per invoke with the time of each step, and
 //! `hootkey report`, which turns the file into p50, p95 and max per step.
 //! The lines hold executable names, counts and times: never titles, text or
-//! pixels. On Windows, since M4's step 7, also what chose the monitor with
-//! the shortest labels, and gaze's numbers: angles, never camera frames.
+//! pixels. Also what chose the monitor with the shortest labels, and gaze's
+//! numbers: angles, never camera frames. On Windows since M4's step 7, and
+//! on the Mac since step 12.
 //! Since D-077, a press with nothing to hint has a line too, and a line
 //! names the monitors accessibility had nothing for, and why.
 
@@ -159,8 +160,8 @@ pub struct InvokeRecord {
     /// The foreground app's executable name.
     pub exe: String,
     /// The monitor that got the shortest labels, which t1 and t2 are for,
-    /// by display number. Before M4's step 7, the cursor's, as it is on the
-    /// Mac; since, [`ChoiceRecord`] says what chose it.
+    /// by display number. Before M4's step 7 on Windows and step 12 on the
+    /// Mac, the cursor's; since, [`ChoiceRecord`] says what chose it.
     pub monitor: Option<u32>,
     pub hints: usize,
     /// Every monitor's snapshot was complete. Since D-077, false too when
@@ -362,8 +363,8 @@ pub struct RefreshRecord {
 }
 
 /// What chose the monitor with the shortest labels, and what gaze said at
-/// the hotkey (M4's step 7). Windows' lines only, so far: the Mac has no
-/// gaze, and its lines and code leave this out. Each `None` without it.
+/// the hotkey (M4's step 7, and step 12 on the Mac). Each `None` in older
+/// lines.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ChoiceRecord {
@@ -403,10 +404,6 @@ fn rounded(v: f64, places: i32) -> f64 {
 
 impl ChoiceRecord {
     /// The engine's choice at the hotkey, for the log.
-    #[cfg_attr(
-        not(windows),
-        allow(dead_code, reason = "gaze comes to the Mac in M4's Part B")
-    )]
     pub fn new(c: &Choice) -> Self {
         let newest = c.gaze.newest.any();
         Self {
@@ -432,20 +429,14 @@ struct LineWith<'a> {
 }
 
 impl InvokeRecord {
-    /// The line, as the Mac writes it.
-    #[cfg_attr(
-        windows,
-        allow(dead_code, reason = "Windows' lines say what chose: `to_line_with`")
-    )]
+    /// The line without what chose its monitor, as lines were before M4's
+    /// step 7: for tests.
+    #[cfg(test)]
     pub fn to_line(&self) -> String {
         serde_json::to_string(self).unwrap_or_default()
     }
 
-    /// The line with what chose its monitor, as Windows writes it.
-    #[cfg_attr(
-        not(windows),
-        allow(dead_code, reason = "gaze comes to the Mac in M4's Part B")
-    )]
+    /// The line with what chose its monitor, as both apps write it.
     pub fn to_line_with(&self, choice: &ChoiceRecord) -> String {
         serde_json::to_string(&LineWith {
             record: self,
@@ -999,7 +990,8 @@ pub fn report(text: &str) -> String {
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         match serde_json::from_str::<InvokeRecord>(line) {
             Ok(r) => {
-                // The Mac's lines, and older ones, have none of it.
+                // Lines from before M4's step 7 on Windows, or step 12 on
+                // the Mac, have none of it.
                 let c = serde_json::from_str::<ChoiceRecord>(line).unwrap_or_default();
                 records.push((r, c));
             }
@@ -1925,7 +1917,7 @@ mod tests {
             ),
             chose(acted(Ending::Click, 5, 5, chrome.0, chrome.1), unsure),
             chose(acted(Ending::Cancel, 6, 6, chrome.0, chrome.1), off),
-            // From before step 7, or the Mac: in none of it.
+            // From before step 7, or step 12 on the Mac: in none of it.
             acted(Ending::Click, 5, 5, chrome.0, chrome.1),
         ];
         let text = report(&lines.join("\n"));

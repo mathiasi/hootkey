@@ -506,6 +506,9 @@ impl App {
         }
         let gaze = hootkey_gaze::mac::start(self.gaze_config()).map_err(|e| e.to_string())?;
         tracing::info!(camera = %self.settings.camera, "gaze: started");
+        if let Some(r) = self.running.as_mut() {
+            r.engine.parts_mut().gaze = Some(gaze.reader());
+        }
         self.gaze = Some(gaze);
         self.feed_gaze();
         Ok(())
@@ -537,6 +540,9 @@ impl App {
     /// Ends the gaze thread, on a thread of its own: it joins the camera's.
     pub(super) fn drop_gaze(&mut self) {
         if let Some(gaze) = self.gaze.take() {
+            if let Some(r) = self.running.as_mut() {
+                r.engine.parts_mut().gaze = None;
+            }
             self.end_aside("hootkey-gaze-stop", gaze);
         }
     }

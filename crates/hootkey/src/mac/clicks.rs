@@ -14,7 +14,7 @@ use std::time::Duration;
 use hootkey_core::{Element, GlobalPoint, Monitor, Point, Role, Timestamp};
 use hootkey_input::mac::ClickSeen;
 
-use crate::invokes::{ClickSeenRecord, InvokeRecord, Target};
+use crate::invokes::{ChoiceRecord, ClickSeenRecord, InvokeRecord, Target};
 
 /// How long a click's invoke line waits for its events.
 pub const WAIT: Duration = Duration::from_millis(300);
@@ -83,6 +83,8 @@ pub fn summarize(
 
 struct Check {
     record: InvokeRecord,
+    /// What chose its display, written beside it.
+    choice: ChoiceRecord,
     from: Timestamp,
     until: Timestamp,
     at: GlobalPoint,
@@ -97,9 +99,16 @@ pub struct Checks {
 
 impl Checks {
     /// A click sent after `from`, at `at`.
-    pub fn add(&mut self, record: InvokeRecord, from: Timestamp, at: GlobalPoint) {
+    pub fn add(
+        &mut self,
+        record: InvokeRecord,
+        choice: ChoiceRecord,
+        from: Timestamp,
+        at: GlobalPoint,
+    ) {
         self.waiting.push(Check {
             record,
+            choice,
             from,
             until: from.saturating_add(WAIT),
             at,
@@ -107,14 +116,14 @@ impl Checks {
     }
 
     /// The records whose wait is over, or all of them, with what reached
-    /// the apps.
+    /// the apps, each with what chose its display.
     pub fn settle(
         &mut self,
         new: impl IntoIterator<Item = ClickSeen>,
         now: Timestamp,
         all: bool,
         exe_of: impl Fn(i32) -> String,
-    ) -> Vec<InvokeRecord> {
+    ) -> Vec<(InvokeRecord, ChoiceRecord)> {
         self.seen.extend(new);
         let (due, waiting): (Vec<Check>, Vec<Check>) = std::mem::take(&mut self.waiting)
             .into_iter()
@@ -125,7 +134,7 @@ impl Checks {
             .map(|c| {
                 let mut r = c.record;
                 r.target.click_seen = Some(summarize(&self.seen, c.from, c.until, c.at, &exe_of));
-                r
+                (r, c.choice)
             })
             .collect();
         // Only what a waiting click could still want.
@@ -209,13 +218,19 @@ mod tests {
     fn a_check_waits_its_time_and_keeps_only_what_it_may_want() {
         let t = Timestamp::now();
         let mut checks = Checks::default();
-        checks.add(InvokeRecord::default(), t, GlobalPoint::new(100.0, 100.0));
+        let choice = ChoiceRecord {
+            cursor_monitor: Some(2),
+            ..ChoiceRecord::default()
+        };
+        let at = GlobalPoint::new(100.0, 100.0);
+        checks.add(InvokeRecord::default(), choice.clone(), t, at);
         let first = [event(at_ms(t, 1), true, 100.0, 1)];
         assert!(checks.settle(first, at_ms(t, 100), false, exe).is_empty());
         let up = [event(at_ms(t, 2), false, 100.0, 1)];
         let done = checks.settle(up, at_ms(t, 300), false, exe);
-        let seen = done.first().and_then(|r| r.target.click_seen.clone());
+        let seen = done.first().and_then(|(r, _)| r.target.click_seen.clone());
         assert_eq!(seen.map(|s| (s.downs, s.ups)), Some((1, 1)));
+        assert_eq!(done.first().map(|(_, c)| c), Some(&choice), "kept with it");
         assert!(checks.seen.is_empty() && checks.waiting.is_empty());
     }
 
