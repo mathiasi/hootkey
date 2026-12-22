@@ -155,8 +155,8 @@ impl Composition {
 /// For each window, topmost first, that shows on some monitor: its elements,
 /// moved along if the window only moved since its walk, are clipped to the
 /// window, and the parts that windows above it cover are cut away. The click
-/// point is the centre of the largest visible part, and the element goes to
-/// the monitor under that point, in that monitor's pixels. `on_window(key,
+/// point is the centre of the largest visible part on one monitor, and the
+/// element goes to that monitor, in its pixels. `on_window(key,
 /// x, y)` then checks that the point really is on that window (on Windows,
 /// `WindowFromPoint`), which catches what rectangles can't: windows that
 /// aren't rectangular, and ones that opened since `windows` was listed.
@@ -250,23 +250,25 @@ pub fn compose<K: Copy + Eq + Hash>(
             let Some(bounds) = item.bounds.offset(dx, dy).intersect(&w.rect) else {
                 continue;
             };
-            let Some(piece) = largest(&uncovered(bounds, &above)) else {
+            // On each monitor for itself: the centre of a piece that hangs
+            // off the screen can be off it too.
+            let on_monitors = monitors.iter().enumerate().filter_map(|(j, m)| {
+                let piece = largest(&uncovered(bounds.intersect(&m.rect)?, &above))?;
+                Some((j, piece))
+            });
+            let Some((j, piece)) =
+                on_monitors.reduce(|best, p| if p.1.area() > best.1.area() { p } else { best })
+            else {
                 continue;
             };
             let (x, y) = piece.center();
-            let Some(j) = monitors.iter().position(|m| m.rect.contains(x, y)) else {
-                continue;
-            };
-            let Some(on_monitor) = piece.intersect(&monitors[j].rect) else {
-                continue;
-            };
             if !on_window(w.key, x, y) {
                 out.occluded += 1;
                 continue;
             }
             out.monitors[j].1.elements.push(Element {
                 monitor: monitors[j].id,
-                bounds: monitors[j].local(&on_monitor),
+                bounds: monitors[j].local(&piece),
                 click_point: monitors[j].local_point(x, y),
                 source: Source::Accessibility,
                 confidence: 1.0,
@@ -429,6 +431,74 @@ mod tests {
         assert_eq!(left[0].monitor, LEFT.id);
         assert_eq!(left[0].click_point, Point::new(1710, 220));
         assert_eq!(panel[0].click_point, Point::new(150, 220));
+    }
+
+    #[test]
+    fn an_element_hanging_off_the_screen_is_clicked_in_the_part_on_it() {
+        const FULL_HD: MonitorArea = MonitorArea {
+            id: MonitorId(1),
+            rect: ScreenRect::new(0, 0, 1920, 1080),
+            cell_px: 8,
+            px_per_unit: 1,
+        };
+        // A row 980 px wide with 410 of them on the monitor: its centre
+        // isn't.
+        let windows = [WindowNow {
+            key: 1,
+            rect: r(1500, 100, 2500, 900),
+            desktop: false,
+        }];
+        let row = r(1510, 200, 2490, 240);
+        let snapshots = HashMap::from([(1, snap(windows[0].rect, vec![button(row)], 1))]);
+        let c = compose_all(&windows, &snapshots, &[FULL_HD]);
+        let e = elements(&c, FULL_HD.id);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].bounds, Rect::new(1510, 200, 410, 40));
+        assert_eq!(e[0].click_point, Point::new(1715, 220));
+    }
+
+    #[test]
+    fn a_covered_element_hanging_off_the_screen_is_clicked_in_its_largest_part_on_it() {
+        // Window 1 cuts the row into 40 px left of it and 1,960 px right of
+        // it, most of them past the panel's edge: 60 are on it.
+        let windows = [
+            WindowNow {
+                key: 1,
+                rect: r(2040, 0, 2500, 1000),
+                desktop: false,
+            },
+            WindowNow {
+                key: 2,
+                rect: r(2000, 0, 4500, 1000),
+                desktop: false,
+            },
+        ];
+        let row = r(2000, 200, 4460, 240);
+        let snapshots = HashMap::from([(2, snap(windows[1].rect, vec![button(row)], 1))]);
+        let c = compose_all(&windows, &snapshots, &[LEFT, PANEL]);
+        let e = elements(&c, PANEL.id);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].bounds, Rect::new(2500, 200, 60, 40));
+        assert_eq!(e[0].click_point, Point::new(2530, 220));
+        assert!(elements(&c, LEFT.id).is_empty());
+    }
+
+    #[test]
+    fn an_element_across_two_monitors_is_clicked_in_its_larger_part() {
+        // 700 px on the left monitor, 300 on the panel.
+        let windows = [WindowNow {
+            key: 1,
+            rect: r(-1000, 100, 1000, 900),
+            desktop: false,
+        }];
+        let items = vec![button(r(-700, 200, 300, 240))];
+        let snapshots = HashMap::from([(1, snap(windows[0].rect, items, 1))]);
+        let c = compose_all(&windows, &snapshots, &[PANEL, LEFT]);
+        let left = elements(&c, LEFT.id);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].bounds, Rect::new(1860, 200, 700, 40));
+        assert_eq!(left[0].click_point, Point::new(2210, 220));
+        assert!(elements(&c, PANEL.id).is_empty());
     }
 
     #[test]
