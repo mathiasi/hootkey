@@ -22,7 +22,6 @@
 #![forbid(unsafe_code)]
 
 use std::sync::atomic::Ordering;
-use std::thread;
 use std::time::Instant;
 
 use hootkey_gaze::win::start as start_gaze;
@@ -166,14 +165,7 @@ impl App {
         if let Some(r) = self.running.as_mut() {
             r.engine.parts_mut().gaze = None;
         }
-        self.stopping.retain(|h| !h.is_finished());
-        let spawned = thread::Builder::new()
-            .name("hootkey-gaze-stop".into())
-            .spawn(move || drop(gaze));
-        // If it couldn't spawn, `gaze` was dropped here instead.
-        if let Ok(h) = spawned {
-            self.stopping.push(h);
-        }
+        self.end_aside("hootkey-gaze-stop", gaze);
     }
 
     /// What gaze is doing, in the tray's words.

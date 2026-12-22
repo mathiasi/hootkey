@@ -228,7 +228,8 @@ struct App {
     session_failures: u32,
     /// The tray's "Pause vision".
     vision_paused: bool,
-    /// Visions being dropped, which takes up to a second each.
+    /// What is being dropped off the main thread: visions, which take up to a
+    /// second each, gaze threads, and the providers of starts that failed.
     stopping: Vec<JoinHandle<()>>,
     problem: Option<String>,
     /// A config value Hootkey couldn't use, which [`config::summary`] puts
@@ -530,7 +531,11 @@ impl App {
         if self.running.is_some() || self.paused || self.locked {
             return;
         }
-        match self.build() {
+        let built = self.provider().and_then(|(monitors, a11y)| {
+            self.build(monitors, a11y.clone())
+                .inspect_err(|_| self.end_aside("hootkey-a11y-stop", a11y))
+        });
+        match built {
             Ok(r) => {
                 self.starts.reset();
                 self.running = Some(r);
@@ -556,14 +561,18 @@ impl App {
         self.show_state();
     }
 
-    fn build(&self) -> Result<Running, String> {
+    /// The monitors, and a new accessibility provider for them.
+    fn provider(&self) -> Result<(Vec<Monitor>, Arc<WinA11y>), String> {
         let monitors = monitors().map_err(|e| format!("monitors: {e}"))?;
         let a11y_config = A11yConfig {
             walks: Some(self.walks_tx.clone()),
             ..A11yConfig::default()
         };
-        let a11y = Arc::new(WinA11y::start(&monitors, a11y_config).map_err(|e| e.to_string())?);
+        let a11y = WinA11y::start(&monitors, a11y_config).map_err(|e| e.to_string())?;
+        Ok((monitors, Arc::new(a11y)))
+    }
 
+    fn build(&self, monitors: Vec<Monitor>, a11y: Arc<WinA11y>) -> Result<Running, String> {
         let layout = WinLayout::foreground();
         let glyphs: Vec<char> = self
             .settings
@@ -594,6 +603,9 @@ impl App {
                 dog.unpark();
             }
         });
+        // Before the overlays: a hotkey pressed while they start is handled once
+        // the hints run, and doesn't switch caps lock on. If they can't start,
+        // what was typed after it is lost.
         keyboard
             .start(self.settings.hotkey, self.hook_tx.clone())
             .map_err(|e| format!("keyboard hook: {e}"))?;
@@ -611,7 +623,7 @@ impl App {
         let mut engine = Engine::new(self.settings.engine.clone(), monitors, parts)
             .map_err(|e| e.to_string())?;
         tracing::info!(monitors = count, "engine started");
-        // After `Engine::new`, which started the hook and the render threads.
+        // After `Engine::new`, which started the render threads.
         self.watched.set(Some(watched::Watching {
             grab: engine.parts().keyboard.grab_release(),
             hints: engine.parts().overlay.hider(),
@@ -674,26 +686,27 @@ impl App {
             // its worker's UI Automation call. A try to start vision holds the
             // provider too, until it is done.
             if vision.is_some() || trying.is_some() {
-                self.stopping.retain(|h| !h.is_finished());
-                let spawned = thread::Builder::new()
-                    .name("hootkey-vision-stop".into())
-                    .spawn(move || {
-                        drop(a11y);
-                        drop(vision);
-                        // Not joined: a GPU driver may keep it for long, and
-                        // quitting waits for this thread. One under way drops
-                        // what it comes to itself.
-                        drop(trying);
-                    });
-                // If it couldn't spawn, they were dropped here instead.
-                if let Ok(h) = spawned {
-                    self.stopping.push(h);
-                }
+                // In this order. The try isn't joined: a GPU driver may keep it
+                // for long, and quitting waits for this thread. One under way
+                // drops what it comes to itself.
+                self.end_aside("hootkey-vision-stop", (a11y, vision, trying));
             }
         }
     }
 
-    /// Waits for the visions being dropped.
+    /// Drops `what` on a thread of its own, named `name`.
+    fn end_aside(&mut self, name: &str, what: impl Send + 'static) {
+        self.stopping.retain(|h| !h.is_finished());
+        let spawned = thread::Builder::new()
+            .name(name.into())
+            .spawn(move || drop(what));
+        // If it couldn't spawn, it was dropped here instead.
+        if let Ok(h) = spawned {
+            self.stopping.push(h);
+        }
+    }
+
+    /// Waits for what is being dropped.
     fn join_stopping(&mut self) {
         for h in self.stopping.drain(..) {
             let _ = h.join();

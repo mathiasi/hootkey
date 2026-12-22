@@ -3,7 +3,7 @@
 //! itself: with Caps Lock as the hotkey, the Mac's hints need a keyboard to
 //! remap (D-072), and one that is connected later tells nobody. On Windows, a
 //! start after a display change once failed for what soon passed, and the
-//! hints were gone for 5 hours (D-059).
+//! hints were gone for about 5 waking hours (D-059).
 //!
 //! The waits double from [`FIRST_WAIT`] to [`LONGEST_WAIT`]. Most tries start
 //! an accessibility worker, so one isn't made every second. The longest is
@@ -11,9 +11,9 @@
 //! change, a reload and the end of a pause have them tried at once, and on
 //! Windows an unlock.
 //!
-//! Each app looks once a second, and tries nothing while the hints are paused
-//! or the screen is locked. On the Mac, nor while the displays sleep or
-//! without Accessibility.
+//! Each app looks once a second whether a try is due. It makes none then while
+//! the hints are paused or the screen is locked, and on the Mac, while the
+//! displays sleep or without Accessibility.
 
 #![forbid(unsafe_code)]
 
