@@ -1141,8 +1141,8 @@ impl App {
     }
 
     /// Once a minute: the walk summary, that this run is still alive, whether
-    /// the workers are, and the calibration again if gaze works with a file
-    /// the tray says can't be used.
+    /// the workers are, and the calibration again if gaze works with one that
+    /// the tray asks to make again.
     fn minute(&mut self) {
         self.log_walks();
         self.log_vision();

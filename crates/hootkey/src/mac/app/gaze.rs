@@ -477,8 +477,8 @@ impl App {
         self.check_calibration();
     }
 
-    /// Once a minute: the check again if gaze works with a file it called
-    /// unusable, which may only have been unreadable just then.
+    /// Once a minute: the check again if gaze works with a calibration that it
+    /// asked to make again ([`check_again`]).
     pub(super) fn recheck_calibration(&mut self) {
         let status = self.gaze.as_ref().map(|g| g.read().status);
         if check_again(self.gaze_check.as_ref(), status) {

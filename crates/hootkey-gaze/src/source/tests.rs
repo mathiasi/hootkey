@@ -38,6 +38,8 @@ struct World {
     busy: AtomicBool,
     /// No camera is listed.
     unplugged: AtomicBool,
+    /// The camera's ID, if it isn't [`CAMERA`]: it is on another USB port.
+    moved_to: Mutex<Option<String>>,
     /// Times the cameras were listed.
     lists: AtomicU32,
     /// Reads fail from the next one on.
@@ -122,8 +124,9 @@ impl Platform for FakePlatform {
         if self.0.unplugged.load(Ordering::SeqCst) {
             return Ok(None);
         }
+        let moved_to = lock(&self.0.moved_to).clone();
         let listed = [CameraInfo {
-            id: CAMERA.into(),
+            id: moved_to.unwrap_or_else(|| CAMERA.into()),
             name: "HD Pro Webcam C920".into(),
         }];
         Ok(pick_camera(&listed, choice).cloned())
@@ -369,6 +372,7 @@ const TIMING: Timing = Timing {
     idle: Duration::from_secs(300),
     retry_first: Duration::from_millis(20),
     retry_max: Duration::from_millis(80),
+    look_again: Duration::from_millis(20),
     stall: Duration::from_millis(300),
     log_every: Duration::from_secs(60),
     frame_gap: Duration::ZERO,
@@ -802,6 +806,31 @@ fn input_short_of_the_idle_time_keeps_it_running() {
     }
     assert_eq!(gaze.shared.generation(), generation, "no wake-up");
     assert_eq!(world.opens.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_camera_back_on_its_usb_port_is_tracked_again() {
+    let (gaze, control, world, file) = start("moved");
+    *lock(&world.moved_to) = Some(format!("{CAMERA}-other-port"));
+    control.set_on(true);
+    until("uncalibrated", || gaze.status() == GazeStatus::Uncalibrated);
+    let lists = || world.lists.load(Ordering::SeqCst);
+    let before = lists();
+    until("looked again", || lists() > before + 1);
+    assert_eq!(gaze.status(), GazeStatus::Uncalibrated);
+    assert_eq!(world.opens.load(Ordering::SeqCst), 0, "its light stays off");
+
+    // Nobody tells the thread.
+    *lock(&world.moved_to) = None;
+    until("tracking", || tracking(&gaze));
+
+    // Without a calibration there is no camera to wait for.
+    std::fs::remove_file(&file.0).unwrap();
+    control.reload_calibration();
+    until("uncalibrated", || gaze.status() == GazeStatus::Uncalibrated);
+    let before = lists();
+    sleep(TIMING.look_again * 4);
+    assert_eq!(lists(), before);
 }
 
 #[test]
