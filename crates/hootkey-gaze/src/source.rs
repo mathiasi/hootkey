@@ -1426,7 +1426,7 @@ impl<P: Platform> Worker<P> {
                 }
                 ended
             }
-            Err(e) => self.lost(calibrating, e.to_string()),
+            Err(e) => self.lost(calibrating, camera.cant(e)),
         };
         // Models that failed on every frame are loaded afresh next time.
         if !matches!(ended, Ended::ModelsFailed(_)) {
@@ -1581,8 +1581,8 @@ impl<P: Platform> Worker<P> {
                 // No estimate while the camera closes.
                 self.shared.slot.clear();
                 let why = match e {
-                    CameraError::Busy => e.to_string(),
-                    e if first => format!("the camera gave no first frame: {e}"),
+                    CameraError::Busy => info.cant(e),
+                    e if first => info.cant(format!("the camera gave no first frame: {e}")),
                     e => format!("the camera stopped: {e}"),
                 };
                 return Ended::Lost(why);

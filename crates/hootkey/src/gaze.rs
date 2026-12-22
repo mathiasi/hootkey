@@ -29,8 +29,9 @@ use hootkey_gaze::{Change, Check, GazeRead, GazeStatus, MONITOR, monitor_names};
 pub const CALIBRATE_FIRST: &str = "calibrate the camera to use it";
 
 /// The ask when the calibration's camera isn't plugged in, and Hootkey would
-/// calibrate with another one (D-rfmhg).
-pub const CAMERA_GONE: &str = "plug the camera back in, or calibrate the other one";
+/// calibrate with another one (D-rfmhg). That may be the same webcam in
+/// another USB port, where Windows can give it a new ID.
+pub const CAMERA_GONE: &str = "plug the camera in where it was, or calibrate again";
 
 /// The calibration item's words.
 pub const CALIBRATE: &str = "Calibrate camera";
@@ -96,10 +97,24 @@ pub fn ask_again(check: &Check) -> Option<String> {
     Some(format!("calibrate the camera again: {why}"))
 }
 
+/// The check, while it still asks for anything. A camera that was gone asks
+/// only while gaze is lost: it may be back before the check runs again, as
+/// when a dock's monitors come up before its webcam.
+fn standing(check: Option<&Check>, gaze: Option<GazeStatus>) -> Option<&Check> {
+    let gone = Check::Changed(Change::CameraGone);
+    check.filter(|c| **c != gone || gaze == Some(GazeStatus::Lost))
+}
+
 /// The ask for a calibration: only while gaze is on, with more than one
-/// monitor, and once the calibration was checked.
-pub fn calibration_ask(on: bool, monitors: &[Monitor], check: Option<&Check>) -> Option<String> {
-    match check.filter(|_| on && !one_monitor(monitors))? {
+/// monitor, and once the calibration was checked. `gaze` is what the gaze
+/// thread is doing, None if it doesn't run.
+pub fn calibration_ask(
+    on: bool,
+    monitors: &[Monitor],
+    check: Option<&Check>,
+    gaze: Option<GazeStatus>,
+) -> Option<String> {
+    match standing(check, gaze).filter(|_| on && !one_monitor(monitors))? {
         Check::Missing => Some(CALIBRATE_FIRST.into()),
         c => ask_again(c),
     }
@@ -108,8 +123,17 @@ pub fn calibration_ask(on: bool, monitors: &[Monitor], check: Option<&Check>) ->
 /// The calibration item says "again": gaze is on, with more than one
 /// monitor, and the camera or the monitors changed since, or the file
 /// can't be used.
-pub fn asks_again(on: bool, monitors: &[Monitor], check: Option<&Check>) -> bool {
-    on && !one_monitor(monitors) && matches!(check, Some(Check::Changed(_) | Check::Unusable(_)))
+pub fn asks_again(
+    on: bool,
+    monitors: &[Monitor],
+    check: Option<&Check>,
+    gaze: Option<GazeStatus>,
+) -> bool {
+    on && !one_monitor(monitors)
+        && matches!(
+            standing(check, gaze),
+            Some(Check::Changed(_) | Check::Unusable(_))
+        )
 }
 
 /// Whether the hints pause gaze: they are paused, or can't run, as after a
@@ -158,15 +182,18 @@ pub fn log_check(check: &Check) {
 /// - It found a file it couldn't use, or the camera gone or another one, but
 ///   gaze reads the camera with that file: it could only not be read just
 ///   then, or the camera is back.
-/// - The calibration fitted, and the camera is lost since: with
-///   `camera = "auto"` on Windows, the tray asks if there is another one.
+/// - The camera is lost: with `camera = "auto"` on Windows, whether there is
+///   another one decides the ask, and that can change meanwhile.
 pub fn check_again(check: Option<&Check>, gaze: Option<GazeStatus>) -> bool {
     match gaze {
         Some(GazeStatus::NoFace | GazeStatus::Tracking) => matches!(
             check,
             Some(Check::Unusable(_) | Check::Changed(Change::Camera | Change::CameraGone))
         ),
-        Some(GazeStatus::Lost) => check == Some(&Check::Fits),
+        Some(GazeStatus::Lost) => matches!(
+            check,
+            Some(Check::Fits | Check::Unchecked(_) | Check::Changed(Change::CameraGone))
+        ),
         _ => false,
     }
 }
@@ -305,8 +332,9 @@ mod tests {
     #[test]
     fn a_calibration_is_asked_for_only_while_gaze_is_on() {
         let desk = desk();
-        let ask = |on, check| calibration_ask(on, &desk, check);
-        let again = |on, check| asks_again(on, &desk, check);
+        let tracking = Some(GazeStatus::Tracking);
+        let ask = |on, check| calibration_ask(on, &desk, check, tracking);
+        let again = |on, check| asks_again(on, &desk, check, tracking);
         let changed = Check::Changed(Change::Monitors);
         for check in [None, Some(&Check::Missing), Some(&changed)] {
             assert_eq!(ask(false, check), None);
@@ -339,8 +367,8 @@ mod tests {
         let alone = &desk[..1];
         let changed = Check::Changed(Change::Monitors);
         for check in [Check::Missing, changed, Check::Unusable("v2".into())] {
-            assert_eq!(calibration_ask(true, alone, Some(&check)), None);
-            assert!(!asks_again(true, alone, Some(&check)));
+            assert_eq!(calibration_ask(true, alone, Some(&check), None), None);
+            assert!(!asks_again(true, alone, Some(&check), None));
         }
         assert!(!can_calibrate(true, false, alone));
         assert!(can_calibrate(true, false, &desk));
@@ -348,7 +376,7 @@ mod tests {
         assert!(!can_calibrate(true, true, &desk), "the dots are up");
         // Back at the desk, it asks as before.
         assert_eq!(
-            calibration_ask(true, &desk, Some(&Check::Missing)).as_deref(),
+            calibration_ask(true, &desk, Some(&Check::Missing), None).as_deref(),
             Some(CALIBRATE_FIRST)
         );
     }
@@ -404,22 +432,50 @@ mod tests {
     }
 
     #[test]
+    fn a_camera_that_is_gone_asks_only_while_gaze_is_lost() {
+        let desk = desk();
+        let gone = Check::Changed(Change::CameraGone);
+        let ask = |on, monitors, gaze| calibration_ask(on, monitors, Some(&gone), gaze);
+        let again = |gaze| asks_again(true, &desk, Some(&gone), gaze);
+        let lost = Some(GazeStatus::Lost);
+        assert_eq!(ask(true, &desk, lost).as_deref(), Some(CAMERA_GONE));
+        assert!(again(lost));
+        assert_eq!(ask(false, &desk, lost), None);
+        assert_eq!(ask(true, &desk[..1], lost), None);
+        // Back, or not looked for: the check is from before.
+        for gaze in [
+            None,
+            Some(GazeStatus::Off),
+            Some(GazeStatus::Starting),
+            Some(GazeStatus::Paused),
+            Some(GazeStatus::NoFace),
+            Some(GazeStatus::Tracking),
+        ] {
+            assert_eq!(ask(true, &desk, gaze), None, "{gaze:?}");
+            assert!(!again(gaze), "{gaze:?}");
+        }
+    }
+
+    #[test]
     fn the_check_follows_a_camera_that_goes_and_comes_back() {
-        // It fitted, and the camera is lost: is there another?
-        assert!(check_again(Some(&Check::Fits), Some(GazeStatus::Lost)));
-        for change in [Change::Camera, Change::CameraGone] {
-            let asked = Check::Changed(change);
-            // Asked, and still lost: nothing new.
-            assert!(!check_again(Some(&asked), Some(GazeStatus::Lost)));
-            // Gaze reads it again: the ask can go.
-            for status in [GazeStatus::NoFace, GazeStatus::Tracking] {
-                assert!(check_again(Some(&asked), Some(status)), "{status:?}");
-            }
+        let gone = Check::Changed(Change::CameraGone);
+        // Lost: is there another? That can change either way.
+        for check in [
+            Check::Fits,
+            Check::Unchecked("no list".into()),
+            gone.clone(),
+        ] {
+            let lost = Some(GazeStatus::Lost);
+            assert!(check_again(Some(&check), lost), "{check:?}");
         }
         for check in [None, Some(&Check::Missing)] {
             assert!(!check_again(check, Some(GazeStatus::Lost)), "{check:?}");
         }
-        let unchecked = Check::Unchecked("no list".into());
-        assert!(!check_again(Some(&unchecked), Some(GazeStatus::Lost)));
+        // Gaze reads it again: the ask is out of date.
+        for asked in [Check::Changed(Change::Camera), gone] {
+            for status in [GazeStatus::NoFace, GazeStatus::Tracking] {
+                assert!(check_again(Some(&asked), Some(status)), "{status:?}");
+            }
+        }
     }
 }

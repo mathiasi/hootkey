@@ -373,7 +373,8 @@ impl Flow {
                 let why = match &self.lost {
                     Some(why) => format!("the camera didn't start: {why}"),
                     None => format!(
-                        "the camera gave no frame in {} s",
+                        "{} gave no frame in {} s",
+                        self.camera_name.as_deref().unwrap_or("the camera"),
                         self.timing.start.as_secs()
                     ),
                 };
@@ -862,7 +863,7 @@ mod tests {
 
     #[test]
     fn a_first_frame_goes_by_when_it_was_read() {
-        let late = View::Failed("the camera gave no frame in 10 s".into());
+        let late = View::Failed("C920 gave no frame in 10 s".into());
         let mut f = flow();
         f.event(opened());
         f.event(frame(10_001, Some(25.0)));

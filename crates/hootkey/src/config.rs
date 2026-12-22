@@ -333,8 +333,8 @@ pub struct Settings {
 
 /// Hootkey picks it (D-rfmhg): `hootkey_gaze::GazeConfig`'s default, which
 /// this crate can't name everywhere. Until then it was "C920", which configs
-/// written by an older Hootkey still say; hootkey-gaze reads that as "auto"
-/// where there is no such camera.
+/// written by an older Hootkey still say; hootkey-gaze reads that as "auto",
+/// with a C920 first.
 #[cfg(not(target_os = "macos"))]
 pub const DEFAULT_CAMERA: &str = "auto";
 /// The Mac's own camera, `hootkey_gaze::mac::BUILT_IN`: every Mac but the

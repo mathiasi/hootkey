@@ -378,7 +378,9 @@ impl App {
     fn show_state(&self) {
         let on = self.settings.gaze;
         let monitors = self.monitors();
-        let ask = crate::gaze::calibration_ask(on, monitors, self.gaze_check.as_ref());
+        let check = self.gaze_check.as_ref();
+        let gaze = self.gaze.as_ref().map(|g| g.read().status);
+        let ask = crate::gaze::calibration_ask(on, monitors, check, gaze);
         let stopped = self.running.as_ref().is_some_and(|r| r.worker_panicked);
         let problem = self
             .problem
@@ -396,7 +398,7 @@ impl App {
         self.tray.show_vision(self.vision_paused, off);
         let calibrating = matches!(self.calibrate, Some(Calibrate::Dots(_)));
         let can = crate::gaze::can_calibrate(self.running.is_some(), calibrating, monitors);
-        let again = crate::gaze::asks_again(on, monitors, self.gaze_check.as_ref());
+        let again = crate::gaze::asks_again(on, monitors, check, gaze);
         self.tray
             .show_calibrate(can, &crate::gaze::calibrate_words(again, monitors));
     }
@@ -1071,8 +1073,8 @@ impl App {
     }
 
     /// Once a minute: the walk summary, that this run is still alive, whether
-    /// the workers are, and the calibration again if gaze works with a file
-    /// the tray says can't be used.
+    /// the workers are, and the calibration again if its last check may be out
+    /// of date ([`crate::gaze::check_again`]).
     fn minute(&mut self) {
         self.log_walks();
         self.log_vision();

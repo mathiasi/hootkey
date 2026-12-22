@@ -2357,7 +2357,7 @@ fn a_busy_camera_tells_the_calibration_why() {
             break why;
         }
     };
-    assert_eq!(why, "another app is using the camera");
+    assert_eq!(why, "HD Pro Webcam C920: another app is using the camera");
     world.busy.store(false, Ordering::SeqCst);
     events(&rx, 1);
 }
