@@ -138,8 +138,8 @@ pub struct GrabState {
     /// How long after a key's last key-down the next can be its repeat.
     repeats_within: Duration,
     /// Modifier keys that were down when the hotkey last fired, until they are
-    /// pressed again. They are the hotkey's own, also when it fired during a
-    /// grab.
+    /// pressed again during a grab. They are the hotkey's own, also when it
+    /// fired during a grab.
     own: HashSet<ModifierKey>,
     /// Alt and Windows keys that were down when the hotkey fired, whose
     /// release still needs disguising.
