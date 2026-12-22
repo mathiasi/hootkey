@@ -245,6 +245,36 @@ pub fn down_in(flags: u64, key: ModifierKey) -> bool {
     flags & m.generic_flag != 0 && flags & sides == 0
 }
 
+/// The key codes that text comes with. A program that types text has to give
+/// its event some key code, and those looked at for D-qars4 give A's, which
+/// is 0, or Space's.
+const TEXT_CODES: [u16; 2] = [0x00, SPACE];
+
+/// Whether an event that a program posted, with this key code and these
+/// flags, may be text rather than a key: [`is_text`] then says. With ⇧, ⌃, ⌥
+/// or ⌘ down it is taken as a key, since what a key gives then isn't known
+/// well enough to compare with.
+pub fn may_be_text(code: u16, flags: u64) -> bool {
+    TEXT_CODES.contains(&code) && flags & (SHIFT | CONTROL | OPTION | COMMAND) == 0
+}
+
+/// Whether `typed`, the text of an event that [`may_be_text`], was put there
+/// by the program: it isn't `own`, what the event's key gives by itself.
+/// Case is ignored: for caps lock, and because a key posted just as ⇧ goes up
+/// might have the capital. Without either text there is nothing to go by, and
+/// it is a key.
+///
+/// Text that is just the key's own letter is the same event as the key, so
+/// an "a" sent as text with A's code is taken as a key (D-qars4).
+pub fn is_text(typed: &[u16], own: &[u16]) -> bool {
+    fn lower(text: &[u16]) -> impl Iterator<Item = char> {
+        char::decode_utf16(text.iter().copied())
+            .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .flat_map(char::to_lowercase)
+    }
+    !typed.is_empty() && !own.is_empty() && !lower(typed).eq(lower(own))
+}
+
 /// The scan code [`crate::grab`] gets for Mac code `code` from a keyboard
 /// of `kind`. Codes it has no name for become [`OTHER`] plus the code.
 pub fn to_scan(code: u16, kind: KeyboardKind) -> u32 {
@@ -316,6 +346,71 @@ mod tests {
             assert!(a.1 != ISO_SECTION && a.1 != ANSI_GRAVE, "{a:?}");
         }
         assert!(TABLE.iter().all(|&(_, c)| modifier(c).is_none()));
+    }
+
+    fn utf16(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    #[test]
+    fn text_that_the_key_does_not_give_is_text() {
+        let long = "a".repeat(200);
+        // What programs send in one event: a character, or up to 200 units.
+        for text in [
+            "b",
+            "é",
+            " ",
+            "1",
+            "😀",
+            "aa",
+            "hello there",
+            "\u{200B}\r",
+            &long,
+        ] {
+            assert!(is_text(&utf16(text), &utf16("a")), "{text:?} with A's code");
+        }
+        for text in ["a", ":", "\u{A0}", "  "] {
+            assert!(is_text(&utf16(text), &utf16(" ")), "{text:?} with Space's");
+        }
+        // Half of a character that a program cut in two.
+        assert!(is_text(&utf16("😀")[..1], &utf16("a")));
+        // A's own letter on other layouts.
+        assert!(is_text(&utf16("a"), &utf16("q")), "French");
+        assert!(is_text(&utf16("a"), &utf16("ф")), "Russian");
+    }
+
+    #[test]
+    fn what_the_key_gives_is_the_key() {
+        for own in ["a", "q", "ф", " "] {
+            assert!(!is_text(&utf16(own), &utf16(own)), "{own:?}");
+        }
+        assert!(!is_text(&utf16("A"), &utf16("a")), "with caps lock");
+        assert!(!is_text(&utf16("Ф"), &utf16("ф")), "with caps lock");
+        // Nothing to compare: a key, as before.
+        assert!(!is_text(&[], &utf16("a")));
+        assert!(!is_text(&utf16("b"), &[]));
+        assert!(!is_text(&[], &[]));
+    }
+
+    #[test]
+    fn only_a_and_space_without_modifiers_may_be_text() {
+        const CAPS_LOCK_ON: u64 = 0x0001_0000;
+        const NON_COALESCED: u64 = 0x100;
+        let a = code_of(PhysicalKey::KeyA, Ansi).unwrap();
+        for code in [a, SPACE] {
+            for flags in [0, NON_COALESCED, CAPS_LOCK_ON] {
+                assert!(may_be_text(code, flags), "{code:#x} with {flags:#x}");
+            }
+            for m in MODIFIERS {
+                let flags = NON_COALESCED | m.generic_flag | m.device_flag;
+                assert!(!may_be_text(code, flags), "{code:#x} with {:?}", m.key);
+            }
+        }
+        let others = TABLE.iter().filter(|&&(_, c)| c != a && c != SPACE);
+        assert!(others.clone().count() > 60);
+        for &(key, code) in others {
+            assert!(!may_be_text(code, 0), "{key:?}");
+        }
     }
 
     #[test]
