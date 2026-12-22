@@ -93,7 +93,7 @@ use objc2_core_graphics::{
     CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
 };
 
-use crate::grab::{Decision, GrabState, RawKey};
+use crate::grab::{Decision, Grab, GrabState, RawKey};
 use crate::machid::{self, CapsRemap};
 use crate::mackeys::{self, KeyboardKind, KindTable};
 use crate::macremap::{self, CapsPress, F18};
@@ -636,7 +636,7 @@ struct TapContext {
 
 /// The global keyboard hook on macOS: an event tap on a thread of its own.
 pub struct MacKeyboard {
-    grabbed: Arc<AtomicBool>,
+    grab: Arc<Grab>,
     waker: Option<Waker>,
     /// Where the tap reports, once started, for [`MacKeyboard::mouse_report`].
     events: Option<Sender<HookEvent>>,
@@ -659,7 +659,7 @@ pub struct MacKeyboard {
 impl std::fmt::Debug for MacKeyboard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MacKeyboard")
-            .field("grabbed", &self.grabbed.load(Ordering::Acquire))
+            .field("grabbed", &self.grab.is_on())
             .field("state", &self.state())
             .finish_non_exhaustive()
     }
@@ -675,7 +675,7 @@ impl MacKeyboard {
             ));
         }
         Ok(Self {
-            grabbed: Arc::new(AtomicBool::new(false)),
+            grab: Arc::default(),
             waker: None,
             events: None,
             kinds: Arc::new(KindTable::new(kind_of)),
@@ -776,7 +776,7 @@ impl MacKeyboard {
     /// For another thread to end a grab: the app's watchdog, when the main
     /// thread stops answering.
     pub fn grab_release(&self) -> GrabRelease {
-        GrabRelease(self.grabbed.clone())
+        GrabRelease(self.grab.clone())
     }
 
     /// For a [`ClickWatch`] to report the user's mouse to the engine, with
@@ -827,15 +827,15 @@ impl MouseReport {
 /// Ends a [`MacKeyboard`]'s grab from any thread, as `set_grabbed(false)`
 /// does. The tap then lets keys through again.
 #[derive(Clone, Debug)]
-pub struct GrabRelease(Arc<AtomicBool>);
+pub struct GrabRelease(Arc<Grab>);
 
 impl GrabRelease {
     pub fn is_grabbed(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.0.is_on()
     }
 
     pub fn release(&self) {
-        self.0.store(false, Ordering::Release);
+        self.0.end();
     }
 }
 
@@ -869,7 +869,11 @@ impl KeyboardGrab for MacKeyboard {
     }
 
     fn set_grabbed(&self, grabbed: bool) {
-        self.grabbed.store(grabbed, Ordering::Release);
+        self.grab.set(grabbed);
+    }
+
+    fn end_grab(&self, hotkey: Timestamp) {
+        self.grab.end_up_to(hotkey);
     }
 
     fn stop(&mut self) {
@@ -882,7 +886,7 @@ impl KeyboardGrab for MacKeyboard {
             let _ = handle.join();
         }
         self.end_remap();
-        self.grabbed.store(false, Ordering::Release);
+        self.grab.end();
     }
 }
 
@@ -898,7 +902,7 @@ impl MacKeyboard {
             None => (None, Arc::default(), Arc::default()),
         };
         self.events = Some(events.clone());
-        let grab = GrabState::new(hotkey, self.grabbed.clone());
+        let grab = GrabState::new(hotkey, self.grab.clone());
         let waker = self.waker.clone();
         let kinds = self.kinds.clone();
         let status = self.status.clone();
@@ -930,11 +934,11 @@ impl MacKeyboard {
                 self.thread = Some((tap.clone(), spawned));
                 let (quit, quitting) = channel();
                 let status = self.status.clone();
-                let grabbed = self.grabbed.clone();
+                let grab = self.grab.clone();
                 let remap = self.remap.clone();
                 let trust = thread::Builder::new()
                     .name("hootkey-keys-trust".into())
-                    .spawn(move || watch(&status, &grabbed, &tap, &remap, &quitting));
+                    .spawn(move || watch(&status, &grab, &tap, &remap, &quitting));
                 match trust {
                     Ok(handle) => {
                         self.trust = Some((quit, handle));
@@ -1014,7 +1018,7 @@ impl Looks {
 ///   without input, it looks once a second.
 fn watch(
     status: &Status,
-    grabbed: &AtomicBool,
+    grab: &Grab,
     tap: &StopSignal,
     remap: &Mutex<Option<CapsRemap>>,
     quit: &Receiver<()>,
@@ -1035,7 +1039,7 @@ fn watch(
                 .trust_max_us
                 .fetch_max(us(start.elapsed()), Ordering::Relaxed);
             if !trusted {
-                grabbed.store(false, Ordering::Release);
+                grab.end();
                 status.set(TapState::LostAccess);
                 tap.stop();
                 if let Some(remap) = lock(remap).take() {
@@ -1940,7 +1944,7 @@ mod tests {
     /// F18, whose callback panics while `panics`; and what it reports.
     fn tap(
         key: PhysicalKey,
-        grabbed: &Arc<AtomicBool>,
+        grabbed: &Arc<Grab>,
         panics: &Arc<AtomicBool>,
     ) -> (TapContext, Receiver<HookEvent>) {
         let hotkey = Hotkey {
@@ -1983,18 +1987,18 @@ mod tests {
 
     #[test]
     fn a_panic_on_a_remapped_caps_lock_gives_no_app_an_f18() {
-        let grabbed = Arc::new(AtomicBool::new(false));
+        let grabbed = Arc::default();
         let panics = Arc::new(AtomicBool::new(true));
         let (ctx, reported) = tap(PhysicalKey::CapsLock, &grabbed, &panics);
         assert!(!passes(&ctx, macremap::KVK_F18, true));
-        assert!(ctx.panicked.get() && !grabbed.load(Ordering::Acquire));
+        assert!(ctx.panicked.get() && !grabbed.is_on());
         assert!(!passes(&ctx, macremap::KVK_F18, false), "its key-up");
         assert_eq!(reported.try_iter().count(), 1);
         // Once nothing panics any more, it's the hotkey again.
         panics.store(false, Ordering::Relaxed);
         assert!(!passes(&ctx, macremap::KVK_F18, true));
         assert!(matches!(reported.try_recv(), Ok(HookEvent::Hotkey { .. })));
-        assert!(grabbed.load(Ordering::Acquire));
+        assert!(grabbed.is_on());
     }
 
     #[test]
@@ -2016,7 +2020,7 @@ mod tests {
 
     #[test]
     fn a_panic_in_the_keyboard_taps_callback_lets_go_of_the_keyboard() {
-        let grabbed = Arc::new(AtomicBool::new(false));
+        let grabbed = Arc::default();
         let panics = Arc::new(AtomicBool::new(false));
         let (ctx, reported) = tap(PhysicalKey::Space, &grabbed, &panics);
         let a = mackeys::code_of(PhysicalKey::KeyA, KeyboardKind::Ansi).unwrap();
@@ -2024,18 +2028,18 @@ mod tests {
         assert!(!passes(&ctx, mackeys::SPACE, false));
         assert!(!passes(&ctx, a, true), "a label's key");
         assert!(!passes(&ctx, a, false));
-        assert!(grabbed.load(Ordering::Acquire) && !ctx.panicked.get());
+        assert!(grabbed.is_on() && !ctx.panicked.get());
 
         panics.store(true, Ordering::Relaxed);
         assert!(passes(&ctx, a, true), "the key it panicked on");
-        assert!(!grabbed.load(Ordering::Acquire));
+        assert!(!grabbed.is_on());
         assert!(ctx.panicked.get());
         // The rest of that key, and the next ones, reach the app too.
         assert!(passes(&ctx, a, false));
         assert!(passes(&ctx, a, true) && passes(&ctx, a, false));
         // Again, at the hotkey itself.
         assert!(passes(&ctx, mackeys::SPACE, true));
-        assert!(!grabbed.load(Ordering::Acquire));
+        assert!(!grabbed.is_on());
         assert!(passes(&ctx, mackeys::SPACE, false));
 
         // Once nothing panics any more, the hotkey works again.
@@ -2048,12 +2052,14 @@ mod tests {
     #[test]
     fn a_panic_in_the_click_watchs_callback_passes_the_click_on() {
         let panics = Arc::new(AtomicBool::new(true));
+        let grab = Arc::<Grab>::default();
+        grab.grab(Timestamp::now());
         let (events, reported) = channel();
         let (seen, _clicks) = channel();
         let ctx = WatchContext {
             seen,
             user: Some(MouseReport {
-                grab: GrabRelease(Arc::new(AtomicBool::new(true))),
+                grab: GrabRelease(grab),
                 events,
                 waker: Some(panics_while(&panics)),
             }),

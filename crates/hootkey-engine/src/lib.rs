@@ -413,6 +413,9 @@ pub struct Engine<A, I, O, K, G, L> {
     /// them.
     vision: Arc<dyn VisionProvider>,
     state: State,
+    /// When the hook saw the newest hotkey handled here. A later one's grab
+    /// isn't this engine's to end yet.
+    hotkey: Timestamp,
     last_invoke: Option<InvokeStats>,
     /// The element the last label went to, for the latency log.
     last_target: Option<Element>,
@@ -442,6 +445,7 @@ where
             parts,
             vision: Arc::new(NoVision),
             state: State::Idle,
+            hotkey: Timestamp(0),
             last_invoke: None,
             last_target: None,
         })
@@ -508,7 +512,10 @@ where
     pub fn handle(&mut self, event: HookEvent) -> Result<Outcome, EngineError> {
         let invoking = matches!(event, HookEvent::Hotkey { .. });
         let result = match event {
-            HookEvent::Hotkey { at } => self.invoke(at),
+            HookEvent::Hotkey { at } => {
+                self.hotkey = at;
+                self.invoke(at)
+            }
             HookEvent::Key(k) if k.down => self.key(k.key, k.modifiers),
             HookEvent::Key(_) => Ok(Outcome::Ignored),
             HookEvent::Mouse { at } => Ok(self.mouse(at)),
@@ -869,7 +876,8 @@ impl<A, I, O: OverlayRenderer, K: KeyboardGrab, G, L> Engine<A, I, O, K, G, L> {
         matches!(self.state, State::Showing { .. })
     }
 
-    /// Hides the hints and releases the keyboard, as Esc does.
+    /// Hides the hints and releases the keyboard, as Esc does, unless the
+    /// hotkey has been pressed again since the last one handled.
     pub fn cancel(&mut self) {
         self.finish();
     }
@@ -877,7 +885,9 @@ impl<A, I, O: OverlayRenderer, K: KeyboardGrab, G, L> Engine<A, I, O, K, G, L> {
     fn finish(&mut self) {
         self.parts.overlay.hide_all();
         self.vision.hints_hidden(Timestamp::now());
-        self.parts.keyboard.set_grabbed(false);
+        // A hotkey pressed since, whose report still waits, has grabbed for
+        // hints of its own.
+        self.parts.keyboard.end_grab(self.hotkey);
         self.state = State::Idle;
     }
 }

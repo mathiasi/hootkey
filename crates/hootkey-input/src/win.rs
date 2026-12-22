@@ -13,7 +13,7 @@
     reason = "the low-level keyboard hook and the keyboard layout queries"
 )]
 
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -41,7 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Owned, PCWSTR};
 
-use crate::grab::{Decision, GrabState, RawKey};
+use crate::grab::{Decision, Grab, GrabState, RawKey};
 use crate::scancode::{self, EXTENDED, ModifierKey};
 use crate::{
     HookEvent, Hotkey, InputError, InputInjector, KeyboardGrab, KeyboardLayout, MouseButton,
@@ -80,7 +80,7 @@ static HOOK: Mutex<Option<HookContext>> = Mutex::new(None);
 /// nothing but run the hook: Windows silently removes a low-level hook whose
 /// callback is too slow.
 pub struct WinKeyboard {
-    grabbed: Arc<AtomicBool>,
+    grab: Arc<Grab>,
     waker: Option<Waker>,
     thread: Option<(u32, JoinHandle<()>)>,
 }
@@ -88,7 +88,7 @@ pub struct WinKeyboard {
 impl std::fmt::Debug for WinKeyboard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WinKeyboard")
-            .field("grabbed", &self.grabbed.load(Ordering::Acquire))
+            .field("grabbed", &self.grab.is_on())
             .field("running", &self.thread.is_some())
             .finish()
     }
@@ -103,7 +103,7 @@ impl Default for WinKeyboard {
 impl WinKeyboard {
     pub fn new() -> Self {
         Self {
-            grabbed: Arc::new(AtomicBool::new(false)),
+            grab: Arc::default(),
             waker: None,
             thread: None,
         }
@@ -126,7 +126,7 @@ impl WinKeyboard {
 
     /// Whether the keyboard is grabbed now.
     pub fn is_grabbed(&self) -> bool {
-        self.grabbed.load(Ordering::Acquire)
+        self.grab.is_on()
     }
 
     /// For another thread to end the grab, as the app's watchdog does when
@@ -134,7 +134,7 @@ impl WinKeyboard {
     /// [`KeyboardGrab::start`], so that it can reach the hook's thread.
     pub fn grab_release(&self) -> GrabRelease {
         GrabRelease {
-            grabbed: self.grabbed.clone(),
+            grab: self.grab.clone(),
             hook: self.thread.as_ref().map(|(tid, _)| *tid),
         }
     }
@@ -149,18 +149,18 @@ impl WinKeyboard {
 /// thread may get its id.
 #[derive(Clone, Debug)]
 pub struct GrabRelease {
-    grabbed: Arc<AtomicBool>,
+    grab: Arc<Grab>,
     /// The hook's thread, if it was started.
     hook: Option<u32>,
 }
 
 impl GrabRelease {
     pub fn is_grabbed(&self) -> bool {
-        self.grabbed.load(Ordering::Acquire)
+        self.grab.is_on()
     }
 
     pub fn release(&self) {
-        self.grabbed.store(false, Ordering::Release);
+        self.grab.end();
         if let Some(tid) = self.hook {
             post(tid, MOUSE_OFF);
         }
@@ -174,7 +174,7 @@ impl KeyboardGrab for WinKeyboard {
             return Err(InputError::AlreadyStarted);
         }
         *hook = Some(HookContext {
-            state: GrabState::new(hotkey, self.grabbed.clone()),
+            state: GrabState::new(hotkey, self.grab.clone()),
             events,
             waker: self.waker.clone(),
         });
@@ -219,9 +219,18 @@ impl KeyboardGrab for WinKeyboard {
     }
 
     fn set_grabbed(&self, grabbed: bool) {
-        self.grabbed.store(grabbed, Ordering::Release);
+        self.grab.set(grabbed);
         if let Some((tid, _)) = &self.thread {
             post(*tid, if grabbed { MOUSE_ON } else { MOUSE_OFF });
+        }
+    }
+
+    fn end_grab(&self, hotkey: Timestamp) {
+        // A later hotkey's grab keeps the mouse hook too.
+        if self.grab.end_up_to(hotkey)
+            && let Some((tid, _)) = &self.thread
+        {
+            post(*tid, MOUSE_OFF);
         }
     }
 
@@ -234,7 +243,7 @@ impl KeyboardGrab for WinKeyboard {
             // instance's, as when `start` refused this one.
             clear_hook();
         }
-        self.grabbed.store(false, Ordering::Release);
+        self.grab.end();
     }
 }
 
@@ -611,7 +620,7 @@ impl InputInjector for WinInjector {
 #[cfg(test)]
 mod tests {
     use windows::Win32::UI::WindowsAndMessaging::{
-        WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_XBUTTONUP,
+        PM_REMOVE, PeekMessageW, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_XBUTTONUP,
     };
 
     use super::*;
@@ -640,6 +649,44 @@ mod tests {
         assert!(!release.is_grabbed());
     }
 
+    /// What this thread was asked to do with the mouse hook since the last
+    /// time, oldest first.
+    fn asked_of_this_thread() -> Vec<u32> {
+        let mut msg = MSG::default();
+        let mut asked = Vec::new();
+        // SAFETY: a valid out-pointer; only this thread's own messages.
+        while unsafe { PeekMessageW(&mut msg, None, MOUSE_ON, MOUSE_OFF, PM_REMOVE) }.as_bool() {
+            asked.push(msg.message);
+        }
+        asked
+    }
+
+    /// No hook is installed: this thread stands in for the hook's, to see
+    /// what it is asked.
+    #[test]
+    fn the_mouse_hook_stays_for_a_later_hotkeys_grab() {
+        // The first look gives this thread its message queue.
+        assert!(asked_of_this_thread().is_empty());
+        let mut keyboard = WinKeyboard::new();
+        keyboard.thread = Some((thread_id(), thread::spawn(|| {})));
+        let (first, second) = (Timestamp(5), Timestamp(7));
+
+        // As the hook does at each hotkey, before the engine hears of it.
+        keyboard.grab.grab(first);
+        keyboard.grab.grab(second);
+        keyboard.end_grab(first);
+        assert!(keyboard.is_grabbed());
+        let asked = asked_of_this_thread();
+        assert!(asked.is_empty(), "the mouse hook has to stay: {asked:?}");
+
+        keyboard.end_grab(second);
+        assert!(!keyboard.is_grabbed());
+        assert_eq!(asked_of_this_thread(), [MOUSE_OFF]);
+
+        // Without a thread, its end leaves `HOOK`, another test's, alone.
+        keyboard.thread = None;
+    }
+
     #[test]
     fn filter_keys_slow_the_repeat_only_while_they_are_on() {
         let mut keys = FILTERKEYS {
@@ -662,9 +709,9 @@ mod tests {
         let (events, _rx) = channel();
         let mut running = WinKeyboard::new();
         running.thread = Some((0, thread::spawn(|| {})));
-        running.grabbed.store(true, Ordering::Release);
+        running.grab.grab(Timestamp::now());
         *HOOK.lock().unwrap() = Some(HookContext {
-            state: GrabState::new(Hotkey::DEFAULT, running.grabbed.clone()),
+            state: GrabState::new(Hotkey::DEFAULT, running.grab.clone()),
             events: events.clone(),
             waker: None,
         });

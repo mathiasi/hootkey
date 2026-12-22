@@ -285,13 +285,12 @@ pub fn code_of(key: PhysicalKey, kind: KeyboardKind) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     use hootkey_core::{DEFAULT_ALPHABET, Modifiers, Timestamp};
 
     use super::KeyboardKind::{Ansi, Iso, Jis};
     use super::*;
-    use crate::grab::{Decision, GrabState, RawKey};
+    use crate::grab::{Decision, Grab, GrabState, RawKey};
     use crate::{HookEvent, Hotkey};
 
     const KINDS: [KeyboardKind; 3] = [Ansi, Iso, Jis];
@@ -412,7 +411,7 @@ mod tests {
     fn the_hotkey_matches_by_its_own_flags_whatever_comes_after() {
         // The tap got Space late: by then ⇧ and ⌘ were up in the system's
         // live state, but Space's own flags still have them down.
-        let mut s = GrabState::new(Hotkey::CMD_SHIFT_SPACE, Arc::new(AtomicBool::new(false)));
+        let mut s = GrabState::new(Hotkey::CMD_SHIFT_SPACE, Arc::default());
         let at = Timestamp::now();
         for code in [0x37, 0x38] {
             let m = modifier(code).unwrap();
@@ -495,7 +494,7 @@ mod tests {
         // disguise, which the Mac's tap turns into letting it through.
         const LEFT_COMMAND: u16 = 0x37;
         const LEFT_SHIFT: u16 = 0x38;
-        let grabbed = Arc::new(AtomicBool::new(false));
+        let grabbed = Arc::<Grab>::default();
         let mut s = GrabState::new(Hotkey::CMD_SHIFT_SPACE, grabbed.clone());
         let mut press = |code: u16, down: bool| {
             let key = RawKey {
@@ -512,7 +511,7 @@ mod tests {
             press(SPACE, true),
             Decision::Swallow(Some(HookEvent::Hotkey { .. }))
         ));
-        assert!(grabbed.load(Ordering::Acquire));
+        assert!(grabbed.is_on());
         assert_eq!(press(SPACE, false), Decision::Swallow(None));
         assert_eq!(press(LEFT_SHIFT, false), Decision::Pass);
         assert_eq!(press(LEFT_COMMAND, false), Decision::DisguiseRelease);
