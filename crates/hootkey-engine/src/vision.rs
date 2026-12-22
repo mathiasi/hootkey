@@ -839,9 +839,17 @@ impl Vision {
         mut tap: impl FnMut(&dyn MonitorStream) -> Option<Tap>,
         spawn: Spawn<'_>,
     ) -> Result<Self, VisionError> {
+        let go_on_without = |failed: &[(MonitorId, VisionError)]| {
+            for (id, e) in failed {
+                tracing::warn!(
+                    monitor = id.0,
+                    "it can't be captured, so vision goes on without it: {e}"
+                );
+            }
+        };
         let now = Timestamp::now();
         let mut streams = Vec::new();
-        let mut failed: Vec<(MonitorId, VisionError)> = Vec::new();
+        let mut failed = Vec::new();
         for m in monitors {
             match Opened::open(capture, m.id, &mut tap) {
                 Ok(o) => streams.push(o),
@@ -853,6 +861,7 @@ impl Vision {
         {
             return Err(e);
         }
+        go_on_without(&failed);
         let mut watched = Vec::new();
         for m in monitors {
             let own = || Scale::new(m.scale);
@@ -921,6 +930,7 @@ impl Vision {
             worker: Some(handle),
             threads: Vec::new(),
         };
+        let mut failed = Vec::new();
         for o in streams {
             let id = o.monitor();
             if let Err(e) = vision.add_with(o, options.capture, spawn) {
@@ -932,12 +942,7 @@ impl Vision {
         {
             return Err(e);
         }
-        for (id, e) in &failed {
-            tracing::warn!(
-                monitor = id.0,
-                "it can't be captured, so vision goes on without it: {e}"
-            );
-        }
+        go_on_without(&failed);
         Ok(vision)
     }
 

@@ -1187,6 +1187,10 @@ mod tests {
                 let opened = (s.dup.is_some(), s.whole);
                 assert_eq!(s.follow(), Capture::Open);
                 assert_eq!((s.dup.is_some(), s.whole), opened, "once");
+                // Lost, and it couldn't make another yet.
+                if s.dev.is_none() {
+                    break;
+                }
             }
         }
     }

@@ -1921,6 +1921,8 @@ fn a_capture_thread_that_cannot_start_leaves_the_others_their_vision() {
     let (a11y, spawn) = (MockA11y::default(), &mut but_1);
     let mut rig = Rig::start_with(&[], monitors(), a11y, options(), spawn).unwrap();
     assert_eq!(rig.vision.missing(), [MonitorId(1)]);
+    let one = &rig.vision.shared.monitors[0];
+    assert!(one.state().ended, "nothing to read before its first image");
     rig.first_image(2);
     assert!(rig.all_found(2));
     let refresh = rig.hotkey().refresh.unwrap();

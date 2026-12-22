@@ -201,8 +201,8 @@ pub fn menu_bar(
                 all.raw.extend(f.raw);
                 all.roles.extend(f.roles);
             }
-            Err(WalkError::Timeout) => failed += 1,
-            Err(_) => {}
+            Err(WalkError::Gone) => {}
+            Err(_) => failed += 1,
         }
     }
     all.truncated |= failed > 0;
