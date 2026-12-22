@@ -48,7 +48,8 @@ pub enum CalibrationEvent {
     },
     /// A frame was read at `at`: the head's pose, or None without a face.
     Frame { at: Timestamp, pose: Option<Pose> },
-    /// The camera can't be read, and why. The thread tries again later.
+    /// The camera can't be read, and why. The thread tries again later,
+    /// unless it panicked.
     Lost(String),
 }
 

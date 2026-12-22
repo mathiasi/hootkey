@@ -21,7 +21,9 @@
 //!   through `E_ACCESSDENIED`. After an open, the first frame has no image,
 //!   and the first image is copied whole and reported all dirty. After the
 //!   half second the monitor is looked up again at each try, in case the
-//!   output has gone stale without saying so.
+//!   output has gone stale without saying so. The switch tells of the loss
+//!   and of each try that fails ([`Switch::report_lost`]): the shadow keeps
+//!   its last image, which may be of something no longer there.
 //! - **Device lost** (a GPU reset, a new driver), or the monitor is on another
 //!   adapter: the same tries make a new device and shadow. Each time a device
 //!   is made, the adapter and the output are looked up again, since a new
@@ -29,7 +31,8 @@
 //! - **Closed** with the stream's [`crate::Switch`]: the duplication goes and
 //!   the device stays. **Parked**, the device and the shadow go too, with
 //!   what its readers had open, and they have nothing to read until it opens
-//!   again with a new device.
+//!   again with a new device. Opened again before the stream looked, only the
+//!   duplication goes ([`Switch::look`]).
 //!
 //! Not handled: rotated monitors, whose image comes unrotated.
 
@@ -52,8 +55,8 @@ use windows::core::HRESULT;
 use crate::rects::{Move, changed, clip, whole_image_pays};
 use crate::reopen::{self, Needs};
 use crate::{
-    Capture, CaptureError, Frame, MonitorStream, PixelBuffer, PixelReader, Retry, ScreenCapture,
-    Switch,
+    Capture, CaptureError, Frame, MonitorStream, Openings, PixelBuffer, PixelReader, Retry,
+    ScreenCapture, Switch,
 };
 use d3d::{DeviceLock, Gpu, Held, Metadata, SharedTexture};
 
@@ -193,19 +196,24 @@ impl std::fmt::Debug for WinCapture {
 
 impl WinCapture {
     /// Finds each monitor's output by its name and where it is on the desktop.
+    /// One that isn't there, as in the middle of a display change, is unknown
+    /// when it is opened. An error if none is there.
     pub fn new(monitors: &[Monitor]) -> Result<Self, CaptureError> {
         let mut outputs = d3d::outputs().map_err(os("listing outputs"))?;
         let mut targets = Vec::new();
         for m in monitors {
             let spot = d3d::Spot::of(m);
-            let i = outputs
-                .iter()
-                .position(|o| o.spot == spot)
-                .ok_or(CaptureError::UnknownMonitor(m.id))?;
-            targets.push(Target {
-                monitor: m.clone(),
-                output: outputs.swap_remove(i),
-            });
+            if let Some(i) = outputs.iter().position(|o| o.spot == spot) {
+                targets.push(Target {
+                    monitor: m.clone(),
+                    output: outputs.swap_remove(i),
+                });
+            }
+        }
+        if targets.is_empty()
+            && let Some(m) = monitors.first()
+        {
+            return Err(CaptureError::UnknownMonitor(m.id));
         }
         Ok(Self {
             targets,
@@ -447,6 +455,8 @@ pub struct WinStream {
     /// The next image is copied whole and reported all dirty.
     whole: bool,
     switch: Switch,
+    /// The switch's, when this last looked.
+    openings: Openings,
     read_on: ReadDevice,
     clock: Clock,
     metadata: Metadata,
@@ -473,11 +483,15 @@ impl WinStream {
         read_on: ReadDevice,
     ) -> Result<Self, CaptureError> {
         let dev = Dev::new(&place.adapter, monitor.size_px)?;
+        let switch = Switch::new();
         // Opened once here, so an output that can't be duplicated at all
         // fails now rather than going quiet.
         let (dup, retry) = match d3d::duplicate(&place.output, &dev.gpu.device) {
             Ok(d) => (Some(d), None),
-            Err(e) if d3d::passes(&e) => (None, Some(Retry::new(Instant::now()))),
+            Err(e) if d3d::passes(&e) => {
+                switch.report_lost(Timestamp::now());
+                (None, Some(Retry::new(Instant::now())))
+            }
             Err(e) => return Err(os("DuplicateOutput")(e)),
         };
         let mut s = Self {
@@ -494,7 +508,8 @@ impl WinStream {
             lost: false,
             made: 0,
             whole: true,
-            switch: Switch::new(),
+            switch,
+            openings: Openings::default(),
             read_on,
             clock: Clock::new(),
             metadata: Metadata::default(),
@@ -558,6 +573,7 @@ impl WinStream {
                 true
             }
             Err(e) => {
+                self.switch.report_lost(Timestamp::now());
                 retry.failed(end);
                 if retry.gets_line(end) {
                     tracing::info!(
@@ -618,9 +634,31 @@ impl WinStream {
         self.publish();
     }
 
+    /// What the switch says now, with what it closed let go and past
+    /// failures forgotten.
+    fn follow(&mut self) -> Capture {
+        let (capture, let_go) = self.switch.look(&mut self.openings);
+        if let_go {
+            if self.dup.take().is_some() {
+                tracing::debug!(monitor = self.monitor.0, "capture closed");
+            }
+            if capture == Capture::Parked && self.dev.take().is_some() {
+                // With what its readers have open, so that the device
+                // goes with the last reference.
+                self.publish();
+                tracing::debug!(monitor = self.monitor.0, "capture let its device go");
+            }
+            self.retry = None;
+            self.lost = false;
+            self.made = 0;
+        }
+        capture
+    }
+
     /// Access is gone: drop the duplication and open it again.
     fn lose(&mut self, e: &windows::core::Error, now: Instant) {
         self.dup = None;
+        self.switch.report_lost(Timestamp::now());
         let mut retry = Retry::after_loss(self.retry.take(), now);
         if !self.lost {
             tracing::info!(
@@ -720,20 +758,8 @@ impl MonitorStream for WinStream {
             if self.switch.is_stopped() {
                 return Ok(None);
             }
-            let capture = self.switch.get();
+            let capture = self.follow();
             if capture != Capture::Open {
-                if self.dup.take().is_some() {
-                    tracing::debug!(monitor = self.monitor.0, "capture closed");
-                }
-                if capture == Capture::Parked && self.dev.take().is_some() {
-                    // With what its readers have open, so that the device
-                    // goes with the last reference.
-                    self.publish();
-                    tracing::debug!(monitor = self.monitor.0, "capture let its device go");
-                }
-                self.retry = None;
-                self.lost = false;
-                self.made = 0;
                 if !self.switch.wait_change(capture, left) {
                     return Ok(None);
                 }
@@ -1087,6 +1113,86 @@ mod tests {
             found,
             Err(CaptureError::UnknownMonitor(MonitorId(7)))
         ));
+    }
+
+    #[test]
+    fn a_monitor_that_is_not_there_leaves_the_others() {
+        let there = hootkey_overlay::win::monitors().unwrap();
+        let gone = monitor("gone", -20_000.0);
+        let all: Vec<Monitor> = [std::slice::from_ref(&gone), &there[..]].concat();
+        let ids = |m: &[Monitor]| m.iter().map(|m| m.id).collect::<Vec<_>>();
+        match WinCapture::new(&all) {
+            Ok(c) => assert_eq!(ids(&c.monitors().unwrap()), ids(&there)),
+            Err(_) => assert!(there.is_empty()),
+        }
+        assert!(WinCapture::new(&[gone]).is_err());
+    }
+
+    /// Held by a test that uses [`streams`]: a process can capture a monitor
+    /// only once at a time.
+    static SCREENS: Mutex<()> = Mutex::new(());
+
+    /// The streams of the monitors there are, which may be none, or none that
+    /// can be captured. No test takes a frame from them.
+    fn streams() -> impl Iterator<Item = WinStream> {
+        let monitors = hootkey_overlay::win::monitors().unwrap().into_iter();
+        monitors.filter_map(|m| {
+            let capture = WinCapture::new(std::slice::from_ref(&m)).ok()?;
+            capture.open_stream(m.id).ok()
+        })
+    }
+
+    #[test]
+    fn a_stream_with_nothing_to_give_tells_its_switch() {
+        let _screens = SCREENS.lock();
+        for mut s in streams() {
+            let put_off = s.dup.is_none();
+            assert_eq!(s.switch.take_lost().is_some(), put_off, "at the start");
+
+            let before = Timestamp::now();
+            s.lose(&DXGI_ERROR_ACCESS_LOST.into(), Instant::now());
+            let lost = s.switch.take_lost().unwrap();
+            assert!((before..=Timestamp::now()).contains(&lost));
+            assert!(s.switch.is_open());
+
+            // An output that is gone: the tries fail, and each may be the
+            // first since the switch opened.
+            s.spot = d3d::Spot::of(&monitor("gone", -20_000.0));
+            s.dev = None;
+            // Due now, also if it couldn't open at the start either.
+            s.retry = None;
+            assert!(!s.reopen(Instant::now()));
+            assert!(s.switch.take_lost().is_some());
+        }
+    }
+
+    /// The app may close and open it again while its thread waits for a
+    /// frame.
+    #[test]
+    fn a_stream_opens_again_though_it_never_saw_its_switch_closed() {
+        let _screens = SCREENS.lock();
+        for mut s in streams().filter(|s| s.dup.is_some()) {
+            assert_eq!(s.follow(), Capture::Open);
+            assert!(s.dup.is_some());
+            for closed in [Capture::Closed, Capture::Parked] {
+                s.whole = false;
+                s.switch.set(closed);
+                s.switch.set_open(true);
+                assert_eq!(s.follow(), Capture::Open);
+                assert!(s.dup.is_none() && s.dev.is_some());
+                // Another program may keep it from opening at once.
+                if s.reopen(Instant::now()) {
+                    assert!(s.whole, "the next image is all dirty");
+                }
+                let opened = (s.dup.is_some(), s.whole);
+                assert_eq!(s.follow(), Capture::Open);
+                assert_eq!((s.dup.is_some(), s.whole), opened, "once");
+                // Lost, and it couldn't make another yet.
+                if s.dev.is_none() {
+                    break;
+                }
+            }
+        }
     }
 
     /// The overlay's device, as its owner last made it.

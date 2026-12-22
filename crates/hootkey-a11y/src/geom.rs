@@ -46,13 +46,19 @@ impl ScreenRect {
         self.width() == other.width() && self.height() == other.height()
     }
 
+    /// `now` has the same size somewhere else.
+    pub fn moved_to(&self, now: &ScreenRect) -> bool {
+        self.same_size(now) && self != now
+    }
+
     pub fn contains(&self, x: i32, y: i32) -> bool {
         x >= self.left && x < self.right && y >= self.top && y < self.bottom
     }
 
-    /// The pixel at the centre, rounded towards the top-left.
+    /// The pixel at the centre, rounded towards the top-left, also left of or
+    /// above the primary monitor: so it is inside, however thin this is.
     pub fn center(&self) -> (i32, i32) {
-        let mid = |a: i32, b: i32| ((i64::from(a) + i64::from(b)) / 2) as i32;
+        let mid = |a: i32, b: i32| (i64::from(a) + i64::from(b)).div_euclid(2) as i32;
         (mid(self.left, self.right), mid(self.top, self.bottom))
     }
 
@@ -245,6 +251,10 @@ mod tests {
     fn center_and_local_coordinates() {
         let rect = r(-2560, 100, -2460, 140);
         assert_eq!(rect.center(), (-2510, 120));
+        for thin in [r(-1, -1, 0, 0), r(-3, -4, 0, -1), r(0, 0, 1, 1)] {
+            let (x, y) = thin.center();
+            assert!(thin.contains(x, y), "{thin:?}");
+        }
         assert_eq!(rect.to_local((-2560, 0)), Rect::new(0, 100, 100, 40));
         assert_eq!(to_local_point(-2510, 120, (-2560, 0)), Point::new(50, 120));
     }

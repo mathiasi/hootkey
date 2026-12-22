@@ -175,7 +175,9 @@ pub struct MacModifier {
     pub generic_flag: u64,
 }
 
-/// `kCGEventFlagMaskShift`, `Control`, `Alternate` and `Command`.
+/// `kCGEventFlagMaskAlphaShift`, `Shift`, `Control`, `Alternate` and
+/// `Command`.
+const CAPS_LOCK: u64 = 0x0001_0000;
 const SHIFT: u64 = 0x0002_0000;
 const CONTROL: u64 = 0x0004_0000;
 const OPTION: u64 = 0x0008_0000;
@@ -243,6 +245,76 @@ pub fn down_in(flags: u64, key: ModifierKey) -> bool {
         .filter(|n| n.generic_flag == m.generic_flag)
         .fold(0, |bits, n| bits | n.device_flag);
     flags & m.generic_flag != 0 && flags & sides == 0
+}
+
+/// The key codes that text comes with. A program that types text has to give
+/// its event some key code, and those looked at for D-qars4 give A's, which
+/// is 0, or Space's.
+pub const TEXT_CODES: [u16; 2] = [0x00, SPACE];
+
+/// Whether an event that a program posted, with this key code and these
+/// flags, may be text rather than a key: [`is_text`] then says. With ⇧, ⌃, ⌥
+/// or ⌘ down or caps lock on it is taken as a key, since what a key gives then
+/// isn't known. Caps lock gives other letters on some layouts, as on Thai.
+pub fn may_be_text(code: u16, flags: u64) -> bool {
+    TEXT_CODES.contains(&code) && flags & (CAPS_LOCK | SHIFT | CONTROL | OPTION | COMMAND) == 0
+}
+
+/// What a key gives by itself, in at most [`OwnText::MAX`] UTF-16 units, for
+/// the main thread to hand to the tap in an atomic. Without a text, or with a
+/// longer one, it is unknown, which is 0.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OwnText(pub u64);
+
+impl OwnText {
+    pub const MAX: usize = 4;
+
+    /// What a key gives, from the text macOS gave for it and from what its
+    /// label shows. If they differ, macOS may have given the text of a layout
+    /// that is no longer in use, and neither can be trusted to tell text from
+    /// the key.
+    pub fn of_key(text: &[u16], label: Option<char>) -> Self {
+        let own = Self::pack(text);
+        match label {
+            Some(c) if !is_text(c.encode_utf16(&mut [0; 2]), own) => own,
+            _ => Self::default(),
+        }
+    }
+
+    fn pack(text: &[u16]) -> Self {
+        if text.len() > Self::MAX || text.contains(&0) {
+            return Self::default();
+        }
+        let packed = text
+            .iter()
+            .rev()
+            .fold(0, |bits, &unit| bits << 16 | u64::from(unit));
+        Self(packed)
+    }
+
+    fn units(self) -> impl Iterator<Item = u16> {
+        (0..Self::MAX)
+            .map(move |i| (self.0 >> (16 * i) & 0xFFFF) as u16)
+            .take_while(|&unit| unit != 0)
+    }
+}
+
+/// Whether `typed`, the text of an event that [`may_be_text`], was put there
+/// by the program: it isn't `own`, what the event's key gives by itself. Of
+/// `typed`, one unit more than [`OwnText::MAX`] is enough. Case is ignored,
+/// because a key posted just as ⇧ goes up might have the capital. Without
+/// either text there is nothing to go by, and it is a key.
+///
+/// Text that is just the key's own letter can't be told from the key by its
+/// text, so an "a" sent with A's code is taken as a key (D-qars4).
+pub fn is_text(typed: &[u16], own: OwnText) -> bool {
+    fn lower(text: impl Iterator<Item = u16>) -> impl Iterator<Item = char> {
+        char::decode_utf16(text)
+            .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .flat_map(char::to_lowercase)
+    }
+    let unknown = typed.is_empty() || own == OwnText::default();
+    !unknown && !lower(typed.iter().copied()).eq(lower(own.units()))
 }
 
 /// The scan code [`crate::grab`] gets for Mac code `code` from a keyboard
@@ -315,6 +387,106 @@ mod tests {
             assert!(a.1 != ISO_SECTION && a.1 != ANSI_GRAVE, "{a:?}");
         }
         assert!(TABLE.iter().all(|&(_, c)| modifier(c).is_none()));
+    }
+
+    fn utf16(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    fn own(text: &str) -> OwnText {
+        OwnText::pack(&utf16(text))
+    }
+
+    #[test]
+    fn a_keys_own_text_survives_the_atomic_or_is_unknown() {
+        for text in ["a", " ", "ф", "لا", "😀", "abcd"] {
+            let units: Vec<u16> = own(text).units().collect();
+            assert_eq!(units, utf16(text), "{text:?}");
+        }
+        for text in ["", "\0", "a\0b", "abcde"] {
+            assert_eq!(own(text), OwnText::default(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_keys_own_text_is_unknown_unless_its_label_shows_it() {
+        for text in ["a", "q", "ф", " ", "😀"] {
+            let label = text.chars().next();
+            assert_eq!(OwnText::of_key(&utf16(text), label), own(text), "{text:?}");
+        }
+        // Another layout's, no label, a label of half the text, no text.
+        for (text, label) in [
+            ("a", Some('q')),
+            ("a", None),
+            ("لا", Some('ل')),
+            ("", Some('a')),
+        ] {
+            let shown = OwnText::of_key(&utf16(text), label);
+            assert_eq!(shown, OwnText::default(), "{text:?} and {label:?}");
+        }
+    }
+
+    #[test]
+    fn text_that_the_key_does_not_give_is_text() {
+        let long = "a".repeat(200);
+        // What programs send in one event: a character, or up to 200 units.
+        for text in [
+            "b",
+            "é",
+            " ",
+            "1",
+            "😀",
+            "aa",
+            "hello there",
+            "\u{200B}\r",
+            &long,
+        ] {
+            assert!(is_text(&utf16(text), own("a")), "{text:?} with A's code");
+        }
+        for text in ["a", ":", "\u{A0}", "  "] {
+            assert!(is_text(&utf16(text), own(" ")), "{text:?} with Space's");
+        }
+        // Half of a character that a program cut in two.
+        assert!(is_text(&utf16("😀")[..1], own("a")));
+        // A's own letter on other layouts.
+        assert!(is_text(&utf16("a"), own("q")), "French");
+        assert!(is_text(&utf16("a"), own("ф")), "Russian");
+        // A key that gives as much as fits, and a text that goes on after it.
+        assert!(is_text(&utf16("abcde"), own("abcd")));
+    }
+
+    #[test]
+    fn what_the_key_gives_is_the_key() {
+        for text in ["a", "q", "ф", " ", "لا"] {
+            assert!(!is_text(&utf16(text), own(text)), "{text:?}");
+        }
+        assert!(!is_text(&utf16("A"), own("a")), "a capital");
+        assert!(!is_text(&utf16("Ф"), own("ф")), "a capital");
+        // Nothing to compare: a key, as before.
+        assert!(!is_text(&[], own("a")));
+        assert!(!is_text(&utf16("b"), OwnText::default()));
+        assert!(!is_text(&[], OwnText::default()));
+    }
+
+    #[test]
+    fn only_a_and_space_without_modifiers_may_be_text() {
+        const NON_COALESCED: u64 = 0x100;
+        let a = code_of(PhysicalKey::KeyA, Ansi).unwrap();
+        for code in [a, SPACE] {
+            for flags in [0, NON_COALESCED] {
+                assert!(may_be_text(code, flags), "{code:#x} with {flags:#x}");
+            }
+            assert!(!may_be_text(code, CAPS_LOCK), "{code:#x} with caps lock");
+            for m in MODIFIERS {
+                let flags = NON_COALESCED | m.generic_flag | m.device_flag;
+                assert!(!may_be_text(code, flags), "{code:#x} with {:?}", m.key);
+            }
+        }
+        let others = TABLE.iter().filter(|&&(_, c)| c != a && c != SPACE);
+        assert!(others.clone().count() > 60);
+        for &(key, code) in others {
+            assert!(!may_be_text(code, 0), "{key:?}");
+        }
     }
 
     #[test]

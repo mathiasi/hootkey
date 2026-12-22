@@ -182,6 +182,15 @@ impl GrabState {
         self.disguise.clear();
     }
 
+    /// Whether an event of key `scan`, which isn't a modifier, could be
+    /// swallowed: the keyboard is grabbed, the key's key-down was swallowed,
+    /// or it is the hotkey's key. Any other passes and changes nothing here.
+    pub fn may_take(&self, scan: u32) -> bool {
+        self.is_grabbed()
+            || self.held.contains_key(&scan)
+            || scancode::to_physical(scan) == self.hotkey.key
+    }
+
     /// Whether a key-down at `now` can be the repeat of a key that last went
     /// down at `last`.
     fn may_repeat(&self, last: Timestamp, now: Timestamp) -> bool {
@@ -461,6 +470,21 @@ mod tests {
         let d = down(&mut s, SPACE);
         assert!(is_hotkey(d));
         assert!(s.is_grabbed());
+    }
+
+    #[test]
+    fn a_key_may_be_taken_by_the_hotkey_the_grab_or_its_own_press() {
+        let mut s = state();
+        assert!(!s.may_take(A), "before the hotkey");
+        assert!(s.may_take(SPACE), "the hotkey's key");
+        hotkey(&mut s);
+        assert!(s.may_take(A) && s.may_take(S), "while grabbed");
+        down(&mut s, A);
+        s.grab.end();
+        assert!(s.may_take(A), "its key-up is still to come");
+        assert!(!s.may_take(S));
+        up(&mut s, A);
+        assert!(!s.may_take(A));
     }
 
     #[test]
@@ -849,6 +873,70 @@ mod tests {
         assert_eq!(down(&mut s, CAPS), Decision::Pass);
         assert_eq!(up(&mut s, CAPS), Decision::Pass);
         assert!(!s.is_grabbed());
+    }
+
+    /// Right Shift as Windows' hook has it: marked extended, then converted.
+    fn right_shift() -> u32 {
+        scancode::from_hook(scancode::EXTENDED | 0x36)
+    }
+
+    #[test]
+    fn right_shift_caps_lock_toggles_caps_lock_too() {
+        let mut s = caps_state();
+        assert_eq!(down(&mut s, right_shift()), Decision::Pass);
+        assert_eq!(down(&mut s, CAPS), Decision::Pass);
+        assert_eq!(up(&mut s, CAPS), Decision::Pass);
+        assert_eq!(up(&mut s, right_shift()), Decision::Pass);
+        assert!(!s.is_grabbed());
+        // Released, it no longer keeps Caps Lock from being the hotkey.
+        assert!(is_hotkey(down(&mut s, CAPS)));
+    }
+
+    #[test]
+    fn right_shift_rides_along_on_a_labels_key() {
+        let mut s = caps_state();
+        down(&mut s, CAPS);
+        up(&mut s, CAPS);
+        assert_eq!(down(&mut s, right_shift()), Decision::Swallow(None));
+        let shifted = Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        };
+        assert_eq!(
+            reported_key(down(&mut s, A)),
+            Some((PhysicalKey::KeyA, shifted))
+        );
+        assert_eq!(up(&mut s, right_shift()), Decision::Swallow(None));
+        assert_eq!(
+            reported_key(down(&mut s, S)),
+            Some((PhysicalKey::KeyS, Modifiers::NONE))
+        );
+    }
+
+    #[test]
+    fn releasing_one_of_two_held_shifts_leaves_shift_down() {
+        for (first, second) in [(SHIFT, right_shift()), (right_shift(), SHIFT)] {
+            // Before the grab: it takes both to let Caps Lock be the hotkey.
+            let mut s = caps_state();
+            down(&mut s, SHIFT);
+            down(&mut s, right_shift());
+            up(&mut s, first);
+            assert_eq!(down(&mut s, CAPS), Decision::Pass, "{first:#x} up");
+            up(&mut s, CAPS);
+            up(&mut s, second);
+            assert!(is_hotkey(down(&mut s, CAPS)), "{second:#x} up too");
+            up(&mut s, CAPS);
+
+            // And during it.
+            down(&mut s, SHIFT);
+            down(&mut s, right_shift());
+            up(&mut s, first);
+            let one = reported_key(down(&mut s, A)).map(|(_, m)| m.shift);
+            assert_eq!(one, Some(true), "{first:#x} up");
+            up(&mut s, second);
+            let none = reported_key(down(&mut s, S)).map(|(_, m)| m.shift);
+            assert_eq!(none, Some(false), "{second:#x} up too");
+        }
     }
 
     #[test]

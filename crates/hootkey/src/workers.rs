@@ -9,9 +9,15 @@
 //! every minute, so within [`RESTART_GAP`] of such a restart the tray says it
 //! instead, and the next restart waits for the gap to pass.
 //!
+//! A gaze thread that panicked is started again alone, by the same rule with a
+//! gap of its own ([`Restarts::gaze_panicked`], D-dpway): without it the cursor
+//! picks the monitor, and the hints need no restart. If none can start, it is
+//! tried again after each gap, as the one that panicked stays to be found.
+//!
 //! A restart can fail, and then there are no hints at all, where old ones
-//! still worked before it. Nobody asked for it, so it is tried again, as
-//! often as a worker that panics each time. A display change tries any start
+//! still worked before it. Nobody asked for it, so it is tried again: on
+//! Windows as often as a worker that panics each time, and on the Mac as any
+//! start that failed ([`crate::starts`]). A display change tries any start
 //! that failed again, at once and whatever the cause ([`crate::displays`]).
 
 #![forbid(unsafe_code)]
@@ -29,7 +35,8 @@ pub enum Next {
     Show,
 }
 
-/// The restarts made for a worker that panicked.
+/// The restarts made for a worker that panicked. The hints' and gaze's are
+/// counted apart.
 #[derive(Debug, Default)]
 pub struct Restarts {
     last: Option<Instant>,
@@ -38,6 +45,12 @@ pub struct Restarts {
 }
 
 impl Restarts {
+    /// The gaze thread was found panicked at `now`: nothing to do while gaze
+    /// is off, as its next switch or calibration starts another at once.
+    pub fn gaze_panicked(&mut self, on: bool, now: Instant) -> Option<Next> {
+        on.then(|| self.panicked(now))
+    }
+
     /// A worker was found panicked at `now`.
     pub fn panicked(&mut self, now: Instant) -> Next {
         if self
@@ -58,6 +71,10 @@ impl Restarts {
     /// The hints are off at `now`, though nothing keeps them off: whether to
     /// start them again, as the restart for a panic failed and the gap since
     /// has passed.
+    #[cfg_attr(
+        target_os = "macos",
+        allow(dead_code, reason = "the Mac tries any start again")
+    )]
     pub fn again(&mut self, now: Instant) -> bool {
         self.failed && self.panicked(now) == Next::Restart
     }
@@ -76,6 +93,24 @@ mod tests {
             .filter(|m| restarts.panicked(start + Duration::from_secs(60 * m)) == Next::Restart)
             .collect();
         assert_eq!(restarted, [0, 10, 20, 30, 40, 50]);
+    }
+
+    #[test]
+    fn a_gaze_thread_that_panics_each_time_is_restarted_once_a_gap_while_gaze_is_on() {
+        let mut restarts = Restarts::default();
+        let start = Instant::now();
+        // Off for the first five minutes: that uses up no restart.
+        let looks: Vec<_> = (0..30)
+            .map(|m| restarts.gaze_panicked(m >= 5, start + Duration::from_secs(60 * m)))
+            .collect();
+        assert_eq!(looks[..5], [None; 5]);
+        for (m, look) in (5..).zip(&looks[5..]) {
+            let expected = match m {
+                5 | 15 | 25 => Next::Restart,
+                _ => Next::Show,
+            };
+            assert_eq!(*look, Some(expected), "minute {m}");
+        }
     }
 
     #[test]
