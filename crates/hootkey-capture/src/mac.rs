@@ -774,18 +774,19 @@ impl Drop for Locked {
 /// (`Instant` reads `CLOCK_UPTIME_RAW`, which is `mach_absolute_time` in
 /// nanoseconds), so one pair read together places every tick.
 #[derive(Clone, Copy, Debug)]
-struct Clock {
+pub struct Clock {
     ticks: i64,
     at: Timestamp,
     per_second: i64,
 }
 
 impl Clock {
+    /// The pair, read now.
     #[allow(
         deprecated,
         reason = "libc points to the mach2 crate, not worth it for two calls"
     )]
-    fn now() -> Self {
+    pub fn now() -> Self {
         let mut info = libc::mach_timebase_info { numer: 0, denom: 0 };
         // SAFETY: `info` outlives the call.
         unsafe { libc::mach_timebase_info(&raw mut info) };
@@ -800,7 +801,8 @@ impl Clock {
         }
     }
 
-    fn at(&self, ticks: i64) -> Timestamp {
+    /// When the host clock was at `ticks`.
+    pub fn at(&self, ticks: i64) -> Timestamp {
         Timestamp::from_counter(ticks, self.ticks, self.at, self.per_second)
     }
 }
@@ -971,6 +973,15 @@ mod tests {
         let rows = locked.rows().unwrap();
         assert!(rows.stride >= 5 * 4);
         assert_eq!(rows.bytes.len(), rows.stride * 3);
+    }
+
+    #[test]
+    fn host_ticks_become_timestamps() {
+        let clock = Clock::now();
+        let later = clock.ticks + clock.per_second / 1000;
+        let at = clock.at(later);
+        let ms = at.duration_since(clock.at).as_secs_f64() * 1000.0;
+        assert!((ms - 1.0).abs() < 0.01, "{ms}");
     }
 
     #[test]

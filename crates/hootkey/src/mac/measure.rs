@@ -15,7 +15,7 @@
 
 #![allow(
     unsafe_code,
-    reason = "ScreenCaptureKit's classes and completion handlers, Core Media's attachments, Core Video's pixel buffers and the host clock"
+    reason = "ScreenCaptureKit's classes and completion handlers, Core Media's attachments and Core Video's pixel buffers"
 )]
 
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -25,8 +25,8 @@ use std::time::Duration;
 
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained};
-use hootkey_capture::mac::{SentContent, handler_channel};
-use hootkey_core::{Monitor, MonitorId, Timestamp};
+use hootkey_capture::mac::{Clock, SentContent, handler_channel};
+use hootkey_core::{Monitor, MonitorId};
 use hootkey_overlay::mac::{MARKER, marker_rgb};
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
@@ -67,41 +67,6 @@ pub fn parity_of(rgb: [u8; 3]) -> Option<u64> {
         let want = marker_rgb(show).map(|c| c >= 0.5);
         seen.iter().zip(want).all(|(s, w)| *s == Some(w))
     })
-}
-
-/// The host clock's ticks as [`Timestamp`]s. Both run on the same counter
-/// (`Instant` reads `CLOCK_UPTIME_RAW`, which is `mach_absolute_time` in
-/// nanoseconds), so one pair read together places every tick.
-#[derive(Clone, Copy, Debug)]
-struct Clock {
-    ticks: i64,
-    at: Timestamp,
-    per_second: i64,
-}
-
-impl Clock {
-    #[allow(
-        deprecated,
-        reason = "libc points to the mach2 crate, not worth it for two calls"
-    )]
-    fn now() -> Self {
-        let mut info = libc::mach_timebase_info { numer: 0, denom: 0 };
-        // SAFETY: `info` outlives the call.
-        unsafe { libc::mach_timebase_info(&raw mut info) };
-        let per_second = 1_000_000_000 * i64::from(info.denom) / i64::from(info.numer.max(1));
-        let at = Timestamp::now();
-        // SAFETY: takes no arguments and only reads a counter.
-        let ticks = unsafe { libc::mach_absolute_time() };
-        Self {
-            ticks: i64::try_from(ticks).unwrap_or(i64::MAX),
-            at,
-            per_second,
-        }
-    }
-
-    fn at(&self, ticks: i64) -> Timestamp {
-        Timestamp::from_counter(ticks, self.ticks, self.at, self.per_second)
-    }
 }
 
 struct Ivars {
@@ -422,18 +387,5 @@ mod tests {
         assert_eq!(parity_of([0, 0, 0]), None);
         assert_eq!(parity_of([255, 0, 0]), None);
         assert_eq!(parity_of([128, 0, 255]), None, "between off and on");
-    }
-
-    #[test]
-    fn host_ticks_become_timestamps() {
-        let clock = Clock::now();
-        let later = clock.ticks + clock.per_second / 1000;
-        let at = clock.at(later);
-        let ms = at.duration_since(clock.at).as_secs_f64() * 1000.0;
-        assert!((ms - 1.0).abs() < 0.01, "{ms}");
-        // A tick read now is close to now.
-        let now = Clock::now();
-        let gap = clock.at(now.ticks).0.abs_diff(now.at.0);
-        assert!(gap < 1_000_000, "{gap} ns");
     }
 }
