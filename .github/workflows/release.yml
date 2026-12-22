@@ -21,7 +21,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: An existing release's tag, such as v0.5.0, to build and upload its assets again
+        description: An existing release's tag, such as v0.6.0, to build and upload its assets again
         required: true
 
 permissions:

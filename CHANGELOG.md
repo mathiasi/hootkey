@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.5.0](https://github.com/mathiasi/hootkey/compare/v0.4.2...v0.5.0) (2026-12-21)
+
+
+### Features
+
+* calibration on the Mac, from the menu (M4 step 11, D-tsb3w) ([#153](https://github.com/mathiasi/hootkey/issues/153)) ([6eee3fc](https://github.com/mathiasi/hootkey/commit/6eee3fcc7c2fbee310b6051ef74be29e3e17b343))
+* **mac:** gaze picks the display, and "Camera" in the menu switches it (M4 step 12, D-d2evh) ([#154](https://github.com/mathiasi/hootkey/issues/154)) ([67e073a](https://github.com/mathiasi/hootkey/commit/67e073ad9f57d61b41c8788754576071f9b12211))
+* the gaze source on the Mac, behind the same GazeSource as Windows (M4 step 10, D-agt28) ([#152](https://github.com/mathiasi/hootkey/issues/152)) ([dbac8e2](https://github.com/mathiasi/hootkey/commit/dbac8e2c7c042020a6b02a601789ec4fce85c38e))
+
+
+### Bug Fixes
+
+* **mac:** another Hootkey's hint panels no longer hide every window ([#156](https://github.com/mathiasi/hootkey/issues/156)) ([1d662ec](https://github.com/mathiasi/hootkey/commit/1d662ecde542519eb8874d0699fd9ad6496cfd46))
+* **mac:** only the whole Mac counts as Accessibility on macOS 27.3 (D-hht88) ([#151](https://github.com/mathiasi/hootkey/issues/151)) ([0481c69](https://github.com/mathiasi/hootkey/commit/0481c6984102b2af94877168326b45ed584f437a))
+* **win:** hints that can't run pause gaze, as on the Mac (D-tpvqk) ([#155](https://github.com/mathiasi/hootkey/issues/155)) ([33fe557](https://github.com/mathiasi/hootkey/commit/33fe55771a4b5911cb38245a6e38262155046ce1))
+
+
+### Performance Improvements
+
+* **mac:** hints show sooner with vision on (D-n8e97) ([#145](https://github.com/mathiasi/hootkey/issues/145)) ([b283498](https://github.com/mathiasi/hootkey/commit/b2834984da8680c7939e2456823eceaaf79f7015))
+
 ## [0.4.2](https://github.com/mathiasi/hootkey/compare/v0.4.1...v0.4.2) (2026-12-19)
 
 

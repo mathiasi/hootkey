@@ -1,6 +1,6 @@
 # Contributing to Hootkey
 
-Thanks for wanting to help. Hootkey is early: the first usable version (milestone M1: hints from accessibility, on Windows) is done, and vision (M2) is being planned. The plan lives in [docs/PLAN.md](docs/PLAN.md), and every design decision, with the measurements behind it, is a file in [docs/decisions/](docs/decisions/) ([docs/DECISIONS.md](docs/DECISIONS.md) says how they are named and added).
+Thanks for wanting to help. Hootkey is early: hints from accessibility (milestone M1) and vision (M2) are done on Windows, and both are on macOS too (M3). Choosing the monitor with a webcam (M4) is under way. The plan lives in [docs/PLAN.md](docs/PLAN.md), and every design decision, with the measurements behind it, is a file in [docs/decisions/](docs/decisions/) ([docs/DECISIONS.md](docs/DECISIONS.md) says how they are named and added).
 
 ## Before your first pull request: the CLA
 

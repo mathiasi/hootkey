@@ -5,18 +5,9 @@
 //! on Windows and in Spike J (M3.md, Overlay). What it does then is
 //! `crate::displays`.
 
-#![allow(
-    unsafe_code,
-    reason = "a class to receive the notification, and the notification centre's calls"
-)]
+#![forbid(unsafe_code)]
 
 use std::time::Duration;
-
-use objc2::rc::Retained;
-use objc2::runtime::NSObject;
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::NSApplicationDidChangeScreenParametersNotification;
-use objc2_foundation::{NSNotification, NSNotificationCenter, NSObjectProtocol};
 
 /// How long after the last change the app acts.
 pub const SETTLE: Duration = Duration::from_millis(500);
@@ -37,68 +28,6 @@ impl Settle {
     /// Whether change `n` is still the latest, so it's time to act.
     pub fn is_latest(&self, n: u64) -> bool {
         n == self.latest
-    }
-}
-
-struct Ivars {
-    on_change: fn(),
-}
-
-define_class!(
-    // SAFETY: NSObject has no subclassing requirements, and Observer
-    // doesn't implement Drop.
-    #[unsafe(super(NSObject))]
-    #[thread_kind = MainThreadOnly]
-    #[ivars = Ivars]
-    struct Observer;
-
-    // SAFETY: the protocol has no requirements.
-    unsafe impl NSObjectProtocol for Observer {}
-
-    impl Observer {
-        #[unsafe(method(screensChanged:))]
-        fn screens_changed(&self, _note: &NSNotification) {
-            (self.ivars().on_change)();
-        }
-    }
-);
-
-/// Calls `on_change` on the main thread at every screen change, for as
-/// long as it lives.
-pub struct Watch {
-    observer: Retained<Observer>,
-}
-
-impl std::fmt::Debug for Watch {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Watch").finish_non_exhaustive()
-    }
-}
-
-impl Watch {
-    pub fn new(mtm: MainThreadMarker, on_change: fn()) -> Self {
-        let this = Observer::alloc(mtm).set_ivars(Ivars { on_change });
-        // SAFETY: NSObject's init, on an object just allocated.
-        let observer: Retained<Observer> = unsafe { msg_send![super(this), init] };
-        // SAFETY: the name is AppKit's constant, which lives as long as the
-        // process. The observer has the method, which takes the
-        // notification, and `Drop` removes it before it is freed.
-        unsafe {
-            NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
-                &observer,
-                sel!(screensChanged:),
-                Some(NSApplicationDidChangeScreenParametersNotification),
-                None,
-            );
-        }
-        Self { observer }
-    }
-}
-
-impl Drop for Watch {
-    fn drop(&mut self) {
-        // SAFETY: the observer added in `new`.
-        unsafe { NSNotificationCenter::defaultCenter().removeObserver(&self.observer) };
     }
 }
 
