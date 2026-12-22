@@ -31,12 +31,12 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained};
-use hootkey_core::{Monitor, MonitorId, Rect, Timestamp, space};
+use hootkey_core::{Monitor, MonitorId, Rect, Timestamp, lock, space};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
@@ -92,7 +92,7 @@ struct Tried(Mutex<Option<(Instant, bool)>>);
 
 impl Tried {
     fn newest(&self) -> MutexGuard<'_, Option<(Instant, bool)>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.0)
     }
 
     /// The answer to what was asked at `asked`.
@@ -117,7 +117,7 @@ struct Looking(Mutex<Option<Instant>>);
 
 impl Looking {
     fn asked(&self) -> MutexGuard<'_, Option<Instant>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.0)
     }
 
     /// Whether a look may ask at `now`. If so, it's the one that waits.

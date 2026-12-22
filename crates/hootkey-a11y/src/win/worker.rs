@@ -7,12 +7,12 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
-use hootkey_core::{MonitorId, Timestamp};
+use hootkey_core::{MonitorId, Timestamp, lock};
 
 use super::desk::{self, Key};
 use super::events::{self as ev, RawEvent};
 use super::uia::{Com, Query, WalkError};
-use super::{Config, Msg, Shared, State, WalkOutcome, WalkReport, lock};
+use super::{Config, Msg, Shared, State, WalkOutcome, WalkReport};
 use crate::A11yEvent;
 use crate::clickable::{Item, clickable};
 use crate::compose::WindowSnapshot;

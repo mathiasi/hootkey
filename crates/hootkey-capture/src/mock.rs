@@ -4,11 +4,11 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hootkey_core::space::Image;
-use hootkey_core::{Monitor, MonitorId, Rect, Timestamp};
+use hootkey_core::{Monitor, MonitorId, Rect, Timestamp, lock};
 
 use crate::rects::clip;
 use crate::{CaptureError, Frame, MonitorStream, PixelBuffer, PixelReader, ScreenCapture, Switch};
@@ -108,7 +108,7 @@ impl MonitorStream for MockStream {
         // Parked, a real stream lets its device and its copy of the screen
         // go, so there is nothing to read until the next frame.
         if self.switch.is_parked() {
-            *self.image.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            *lock(&self.image) = None;
         }
         if !self.switch.wait_open(timeout) {
             return Ok(None);
@@ -121,8 +121,7 @@ impl MonitorStream for MockStream {
         };
         let presented_at = Timestamp::now();
         if let Some(image) = f.image.take() {
-            *self.image.lock().unwrap_or_else(PoisonError::into_inner) =
-                Some((image, presented_at));
+            *lock(&self.image) = Some((image, presented_at));
         }
         Ok(Some(Frame {
             monitor: self.monitor,
@@ -157,7 +156,7 @@ impl PixelReader for MockReader {
         out: &mut PixelBuffer,
     ) -> Result<Timestamp, CaptureError> {
         out.clear();
-        let image = self.image.lock().unwrap_or_else(PoisonError::into_inner);
+        let image = lock(&self.image);
         let Some((bgra, at)) = image.as_ref() else {
             return Err(CaptureError::NoImage);
         };

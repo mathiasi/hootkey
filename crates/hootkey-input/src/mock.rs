@@ -2,9 +2,9 @@
 //! Recording injector, scriptable keyboard hook and a US QWERTY layout.
 
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use hootkey_core::{GlobalPoint, Modifiers, PhysicalKey, Timestamp};
+use hootkey_core::{GlobalPoint, Modifiers, PhysicalKey, Timestamp, lock};
 
 use crate::grab::Grab;
 use crate::{
@@ -44,7 +44,7 @@ impl InputLog {
     }
 
     fn lock(&self) -> MutexGuard<'_, InputState> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.0)
     }
 }
 
@@ -115,19 +115,14 @@ impl MockKeyboard {
     /// The time now, but later than the last event's. Two events here can come
     /// within one step of the clock, which no real ones do.
     fn next_time(&self) -> Timestamp {
-        let last = &self.shared.last;
-        let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut last = lock(&self.shared.last);
         *last = Timestamp::now().max(Timestamp(last.0 + 1));
         *last
     }
 
     /// Simulates a key press. Returns true if the hook swallowed it.
     pub fn press(&self, key: PhysicalKey, modifiers: Modifiers) -> bool {
-        let started = self
-            .shared
-            .started
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let started = lock(&self.shared.started);
         let Some((hotkey, tx)) = started.as_ref() else {
             return false;
         };
@@ -153,11 +148,7 @@ impl MockKeyboard {
     /// Simulates the user's mouse: a button going down, or the wheel. True
     /// if it was reported, which it is only while the keyboard is grabbed.
     pub fn mouse(&self) -> bool {
-        let started = self
-            .shared
-            .started
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let started = lock(&self.shared.started);
         let Some((_, tx)) = started.as_ref() else {
             return false;
         };
@@ -173,11 +164,7 @@ impl MockKeyboard {
 
 impl KeyboardGrab for MockKeyboard {
     fn start(&mut self, hotkey: Hotkey, events: Sender<HookEvent>) -> Result<(), InputError> {
-        let mut started = self
-            .shared
-            .started
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut started = lock(&self.shared.started);
         if started.is_some() {
             return Err(InputError::AlreadyStarted);
         }
@@ -194,11 +181,7 @@ impl KeyboardGrab for MockKeyboard {
     }
 
     fn stop(&mut self) {
-        *self
-            .shared
-            .started
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = None;
+        *lock(&self.shared.started) = None;
         self.shared.grab.end();
     }
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Types shared by every Hootkey crate, and [`whole_file`], for the crates
-//! that write files.
+//! Types shared by every Hootkey crate, [`whole_file`], for the crates that
+//! write files, and [`lock`], for those that share state between threads.
 //!
 //! Coordinates are monitor-local: each element, hint and dirty rect belongs
 //! to one monitor, with its origin at that monitor's top-left pixel. They are
@@ -18,6 +18,7 @@ pub mod merge;
 pub mod rank;
 pub mod space;
 mod stack;
+mod sync;
 mod time;
 pub mod whole_file;
 
@@ -26,4 +27,5 @@ pub use geometry::{GlobalPoint, Monitor, MonitorId, Point, Rect, Scale};
 pub use keys::{DEFAULT_ALPHABET, HOME_ROW, Modifiers, PhysicalKey};
 pub use labels::{Label, Narrowed};
 pub use stack::{StackedWindow, WindowStack};
+pub use sync::{lock, unpoisoned};
 pub use time::Timestamp;

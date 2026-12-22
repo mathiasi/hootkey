@@ -30,10 +30,11 @@
 //! grab the keyboard until it has gone ([`Slot`]).
 
 use std::io;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
+use hootkey_core::lock;
 use hootkey_input::KeyboardGrab;
 
 use crate::exits::ExitLine;
@@ -219,15 +220,11 @@ impl<T> Slot<T> {
     }
 
     fn put(&self, watched: Option<T>) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = watched;
+        *lock(&self.0) = watched;
     }
 
     pub fn with<R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .map(f)
+        lock(&self.0).as_ref().map(f)
     }
 
     /// Runs `start`, which puts here what can be released as soon as it has

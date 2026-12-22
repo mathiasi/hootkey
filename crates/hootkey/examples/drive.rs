@@ -46,12 +46,12 @@ mod mac {
     use std::path::{Path, PathBuf};
     use std::process::{Command, ExitCode};
     use std::ptr::{self, NonNull};
-    use std::sync::{Arc, Mutex, PoisonError};
+    use std::sync::{Arc, Mutex};
     use std::thread::{self, sleep};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use hootkey_a11y::mac::screen_locked as locked;
-    use hootkey_core::PhysicalKey;
+    use hootkey_core::{PhysicalKey, lock};
     use hootkey_input::mackeys;
     use objc2::MainThreadMarker;
     use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
@@ -2203,10 +2203,6 @@ mod mac {
 
     type Posts = Arc<Mutex<Vec<(String, Value)>>>;
     type Count = Arc<std::sync::atomic::AtomicUsize>;
-
-    fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-        m.lock().unwrap_or_else(PoisonError::into_inner)
-    }
 
     /// Serves the fixture pages on 127.0.0.1 with the reporter added, and
     /// keeps what they post.

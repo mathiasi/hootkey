@@ -9,8 +9,9 @@
 
 use std::error::Error;
 use std::path::Path;
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
 
+use hootkey_core::lock;
 use ort::LoadDynamicError;
 use ort::environment::Environment;
 use ort::session::Session;
@@ -50,7 +51,7 @@ fn not_loaded(e: &LoadDynamicError) -> ModelError {
 }
 
 fn environment(runtime: &Path) -> Result<Environment, ModelError> {
-    let mut env = ENV.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut env = lock(&ENV);
     if let Some(e) = env.as_ref() {
         return Ok(e.clone());
     }

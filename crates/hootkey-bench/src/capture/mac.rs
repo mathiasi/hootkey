@@ -12,7 +12,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,7 +21,7 @@ use hootkey_capture::rects::around;
 use hootkey_capture::{
     Capture, CaptureThread, MonitorStream, PixelBuffer, PixelReader, ScreenCapture, WAIT,
 };
-use hootkey_core::{Monitor, MonitorId, Point, Rect, Timestamp};
+use hootkey_core::{Monitor, MonitorId, Point, Rect, Timestamp, lock};
 use objc2::MainThreadMarker;
 
 use super::window::{ABOVE, Fill, NORMAL, Panel, become_app, image, pump};
@@ -290,7 +290,7 @@ struct Watched {
 
 impl Watched {
     fn counted(&self) -> Frames {
-        std::mem::take(&mut *self.frames.lock().unwrap_or_else(PoisonError::into_inner))
+        std::mem::take(&mut *lock(&self.frames))
     }
 }
 
@@ -305,7 +305,7 @@ fn open(monitors: &[Monitor], came: &Sender<Came>) -> Result<Vec<Watched>, Strin
         let (count, came) = (frames.clone(), came.clone());
         let thread = CaptureThread::spawn(stream, WAIT, move |f| {
             let late = (Timestamp::now().0 as f64 - f.presented_at.0 as f64) / 1e6;
-            let mut count = count.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut count = lock(&count);
             count.add(f.dirty, late);
             let _ = came.send((f.monitor, Instant::now()));
         });

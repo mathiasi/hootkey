@@ -19,12 +19,12 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use enigo::{Button, Coordinate, Direction, Enigo, Mouse, Settings};
-use hootkey_core::{GlobalPoint, PhysicalKey, Timestamp};
+use hootkey_core::{GlobalPoint, PhysicalKey, Timestamp, lock};
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -177,7 +177,7 @@ impl GrabRelease {
 
 impl KeyboardGrab for WinKeyboard {
     fn start(&mut self, hotkey: Hotkey, events: Sender<HookEvent>) -> Result<(), InputError> {
-        let mut hook = HOOK.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut hook = lock(&HOOK);
         if self.thread.is_some() || hook.is_some() {
             return Err(InputError::AlreadyStarted);
         }
@@ -262,13 +262,12 @@ impl Drop for WinKeyboard {
 }
 
 fn clear_hook() {
-    *HOOK.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    *lock(&HOOK) = None;
 }
 
 /// Whether the keyboard is grabbed now, as the hook sees it.
 fn is_grabbed() -> bool {
-    HOOK.lock()
-        .unwrap_or_else(PoisonError::into_inner)
+    lock(&HOOK)
         .as_ref()
         .is_some_and(|ctx| ctx.state.is_grabbed())
 }
@@ -334,7 +333,7 @@ fn follow_filter_keys() {
     if read.is_err() {
         return;
     }
-    let mut hook = HOOK.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut hook = lock(&HOOK);
     if let Some(ctx) = hook.as_mut() {
         ctx.state.set_slowest_repeat(slowest_repeat(&keys));
     }
@@ -397,7 +396,7 @@ fn catch_panic(hook: &str, panicked: &AtomicBool, body: impl FnOnce() -> bool) -
 /// release goes on to the app.
 fn after_panic() {
     // The panic has let go of the lock, and poisoned it.
-    let mut hook = HOOK.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut hook = lock(&HOOK);
     if let Some(ctx) = hook.as_mut() {
         ctx.state.let_go();
     }
@@ -446,7 +445,7 @@ fn decide(state: &mut GrabState, k: &KBDLLHOOKSTRUCT, at: Timestamp) -> Decision
 /// True if the event is swallowed.
 fn handle(k: &KBDLLHOOKSTRUCT) -> bool {
     let at = Timestamp::now();
-    let mut hook = HOOK.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut hook = lock(&HOOK);
     let Some(ctx) = hook.as_mut() else {
         return false;
     };
@@ -509,7 +508,7 @@ fn ends_hints(message: u32) -> bool {
 /// grabbed. Once it isn't, the mouse hook asks to come out, in case nothing
 /// else did. `at` is when the event came, read before the grab is.
 fn on_mouse(message: u32, at: Timestamp) {
-    let hook = HOOK.lock().unwrap_or_else(PoisonError::into_inner);
+    let hook = lock(&HOOK);
     let Some(ctx) = hook.as_ref() else {
         return;
     };
@@ -892,7 +891,7 @@ mod tests {
 
     impl TestHook {
         fn new() -> Self {
-            let alone = HOOK_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
+            let alone = lock(&HOOK_TESTS);
             let grab = Arc::new(Grab::default());
             let panics = Arc::new(AtomicBool::new(false));
             let hotkey = Hotkey {
@@ -1077,7 +1076,7 @@ mod tests {
         let shift = held(false, false, true, false);
         let meta = held(false, false, false, true);
 
-        let _alone = HOOK_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let _alone = lock(&HOOK_TESTS);
         // Each one's scan code, and whether Windows' layouts mark it extended.
         for (vk, scan, extended, modifiers) in [
             (VK_LCONTROL, 0x1D, false, ctrl),
@@ -1119,7 +1118,7 @@ mod tests {
     /// it, with a thread that has nothing to do, so no key is ever held up.
     #[test]
     fn a_refused_second_keyboard_leaves_the_running_hook_alone() {
-        let _alone = HOOK_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let _alone = lock(&HOOK_TESTS);
         let (events, _rx) = channel();
         let mut running = WinKeyboard::new();
         running.thread = Some((0, thread::spawn(|| {})));

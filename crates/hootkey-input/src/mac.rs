@@ -83,12 +83,12 @@ use std::path::PathBuf;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use enigo::{Button, Coordinate, Direction, Enigo, Mouse, NewConError, Settings};
-use hootkey_core::{GlobalPoint, PhysicalKey, Timestamp};
+use hootkey_core::{GlobalPoint, PhysicalKey, Timestamp, lock};
 use objc2_application_services::{
     AXIsProcessTrusted, AXIsProcessTrustedWithOptions, kAXTrustedCheckOptionPrompt,
 };
@@ -1119,10 +1119,6 @@ fn put_back(remap: CapsRemap) {
         Ok(way) => tracing::info!(way, "Caps Lock put back"),
         Err(e) => tracing::error!("couldn't put Caps Lock back: {e}"),
     }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// How long the system takes to show a switch of caps lock, at most: a

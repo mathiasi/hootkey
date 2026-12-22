@@ -7,9 +7,10 @@
 #![forbid(unsafe_code)]
 
 use std::fmt;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
+use hootkey_core::{lock, unpoisoned};
 use thiserror::Error;
 
 #[cfg(any(windows, test))]
@@ -429,7 +430,7 @@ impl<T> Default for Mailbox<T> {
 
 impl<T> Mailbox<T> {
     fn inbox(&self) -> MutexGuard<'_, Inbox<T>> {
-        self.inbox.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.inbox)
     }
 
     /// Leaves `item` for the read, in place of one not taken yet. Once
@@ -448,10 +449,10 @@ impl<T> Mailbox<T> {
     /// change just before a read isn't missed.
     pub fn wait(&self, timeout: Duration) -> Waited<T> {
         let inbox = self.inbox();
-        let (mut inbox, _) = self
-            .changed
-            .wait_timeout_while(inbox, timeout, |i| i.item.is_none() && !i.woken)
-            .unwrap_or_else(PoisonError::into_inner);
+        let (mut inbox, _) = unpoisoned(
+            self.changed
+                .wait_timeout_while(inbox, timeout, |i| i.item.is_none() && !i.woken),
+        );
         if std::mem::take(&mut inbox.woken) {
             return Waited::Woken;
         }
@@ -471,10 +472,10 @@ impl<T> Mailbox<T> {
     #[cfg(any(target_os = "macos", test))]
     pub fn woken_within(&self, timeout: Duration) -> bool {
         let inbox = self.inbox();
-        let (inbox, _) = self
-            .changed
-            .wait_timeout_while(inbox, timeout, |i| !i.woken)
-            .unwrap_or_else(PoisonError::into_inner);
+        let (inbox, _) = unpoisoned(
+            self.changed
+                .wait_timeout_while(inbox, timeout, |i| !i.woken),
+        );
         inbox.woken
     }
 

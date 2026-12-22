@@ -2,9 +2,9 @@
 //! Records what would have been drawn.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
-use hootkey_core::{Monitor, MonitorId, PhysicalKey, Point, Timestamp};
+use hootkey_core::{Monitor, MonitorId, PhysicalKey, Point, Timestamp, lock};
 
 use crate::{Hint, OverlayError, OverlayRenderer};
 
@@ -32,17 +32,11 @@ pub struct OverlayLog(Arc<Mutex<Vec<OverlayCall>>>);
 
 impl OverlayLog {
     pub fn calls(&self) -> Vec<OverlayCall> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        lock(&self.0).clone()
     }
 
     fn push(&self, call: OverlayCall) {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(call);
+        lock(&self.0).push(call);
     }
 }
 

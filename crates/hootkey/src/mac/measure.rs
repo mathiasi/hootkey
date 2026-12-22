@@ -18,15 +18,15 @@
     reason = "ScreenCaptureKit's classes and completion handlers, Core Media's attachments and Core Video's pixel buffers"
 )]
 
+use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained};
 use hootkey_capture::mac::{Clock, SentContent, handler_channel};
-use hootkey_core::{Monitor, MonitorId};
+use hootkey_core::{Monitor, MonitorId, lock};
 use hootkey_overlay::mac::{MARKER, marker_rgb};
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
@@ -111,7 +111,7 @@ impl Output {
             return;
         };
         let now = parity_of(rgb);
-        let mut last = ivars.last.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut last = lock(&ivars.last);
         if let Some(parity) = now
             && *last != now
         {

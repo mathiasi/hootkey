@@ -9,11 +9,11 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use hootkey_core::Timestamp;
+use hootkey_core::{Timestamp, lock};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
@@ -81,7 +81,7 @@ pub struct Filter {
 impl Filter {
     /// The windows the newest listing found can be walked.
     pub fn set_seen(&self, seen: HashSet<Key>) {
-        *self.seen.lock().unwrap_or_else(PoisonError::into_inner) = Some(seen);
+        *lock(&self.seen) = Some(seen);
     }
 
     /// How many events were held back since the last call.
@@ -166,7 +166,7 @@ extern "system" fn on_event(
             return;
         };
         let held = {
-            let seen = filter.seen.lock().unwrap_or_else(PoisonError::into_inner);
+            let seen = lock(&filter.seen);
             PASSED.with(|p| hold_back(&e, seen.as_ref(), &mut p.borrow_mut()))
         };
         if held {

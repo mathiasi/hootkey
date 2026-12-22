@@ -38,11 +38,11 @@ mod window;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use hootkey_core::{GlobalPoint, Monitor, MonitorId, PhysicalKey, Point, Timestamp};
+use hootkey_core::{GlobalPoint, Monitor, MonitorId, PhysicalKey, Point, Timestamp, lock};
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT;
@@ -222,7 +222,7 @@ type Losses = Arc<Mutex<Devices>>;
 /// One more for each loss, from the loss on: the render thread needn't have
 /// noticed it yet.
 fn count_losses(losses: &Losses) -> u64 {
-    let d = losses.lock().unwrap_or_else(PoisonError::into_inner);
+    let d = lock(losses);
     d.let_go + u64::from(d.now.as_ref().is_some_and(|d| d.lost().is_some()))
 }
 
@@ -238,14 +238,11 @@ impl CurrentDevice {
 
     /// Ask again for each read. Right after a loss it is still the lost one.
     pub fn get(&self) -> OverlayDevice {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        lock(&self.0).clone()
     }
 
     fn set(&self, d: OverlayDevice) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = d;
+        *lock(&self.0) = d;
     }
 }
 
@@ -574,7 +571,7 @@ impl OverlayRenderer for WinOverlay {
         let (Some(p), request) = t.sent? else {
             return None;
         };
-        let drawn = *t.drawn.lock().unwrap_or_else(PoisonError::into_inner);
+        let drawn = *lock(&t.drawn);
         drawn
             .filter(|d| p == at && d.request == request)
             .map(|d| d.when)
@@ -588,7 +585,7 @@ impl OverlayRenderer for WinOverlay {
         let (None, request) = t.sent? else {
             return None;
         };
-        let drawn = *t.drawn.lock().unwrap_or_else(PoisonError::into_inner);
+        let drawn = *lock(&t.drawn);
         drawn
             .filter(|d| d.at.is_none() && d.request == request)
             .map(|d| d.when)
@@ -756,7 +753,7 @@ impl Renderer {
         let (size, scale) = (m.size_px, m.scale);
         let window = Window::new(m)?;
         let canvas = Canvas::new(&window, adapter, size, readable)?;
-        losses.lock().unwrap_or_else(PoisonError::into_inner).now = Some(canvas.device().clone());
+        lock(&losses).now = Some(canvas.device().clone());
         Ok(Self {
             shared: canvas.shared().map(CurrentDevice::new),
             drawing: Ok(Drawing::new(canvas, &style, marker)?),
@@ -845,7 +842,7 @@ impl Renderer {
         });
         self.clear_drawn();
         {
-            let mut devices = self.losses.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut devices = lock(&self.losses);
             devices.let_go += 1;
             devices.now = None;
         }
@@ -854,10 +851,7 @@ impl Renderer {
             .and_then(|c| Drawing::new(c, &self.style, self.marker));
         if let Ok(d) = &made {
             let now = Some(d.canvas.device().clone());
-            self.losses
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .now = now;
+            lock(&self.losses).now = now;
             if let (Some(shared), Some(device)) = (&self.shared, d.canvas.shared()) {
                 shared.set(device);
             }
@@ -872,7 +866,7 @@ impl Renderer {
     /// its caption changed. Taken under the lock, so a reader that looks
     /// after its own clock reading sees every draw timed before it.
     fn drew(&self, at: Option<Point>) {
-        let mut drawn = self.drawn.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut drawn = lock(&self.drawn);
         match drawn.as_ref() {
             Some(d) if d.request == self.request && d.at == at => {}
             _ => {
@@ -886,7 +880,7 @@ impl Renderer {
     }
 
     fn clear_drawn(&self) {
-        *self.drawn.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        *lock(&self.drawn) = None;
     }
 
     fn set_window_shown(&mut self, shown: bool) {
