@@ -113,9 +113,10 @@ pub fn calibration_ask(on: bool, monitors: &[Monitor], check: Option<&Check>) ->
 }
 
 /// The ask while a gaze thread that panicked again `waits` for its next
-/// start: only while gaze is on, with more than one monitor.
+/// start: only while gaze is on, with more than one monitor. None is known
+/// while the hints don't run, and nothing reads gaze then.
 pub fn stopped_ask(on: bool, waits: bool, monitors: &[Monitor]) -> Option<&'static str> {
-    (on && waits && !one_monitor(monitors)).then_some(STOPPED)
+    (on && waits && monitors.len() > 1).then_some(STOPPED)
 }
 
 /// The calibration item says "again": gaze is on, with more than one
@@ -314,8 +315,8 @@ mod tests {
         assert_eq!(stopped_ask(true, false, &desk), None);
         assert_eq!(stopped_ask(false, true, &desk), None);
         assert_eq!(stopped_ask(true, true, &desk[..1]), None);
-        // None known, as with hints paused, isn't one.
-        assert_eq!(stopped_ask(true, true, &[]), Some(STOPPED));
+        // The hints are paused, at the desk or away from it.
+        assert_eq!(stopped_ask(true, true, &[]), None);
     }
 
     #[test]
