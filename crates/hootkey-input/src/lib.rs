@@ -95,8 +95,13 @@ pub trait KeyboardGrab: Send {
     /// pressed the hook switches to grabbed *itself*, so keys typed straight
     /// after the hotkey are swallowed even before the engine reacts.
     fn start(&mut self, hotkey: Hotkey, events: Sender<HookEvent>) -> Result<(), InputError>;
-    /// An atomic flag read by the hook; the engine clears it on click or Esc.
+    /// Grabs the keyboard without the hotkey, or ends any grab. For
+    /// calibration; hints end theirs with [`Self::end_grab`].
     fn set_grabbed(&self, grabbed: bool);
+    /// Ends the grab that the hotkey at `hotkey` made, or an earlier one. A
+    /// later hotkey's stays: its report is still on its way to the engine, and
+    /// what is typed after it is for the hints it will show.
+    fn end_grab(&self, hotkey: Timestamp);
     fn stop(&mut self);
 }
 

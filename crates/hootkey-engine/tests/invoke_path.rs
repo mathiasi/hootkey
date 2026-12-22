@@ -170,6 +170,12 @@ impl Rig {
         Some(self.engine.handle(event).unwrap())
     }
 
+    /// What the engine makes of the oldest event it hasn't handled.
+    fn next(&mut self) -> Outcome {
+        let event = self.events.try_recv().unwrap();
+        self.engine.handle(event).unwrap()
+    }
+
     /// What the provider finds on top at every point from now.
     fn set_under(&self, under: Option<Under>) {
         self.engine.parts().a11y.set_under(under);
@@ -397,6 +403,96 @@ fn the_users_mouse_takes_the_hints_down_and_lets_keys_through() {
     );
     assert_eq!(rig.press(PhysicalKey::KeyA), None);
     assert_eq!(rig.mouse(), None, "not reported without the grab");
+}
+
+/// What ends the hints that are up, before the engine has handled any of it.
+#[derive(Clone, Copy, Debug)]
+enum Ends {
+    Escape,
+    Mouse,
+    /// A label's last key.
+    Label,
+    /// The hotkey, which toggles them off.
+    Hotkey,
+}
+
+/// Hints are up, and `ends` and then the hotkey come before the engine has
+/// handled either.
+fn hotkey_right_after(ends: Ends) -> Rig {
+    let mut rig = rig(3, 0, None);
+    rig.hotkey();
+    let reported = match ends {
+        Ends::Escape => rig.keyboard.press(PhysicalKey::Escape, Modifiers::NONE),
+        Ends::Mouse => rig.keyboard.mouse(),
+        Ends::Label => rig.keyboard.press(PhysicalKey::KeyA, Modifiers::NONE),
+        Ends::Hotkey => rig.keyboard.press(HOTKEY.key, HOTKEY.modifiers),
+    };
+    assert!(reported, "{ends:?}");
+    assert!(rig.keyboard.press(HOTKEY.key, HOTKEY.modifiers));
+    rig
+}
+
+#[test]
+fn a_hotkey_pressed_before_the_last_hints_end_keeps_its_grab() {
+    for ends in [Ends::Escape, Ends::Mouse, Ends::Label, Ends::Hotkey] {
+        let mut rig = hotkey_right_after(ends);
+        let ended = rig.next();
+        assert!(
+            matches!(
+                (ends, ended),
+                (Ends::Escape | Ends::Hotkey, Outcome::Cancelled)
+                    | (Ends::Mouse, Outcome::Mouse)
+                    | (Ends::Label, Outcome::Clicked { .. })
+            ),
+            "{ends:?}: {ended:?}"
+        );
+        assert!(!rig.engine.is_showing(), "{ends:?}");
+        // A label typed at once, before the new hints are up, is theirs and
+        // not the app's.
+        let label = rig.keyboard.press(PhysicalKey::KeyA, Modifiers::NONE);
+        assert!(label, "{ends:?}: the key reached the app");
+
+        assert!(matches!(rig.next(), Outcome::Shown { .. }), "{ends:?}");
+        assert!(rig.keyboard.is_grabbed(), "{ends:?}: hints without a grab");
+        assert!(matches!(rig.next(), Outcome::Clicked { .. }), "{ends:?}");
+        assert!(!rig.keyboard.is_grabbed(), "{ends:?}: the last one's end");
+    }
+}
+
+#[test]
+fn hints_the_app_takes_down_leave_a_waiting_hotkey_its_grab() {
+    let mut rig = rig(3, 0, None);
+    rig.hotkey();
+    assert!(rig.keyboard.press(HOTKEY.key, HOTKEY.modifiers));
+    // Another window came to the front, for one.
+    rig.engine.cancel();
+    assert!(rig.keyboard.is_grabbed());
+    assert!(matches!(rig.next(), Outcome::Shown { .. }));
+    assert!(rig.keyboard.is_grabbed());
+}
+
+#[test]
+fn nothing_to_hint_leaves_a_waiting_hotkey_its_grab() {
+    let mut rig = rig(0, 0, None);
+    assert!(rig.keyboard.press(HOTKEY.key, HOTKEY.modifiers));
+    assert!(rig.keyboard.press(HOTKEY.key, HOTKEY.modifiers));
+    assert_eq!(rig.next(), Outcome::NothingToHint);
+    assert!(rig.keyboard.is_grabbed(), "the second one's");
+    assert_eq!(rig.next(), Outcome::NothingToHint);
+    assert!(!rig.keyboard.is_grabbed());
+}
+
+#[test]
+fn a_grab_let_go_on_purpose_is_not_made_again() {
+    // The main thread hung on an Esc and the hotkey, and the watchdog gave
+    // the keyboard back (D-033, D-073). The user may be typing by now. The
+    // app takes these hints down once it has seen the release.
+    let mut rig = hotkey_right_after(Ends::Escape);
+    rig.keyboard.set_grabbed(false);
+    assert_eq!(rig.next(), Outcome::Cancelled);
+    assert!(!rig.keyboard.is_grabbed());
+    assert!(matches!(rig.next(), Outcome::Shown { .. }));
+    assert!(!rig.keyboard.is_grabbed());
 }
 
 #[test]
