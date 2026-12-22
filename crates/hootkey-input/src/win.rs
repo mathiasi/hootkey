@@ -453,13 +453,12 @@ fn handle(k: &KBDLLHOOKSTRUCT) -> bool {
 
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
-        let at = Timestamp::now();
         // SAFETY: for WH_MOUSE_LL with code >= 0, lparam points to an
         // MSLLHOOKSTRUCT for the length of the call.
         let m = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
         if m.dwExtraInfo != CLICK_MARKER {
             catch_panic("mouse", &MOUSE_PANICKED, || {
-                on_mouse(wparam.0 as u32, at);
+                on_mouse(wparam.0 as u32, Timestamp::now());
                 false
             });
         }
@@ -741,6 +740,9 @@ mod tests {
                     assert!(!on.load(Ordering::Relaxed), "forced by a test");
                 })),
             });
+            for flag in [&KEYBOARD_PANICKED, &MOUSE_PANICKED] {
+                flag.store(false, Ordering::Relaxed);
+            }
             // Gives this thread the message queue that the hook's has.
             asked_for_mouse();
             Self {
@@ -753,6 +755,17 @@ mod tests {
 
         fn is_grabbed(&self) -> bool {
             self.grabbed.load(Ordering::Acquire)
+        }
+
+        /// Which hooks' callbacks have panicked: the keyboard's, the mouse's.
+        fn panicked(&self) -> (bool, bool) {
+            let flag = |f: &AtomicBool| f.load(Ordering::Relaxed);
+            (flag(&KEYBOARD_PANICKED), flag(&MOUSE_PANICKED))
+        }
+
+        /// What was reported since the last time, oldest first.
+        fn reported(&self) -> Vec<HookEvent> {
+            self.reported.try_iter().collect()
         }
 
         fn panics(&self, on: bool) {
@@ -818,21 +831,26 @@ mod tests {
         assert!(!hook.passes(A, false));
         assert!(hook.is_grabbed());
         assert_eq!(asked_for_mouse(), [MOUSE_ON]);
+        assert_eq!(hook.reported().len(), 2);
+        assert_eq!(hook.panicked(), (false, false));
 
         hook.panics(true);
         assert!(hook.passes(A, true), "the key it panicked on");
         assert!(!hook.is_grabbed());
         assert_eq!(asked_for_mouse(), [MOUSE_OFF]);
+        assert_eq!(hook.panicked(), (true, false));
         // The rest of that key, and the next ones, reach the app too.
         assert!(hook.passes(A, false));
         assert!(hook.passes(A, true) && hook.passes(A, false));
+        // The waker panicked after the report, so that key is reported too.
+        let left = hook.reported();
+        assert!(matches!(left[..], [HookEvent::Key(_)]), "{left:?}");
 
         // Once nothing panics any more, the hotkey works again.
         hook.panics(false);
-        hook.reported.try_iter().count();
         assert!(!hook.passes(SPACE, true));
-        let next = hook.reported.try_recv();
-        assert!(matches!(next, Ok(HookEvent::Hotkey { .. })), "{next:?}");
+        let next = hook.reported();
+        assert!(matches!(next[..], [HookEvent::Hotkey { .. }]), "{next:?}");
         assert!(hook.is_grabbed());
         assert_eq!(asked_for_mouse(), [MOUSE_ON]);
     }
@@ -846,6 +864,9 @@ mod tests {
         // The hook that was asked for is asked to come out again, after it.
         assert_eq!(asked_for_mouse(), [MOUSE_ON, MOUSE_OFF]);
         assert!(hook.passes(SPACE, false), "its key-up");
+        // Reported before the waker panicked, and left for the app to read.
+        let left = hook.reported();
+        assert!(matches!(left[..], [HookEvent::Hotkey { .. }]), "{left:?}");
     }
 
     #[test]
@@ -853,6 +874,7 @@ mod tests {
         let hook = TestHook::new();
         assert!(!hook.passes(SPACE, true) && !hook.passes(SPACE, false));
         asked_for_mouse();
+        hook.reported();
 
         // It gets every move, so one that panicked at each would write each
         // to disk: it has to come out.
@@ -860,15 +882,21 @@ mod tests {
         assert!(hook.mouse_passes(WM_LBUTTONDOWN));
         assert!(!hook.is_grabbed());
         assert_eq!(asked_for_mouse(), [MOUSE_OFF]);
+        assert_eq!(hook.panicked(), (false, true));
         assert!(hook.passes(A, true) && hook.passes(A, false));
+        let left = hook.reported();
+        assert!(matches!(left[..], [HookEvent::Mouse { .. }]), "{left:?}");
 
         // Once nothing panics any more, a click is reported again.
         hook.panics(false);
         assert!(!hook.passes(SPACE, true) && !hook.passes(SPACE, false));
-        hook.reported.try_iter().count();
         assert!(hook.mouse_passes(WM_LBUTTONDOWN));
-        let next = hook.reported.try_recv();
-        assert!(matches!(next, Ok(HookEvent::Mouse { .. })), "{next:?}");
+        let next = hook.reported();
+        let clicked = matches!(
+            next[..],
+            [HookEvent::Hotkey { .. }, HookEvent::Mouse { .. }]
+        );
+        assert!(clicked, "{next:?}");
         assert!(hook.is_grabbed());
     }
 
