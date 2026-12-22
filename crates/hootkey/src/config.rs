@@ -79,8 +79,11 @@ macro_rules! by_platform {
 # saved. The tray menu's "Camera" switches this and writes it here.
 gaze = "off"
 
-# Which camera: a part of its name, as Windows lists it, or its device ID.
-camera = "C920"
+# Which camera: "auto" lets Hootkey pick it as you calibrate, an external
+# webcam before the computer's own, and then keeps to that one until you
+# calibrate again. For another, a part of its name, as Windows lists it, or
+# its device ID.
+camera = "auto"
 "##
     };
 }
@@ -318,7 +321,7 @@ pub struct Settings {
     )]
     pub gaze: bool,
     /// Which camera gaze reads: a part of its name, or its device ID, or
-    /// on the Mac "built-in".
+    /// "auto" on Windows and "built-in" on the Mac.
     #[cfg_attr(
         not(any(windows, target_os = "macos")),
         allow(dead_code, reason = "only Windows and the Mac read a camera")
@@ -328,10 +331,12 @@ pub struct Settings {
     pub log: String,
 }
 
-/// The camera M4 was planned with on Windows: `hootkey_gaze::GazeConfig`'s
-/// default, which this crate can't name everywhere.
+/// Hootkey picks it (D-rfmhg): `hootkey_gaze::GazeConfig`'s default, which
+/// this crate can't name everywhere. Until then it was "C920", which configs
+/// written by an older Hootkey still say; hootkey-gaze reads that as "auto"
+/// where there is no such camera.
 #[cfg(not(target_os = "macos"))]
-pub const DEFAULT_CAMERA: &str = "C920";
+pub const DEFAULT_CAMERA: &str = "auto";
 /// The Mac's own camera, `hootkey_gaze::mac::BUILT_IN`: every Mac but the
 /// mini, Studio and Pro has one.
 #[cfg(target_os = "macos")]

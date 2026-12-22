@@ -5,7 +5,8 @@
 //! gaze thread and checks `gaze.json` in its own way; the rest is here.
 //!
 //! While gaze is on, a calibration is asked for when there is none, or
-//! when the camera or the monitors changed since. While it is off, nothing
+//! when the camera or the monitors changed since; on Windows with `camera =
+//! "auto"`, also when its camera is gone and another is there (D-rfmhg). While it is off, nothing
 //! is asked.
 //!
 //! With one monitor, as when a laptop leaves the desk, there is nothing to
@@ -26,6 +27,10 @@ use hootkey_gaze::{Change, Check, GazeRead, GazeStatus, MONITOR, monitor_names};
 
 /// The ask when gaze is on without a calibration.
 pub const CALIBRATE_FIRST: &str = "calibrate the camera to use it";
+
+/// The ask when the calibration's camera isn't plugged in, and Hootkey would
+/// calibrate with another one (D-rfmhg).
+pub const CAMERA_GONE: &str = "plug the camera back in, or calibrate the other one";
 
 /// The calibration item's words.
 pub const CALIBRATE: &str = "Calibrate camera";
@@ -83,6 +88,7 @@ fn monitor_name(id: MonitorId, monitors: &[Monitor]) -> String {
 pub fn ask_again(check: &Check) -> Option<String> {
     let why = match check {
         Check::Missing | Check::Fits | Check::Unchecked(_) => return None,
+        Check::Changed(Change::CameraGone) => return Some(CAMERA_GONE.into()),
         Check::Changed(Change::Monitors) => &format!("the {MONITOR}s changed"),
         Check::Changed(Change::Camera) => "it's another camera",
         Check::Unusable(_) => "gaze.json can't be used",
@@ -148,12 +154,21 @@ pub fn log_check(check: &Check) {
     }
 }
 
-/// The check found a file it couldn't use, but gaze reads the camera with
-/// it: the file could only not be read just then, so the ask may be out of
-/// date.
+/// The check's answer may be out of date, so it runs again:
+/// - It found a file it couldn't use, or the camera gone or another one, but
+///   gaze reads the camera with that file: it could only not be read just
+///   then, or the camera is back.
+/// - The calibration fitted, and the camera is lost since: with
+///   `camera = "auto"` on Windows, the tray asks if there is another one.
 pub fn check_again(check: Option<&Check>, gaze: Option<GazeStatus>) -> bool {
-    matches!(check, Some(Check::Unusable(_)))
-        && matches!(gaze, Some(GazeStatus::NoFace | GazeStatus::Tracking))
+    match gaze {
+        Some(GazeStatus::NoFace | GazeStatus::Tracking) => matches!(
+            check,
+            Some(Check::Unusable(_) | Check::Changed(Change::Camera | Change::CameraGone))
+        ),
+        Some(GazeStatus::Lost) => check == Some(&Check::Fits),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -279,6 +294,10 @@ mod tests {
             ask_again(&Check::Changed(Change::Camera)).as_deref(),
             Some("calibrate the camera again: it's another camera")
         );
+        assert_eq!(
+            ask_again(&Check::Changed(Change::CameraGone)).as_deref(),
+            Some(CAMERA_GONE)
+        );
         let unusable = ask_again(&Check::Unusable("version 2".into())).unwrap();
         assert!(unusable.ends_with("gaze.json can't be used"));
     }
@@ -382,5 +401,25 @@ mod tests {
         ] {
             assert!(!check_again(Some(&unusable), status), "{status:?}");
         }
+    }
+
+    #[test]
+    fn the_check_follows_a_camera_that_goes_and_comes_back() {
+        // It fitted, and the camera is lost: is there another?
+        assert!(check_again(Some(&Check::Fits), Some(GazeStatus::Lost)));
+        for change in [Change::Camera, Change::CameraGone] {
+            let asked = Check::Changed(change);
+            // Asked, and still lost: nothing new.
+            assert!(!check_again(Some(&asked), Some(GazeStatus::Lost)));
+            // Gaze reads it again: the ask can go.
+            for status in [GazeStatus::NoFace, GazeStatus::Tracking] {
+                assert!(check_again(Some(&asked), Some(status)), "{status:?}");
+            }
+        }
+        for check in [None, Some(&Check::Missing)] {
+            assert!(!check_again(check, Some(GazeStatus::Lost)), "{check:?}");
+        }
+        let unchecked = Check::Unchecked("no list".into());
+        assert!(!check_again(Some(&unchecked), Some(GazeStatus::Lost)));
     }
 }
