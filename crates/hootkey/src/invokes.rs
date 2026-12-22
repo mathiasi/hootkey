@@ -164,6 +164,11 @@ pub struct InvokeRecord {
     /// Mac, the cursor's; since, [`ChoiceRecord`] says what chose it.
     pub monitor: Option<u32>,
     pub hints: usize,
+    /// Elements that got no hint, as the alphabet has too few keys to label
+    /// them all. Left out when there are none, and by the versions before it,
+    /// which showed no hints at all then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub left_out: Option<usize>,
     /// Every monitor's snapshot was complete. Since D-077, false too when
     /// accessibility had nothing for one: see `a11y_unavailable`.
     pub complete: bool,
@@ -215,7 +220,8 @@ pub struct InvokeRecord {
     /// or moved since (D-079). Not in `vision_boxes`. `None` before that.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vision_dropped: Option<usize>,
-    /// Of `vision_dropped`, those that would have been hints.
+    /// Of `vision_dropped`, those that would have been hints, whether or not
+    /// the alphabet had labels left for them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vision_dropped_hints: Option<usize>,
     /// What vision's refresh of `monitor` did at the hotkey.
@@ -556,6 +562,7 @@ impl Invoke {
             exe: self.exe,
             monitor: Some(s.target.0),
             hints: s.hints,
+            left_out: (s.left_out > 0).then_some(s.left_out),
             complete: s.complete(),
             a11y_unavailable: UnavailableRecord::of(s.unavailable),
             snapshot_age_ms: ms_between(s.oldest_snapshot, s.at),
@@ -737,6 +744,8 @@ fn push_row(out: &mut String, name: &str, r: &Row) {
 /// How often boxes were left out because their window was gone, and how many
 /// hints that took away (D-079), over every invoke that counted them. Those
 /// with no hints to show count too: there it may have taken them all.
+/// Where a short alphabet ran out of labels ([`InvokeRecord::left_out`]), it
+/// may have taken fewer: some of those boxes would have got no label.
 fn push_dropped(out: &mut String, records: &[(InvokeRecord, ChoiceRecord)]) {
     let counted: Vec<usize> = records
         .iter()
@@ -1808,6 +1817,25 @@ mod tests {
         // Without a frame of its own, neither is known.
         let r = invoke(stats()).record(ended(Ending::Cancel, false), &presented[..1], &markers);
         assert_eq!((r.t1_ms, r.t2_ms), (None, None));
+    }
+
+    #[test]
+    fn a_line_counts_the_elements_left_without_a_label() {
+        let line = |left_out| {
+            let s = InvokeStats {
+                left_out,
+                ..stats()
+            };
+            let r = invoke(s).record(ended(Ending::Cancel, false), &[], &[]);
+            assert_eq!(r.hints, 12);
+            r.to_line()
+        };
+        let some = line(621);
+        assert!(some.contains(r#""left_out":621"#), "{some}");
+        let none = line(0);
+        assert!(!none.contains("left_out"), "{none}");
+        let read: InvokeRecord = serde_json::from_str(&none).unwrap();
+        assert_eq!(read.left_out, None);
     }
 
     #[test]

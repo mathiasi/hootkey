@@ -281,7 +281,8 @@ pub struct InvokeStats {
     /// since they were read, and found in a window no longer on top there
     /// (D-079).
     pub vision_dropped: usize,
-    /// Of `vision_dropped`, those the merge would have made hints.
+    /// Of `vision_dropped`, those the merge would have made hints, whether
+    /// or not the alphabet had labels left for them.
     pub vision_dropped_hints: usize,
     /// What vision's refresh of the target did, if it had one.
     pub refresh: Option<Refresh>,
