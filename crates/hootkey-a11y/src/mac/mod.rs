@@ -319,7 +319,7 @@ pub fn menu_bar_walks(depths: &[usize], rounds: usize) -> Vec<MenuBarWalks> {
             let t = Instant::now();
             let mut bars = Vec::new();
             let front = walk::focused_app(&names).filter(|&pid| Some(pid) != me);
-            if let Some(bar) = front.and_then(|pid| walk::menu_bar(pid, &names).ok()) {
+            if let Some(bar) = front.and_then(|pid| walk::menu_bar(pid, &names).ok()?) {
                 bars.push((None, walk::Bar::Menus.depth(), bar));
             }
             for &pid in &owners {
@@ -388,7 +388,7 @@ pub fn menu_windows() -> Vec<(u32, ScreenRect)> {
 pub fn drill_targets() -> DrillTargets {
     let names = walk::Names::default();
     let titles = walk::focused_app(&names)
-        .and_then(|pid| walk::menu_bar(pid, &names).ok())
+        .and_then(|pid| walk::menu_bar(pid, &names).ok()?)
         .map(|bar| walk::children_frames(&bar, &names))
         .unwrap_or_default();
     let me = i32::try_from(std::process::id()).ok();

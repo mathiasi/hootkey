@@ -174,9 +174,9 @@ pub fn menu_bar(
         .or(front);
     if let Some(pid) = app {
         match walk::menu_bar(pid, &names) {
-            Ok(bar) => bars.push((Bar::Menus, bar)),
+            Ok(Some(bar)) => bars.push((Bar::Menus, bar)),
             Err(WalkError::Timeout) => timeouts += 1,
-            Err(_) => {}
+            Ok(None) | Err(_) => {}
         }
     }
     for pid in desk::processes() {
@@ -185,8 +185,8 @@ pub fn menu_bar(
         }
         match walk::extras_menu_bar(pid, &names) {
             Ok(Some(bar)) => bars.push((Bar::Status, bar)),
-            Ok(None) => {}
-            Err(_) => timeouts += 1,
+            Err(WalkError::Timeout) => timeouts += 1,
+            Ok(None) | Err(_) => {}
         }
     }
     let mut all = Found::default();
