@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! When vision that couldn't start with the hints is tried again, while those
-//! hints run without it. A start in the middle of a graphics driver update or
-//! a display change can fail for something that is over a moment later.
+//! hints run without it, or without it on a monitor that couldn't be captured.
+//! A start in the middle of a graphics driver update or a display change can
+//! fail for something that is over a moment later.
 //!
 //! The waits double from [`FIRST_WAIT`] to [`LONGEST_WAIT`], as some outputs
 //! can't be captured at all. A display change has the next try made at once,

@@ -19,7 +19,7 @@
 //!   frames still go to the caches, so they know what is dirty at the
 //!   hotkey, but nothing is read in the background.
 //! - **At the hotkey** ([`VisionProvider::refresh`]), the worker drops
-//!   what it is doing and reads the tiles of the cursor's monitor that are
+//!   what it is doing and reads the tiles of the target monitor that are
 //!   in a gap and not clean, nearest the cursor first. A read can't be
 //!   stopped, so it reads them in chunks, each only as many as fit before
 //!   the deadline with their hashing and search, by what reads and tiles
@@ -42,7 +42,9 @@
 //! capture is closed or parked, its tiles are blind: they give nothing at
 //! the hotkey until a read sees the screen again. So are they once its
 //! stream ended by itself, which the switch tells ([`Switch::take_lost`]):
-//! nothing is read in the background until its next frame.
+//! nothing is read in the background until its next frame. A monitor whose
+//! stream can't be opened has none until one is added ([`Vision::add`]), and
+//! the others go on without it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -332,7 +334,8 @@ struct MonitorState {
     press: Press,
     hold: Hold,
     /// The stream ended by itself, with its switch open, and no frame has
-    /// come since: there is no image to read.
+    /// come since: there is no image to read. Nor is there before the first
+    /// frame of one that was added later.
     ended: bool,
 }
 
@@ -377,7 +380,10 @@ struct Watched {
     /// The size of its images, in their own pixels, which what is read is
     /// in.
     image: (u32, u32),
-    switch: Switch,
+    /// Its stream's. None until one could be opened.
+    switch: Mutex<Option<Switch>>,
+    /// Its newest stream's, until the worker takes it.
+    reader: Mutex<Option<Box<dyn PixelReader>>>,
     /// Locked with [`Watched::state`].
     state: Mutex<MonitorState>,
 }
@@ -388,11 +394,19 @@ impl Watched {
     /// before the next stream's first frame.
     fn state(&self) -> MutexGuard<'_, MonitorState> {
         let mut s = lock(&self.state);
-        if let Some(at) = self.switch.take_lost() {
+        if let Some(at) = lock(&self.switch).as_ref().and_then(Switch::take_lost) {
             s.cache.lost(at);
             s.ended = true;
         }
         s
+    }
+
+    fn is_open(&self) -> bool {
+        lock(&self.switch).as_ref().is_some_and(Switch::is_open)
+    }
+
+    fn switch(&self) -> Option<Switch> {
+        lock(&self.switch).clone()
     }
 }
 
@@ -734,6 +748,54 @@ impl VisionProvider for VisionHandle {
     }
 }
 
+/// A monitor's stream, and what [`Vision`] uses it with. Opening one may make
+/// a GPU device, so an app opens those it adds later off its main thread.
+pub struct Opened {
+    stream: Box<dyn MonitorStream>,
+    reader: Box<dyn PixelReader>,
+    tap: Option<Tap>,
+}
+
+impl std::fmt::Debug for Opened {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Opened")
+            .field("monitor", &self.monitor())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Opened {
+    /// `tap` is asked for something else that wants its frames.
+    pub fn open(
+        capture: &dyn ScreenCapture,
+        monitor: MonitorId,
+        tap: impl FnOnce(&dyn MonitorStream) -> Option<Tap>,
+    ) -> Result<Self, CaptureError> {
+        let stream = capture.open(monitor)?;
+        let reader = stream.reader()?;
+        let tap = tap(stream.as_ref());
+        Ok(Self {
+            stream,
+            reader,
+            tap,
+        })
+    }
+
+    pub fn monitor(&self) -> MonitorId {
+        self.stream.monitor()
+    }
+}
+
+/// What a capture thread hands its frames to.
+type Sink = Box<dyn FnMut(&Frame<'_>) + Send>;
+
+/// Starts a stream's capture thread: [`capture_thread`], or a test's.
+type Spawn<'a> = &'a mut dyn FnMut(Box<dyn MonitorStream>, Sink) -> std::io::Result<CaptureThread>;
+
+fn capture_thread(stream: Box<dyn MonitorStream>, sink: Sink) -> std::io::Result<CaptureThread> {
+    CaptureThread::spawn(stream, WAIT, sink)
+}
+
 /// Capture of every monitor, its tile caches and the worker, until
 /// dropped. Dropping it waits for each capture thread's wait to end, up to
 /// a second ([`WAIT`]), so an app drops it off its main thread.
@@ -754,43 +816,75 @@ impl std::fmt::Debug for Vision {
 impl Vision {
     /// Opens a stream of each monitor, with a capture thread each, and
     /// starts the worker with `detector`. `tap` is asked once per stream
-    /// for something else that wants its frames.
+    /// for something else that wants its frames. Monitors that can't be
+    /// captured are [`missing`](Self::missing) then; it fails if none can.
     pub fn start(
         capture: &dyn ScreenCapture,
         monitors: &[Monitor],
         a11y: Arc<dyn AccessibilityProvider>,
         detector: Box<dyn Detector>,
         options: Options,
-        mut tap: impl FnMut(&dyn MonitorStream) -> Option<Tap>,
+        tap: impl FnMut(&dyn MonitorStream) -> Option<Tap>,
     ) -> Result<Self, VisionError> {
+        let spawn = &mut capture_thread;
+        Self::start_with(capture, monitors, a11y, detector, options, tap, spawn)
+    }
+
+    fn start_with(
+        capture: &dyn ScreenCapture,
+        monitors: &[Monitor],
+        a11y: Arc<dyn AccessibilityProvider>,
+        detector: Box<dyn Detector>,
+        options: Options,
+        mut tap: impl FnMut(&dyn MonitorStream) -> Option<Tap>,
+        spawn: Spawn<'_>,
+    ) -> Result<Self, VisionError> {
+        let go_on_without = |failed: &[(MonitorId, VisionError)]| {
+            for (id, e) in failed {
+                tracing::warn!(
+                    monitor = id.0,
+                    "it can't be captured, so vision goes on without it: {e}"
+                );
+            }
+        };
         let now = Timestamp::now();
         let mut streams = Vec::new();
-        let mut watched = Vec::new();
-        let mut readers = Vec::new();
+        let mut failed = Vec::new();
         for m in monitors {
-            let stream = capture.open(m.id)?;
-            readers.push(stream.reader()?);
+            match Opened::open(capture, m.id, &mut tap) {
+                Ok(o) => streams.push(o),
+                Err(e) => failed.push((m.id, e.into())),
+            }
+        }
+        if streams.is_empty()
+            && let Some((_, e)) = failed.pop()
+        {
+            return Err(e);
+        }
+        go_on_without(&failed);
+        let mut watched = Vec::new();
+        for m in monitors {
             let own = || Scale::new(m.scale);
             let capture_scale = options.capture_scale.unwrap_or_else(own);
-            let cache = TileCache::new(m, capture_scale, options.params.cache, now)?;
-            // Before its thread starts.
-            let switch = stream.switch();
-            switch.set(options.capture);
+            let mut cache = TileCache::new(m, capture_scale, options.params.cache, now)?;
+            let missing = failed.iter().any(|(id, _)| *id == m.id);
+            if missing {
+                cache.lost(now);
+            }
             watched.push(Watched {
                 id: m.id,
                 screen: m.bounds(),
                 image: cache.image_size(),
-                switch,
+                switch: Mutex::default(),
+                reader: Mutex::default(),
                 state: Mutex::new(MonitorState {
                     read_from: vec![None; cache.len()],
                     press: Press::default(),
                     cache,
                     hold: Hold::Free,
-                    ended: false,
+                    ended: missing,
                 }),
             });
-            let tap = tap(stream.as_ref());
-            streams.push((stream, tap));
         }
         let shared = Arc::new(Shared {
             params: options.params,
@@ -810,7 +904,7 @@ impl Vision {
             shared: shared.clone(),
             a11y,
             detector,
-            readers,
+            readers: monitors.iter().map(|_| None).collect(),
             learned: vec![Learned::new(options.params.costs); monitors.len()],
             failed_until: vec![None; monitors.len()],
             last_error: String::new(),
@@ -832,22 +926,88 @@ impl Vision {
                 worker.run();
             })?;
         let mut vision = Self {
-            shared: shared.clone(),
+            shared,
             worker: Some(handle),
             threads: Vec::new(),
         };
-        // If one fails, dropping `vision` stops the rest.
-        for (i, (stream, mut tap)) in streams.into_iter().enumerate() {
-            let shared = shared.clone();
-            let thread = CaptureThread::spawn(stream, WAIT, move |f| {
-                if let Some(t) = &mut tap {
-                    t(f);
-                }
-                shared.frame(i, f);
-            })?;
-            vision.threads.push(thread);
+        let mut failed = Vec::new();
+        for o in streams {
+            let id = o.monitor();
+            if let Err(e) = vision.add_with(o, options.capture, spawn) {
+                failed.push((id, e));
+            }
         }
+        if vision.threads.is_empty()
+            && let Some((_, e)) = failed.pop()
+        {
+            return Err(e);
+        }
+        go_on_without(&failed);
         Ok(vision)
+    }
+
+    /// Starts the capture thread of a monitor that had none, which is one of
+    /// those given at the start. `capture` is what it does until
+    /// [`Vision::apply`] changes it. If it fails, the monitor is
+    /// [`missing`](Self::missing) still.
+    pub fn add(&mut self, opened: Opened, capture: Capture) -> Result<(), VisionError> {
+        self.add_with(opened, capture, &mut capture_thread)
+    }
+
+    fn add_with(
+        &mut self,
+        opened: Opened,
+        capture: Capture,
+        spawn: Spawn<'_>,
+    ) -> Result<(), VisionError> {
+        let Opened {
+            stream,
+            reader,
+            mut tap,
+        } = opened;
+        let id = stream.monitor();
+        let i = self
+            .shared
+            .index(id)
+            .ok_or(CaptureError::UnknownMonitor(id))?;
+        let switch = stream.switch();
+        switch.set(capture);
+        // Before its thread starts, whose first frame wakes the worker.
+        let w = &self.shared.monitors[i];
+        *lock(&w.reader) = Some(reader);
+        *lock(&w.switch) = Some(switch);
+        let shared = self.shared.clone();
+        let sink = move |f: &Frame<'_>| {
+            if let Some(t) = &mut tap {
+                t(f);
+            }
+            shared.frame(i, f);
+        };
+        match spawn(stream, Box::new(sink)) {
+            Ok(thread) => {
+                self.threads.push(thread);
+                Ok(())
+            }
+            Err(e) => {
+                // The worker may have its reader by now, and swaps it for the
+                // next one.
+                *lock(&w.switch) = None;
+                *lock(&w.reader) = None;
+                let mut s = w.state();
+                s.cache.lost(Timestamp::now());
+                s.ended = true;
+                Err(e.into())
+            }
+        }
+    }
+
+    /// The monitors that couldn't be captured, and still have no stream.
+    pub fn missing(&self) -> Vec<MonitorId> {
+        let monitors = self.shared.monitors.iter();
+        monitors
+            .filter(|w| w.switch().is_none())
+            .map(|w| w.id)
+            .collect()
     }
 
     /// What the engine holds, to tell the loop about hints.
@@ -855,18 +1015,19 @@ impl Vision {
         VisionHandle(self.shared.clone())
     }
 
-    /// The monitors, in the order given.
+    /// The monitors that have a stream, in the order given.
     pub fn monitors(&self) -> impl Iterator<Item = MonitorId> + '_ {
-        self.shared.monitors.iter().map(|w| w.id)
+        self.switches().map(|(id, _)| id)
+    }
+
+    fn switches(&self) -> impl Iterator<Item = (MonitorId, Switch)> + '_ {
+        let monitors = self.shared.monitors.iter();
+        monitors.filter_map(|w| Some((w.id, w.switch()?)))
     }
 
     /// Each monitor's capture now.
     pub fn capture(&self) -> Vec<(MonitorId, Capture)> {
-        self.shared
-            .monitors
-            .iter()
-            .map(|w| (w.id, w.switch.get()))
-            .collect()
+        self.switches().map(|(id, s)| (id, s.get())).collect()
     }
 
     /// Whether the background loop runs.
@@ -894,11 +1055,12 @@ impl Vision {
     pub fn apply(&self, plan: &PowerPlan) {
         for (id, capture) in &plan.capture {
             if let Some(w) = self.shared.monitors.iter().find(|w| w.id == *id)
-                && w.switch.get() != *capture
+                && let Some(switch) = w.switch()
+                && switch.get() != *capture
             {
-                let was_open = w.switch.is_open();
-                w.switch.set(*capture);
-                if was_open && !w.switch.is_open() {
+                let was_open = switch.is_open();
+                switch.set(*capture);
+                if was_open && !switch.is_open() {
                     w.state().cache.lost(Timestamp::now());
                 }
             }
@@ -918,7 +1080,7 @@ impl Vision {
     /// it from starting. A stop counts more than a missing permission: it was
     /// aimed at what runs now.
     pub fn take_refused(&self) -> Option<Refusal> {
-        let taken = self.shared.monitors.iter().map(|w| w.switch.take_refused());
+        let taken = self.switches().map(|(_, s)| s.take_refused());
         // All of them, since each is told only once.
         taken.fold(None, |sum, r| match (sum, r) {
             (Some(Refusal::Stopped), _) | (_, None) => sum,
@@ -984,7 +1146,8 @@ struct Worker {
     shared: Arc<Shared>,
     a11y: Arc<dyn AccessibilityProvider>,
     detector: Box<dyn Detector>,
-    readers: Vec<Box<dyn PixelReader>>,
+    /// Taken from [`Watched::reader`] once there.
+    readers: Vec<Option<Box<dyn PixelReader>>>,
     /// What reads and tiles cost on each monitor.
     learned: Vec<Learned>,
     /// A monitor whose read failed is left alone until then.
@@ -1141,7 +1304,7 @@ impl Worker {
         }
         // Closed, parked or ended: the first image after it opens comes as a
         // frame, all dirty, and wakes the worker.
-        if !w.switch.is_open() || s.ended {
+        if !w.is_open() || s.ended {
             return Err(None);
         }
         if let Some(until) = self.failed_until[i]
@@ -1176,7 +1339,7 @@ impl Worker {
     fn next_due(&self, i: usize) -> Option<Timestamp> {
         let w = &self.shared.monitors[i];
         let s = w.state();
-        if s.hold != Hold::Free || !w.switch.is_open() || s.ended {
+        if s.hold != Hold::Free || !w.is_open() || s.ended {
             return None;
         }
         let due = s.cache.next_due()?;
@@ -1220,6 +1383,19 @@ impl Worker {
         }
     }
 
+    /// Reads `areas` of monitor `i`'s image into `self.buf`.
+    fn read_areas(&mut self, i: usize, areas: &[Rect<Image>]) -> Result<Timestamp, CaptureError> {
+        let reader = &mut self.readers[i];
+        // Also in place of one whose capture thread couldn't start.
+        if let Some(new) = lock(&self.shared.monitors[i].reader).take() {
+            *reader = Some(new);
+        }
+        match reader {
+            Some(r) => r.read(areas, &mut self.buf),
+            None => Err(CaptureError::NoImage),
+        }
+    }
+
     /// Reads monitor `i`'s due tiles in one read, hashes each, and searches
     /// those whose pixels are new. `from` are the windows on it now.
     fn read(
@@ -1231,7 +1407,7 @@ impl Worker {
         from: Option<&Arc<WindowStack>>,
     ) -> Result<(), CaptureError> {
         let start = Instant::now();
-        let image = self.readers[i].read(areas, &mut self.buf)?;
+        let image = self.read_areas(i, areas)?;
         let read_time = start.elapsed();
         self.timed(i, areas, read_time);
         self.failed_until[i] = None;
@@ -1422,7 +1598,7 @@ impl Worker {
             }
             let at = Timestamp::now();
             let start = Instant::now();
-            let result = self.readers[i].read(&areas[chunk.clone()], &mut self.buf);
+            let result = self.read_areas(i, &areas[chunk.clone()]);
             let read_time = start.elapsed();
             let image = match result {
                 Ok(image) => {

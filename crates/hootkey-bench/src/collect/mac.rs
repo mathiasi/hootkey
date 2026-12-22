@@ -18,13 +18,13 @@
 
 use std::collections::HashSet;
 use std::ptr::NonNull;
-use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use block2::RcBlock;
 use hootkey_a11y::geom::ScreenRect;
 use hootkey_a11y::mac::inspect::{self, Found, What};
 use hootkey_a11y::visibility::visible_windows;
+use hootkey_capture::mac::{SentContent, handler_channel};
 use objc2::AnyThread;
 use objc2::rc::Retained;
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
@@ -65,12 +65,6 @@ const ANSWER: Duration = Duration::from_secs(10);
 /// `kCVPixelFormatType_32BGRA`, `'BGRA'`.
 const BGRA: u32 = u32::from_be_bytes(*b"BGRA");
 
-/// Lets a framework object cross a channel from its completion handler.
-struct Sent<T>(T);
-
-// SAFETY: the content is only used by the thread that waits for it.
-unsafe impl<T> Send for Sent<T> {}
-
 fn describe(e: &NSError) -> String {
     format!("{} ({} {})", e.localizedDescription(), e.domain(), e.code())
 }
@@ -83,7 +77,7 @@ struct Display {
 }
 
 fn content() -> Result<Retained<SCShareableContent>, String> {
-    let (sender, receiver) = mpsc::channel();
+    let (sender, receiver) = handler_channel();
     let handler = RcBlock::new(
         move |content: *mut SCShareableContent, error: *mut NSError| {
             // SAFETY: both are null or valid for the length of the call.
@@ -91,7 +85,7 @@ fn content() -> Result<Retained<SCShareableContent>, String> {
                 Retained::retain(content)
                     .ok_or_else(|| error.as_ref().map_or("no content".into(), describe))
             };
-            let _ = sender.send(Sent(result));
+            let _ = sender.send(result.map(SentContent));
         },
     );
     // SAFETY: the handler only uses what it is passed.
@@ -100,10 +94,10 @@ fn content() -> Result<Retained<SCShareableContent>, String> {
             false, true, &handler,
         );
     }
-    let Sent(result) = receiver
+    let SentContent(content) = receiver
         .recv_timeout(ANSWER)
-        .map_err(|_| "no answer about what can be captured")?;
-    result
+        .map_err(|_| "no answer about what can be captured")??;
+    Ok(content)
 }
 
 /// Every display, left to right.
@@ -154,7 +148,7 @@ fn screenshot(d: &Display) -> Result<Bgra, String> {
         config.setShowsCursor(false);
         (filter, config)
     };
-    let (sender, receiver) = mpsc::channel();
+    let (sender, receiver) = handler_channel();
     let handler = RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
         // SAFETY: both are null or valid for the length of the call.
         let result = unsafe {
@@ -163,7 +157,8 @@ fn screenshot(d: &Display) -> Result<Bgra, String> {
                 None => Err(error.as_ref().map_or("no image".into(), describe)),
             }
         };
-        let _ = sender.send(Sent(result));
+        // The bindings mark `CGImage` as `Send`: it's Sendable in Swift.
+        let _ = sender.send(result);
     });
     // SAFETY: the handler only uses what it is passed.
     unsafe {
@@ -173,8 +168,9 @@ fn screenshot(d: &Display) -> Result<Bgra, String> {
             Some(&handler),
         );
     }
-    let Sent(image) = receiver.recv_timeout(ANSWER).map_err(|_| "no screenshot")?;
-    let image = image?;
+    let image = receiver
+        .recv_timeout(ANSWER)
+        .map_err(|_| "no screenshot")??;
     let mut px = vec![0u8; w * h * 4];
     // SAFETY: a CFString constant.
     let srgb = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }));

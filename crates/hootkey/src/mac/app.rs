@@ -8,7 +8,7 @@
 //! one worker, switched as the power policy says ([`App::apply_power`]). Also
 //! one Hootkey at a time, its config, logs, invoke lines and run record,
 //! `--measure`, the watchdog, and a normal quit from the menu, `hootkey
-//! quit` or Ctrl+C.
+//! quit`, Ctrl+C, or macOS, as when the user logs out ([`end`]).
 //!
 //! Everything here runs on the main thread. Key events, menu commands,
 //! signals, the watchdog's questions and the once-a-second check reach the
@@ -73,17 +73,19 @@ use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventModifierFlags, NSEventType,
 };
 use objc2_foundation::NSPoint;
+use tracing_appender::non_blocking::WorkerGuard;
 
 use self::calibrate::Calibrate;
 use self::gaze::Asked;
 use super::access::{AccessWindow, Answer};
 use super::clicks::{self, Checks};
-use super::displays::{SETTLE, Settle, Watch};
+use super::displays::{SETTLE, Settle};
 use super::front::{self, Front};
 use super::guard::{self, Guard};
 use super::hint_dump;
 use super::measure::Measure;
 use super::menu::{Command, MenuBar, State};
+use super::notified::Watch;
 use super::power::{self, Change, Power};
 use super::recording::{self, Asks, Recording};
 use super::walks::{WalkStats, what_name};
@@ -93,8 +95,9 @@ use crate::config::{self, Settings};
 use crate::displays::starts_again;
 use crate::exits::{self, RunFile};
 use crate::invokes::{ChoiceRecord, Composing, Ending, Invoke, Lines, MarkerSeen, Target};
-use crate::lifecycle::{Finished, Lifecycle, Pending};
+use crate::lifecycle::{Finished, Lifecycle, Pending, drop_waiting};
 use crate::paths::Paths;
+use crate::starts::Starts;
 use crate::workers::{Next, Restarts};
 use crate::{instance, logging, vision};
 
@@ -235,6 +238,8 @@ struct App {
     used: Option<Timestamp>,
     ticks: u64,
     run_file: Option<RunFile>,
+    /// Writes what is left of the log when it is dropped, at the end.
+    log: Option<WorkerGuard>,
     /// Why the app is quitting, for the log and the run file.
     quit_why: &'static str,
     /// `hootkey --measure`: log when hints are on screen (t2), and for the
@@ -276,6 +281,7 @@ struct App {
     instance_held: bool,
     /// Restarts for a worker that panicked.
     restarts: Restarts,
+    starts: Starts,
     /// Calibrating the camera, or its note on screen.
     calibrate: Option<Calibrate>,
     /// Counts calibration's changes: a timer set before the last one does
@@ -283,6 +289,10 @@ struct App {
     calibration_n: u64,
     /// The gaze thread, from gaze's switch or the first calibration on.
     gaze: Option<Gaze>,
+    /// Restarts of a gaze thread that panicked.
+    gaze_restarts: Restarts,
+    /// The last of them was too recent, so the next waits.
+    gaze_waits: bool,
     /// What macOS is asking the user for the camera for.
     asking: Option<Asked>,
     /// Why macOS keeps the camera, once found this run: the menu says so.
@@ -300,17 +310,14 @@ struct App {
     file_gaze: bool,
 }
 
-/// Logs what was done with each remap of Caps Lock left over. Says whether
-/// any is still left.
-fn log_leftovers(done: Vec<Result<String, String>>) -> bool {
-    let mut left = false;
+/// Logs what was done with each remap of Caps Lock left over. Gives why, for
+/// each that is still left.
+fn log_leftovers(done: Vec<Result<String, String>>) -> Vec<String> {
+    let mut left = Vec::new();
     for done in done {
         match done {
             Ok(what) => tracing::warn!("a remap of Caps Lock was left over: {what}"),
-            Err(e) => {
-                left = true;
-                tracing::error!("a remap of Caps Lock was left over and couldn't be put back: {e}");
-            }
+            Err(e) => left.push(e),
         }
     }
     left
@@ -525,12 +532,14 @@ impl App {
         let needs_remap = macremap::needs_remap(self.settings.hotkey);
         // Before the guard: one started now would share an unresolved
         // leftover's name if that run had this process's ID.
-        let leftovers = if needs_remap {
-            self.resolve_leftovers()
-        } else {
-            Ok(())
-        };
-        if needs_remap && leftovers.is_ok() && !self.caps_guard.as_mut().is_some_and(Guard::alive) {
+        if needs_remap && let Err(e) = self.resolve_leftovers() {
+            if let Some(a11y) = kept {
+                self.retire(a11y);
+            }
+            self.start_failed(&e);
+            return;
+        }
+        if needs_remap && !self.caps_guard.as_mut().is_some_and(Guard::alive) {
             match Guard::spawn(&self.paths.caps_lock_remap()) {
                 Ok(guard) => self.caps_guard = Some(guard),
                 Err(e) => tracing::warn!(
@@ -549,12 +558,12 @@ impl App {
                 .map_err(|e| format!("accessibility: {e}")),
         };
         let built = a11y.and_then(|a11y| {
-            leftovers
-                .and_then(|()| self.build(monitors, a11y.clone()))
+            self.build(monitors, a11y.clone())
                 .inspect_err(|_| self.retire(a11y))
         });
         match built {
             Ok(r) => {
+                self.starts.reset();
                 self.running = Some(r);
                 self.feed_gaze();
                 self.check_calibration();
@@ -567,14 +576,21 @@ impl App {
                 });
                 tracing::info!("hints are ready");
             }
-            Err(e) => {
-                tracing::error!("couldn't start the hints: {e}");
-                self.set_state(State {
-                    failed: true,
-                    ..self.state
-                });
-            }
+            Err(e) => self.start_failed(&e),
         }
+    }
+
+    /// The hints couldn't start: [`App::tick`] tries again ([`Starts`]).
+    fn start_failed(&mut self, why: &str) {
+        if self.starts.failed(Instant::now(), why) {
+            tracing::error!("couldn't start the hints, so they are tried again: {why}");
+        } else {
+            tracing::debug!("the hints still can't start: {why}");
+        }
+        self.set_state(State {
+            failed: true,
+            ..self.state
+        });
     }
 
     /// Before each remap and its guard: puts back what other runs left,
@@ -590,18 +606,19 @@ impl App {
                     .into(),
             );
         }
-        if log_leftovers(guard::restore_leftovers(
+        let left = log_leftovers(guard::restore_leftovers(
             &self.paths,
             self.caps_guard.is_some(),
-        )) {
-            return Err(
-                "keyboard tap: another run's Caps Lock remap, left over or still going, couldn't \
-                 be put back, so Caps Lock isn't remapped until it is (see above); \
-                 hotkey = \"Cmd+Shift+Space\" in the config needs no remap"
-                    .into(),
-            );
+        ));
+        if left.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        Err(format!(
+            "keyboard tap: another run's Caps Lock remap, left over or still going, couldn't \
+             be put back, so Caps Lock isn't remapped until it is ({}); \
+             hotkey = \"Cmd+Shift+Space\" in the config needs no remap",
+            left.join("; ")
+        ))
     }
 
     fn build(&self, monitors: Vec<Monitor>, a11y: Arc<MacA11y>) -> Result<Running, String> {
@@ -731,6 +748,7 @@ impl App {
         self.show_camera();
         // The panels and the tap go with the engine.
         drop(r.engine);
+        drop_waiting(&self.hook_rx);
         drop(r.measure);
         // Its capture threads take up to a second to end. Its loop holds the
         // provider until then, so one being ended lasts that long too.
@@ -1149,7 +1167,8 @@ impl App {
 
     /// Once a second: Accessibility, Screen Recording and secure input, as
     /// M3.md says, a grab that something else ended, the tap switched off by
-    /// macOS, full-screen apps and vision's power. Once a minute the walks,
+    /// macOS, full-screen apps and vision's power. Also hints that couldn't
+    /// start, now and then ([`crate::starts`]). Once a minute the walks,
     /// the tap's and vision's numbers and the run record.
     fn tick(&mut self) {
         // Before the state is copied: taking hints down changes it.
@@ -1183,9 +1202,13 @@ impl App {
                 tracing::warn!("Accessibility went; the hints stop");
                 self.shut();
             }
-        } else if self.running.is_none() && !now.paused && !now.failed {
+        } else if self.running.is_none() && !now.paused {
+            // Nobody waits for hints on a lock screen.
+            let again = !self.power.away() && self.starts.again(Instant::now());
             // Switched on: the hints start without a restart.
-            self.start(None);
+            if !now.failed || again {
+                self.start(None);
+            }
         }
         self.look_at_recording();
         self.follow_window();
@@ -1201,16 +1224,10 @@ impl App {
     }
 
     /// Restarts the hints if accessibility's worker or a thread of vision's
-    /// panicked, or has the menu bar say so, and tries again after such a
-    /// restart failed ([`crate::workers`]).
+    /// panicked, or has the menu bar say so ([`crate::workers`]). If such a
+    /// restart fails, [`App::tick`] tries again.
     fn check_workers(&mut self) {
         let Some(r) = &mut self.running else {
-            let wanted = !self.state.paused && self.state.trusted;
-            if wanted && self.restarts.again(Instant::now()) {
-                tracing::info!("the restart after a worker's panic failed; trying again");
-                self.start(None);
-                self.restarts.ended(self.running.is_some());
-            }
             return;
         };
         let accessibility = r.a11y.worker_panicked();
@@ -1256,8 +1273,8 @@ impl App {
     }
 
     /// Once a minute: the walk summary, the tap's and vision's numbers, that
-    /// this run is still alive, whether the workers are, and the power signals
-    /// read again, in case a notification was missed.
+    /// this run is still alive, whether the workers and the gaze thread are,
+    /// and the power signals read again, in case a notification was missed.
     fn minute(&mut self) {
         self.set_power(power::now());
         self.log_walks();
@@ -1274,6 +1291,7 @@ impl App {
             tracing::warn!("can't update run.json: {e}");
         }
         self.check_workers();
+        self.check_gaze();
         self.recheck_calibration();
     }
 
@@ -1301,6 +1319,7 @@ impl App {
                     failed: false,
                     ..self.state
                 });
+                self.starts.reset();
                 if paused {
                     self.shut();
                 } else {
@@ -1351,6 +1370,7 @@ impl App {
                 if camera_changed {
                     self.drop_gaze();
                 }
+                self.starts.reset();
                 self.restart();
                 self.apply_gaze();
             }
@@ -1383,8 +1403,6 @@ impl App {
     }
 }
 
-/// From the display watch, inside AppKit's notification: on to the app
-/// once that is done.
 /// How long SIGUSR1 holds the main thread, with the `stall` feature.
 #[cfg(feature = "stall")]
 pub const STALL: Duration = Duration::from_secs(20);
@@ -1407,6 +1425,8 @@ fn stall_on_signal() {
     }
 }
 
+/// From the display watch, inside AppKit's notification: on to the app
+/// once that is done.
 fn on_screens_changed() {
     DispatchQueue::main().exec_async(|| {
         with_app(App::screens_changed);
@@ -1502,7 +1522,7 @@ pub fn run(measure: bool) -> ExitCode {
     };
     let _ = std::fs::create_dir_all(&paths.logs);
     let (settings, notes) = config::load(&paths.config);
-    let (log_guard, log_note) = logging::init(&paths.logs, &settings.log);
+    let (log, log_note) = logging::init(&paths.logs, &settings.log);
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "Hootkey starting");
     let notes: Vec<String> = notes.into_iter().chain(log_note).collect();
     config::log_notes(&notes);
@@ -1528,7 +1548,9 @@ pub fn run(measure: bool) -> ExitCode {
     // could be taken for one left over.
     let instance_held = _instance.is_some();
     if instance_held {
-        log_leftovers(guard::restore_leftovers(&paths, false));
+        for e in log_leftovers(guard::restore_leftovers(&paths, false)) {
+            tracing::error!("a remap of Caps Lock was left over and couldn't be put back: {e}");
+        }
     }
     if measure && !capture::allowed() {
         // Lists Hootkey under Screen Recording, switched off.
@@ -1577,7 +1599,7 @@ pub fn run(measure: bool) -> ExitCode {
         asks: Asks::default(),
         allowed: access,
         settle: Settle::default(),
-        _displays: Watch::new(mtm, on_screens_changed),
+        _displays: Watch::screens(mtm, on_screens_changed),
         _front: front::Watch::new(mtm, on_front_changed),
         _power: power_watch,
         power,
@@ -1587,6 +1609,7 @@ pub fn run(measure: bool) -> ExitCode {
         used: None,
         ticks: 0,
         run_file,
+        log,
         quit_why: "",
         measure,
         hook_tx,
@@ -1610,9 +1633,12 @@ pub fn run(measure: bool) -> ExitCode {
         caps_guard: None,
         instance_held,
         restarts: Restarts::default(),
+        starts: Starts::default(),
         calibrate: None,
         calibration_n: 0,
         gaze: None,
+        gaze_restarts: Restarts::default(),
+        gaze_waits: false,
         asking: None,
         refusal: None,
         gaze_check: None,
@@ -1644,30 +1670,46 @@ pub fn run(measure: bool) -> ExitCode {
         with_app(App::tick);
     });
 
+    // Logging out, shutting down and System Settings' "Quit & Reopen" don't
+    // end the run loop: nothing after `run` happens then.
+    let _termination = Watch::termination(mtm, || end("macOS or another app asked it to quit"));
+
     ns_app.run();
 
-    let mut why = "the run loop ended";
-    if let Some(mut app) = APP.with(|a| a.borrow_mut().take()) {
-        if !app.quit_why.is_empty() {
-            why = app.quit_why;
-        }
-        // The tap and the panels go, then the item in the menu bar.
-        app.shut();
-        app.drop_gaze();
-        app.join_stopping();
-        if let Some(guard) = app.caps_guard.take() {
-            guard.end();
-        }
-        app.log_walks();
-        drop(app.menu.take());
-        app.access.hide();
-        if let Some(mut run) = app.run_file.take() {
-            let _ = run.end(why, exits::unix_ms());
-        }
-    }
-    tracing::info!(why, "Hootkey stopped");
-    drop(log_guard);
+    end("the run loop ended");
     ExitCode::SUCCESS
+}
+
+/// The app's end, once however it comes: a second call finds no app. `why`
+/// is for the log and the run record if nothing asked the app to quit.
+fn end(why: &'static str) {
+    // AppKit terminates the app from its run loop, not while the app is busy.
+    let app = APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.take()));
+    let Some(mut app) = app else {
+        return;
+    };
+    let why = if app.quit_why.is_empty() {
+        why
+    } else {
+        app.quit_why
+    };
+    // The tap and the panels go, then the item in the menu bar.
+    app.shut();
+    app.drop_gaze();
+    app.join_stopping();
+    if let Some(guard) = app.caps_guard.take() {
+        guard.end();
+    }
+    app.log_walks();
+    drop(app.menu.take());
+    app.access.hide();
+    if let Some(mut run) = app.run_file.take() {
+        let _ = run.end(why, exits::unix_ms());
+    }
+    let log = app.log.take();
+    drop(app);
+    tracing::info!(why, "Hootkey stopped");
+    drop(log);
 }
 
 #[cfg(test)]

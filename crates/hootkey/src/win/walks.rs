@@ -24,6 +24,7 @@ impl WalkStats {
                 clickable: r.clickable,
                 changed: r.changed > 0,
             },
+            WalkOutcome::Moved => Walk::Again,
             WalkOutcome::Timeout | WalkOutcome::Hung | WalkOutcome::Gone | WalkOutcome::Failed => {
                 Walk::GaveUp
             }
@@ -44,6 +45,7 @@ impl WalkStats {
                 changed = s.changed,
                 events = s.notices,
                 gave_up = s.gave_up,
+                again = s.again,
                 "walks in the last minute"
             );
         }
