@@ -128,6 +128,15 @@ impl GrabState {
         self.disguise.clear();
     }
 
+    /// Whether an event of key `scan`, which isn't a modifier, could be
+    /// swallowed: the keyboard is grabbed, the key's key-down was swallowed,
+    /// or it is the hotkey's key. Any other passes and changes nothing here.
+    pub fn may_take(&self, scan: u32) -> bool {
+        self.is_grabbed()
+            || self.held.contains_key(&scan)
+            || scancode::to_physical(scan) == self.hotkey.key
+    }
+
     /// Whether a key-down at `now` can be the repeat of a key that last went
     /// down at `last`.
     fn may_repeat(&self, last: Timestamp, now: Timestamp) -> bool {
@@ -354,6 +363,21 @@ mod tests {
         let d = down(&mut s, SPACE);
         assert!(is_hotkey(d));
         assert!(s.is_grabbed());
+    }
+
+    #[test]
+    fn a_key_may_be_taken_by_the_hotkey_the_grab_or_its_own_press() {
+        let mut s = state();
+        assert!(!s.may_take(A), "before the hotkey");
+        assert!(s.may_take(SPACE), "the hotkey's key");
+        hotkey(&mut s);
+        assert!(s.may_take(A) && s.may_take(S), "while grabbed");
+        down(&mut s, A);
+        s.grabbed.store(false, Ordering::Release);
+        assert!(s.may_take(A), "its key-up is still to come");
+        assert!(!s.may_take(S));
+        up(&mut s, A);
+        assert!(!s.may_take(A));
     }
 
     #[test]
