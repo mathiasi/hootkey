@@ -3,17 +3,20 @@
 //! whole stream runs on the software adapter and no screen is read.
 //!
 //! It does what the documentation says of a real one: the image comes
-//! unrotated, a duplication says the rotation it was opened in, and turning
-//! the monitor ends it. Unlike a real one, it has a new image at every wait,
-//! and never says which part of it changed.
+//! unrotated, a duplication says how the monitor is rotated, and turning the
+//! monitor ends it. Where that is silent, it does the worst: an output goes on
+//! saying the rotation it was listed with, so one from before a turn is wrong.
+//! Unlike a real one, it has a new image at every wait, and never says which
+//! part of it changed.
 
 #![allow(
     unsafe_code,
     reason = "COM interfaces of our own, which write through their callers' pointers"
 )]
 
+use std::cell::RefCell;
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use windows::Win32::Foundation::{E_NOTIMPL, RECT};
 use windows::Win32::Graphics::Direct3D11::{D3D11_SUBRESOURCE_DATA, ID3D11Device, ID3D11Texture2D};
@@ -24,8 +27,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ENUM_MODES, DXGI_ERROR_ACCESS_LOST, DXGI_FRAME_STATISTICS,
     DXGI_MAPPED_RECT, DXGI_MODE_DESC1, DXGI_OUTDUPL_DESC, DXGI_OUTDUPL_FRAME_INFO,
-    DXGI_OUTDUPL_MOVE_RECT, DXGI_OUTDUPL_POINTER_SHAPE_INFO, DXGI_OUTPUT_DESC, IDXGIObject_Impl,
-    IDXGIOutput, IDXGIOutput_Impl, IDXGIOutput1, IDXGIOutput1_Impl, IDXGIOutputDuplication,
+    DXGI_OUTDUPL_MOVE_RECT, DXGI_OUTDUPL_POINTER_SHAPE_INFO, DXGI_OUTPUT_DESC, IDXGIAdapter1,
+    IDXGIObject_Impl, IDXGIOutput_Impl, IDXGIOutput1, IDXGIOutput1_Impl, IDXGIOutputDuplication,
     IDXGIOutputDuplication_Impl, IDXGIResource, IDXGISurface,
 };
 use windows_core::{BOOL, GUID, IUnknown, Interface, OutRef, Ref, Result, implement};
@@ -37,11 +40,25 @@ pub const IMAGE: (u32, u32) = (8, 6);
 /// Every byte of them.
 pub const BYTE: u8 = 77;
 
+thread_local! {
+    /// The monitors of the test on this thread, for [`listed`].
+    static MONITORS: RefCell<Vec<Weak<Mutex<State>>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The outputs of this thread's monitors, as they are turned now.
+pub fn listed() -> Vec<Output> {
+    let there: Vec<_> = MONITORS.with_borrow(|m| m.iter().filter_map(Weak::upgrade).collect());
+    there.into_iter().map(|m| Turning(m).listed()).collect()
+}
+
 /// The monitor, shared between a test and the stream that captures it.
 #[derive(Clone)]
 pub struct Turning(Arc<Mutex<State>>);
 
 struct State {
+    spot: Spot,
+    /// Kept, so that every listing has the same one.
+    adapter: IDXGIAdapter1,
     rotation: DXGI_MODE_ROTATION,
     /// How often it was turned: duplications from before the last are lost.
     turns: u32,
@@ -50,12 +67,17 @@ struct State {
 }
 
 impl Turning {
-    pub fn new(rotation: DXGI_MODE_ROTATION) -> Self {
-        Self(Arc::new(Mutex::new(State {
+    /// On this thread only, lookups find it at `spot`.
+    pub fn new(spot: Spot, rotation: DXGI_MODE_ROTATION) -> Self {
+        let state = Arc::new(Mutex::new(State {
+            spot,
+            adapter: software(),
             rotation,
             turns: 0,
             frames: 0,
-        })))
+        }));
+        MONITORS.with_borrow_mut(|m| m.push(Arc::downgrade(&state)));
+        Self(state)
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -73,15 +95,21 @@ impl Turning {
         self.state().frames
     }
 
-    /// Its output, as if it had been listed on the software adapter.
-    pub fn listed(&self, spot: Spot) -> Output {
-        let output: IDXGIOutput1 = FakeOutput(self.clone()).into();
+    /// Its output on the software adapter, as it is turned now.
+    pub fn listed(&self) -> Output {
+        let s = self.state();
+        let output: IDXGIOutput1 = FakeOutput {
+            of: self.clone(),
+            rotation: s.rotation,
+        }
+        .into();
         Output {
             adapter_index: 0,
-            adapter: software(),
+            adapter: s.adapter.clone(),
             output: output.into(),
-            spot,
-            luid: None,
+            spot: s.spot.clone(),
+            // SAFETY: plain query on a live adapter.
+            luid: Some(unsafe { s.adapter.GetDesc1() }.unwrap().AdapterLuid),
             // SAFETY: plain creation call.
             factory: unsafe { CreateDXGIFactory1() }.unwrap(),
         }
@@ -94,7 +122,11 @@ fn unused<T>() -> Result<T> {
 }
 
 #[implement(IDXGIOutput1)]
-struct FakeOutput(Turning);
+struct FakeOutput {
+    of: Turning,
+    /// How the monitor was turned when this was listed.
+    rotation: DXGI_MODE_ROTATION,
+}
 
 impl IDXGIObject_Impl for FakeOutput_Impl {
     fn SetPrivateData(&self, _: *const GUID, _: u32, _: *const c_void) -> Result<()> {
@@ -182,11 +214,10 @@ impl IDXGIOutput1_Impl for FakeOutput_Impl {
     }
     fn DuplicateOutput(&self, device: Ref<IUnknown>) -> Result<IDXGIOutputDuplication> {
         let image = image(&device.ok()?.cast()?)?;
-        let s = self.0.state();
         Ok(FakeDuplication {
-            of: self.0.clone(),
-            rotation: s.rotation,
-            turns: s.turns,
+            of: self.of.clone(),
+            rotation: self.rotation,
+            turns: self.of.state().turns,
             image,
         }
         .into())
@@ -211,9 +242,9 @@ fn image(device: &ID3D11Device) -> Result<ID3D11Texture2D> {
 #[implement(IDXGIOutputDuplication)]
 struct FakeDuplication {
     of: Turning,
-    /// How the monitor was turned when this was opened, and how often it had
-    /// been.
+    /// Its output's.
     rotation: DXGI_MODE_ROTATION,
+    /// How often the monitor had been turned when this was opened.
     turns: u32,
     image: ID3D11Texture2D,
 }

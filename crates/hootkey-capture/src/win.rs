@@ -19,9 +19,9 @@
 //!   `AcquireNextFrame` gives: the duplication is dropped and opened again,
 //!   every 20 ms for half a second and then every 250 ms ([`crate::Retry`]),
 //!   through `E_ACCESSDENIED`. After an open, the first frame has no image,
-//!   and the first image is copied whole and reported all dirty. After the
-//!   half second the monitor is looked up again at each try, in case the
-//!   output has gone stale without saying so.
+//!   and the first image is copied whole and reported all dirty. The monitor
+//!   is looked up again before each try, in case the output has gone stale
+//!   without saying so, or is from before the monitor was turned.
 //! - **Device lost** (a GPU reset, a new driver), or the monitor is on another
 //!   adapter: the same tries make a new device and shadow. Each time a device
 //!   is made, the adapter and the output are looked up again, since a new
@@ -304,9 +304,10 @@ impl ShadowState {
         *lock(&self.now) = Some(p);
     }
 
-    /// No shadow to read: the stream let its device go. What the readers have
-    /// open goes too, as nobody may read until capture opens again, and a
-    /// device of their own would keep the driver's thread awake (D-037).
+    /// No shadow to read: the stream let its device go, or its monitor is
+    /// rotated. What the readers have open goes too, as nobody may read until
+    /// there is one again, and a device of their own would keep the driver's
+    /// thread awake (D-037).
     fn clear(&self) {
         *lock(&self.now) = None;
         // Only now, so a read that still found the shadow is waited for, and
@@ -583,7 +584,11 @@ impl WinStream {
         };
         let device = |dev: &Option<Dev>| dev.as_ref().map(|d| d.gpu.device.clone());
         let before = device(&self.dev);
-        let opened = reopen::open(&desktop, &mut self.place, &mut self.dev, retry.lasting(now));
+        // The monitor may have been turned since it was looked up: while it
+        // was lost, or while capture was closed, before the first try.
+        // Whether an output from before that tells is not documented.
+        let look_first = self.lost || retry.tries() == 0 || retry.lasting(now);
+        let opened = reopen::open(&desktop, &mut self.place, &mut self.dev, look_first);
         let end = Instant::now();
         if device(&self.dev) != before {
             self.device_changed(before);
@@ -906,7 +911,8 @@ impl WinReader {
         if self.device.follow()? {
             open.shadow = None;
         }
-        // `None` if the stream let its device go, and what was open with it.
+        // `None` if the stream let its device go, and what was open with it,
+        // or if the monitor is rotated.
         let p = self.published.get().ok_or(CaptureError::NoImage)?;
         if open.shadow.as_ref().map(|o| o.generation) == Some(p.generation) {
             return Ok(());
@@ -1296,10 +1302,9 @@ mod tests {
                 size_px: if on_its_side { (h, w) } else { (w, h) },
                 ..monitor("turned", 0.0)
             };
-            let turning = Turning::new(rotation);
+            let turning = Turning::new(d3d::Spot::of(&m), rotation);
             let device = ReadDevice::own(&d3d::software()).unwrap();
-            let place = turning.listed(d3d::Spot::of(&m));
-            let stream = WinStream::new(&m, place, device.clone()).unwrap();
+            let stream = WinStream::new(&m, turning.listed(), device.clone()).unwrap();
             Self {
                 monitor: turning,
                 reader: stream.reader_on(device),
@@ -1336,6 +1341,7 @@ mod tests {
             } else {
                 assert!(matches!(read, Err(CaptureError::NoImage)), "{read:?}");
                 assert!(out.is_empty());
+                assert!(self.stream.published.get().is_none());
             }
             got
         }
@@ -1390,23 +1396,28 @@ mod tests {
     }
 
     #[test]
-    fn a_monitor_turned_while_capture_is_closed_is_found_so_when_it_opens() {
-        let mut m = Turned::new(IDENTITY);
-        assert!(m.sees().is_some());
-        m.set(Capture::Closed);
-        m.monitor.turn(ROTATE180);
-        m.set(Capture::Open);
-        assert_eq!(m.sees(), None);
-        assert!(m.stream.switch().take_lost().is_some());
+    fn a_monitor_turned_while_capture_is_off_is_found_so_when_it_opens() {
+        // Parked, it opens with a new device and shadow.
+        for off in [Capture::Closed, Capture::Parked] {
+            let mut m = Turned::new(IDENTITY);
+            assert!(m.sees().is_some());
+            m.set(off);
+            m.monitor.turn(ROTATE180);
+            m.set(Capture::Open);
+            assert_eq!(m.sees(), None, "{off:?}");
+            assert!(m.stream.switch().take_lost().is_some(), "{off:?}");
 
-        // Not a new device's shadow either.
-        m.stream.device_changed(None);
-        assert!(matches!(m.read().0, Err(CaptureError::NoImage)));
+            // As it was, it is no news.
+            m.set(off);
+            m.set(Capture::Open);
+            assert_eq!(m.sees(), None, "{off:?}");
+            assert_eq!(m.stream.switch().take_lost(), None, "{off:?}");
 
-        m.set(Capture::Closed);
-        m.monitor.turn(IDENTITY);
-        m.set(Capture::Open);
-        assert!(m.sees().is_some());
+            m.set(off);
+            m.monitor.turn(IDENTITY);
+            m.set(Capture::Open);
+            assert!(m.sees().is_some(), "{off:?}");
+        }
     }
 
     /// The fake has a new image at every wait, as a video does.

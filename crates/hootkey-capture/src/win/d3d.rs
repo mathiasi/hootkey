@@ -124,6 +124,8 @@ pub fn outputs() -> Result<Vec<Output>> {
         }
         a += 1;
     }
+    #[cfg(test)]
+    found.extend(fake::listed());
     Ok(found)
 }
 

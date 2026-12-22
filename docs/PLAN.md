@@ -50,7 +50,7 @@ Not in M2:
   - A wait in `AcquireNextFrame` can't be cancelled.
   - A frame's pixels are gone once it is released.
   - A process can duplicate an output only once. `--measure` already does, so it has to take its frames from the capture backend.
-  - A rotated monitor's image comes unrotated, with the desktop sideways or upside down in it. The backend doesn't turn it, so vision finds nothing there and `--measure` gets no t2; accessibility's hints are as elsewhere. It notices when a monitor is turned while Hootkey runs.
+  - A rotated monitor's image comes unrotated, with the desktop sideways or upside down in it. The backend doesn't turn it, so vision finds nothing there and `--measure` gets no t2; accessibility's hints are as elsewhere. It notices when a monitor is turned while Hootkey runs: a mode change ends the duplication, and the next one says the rotation. That is from the documentation and tested on a fake; no real monitor has been turned yet.
 
 ## How it works
 

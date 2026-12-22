@@ -92,7 +92,8 @@ pub struct Frame<'a> {
 pub enum CaptureError {
     #[error("no monitor {0:?}")]
     UnknownMonitor(MonitorId),
-    /// Nothing to read yet: no image has come since capture opened.
+    /// Nothing to read yet: no image has come since capture opened, or since
+    /// the monitor was rotated, on Windows.
     #[error("no image yet")]
     NoImage,
     /// The copy of the screen stayed locked by the capture thread.

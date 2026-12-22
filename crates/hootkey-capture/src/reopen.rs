@@ -41,17 +41,18 @@ pub trait Source {
 /// monitor up first, and leaves the new place and device behind. Without a
 /// device after a failure, the next try makes one.
 ///
-/// `lasting` tries have failed for so long that the place may be stale,
-/// whatever the failures say: it could refuse as a locked one does, or open
-/// and be lost before it answers its first wait, for good. So the monitor is
-/// looked up first. If it isn't found, it may still open where it was.
+/// With `look_first`, the monitor is looked up before anything is tried. That
+/// is for when the place may be stale and not say so. After tries that have
+/// failed for long, it could refuse as a locked one does, or open and be lost
+/// before it answers its first wait, for good. And it may not know of a turn
+/// of the monitor. If the monitor isn't found, it may still open where it was.
 pub fn open<S: Source>(
     source: &S,
     place: &mut S::Place,
     device: &mut Option<S::Device>,
-    lasting: bool,
+    look_first: bool,
 ) -> Result<S::Duplication, S::Error> {
-    if lasting
+    if look_first
         && device.is_some()
         && let Ok(now) = source.find()
     {
