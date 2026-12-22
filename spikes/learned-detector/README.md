@@ -4,7 +4,7 @@ Step 1 of [M5's plan](../../docs/plans/M5.md). The results are in [P-learned-det
 
 ## How to run it
 
-From this folder, with Docker, a GPU and a Bash shell. In Git Bash, set `MSYS_NO_PATHCONV=1` first and use `$(cygpath -m "$PWD")` for `$PWD`. `RUN` is the folder of one collected run in the corpus that has blind windows, and `CORPUS` the folder it is in.
+From this folder, with Docker, a GPU and a Bash shell. In Git Bash, set `MSYS_NO_PATHCONV=1` first and use `$(cygpath -m "$PWD")` for `$PWD`. `CORPUS` is the folder of the collected runs, and `RUNS` the names of the runs to use, with spaces between them. The spike used all 3 runs of 2026-12-01.
 
 1. Build the container, then download the models and the sample into `logs/data`. This is the only step with a network:
 
@@ -24,18 +24,18 @@ From this folder, with Docker, a GPU and a Bash shell. In Git Bash, set `MSYS_NO
 3. Write a model's boxes, with `ui-detr-1` or `aether`, and `whole` or `four`. `--gpus all` is for UI-DETR-1; without a GPU, add `--cpu` at the end:
 
    ```bash
-   offline --gpus all -v "$CORPUS:/corpus:ro" hootkey-spike-p python detect.py ui-detr-1 whole /data/boxes/c-uidetr-whole.json /corpus/$RUN
+   offline --gpus all -v "$CORPUS:/corpus:ro" hootkey-spike-p python detect.py ui-detr-1 whole /data/boxes/c-uidetr-whole.json $(printf '/corpus/%s ' $RUNS)
    offline --gpus all hootkey-spike-p python detect.py ui-detr-1 whole /data/boxes/g-uidetr-whole.json /data/gc
    ```
 
-4. Score them. Name the same runs as in step 3, each with its own `--corpus`, since an image without boxes is an error. The labels need all the runs they were made in:
+4. Score them on the same runs, since an image without boxes is an error, and so is a label for a run that isn't there. 813 is today's number of extras over all 3 runs:
 
    ```bash
-   hootkey-bench run --corpus "$CORPUS/$RUN" --boxes logs/data/boxes/c-uidetr-whole.json --max-extras 813 --labels logs/labels.json
+   hootkey-bench run $(printf -- "--corpus $CORPUS/%s " $RUNS) --boxes logs/data/boxes/c-uidetr-whole.json --max-extras 813 --labels logs/labels.json
    hootkey-bench run --corpus logs/data/gc --boxes logs/data/boxes/g-uidetr-whole.json --max-extras 9524
    ```
 
-5. Time the networks: `student-speed --ort onnxruntime.dll --nets logs/data/nets --cpu 2`, from `speed/`.
+5. Time the networks, with the ONNX Runtime that `scripts/fetch-models.ps1` places in `models/`: `cargo run --release --manifest-path speed/Cargo.toml -- --ort ../../models/onnxruntime/onnxruntime.dll --nets logs/data/nets --cpu 2`.
 
 Don't pass `num_classes=1` to RF-DETR for UI-DETR-1: it grows the head to two copies of its one class, and each box then takes two of the 300 places.
 

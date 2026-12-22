@@ -29,11 +29,11 @@ for run in sorted({x["run"] for x in labels}):
             stem = os.path.splitext(im["file_name"])[0]
             for h in json.load(open(next(os.path.join(p, f) for p, _, fs in os.walk(f"{draw}/{name}/{run}") for f in fs if f.startswith(stem) and f.endswith(".json")))):
                 (cx, cy), (bx, by, bw, bh) = h["click"], h["box"]
-                # As the bench: the topmost window at the point, then the smallest label.
+                # As the bench: the topmost window at the point, then its smallest label.
                 own = next((i for i, w in enumerate(ds["windows"]) if w["rect"][0] <= cx + mx < w["rect"][2] and w["rect"][1] <= cy + my < w["rect"][3]), None)
                 if own not in rects:
                     continue
-                on = [(x["bbox"][2] * x["bbox"][3], i) for i, x in enumerate(here) if x["bbox"][0] <= cx < x["bbox"][0] + x["bbox"][2] and x["bbox"][1] <= cy < x["bbox"][1] + x["bbox"][3]]
+                on = [(x["bbox"][2] * x["bbox"][3], i) for i, x in enumerate(here) if x["window"] == own and x["bbox"][0] <= cx < x["bbox"][0] + x["bbox"][2] and x["bbox"][1] <= cy < x["bbox"][1] + x["bbox"][3]]
                 if not on:
                     k, c = "nothing", RED
                 elif not here[min(on)[1]]["sure"]:

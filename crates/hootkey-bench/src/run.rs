@@ -591,6 +591,42 @@ mod tests {
     }
 
     #[test]
+    fn a_threshold_set_by_extras_also_decides_what_is_lost_at_the_seams() {
+        let from = fixtures_dir();
+        let mut ds = coco::load(&from.join(ANNOTATIONS)).unwrap();
+        ds.images.truncate(1);
+        let file = ds.images[0].file_name.clone();
+        let dir = std::env::temp_dir().join(format!("hootkey-seams-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(from.join(&file), dir.join(&file)).unwrap();
+        std::fs::write(dir.join(ANNOTATIONS), serde_json::to_string(&ds).unwrap()).unwrap();
+        let mut opts = Options {
+            datasets: vec![dir.clone()],
+            rounds: 1,
+            config: Config::default(),
+            draw: None,
+            rule: CHOSEN.key(),
+            boxes: None,
+            labels: None,
+            max_extras: None,
+        };
+        let usual = run(&opts);
+        opts.max_extras = Some(0);
+        let set = run(&opts);
+        opts.max_extras = None;
+        opts.config.rules.min_confidence = set.as_ref().map_or(0.0, |r| r.threshold);
+        let same = run(&opts);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let seams = |r: Result<Report, String>| {
+            let i = &r.unwrap().images[0];
+            (i.whole, i.lost_at_seams)
+        };
+        let set = seams(set);
+        assert_eq!(set, seams(same));
+        assert_ne!(set, seams(usual));
+    }
+
+    #[test]
     fn a_threshold_set_by_extras_also_decides_the_hints_in_blind_windows() {
         let (l, _) = one_button(Vec::new());
         let mut ds = l.ds;
