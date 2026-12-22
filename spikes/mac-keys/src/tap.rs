@@ -14,7 +14,7 @@ use std::thread::{self, JoinHandle, sleep};
 use std::time::{Duration, Instant};
 
 use hootkey_core::{Modifiers, PhysicalKey, Timestamp};
-use hootkey_input::grab::{Decision, GrabState, RawKey};
+use hootkey_input::grab::{Decision, Grab, GrabState, RawKey};
 use hootkey_input::scancode::{self, ModifierKey};
 use hootkey_input::{HookEvent, Hotkey};
 use objc2_app_kit::NSEvent;
@@ -123,7 +123,7 @@ pub struct Log {
 pub struct Shared {
     pub mode: Mode,
     iso: bool,
-    pub grabbed: Arc<AtomicBool>,
+    pub grabbed: Arc<Grab>,
     grab: Mutex<GrabState>,
     pub log: Mutex<Log>,
     port: AtomicPtr<CFMachPort>,
@@ -370,7 +370,10 @@ pub fn start_remap(seconds: u64, iso: bool) -> Result<Running, String> {
 
 fn begin(mode: Mode, seconds: u64, iso: bool, hotkey: Hotkey) -> Result<Running, String> {
     let seconds = seconds.clamp(1, MOST_SECONDS);
-    let grabbed = Arc::new(AtomicBool::new(mode == Mode::Forced));
+    let grabbed = Arc::<Grab>::default();
+    if mode == Mode::Forced {
+        grabbed.grab(Timestamp::now());
+    }
     let shared = Arc::new(Shared {
         mode,
         iso,
@@ -741,7 +744,7 @@ unsafe extern "C-unwind" fn callback(
                     if matches!(shared.mode, Mode::Grab | Mode::Remap)
                         && (code == ESCAPE || log.this_grab == 2)
                     {
-                        shared.grabbed.store(false, Ordering::Release);
+                        shared.grabbed.end();
                     }
                 }
                 // The grab reports no mouse; the tap's mouse watch would.

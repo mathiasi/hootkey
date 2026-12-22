@@ -11,6 +11,7 @@ pub mod guard;
 mod hint_dump;
 mod measure;
 mod menu;
+mod notified;
 mod power;
 mod qos;
 mod recording;

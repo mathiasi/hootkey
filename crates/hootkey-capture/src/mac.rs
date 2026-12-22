@@ -222,11 +222,52 @@ fn size_in_points(m: &Monitor) -> (u32, u32) {
     (points(m.size_px.0), points(m.size_px.1))
 }
 
-/// Lets a framework object cross a channel from its completion handler.
-struct Sent<T>(T);
+/// What can be captured, on its way from the framework's thread that answers
+/// to the one that asked. The bindings don't mark `SCShareableContent` as
+/// `Send`, so this does, for that class alone.
+#[derive(Debug)]
+pub struct SentContent(pub Retained<SCShareableContent>);
 
-// SAFETY: the content is only used by the thread that waits for it.
-unsafe impl<T> Send for Sent<T> {}
+// SAFETY: Apple doesn't mark the class Sendable, so this rests on what its
+// header and documentation show:
+// - Using it on another thread: it's made for the one answer, by a framework
+//   that picks the thread it answers on, so it isn't tied to a thread. The
+//   `async` form of the same call returns it to whichever thread awaits it.
+// - Using it on two threads at once, as a clone of the `Retained` allows: it
+//   can only be read. Its properties are read-only and atomic, and so are
+//   those of the displays, windows and apps it lists.
+// - Dropping it on another thread: retain and release are thread-safe for
+//   every NSObject, and so is freeing one that isn't tied to a thread.
+unsafe impl Send for SentContent {}
+
+/// A channel for what a completion handler is told. The handler runs on one
+/// of the framework's threads, and `RcBlock` doesn't check that what it holds
+/// may be there, so this checks what is sent:
+///
+/// ```
+/// use hootkey_capture::mac::{SentContent, handler_channel};
+/// use objc2::rc::Retained;
+/// use objc2_screen_capture_kit::SCShareableContent;
+///
+/// fn answer(content: Retained<SCShareableContent>) {
+///     let (sender, receiver) = handler_channel();
+///     let _ = sender.send(SentContent(content));
+/// }
+/// ```
+///
+/// ```compile_fail,E0277
+/// use hootkey_capture::mac::{SentContent, handler_channel};
+/// use objc2::rc::Retained;
+/// use objc2_screen_capture_kit::SCShareableContent;
+///
+/// fn answer(content: Retained<SCShareableContent>) {
+///     let (sender, receiver) = handler_channel();
+///     let _ = sender.send(content);
+/// }
+/// ```
+pub fn handler_channel<T: Send>() -> (mpsc::Sender<T>, mpsc::Receiver<T>) {
+    mpsc::channel()
+}
 
 /// What an error of ScreenCaptureKit's means for the stream.
 fn end_of(e: &NSError) -> End {
@@ -254,7 +295,7 @@ fn ended(e: &NSError, asked: Instant) -> End {
 
 /// Asks what can be captured now, and passes the answer on from one of the
 /// framework's threads. Either way it's news for [`allowed`].
-fn ask_for_content(answered: impl Fn(Result<Retained<SCShareableContent>, End>) + 'static) {
+fn ask_for_content(answered: impl Fn(Result<Retained<SCShareableContent>, End>) + Send + 'static) {
     let asked = Instant::now();
     let handler = RcBlock::new(
         move |content: *mut SCShareableContent, error: *mut NSError| {
@@ -284,14 +325,14 @@ fn ask_for_content(answered: impl Fn(Result<Retained<SCShareableContent>, End>) 
 /// What can be captured now. An app that macOS doesn't list under Screen
 /// Recording makes it ask the user, so this is only called when [`allowed`].
 fn content(switch: &Switch) -> Result<Retained<SCShareableContent>, End> {
-    let (sender, receiver) = mpsc::channel();
+    let (sender, receiver) = handler_channel();
     ask_for_content(move |result| {
-        let _ = sender.send(Sent(result));
+        let _ = sender.send(result.map(SentContent));
     });
     let asked = Instant::now();
     loop {
         match receiver.recv_timeout(SLICE) {
-            Ok(Sent(result)) => return result,
+            Ok(result) => return result.map(|SentContent(content)| content),
             Err(RecvTimeoutError::Timeout) if !switch.is_stopped() && asked.elapsed() < ANSWER => {}
             Err(_) => return Err(End::Failed("no answer about what can be captured".into())),
         }
@@ -484,7 +525,7 @@ impl Stream {
 
     /// Asks the stream to stop. It's alive until macOS has answered, which
     /// `answered` is told: the error's code, or `None` if it stopped.
-    fn ask_to_stop(self: &Arc<Self>, answered: impl Fn(Option<isize>) + 'static) {
+    fn ask_to_stop(self: &Arc<Self>, answered: impl Fn(Option<isize>) + Send + 'static) {
         let alive = self.clone();
         let handler = RcBlock::new(move |error: *mut NSError| {
             let _alive = &alive;
@@ -498,7 +539,7 @@ impl Stream {
     /// Stops the stream and waits until nothing more comes from it. False if
     /// macOS didn't stop it in time.
     fn stop(self: &Arc<Self>) -> bool {
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = handler_channel();
         self.ask_to_stop(move |error| {
             let _ = sender.send(error);
         });
@@ -741,18 +782,19 @@ impl Drop for Locked {
 /// (`Instant` reads `CLOCK_UPTIME_RAW`, which is `mach_absolute_time` in
 /// nanoseconds), so one pair read together places every tick.
 #[derive(Clone, Copy, Debug)]
-struct Clock {
+pub struct Clock {
     ticks: i64,
     at: Timestamp,
     per_second: i64,
 }
 
 impl Clock {
+    /// The pair, read now.
     #[allow(
         deprecated,
         reason = "libc points to the mach2 crate, not worth it for two calls"
     )]
-    fn now() -> Self {
+    pub fn now() -> Self {
         let mut info = libc::mach_timebase_info { numer: 0, denom: 0 };
         // SAFETY: `info` outlives the call.
         unsafe { libc::mach_timebase_info(&raw mut info) };
@@ -767,7 +809,8 @@ impl Clock {
         }
     }
 
-    fn at(&self, ticks: i64) -> Timestamp {
+    /// When the host clock was at `ticks`.
+    pub fn at(&self, ticks: i64) -> Timestamp {
         Timestamp::from_counter(ticks, self.ticks, self.at, self.per_second)
     }
 }
@@ -938,6 +981,15 @@ mod tests {
         let rows = locked.rows().unwrap();
         assert!(rows.stride >= 5 * 4);
         assert_eq!(rows.bytes.len(), rows.stride * 3);
+    }
+
+    #[test]
+    fn host_ticks_become_timestamps() {
+        let clock = Clock::now();
+        let later = clock.ticks + clock.per_second / 1000;
+        let at = clock.at(later);
+        let ms = at.duration_since(clock.at).as_secs_f64() * 1000.0;
+        assert!((ms - 1.0).abs() < 0.01, "{ms}");
     }
 
     #[test]

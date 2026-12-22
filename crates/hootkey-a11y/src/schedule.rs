@@ -33,6 +33,7 @@ pub struct Policy {
     pub max_backoff: Duration,
     /// After this many walks in a row that followed events and found no
     /// change, the gap doubles for each further one, up to `max_calm_gap`.
+    /// That is also how long a window that keeps moving waits at most.
     pub calm_after: u32,
     pub max_calm_gap: Duration,
     /// The same cap for a window whose fruitless events were all renames
@@ -40,8 +41,8 @@ pub struct Policy {
     /// rarely adds or moves anything that can be clicked, and any other kind
     /// of event brings back the normal pace at once (D-026).
     pub max_rename_gap: Duration,
-    /// Both caps while nobody uses the computer ([`Scheduler::set_idle`]):
-    /// a window that keeps changing on a still screen is walked less (M3
+    /// Both caps on calm windows while nobody uses the computer
+    /// ([`Scheduler::set_idle`]): a window that keeps changing on a still screen is walked less (M3
     /// plan, open question 6). A change found while idle doesn't bring
     /// back the normal pace, so a window that changes once a minute, such
     /// as a list of times shown as minutes ago, isn't walked after each of
@@ -79,7 +80,7 @@ pub enum Reason {
     Events,
     /// Someone asked, through `invalidate`.
     Requested,
-    /// The last walk failed.
+    /// The last walk failed, or its window moved meanwhile.
     Retry,
     /// The front window, walked again after a while without a change
     /// signal: on the Mac, one change in five comes without one (D-030).
@@ -140,6 +141,9 @@ struct Slot {
     pending: Option<Pending>,
     last_start: Option<Timestamp>,
     failures: u32,
+    /// Its last walk ended as [`Walked::Moved`], so one now can be spoiled
+    /// too: the next waits until it stands still ([`Scheduler::moved`]).
+    moving: bool,
     /// A walk has succeeded.
     walked: bool,
     /// How many more times a new window may still be walked without an
@@ -163,6 +167,10 @@ pub enum Walked {
     Changed,
     /// It found the same as the walk before.
     Same,
+    /// The window moved meanwhile, or since it was listed, so what it found
+    /// counts for nothing: some of it can be from before the move and some
+    /// from after.
+    Moved,
     /// It failed: a timeout, a hung app.
     Failed,
 }
@@ -271,9 +279,39 @@ impl<K: Copy + Eq + Hash + Ord> Scheduler<K> {
         self.want(k, at, Reason::Events, false, RESIZED);
     }
 
+    /// Whether `k`'s last walk ended as [`Walked::Moved`], so the next one
+    /// waits for the window to stand still.
+    pub fn is_moving(&self, k: K) -> bool {
+        self.slots.get(&k).is_some_and(|s| s.moving)
+    }
+
+    /// The listing has `k`'s window somewhere else than before. If a move
+    /// spoiled its last walk, the next one waits for the debounce again: one
+    /// that is dragged about is walked once it stands still, not twice a
+    /// second until then. One that never does is still walked now and then,
+    /// `max_calm_gap` apart, as a short walk can fit between two moves.
+    pub fn moved(&mut self, k: K, at: Timestamp) {
+        if let Some(slot) = self.slots.get_mut(&k)
+            && slot.moving
+            && let Some(p) = &mut slot.pending
+        {
+            p.first = p.first.max(at);
+            p.last = p.last.max(at);
+        }
+    }
+
     /// Walk `k` as soon as its gap allows.
     pub fn request(&mut self, k: K, now: Timestamp) {
         self.want(k, now, Reason::Requested, true, 0);
+    }
+
+    /// `k`'s app answers again after a time when it didn't: walked as soon
+    /// as the usual gap allows, however many walks failed until now.
+    pub fn answers_again(&mut self, k: K, now: Timestamp) {
+        if let Some(slot) = self.slots.get_mut(&k) {
+            slot.failures = 0;
+        }
+        self.request(k, now);
     }
 
     /// Walk `k` again as soon as its gap allows, without a signal. Like a
@@ -341,7 +379,7 @@ impl<K: Copy + Eq + Hash + Ord> Scheduler<K> {
                 .saturating_mul(1 << doublings)
                 .min(self.policy.max_backoff);
         }
-        if p.urgent || slot.calm < self.policy.calm_after || slot.unusual(p) {
+        if p.urgent || slot.moving || slot.calm < self.policy.calm_after || slot.unusual(p) {
             return self.policy.min_gap;
         }
         let doublings = (slot.calm - self.policy.calm_after + 1).min(16);
@@ -368,12 +406,17 @@ impl<K: Copy + Eq + Hash + Ord> Scheduler<K> {
         if !slot.visible || slot.walking {
             return None;
         }
-        let wanted = if p.urgent {
+        let quiet = p
+            .last
+            .saturating_add(self.policy.debounce)
+            .min(p.first.saturating_add(self.policy.max_delay));
+        let wanted = if slot.moving {
+            let start = slot.last_start.unwrap_or_default();
+            quiet.min(start.saturating_add(self.policy.max_calm_gap))
+        } else if p.urgent {
             p.first
         } else {
-            p.last
-                .saturating_add(self.policy.debounce)
-                .min(p.first.saturating_add(self.policy.max_delay))
+            quiet
         };
         let allowed = slot
             .last_start
@@ -419,18 +462,28 @@ impl<K: Copy + Eq + Hash + Ord> Scheduler<K> {
         })
     }
 
-    /// The walk of `k` ended. A failed walk is retried after the backoff;
-    /// a new window's is repeated until the window stands still.
+    /// The walk of `k` ended. A failed walk is retried after the backoff,
+    /// and one whose window moved once that stands still, or for a menu as
+    /// soon as its gap allows; a new window's is repeated until the window
+    /// stands still.
     pub fn finished(&mut self, k: K, how: Walked) {
         let idle = self.idle;
         let Some(slot) = self.slots.get_mut(&k) else {
             return;
         };
         slot.walking = false;
+        slot.moving = how == Walked::Moved && slot.gap.is_none();
         let start = slot.last_start.unwrap_or_default();
         match how {
             Walked::Failed => {
                 slot.failures = slot.failures.saturating_add(1);
+                self.want(k, start, Reason::Retry, true, 0);
+                return;
+            }
+            Walked::Moved => {
+                // The app answered. Not one of a new window's walks, which
+                // the next is compared with.
+                slot.failures = 0;
                 self.want(k, start, Reason::Retry, true, 0);
                 return;
             }
@@ -632,6 +685,96 @@ mod tests {
     }
 
     #[test]
+    fn a_window_that_moved_while_it_was_walked_is_walked_again_and_keeps_its_repeats() {
+        use Walked::{Changed, Failed, Moved, Same};
+        assert_eq!(
+            walks_of_a_new_window(&[Moved, Moved, Changed, Same, Same]),
+            [
+                (0, Reason::New),
+                (500, Reason::Retry),
+                (1000, Reason::Retry),
+                (1500, Reason::Repeat)
+            ]
+        );
+        // The app answered, so the backoff is over.
+        let after_a_timeout = walks_of_a_new_window(&[Failed, Moved, Changed]);
+        assert_eq!(
+            after_a_timeout[1..3],
+            [(5000, Reason::Retry), (5500, Reason::Retry)]
+        );
+    }
+
+    #[test]
+    fn a_window_dragged_about_is_walked_again_once_it_stands_still() {
+        let mut s = sched();
+        walked(&mut s, 1);
+        // Calm, so that its events alone would wait longer than this.
+        for ms in [2000, 4000, 6000, 12000, 22000] {
+            s.event(1, REORDER, t(ms));
+            let due = s.due_at(1).unwrap();
+            s.started(1, due);
+            s.finished(1, Walked::Same);
+        }
+        // Moves alone bring no walk.
+        s.moved(1, t(40_000));
+        assert_eq!(s.due_at(1), None);
+
+        // The drag's start is an event of its own, and its walk is spoiled.
+        s.event(1, FOCUS, t(40_000));
+        assert_eq!(s.due_at(1), Some(t(40_150)));
+        s.started(1, t(40_150));
+        s.finished(1, Walked::Moved);
+        assert_eq!(s.due_at(1), Some(t(40_650)), "if it moves no further");
+        for ms in (40_200..=43_000).step_by(50) {
+            s.moved(1, t(ms));
+            assert_eq!(s.next(t(ms)), None, "{ms}");
+            // The hotkey asks for walks, and the page changes.
+            s.request(1, t(ms));
+            s.event(1, REORDER, t(ms));
+            assert_eq!(s.next(t(ms)), None, "{ms}");
+        }
+        assert_eq!(s.due_at(1), Some(t(43_150)));
+        assert!(s.is_moving(1));
+
+        // Once a walk has ended well, moves count for nothing again.
+        s.started(1, t(43_150));
+        s.finished(1, Walked::Same);
+        assert!(!s.is_moving(1));
+        s.request(1, t(44_000));
+        s.moved(1, t(44_100));
+        assert_eq!(s.due_at(1), Some(t(44_000)));
+    }
+
+    #[test]
+    fn a_window_that_never_stands_still_is_walked_now_and_then() {
+        let mut s = Scheduler::new(Policy::default());
+        s.add(1, t(0), 0);
+        s.set_visible(1, true);
+        let mut walks = Vec::new();
+        for ms in (0..10_000).step_by(50) {
+            s.moved(1, t(ms));
+            if s.next(t(ms)).is_some() {
+                walks.push(ms);
+                s.started(1, t(ms));
+                s.finished(1, Walked::Moved);
+            }
+        }
+        assert_eq!(walks, [0, 3000, 6000, 9000]);
+    }
+
+    #[test]
+    fn a_menu_that_moved_is_walked_again_after_its_own_gap() {
+        let mut s = sched();
+        s.add(1, t(0), 0);
+        s.set_visible(1, true);
+        s.set_gap(1, Duration::from_millis(50));
+        s.started(1, t(0));
+        s.finished(1, Walked::Moved);
+        s.moved(1, t(40));
+        assert_eq!(s.due_at(1), Some(t(50)));
+    }
+
+    #[test]
     fn a_window_that_stood_still_once_isnt_repeated_after_its_events() {
         let mut s = sched();
         s.add(1, t(0), 3);
@@ -660,6 +803,24 @@ mod tests {
         s.started(1, t(16150));
         s.finished(1, Walked::Changed);
         assert_eq!(s.due_at(1), None, "a success clears it");
+    }
+
+    #[test]
+    fn a_window_whose_app_answers_again_does_not_wait_out_the_backoff() {
+        let mut s = sched();
+        s.add(1, t(0), 0);
+        s.set_visible(1, true);
+        for at in [0, 5_000, 15_000] {
+            s.started(1, t(at));
+            s.finished(1, Walked::Failed);
+        }
+        assert_eq!(s.due_at(1), Some(t(35_000)));
+
+        s.answers_again(1, t(17_000));
+        assert_eq!(s.next(t(17_000)), Some(1));
+        s.started(1, t(17_000));
+        s.finished(1, Walked::Failed);
+        assert_eq!(s.due_at(1), Some(t(22_000)), "the first wait again");
     }
 
     #[test]

@@ -84,6 +84,12 @@ mod mac;
     expect(dead_code, reason = "only Windows and the Mac need every path")
 )]
 mod paths;
+// Platform-free, so that it is tested everywhere.
+#[cfg_attr(
+    not(any(windows, target_os = "macos")),
+    allow(dead_code, reason = "only Windows and the Mac try a start again")
+)]
+mod starts;
 #[cfg_attr(
     not(any(windows, target_os = "macos")),
     expect(dead_code, reason = "only Windows and the Mac run vision")

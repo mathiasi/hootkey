@@ -10,6 +10,8 @@ use std::fmt;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use thiserror::Error;
+
 #[cfg(any(windows, test))]
 use crate::frame::PixelFormat;
 
@@ -36,22 +38,173 @@ pub struct CameraInfo {
     pub name: String,
 }
 
-/// The camera `choice` names: the one whose ID is `choice`, ignoring case,
-/// else the first whose name holds it, ignoring case.
+impl CameraInfo {
+    /// `why` this camera can't be read, after its name: the user may not have
+    /// picked it (D-rfmhg).
+    pub fn cant(&self, why: impl fmt::Display) -> String {
+        match self.name.trim() {
+            "" => why.to_string(),
+            name => format!("{name}: {why}"),
+        }
+    }
+}
+
+/// `camera` in the config for a camera that Windows' Hootkey picks itself
+/// (D-rfmhg), whatever its letters' case.
+pub const AUTO: &str = "auto";
+
+/// `camera` in the default config before [`AUTO`]. Configs written then have
+/// it, whatever webcam their user has.
 #[cfg(any(windows, test))]
-pub fn pick_camera<'a>(cameras: &'a [CameraInfo], choice: &str) -> Option<&'a CameraInfo> {
-    let want = choice.trim().to_lowercase();
+const OLD_DEFAULT: &str = "C920";
+
+/// Where a camera sits, as far as Windows says.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Place {
+    /// Plugged into the computer.
+    External,
+    /// The computer's own, or one Windows says nothing about.
+    BuiltIn,
+    /// The computer's own on its back, as a tablet has.
+    Rear,
+    /// No camera at all, but a program that acts as one, as far as Windows
+    /// says.
+    Virtual,
+}
+
+#[cfg(any(windows, test))]
+impl Place {
+    /// From the camera's ID, whether Windows counts it as part of the
+    /// computer, and its place there, ACPI's `_PLD`. None for what Windows
+    /// doesn't say.
+    pub fn of(id: &str, in_computer: Option<bool>, pld: Option<&[u8]>) -> Self {
+        // A device's ID starts with what lists it: `usb`, `acpi`, or for one
+        // that only software makes, `swd` or `root`. One with a place in the
+        // computer is a real camera all the same.
+        let id = id.to_lowercase();
+        let lister = id.trim_start_matches(['\\', '?']).split('#').next();
+        if matches!(lister, Some("swd" | "root")) && pld.is_none() {
+            return Self::Virtual;
+        }
+        // `_PLD`'s bits 67 to 69 are the panel: 4 is the front, 5 the back.
+        let back = pld.and_then(|p| p.get(8)).map(|b| (b >> 3) & 7) == Some(5);
+        match in_computer {
+            Some(false) => Self::External,
+            _ if back => Self::Rear,
+            _ => Self::BuiltIn,
+        }
+    }
+}
+
+/// Whether [`AUTO`] leaves a camera with this name out: an infrared one, one
+/// on the back, or a program. Windows hides an infrared camera from the list
+/// only if its maker says so. One that says "RGB-IR" sees colours too.
+#[cfg(any(windows, test))]
+fn left_out(name: &str) -> bool {
+    let name = name.to_lowercase();
+    let has = |word: &str| {
+        name.split(|c: char| !c.is_alphanumeric())
+            .any(|w| w == word)
+    };
+    has("rear") || has("virtual") || ((has("ir") || has("infrared")) && !has("rgb"))
+}
+
+/// The camera Windows' Hootkey reads for `choice`, the config's `camera`, of
+/// those listed (D-rfmhg). `calibrated` is the ID of the camera the calibration
+/// was made with; None while calibrating, or without a calibration.
+///
+/// - **A name or an ID:** the one whose ID is `choice`, else the first whose
+///   name holds it, both ignoring case.
+/// - **[`AUTO`]:** the calibration's camera and no other, so the pick doesn't
+///   change until the user calibrates again. Without one, the first external
+///   camera, else the first of the computer's own; never one on the back, an
+///   infrared one or a virtual one.
+/// - **[`OLD_DEFAULT`]:** as [`AUTO`], but for a new calibration the camera
+///   it names comes first.
+#[cfg(any(windows, test))]
+pub fn pick_camera<'a>(
+    cameras: &'a [(Place, CameraInfo)],
+    choice: &str,
+    calibrated: Option<&str>,
+) -> Result<&'a CameraInfo, CameraError> {
+    let choice = choice.trim();
+    let old = choice == OLD_DEFAULT;
+    if !old && !choice.eq_ignore_ascii_case(AUTO) {
+        return named(cameras, choice).ok_or_else(|| CameraError::NotFound(choice.to_owned()));
+    }
+    if let Some(id) = calibrated {
+        return cameras
+            .iter()
+            .map(|(_, c)| c)
+            .find(|c| c.id == id)
+            .ok_or(CameraError::CalibratedGone);
+    }
+    match named(cameras, choice).filter(|_| old) {
+        Some(c) => Ok(c),
+        None => by_itself(cameras),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn named<'a>(cameras: &'a [(Place, CameraInfo)], choice: &str) -> Option<&'a CameraInfo> {
+    let want = choice.to_lowercase();
     if want.is_empty() {
         return None;
     }
-    cameras
-        .iter()
-        .find(|c| c.id.to_lowercase() == want)
-        .or_else(|| {
-            cameras
-                .iter()
-                .find(|c| c.name.to_lowercase().contains(&want))
+    let first = |f: &dyn Fn(&CameraInfo) -> bool| cameras.iter().map(|(_, c)| c).find(|c| f(c));
+    first(&|c| c.id.to_lowercase() == want)
+        .or_else(|| first(&|c| c.name.to_lowercase().contains(&want)))
+}
+
+/// [`AUTO`]'s pick for a new calibration.
+#[cfg(any(windows, test))]
+fn by_itself(cameras: &[(Place, CameraInfo)]) -> Result<&CameraInfo, CameraError> {
+    let first = |place: Place| {
+        cameras
+            .iter()
+            .find(|(p, c)| *p == place && !left_out(&c.name))
+            .map(|(_, c)| c)
+    };
+    first(Place::External)
+        .or_else(|| first(Place::BuiltIn))
+        .ok_or_else(|| {
+            CameraError::NoneByItself(cameras.iter().map(|(_, c)| c.name.clone()).collect())
         })
+}
+
+/// Why there is no camera to read.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum NoCamera {
+    #[error("the cameras can't be listed: {0}")]
+    Unlisted(CameraError),
+    /// They were listed, and none of them is the one.
+    #[error("{0}")]
+    NotThere(CameraError),
+}
+
+/// The camera gaze would read today, for a check of the calibration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CameraNow {
+    /// The one with this ID.
+    Reads(String),
+    /// None: the one it would read isn't plugged in.
+    Unplugged,
+    /// None, as the calibration's isn't plugged in; but a new calibration
+    /// would pick another.
+    #[cfg(any(windows, test))]
+    OthersOnly,
+}
+
+/// What [`pick_camera`] gives for a calibration made with the camera
+/// `calibrated`.
+#[cfg(any(windows, test))]
+pub fn camera_now(cameras: &[(Place, CameraInfo)], choice: &str, calibrated: &str) -> CameraNow {
+    match pick_camera(cameras, choice, Some(calibrated)) {
+        Ok(c) => CameraNow::Reads(c.id.clone()),
+        Err(_) if pick_camera(cameras, choice, None).is_ok() => CameraNow::OthersOnly,
+        Err(_) => CameraNow::Unplugged,
+    }
 }
 
 /// One of the formats a camera offers.
@@ -113,6 +266,13 @@ pub fn pick_format(formats: &[Format]) -> Option<usize> {
 pub enum CameraError {
     /// No camera matches the choice: unplugged, or never there.
     NotFound(String),
+    /// [`AUTO`] picks none to calibrate with. The names of those listed,
+    /// which it leaves out.
+    #[cfg(any(windows, test))]
+    NoneByItself(Vec<String>),
+    /// [`AUTO`] waits for the calibration's camera, which isn't listed.
+    #[cfg(any(windows, test))]
+    CalibratedGone,
     /// Another app is reading it: the first read failed with
     /// `MF_E_HW_MFT_FAILED_START_STREAMING` (D-063).
     #[cfg_attr(
@@ -141,6 +301,21 @@ impl fmt::Display for CameraError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotFound(choice) => write!(f, "no camera matches {choice:?}"),
+            #[cfg(any(windows, test))]
+            Self::NoneByItself(listed) if listed.is_empty() => write!(f, "no webcam found"),
+            #[cfg(any(windows, test))]
+            Self::NoneByItself(listed) => write!(
+                f,
+                "no webcam found but {}; to use it, put its name in the config as camera",
+                listed.join(", ")
+            ),
+            #[cfg(any(windows, test))]
+            Self::CalibratedGone => {
+                write!(
+                    f,
+                    "the camera it was calibrated with isn't plugged in where it was"
+                )
+            }
             Self::Busy => write!(f, "another app is using the camera"),
             #[cfg(any(windows, test))]
             Self::NoFormat => write!(
@@ -320,21 +495,171 @@ mod tests {
         }
     }
 
+    const OWN: &str = r"\\?\usb#vid_04f2&pid_b7b4";
+    const C920: &str = r"\\?\usb#vid_046d&pid_082d";
+    const IR: &str = r"\\?\usb#vid_04f2&pid_b7b5";
+    const STREAMCAM: &str = r"\\?\usb#vid_046d&pid_0893";
+
+    /// The maintainer's laptop, with a webcam on a monitor.
+    fn laptop_and_c920() -> Vec<(Place, CameraInfo)> {
+        vec![
+            (Place::BuiltIn, cam(OWN, "Integrated Camera")),
+            (Place::External, cam(C920, "HD Pro Webcam C920")),
+            (Place::BuiltIn, cam(IR, "Integrated IR Camera")),
+        ]
+    }
+
+    /// The ID [`pick_camera`] gives.
+    fn pick<'a>(
+        cams: &'a [(Place, CameraInfo)],
+        choice: &str,
+        calibrated: Option<&str>,
+    ) -> Result<&'a str, CameraError> {
+        pick_camera(cams, choice, calibrated).map(|c| c.id.as_str())
+    }
+
     #[test]
     fn a_camera_is_picked_by_its_id_then_its_name() {
-        let cams = [
-            cam(r"\\?\usb#vid_04f2&pid_b7b4", "Integrated Camera"),
-            cam(r"\\?\usb#vid_046d&pid_082d", "HD Pro Webcam C920"),
-            cam(r"\\?\usb#vid_04f2&pid_b7b5", "Integrated IR Camera"),
+        let cams = laptop_and_c920();
+        let not_found = |choice: &str| Err(CameraError::NotFound(choice.into()));
+        // Whatever the calibration was made with.
+        for calibrated in [None, Some(OWN), Some("gone")] {
+            let pick = |choice| pick(&cams, choice, calibrated);
+            assert_eq!(pick("c920"), Ok(C920));
+            assert_eq!(pick(r"\\?\USB#VID_04F2&PID_B7B5"), Ok(IR));
+            assert_eq!(pick("camera"), Ok(OWN));
+            assert_eq!(pick("brio"), not_found("brio"));
+            assert_eq!(pick("  "), not_found(""));
+        }
+    }
+
+    #[test]
+    fn auto_calibrates_an_external_webcam_then_the_computers_own() {
+        let cams = laptop_and_c920();
+        assert_eq!(pick(&cams, "auto", None), Ok(C920));
+        assert_eq!(pick(&cams, " Auto ", None), Ok(C920));
+        // One webcam, whichever it is.
+        assert_eq!(pick(&cams[..1], "auto", None), Ok(OWN));
+        assert_eq!(pick(&cams[1..2], "auto", None), Ok(C920));
+        // Two external ones: the first listed.
+        let two = [
+            (Place::BuiltIn, cam(OWN, "Integrated Camera")),
+            (Place::External, cam(STREAMCAM, "Logitech StreamCam")),
+            (Place::External, cam(C920, "HD Pro Webcam C920")),
         ];
-        assert_eq!(pick_camera(&cams, "c920"), Some(&cams[1]));
+        assert_eq!(pick(&two, "auto", None), Ok(STREAMCAM));
+    }
+
+    #[test]
+    fn auto_never_calibrates_an_infrared_a_rear_or_a_virtual_camera() {
+        let left_out = [
+            (Place::BuiltIn, cam(IR, "Integrated IR Camera")),
+            (Place::External, cam("a", "Infrared webcam")),
+            (Place::Rear, cam("b", "Camera")),
+            (Place::BuiltIn, cam("c", "Microsoft Camera Rear")),
+            (Place::Virtual, cam("d", "Phone")),
+            (Place::External, cam("e", "OBS Virtual Camera")),
+        ];
+        for one in &left_out {
+            assert_eq!(
+                pick(std::slice::from_ref(one), "auto", None),
+                Err(CameraError::NoneByItself(vec![one.1.name.clone()]))
+            );
+            // Named, it is read.
+            let id = one.1.id.as_str();
+            assert_eq!(pick(&left_out, id, None), Ok(id));
+        }
+        // They don't hide one that is fine, and part of a word isn't one:
+        // "Mirror" and "AIR". One that says it sees colours too is fine.
+        for name in ["Mirror AIR Camera", "HP TrueVision FHD RGB-IR"] {
+            let mut cams = left_out.to_vec();
+            cams.push((Place::BuiltIn, cam(OWN, name)));
+            assert_eq!(pick(&cams, "auto", None), Ok(OWN), "{name}");
+        }
         assert_eq!(
-            pick_camera(&cams, r"\\?\USB#VID_04F2&PID_B7B5"),
-            Some(&cams[2])
+            pick(&[], "auto", None),
+            Err(CameraError::NoneByItself(Vec::new()))
         );
-        assert_eq!(pick_camera(&cams, "camera"), Some(&cams[0]));
-        assert_eq!(pick_camera(&cams, "brio"), None);
-        assert_eq!(pick_camera(&cams, "  "), None);
+    }
+
+    #[test]
+    fn auto_keeps_to_the_calibrations_camera() {
+        let cams = laptop_and_c920();
+        // One it wouldn't have picked today, listed in any order.
+        assert_eq!(pick(&cams, "auto", Some(OWN)), Ok(OWN));
+        assert_eq!(pick(&cams, "auto", Some(IR)), Ok(IR));
+        let mut other_way: Vec<_> = cams.clone();
+        other_way.reverse();
+        assert_eq!(pick(&other_way, "auto", Some(OWN)), Ok(OWN));
+        // Unplugged: it waits, and takes no other.
+        assert_eq!(
+            pick(&cams, "auto", Some(STREAMCAM)),
+            Err(CameraError::CalibratedGone)
+        );
+    }
+
+    #[test]
+    fn the_old_default_is_auto_with_a_c920_first() {
+        // Before another external webcam, listed first.
+        let mut cams = laptop_and_c920();
+        cams.insert(0, (Place::External, cam(STREAMCAM, "Logitech StreamCam")));
+        assert_eq!(pick(&cams, "auto", None), Ok(STREAMCAM));
+        assert_eq!(pick(&cams, "C920", None), Ok(C920));
+        // A calibration's camera stays, though a C920 came since.
+        assert_eq!(pick(&cams, "C920", Some(OWN)), Ok(OWN));
+        // Without one, as "auto".
+        let cams = laptop_and_c920();
+        let without = [cams[0].clone(), cams[2].clone()];
+        assert_eq!(pick(&without, "C920", None), Ok(OWN));
+        assert_eq!(pick(&without, "C920", Some(IR)), Ok(IR));
+        assert_eq!(
+            pick(&without, "C920", Some(C920)),
+            Err(CameraError::CalibratedGone)
+        );
+        // Only the default's own text.
+        assert_eq!(
+            pick(&without, "c920", None),
+            Err(CameraError::NotFound("c920".into()))
+        );
+    }
+
+    #[test]
+    fn a_check_knows_an_unplugged_camera_from_another_one() {
+        let cams = laptop_and_c920();
+        let now = |cams: &[_], choice, calibrated| camera_now(cams, choice, calibrated);
+        assert_eq!(now(&cams, "auto", OWN), CameraNow::Reads(OWN.into()));
+        assert_eq!(now(&cams, "auto", STREAMCAM), CameraNow::OthersOnly);
+        assert_eq!(now(&cams[2..], "auto", STREAMCAM), CameraNow::Unplugged);
+        assert_eq!(now(&[], "auto", STREAMCAM), CameraNow::Unplugged);
+        assert_eq!(now(&cams, "C920", OWN), CameraNow::Reads(OWN.into()));
+        // Named: the one it names, or none.
+        assert_eq!(now(&cams, "Webcam", OWN), CameraNow::Reads(C920.into()));
+        assert_eq!(now(&cams, "StreamCam", OWN), CameraNow::Unplugged);
+    }
+
+    #[test]
+    fn where_a_camera_sits_comes_from_its_id_and_what_windows_says() {
+        // The Integrated Camera's `_PLD` on the maintainer's laptop, which
+        // Windows calls the front panel; and the same on the back.
+        let front = [
+            130, 0, 0, 0, 0, 0, 0, 0, 36, 1, 0, 0, 0, 0, 0, 0, 221, 0, 149, 0,
+        ];
+        let mut back = front;
+        back[8] = 0b10_1100;
+        assert_eq!(Place::of(OWN, Some(true), Some(&front)), Place::BuiltIn);
+        assert_eq!(Place::of(OWN, Some(true), Some(&back)), Place::Rear);
+        assert_eq!(Place::of(OWN, Some(true), None), Place::BuiltIn);
+        assert_eq!(Place::of(OWN, None, None), Place::BuiltIn);
+        assert_eq!(Place::of(OWN, None, Some(&[130, 0])), Place::BuiltIn);
+        assert_eq!(Place::of(C920, Some(false), None), Place::External);
+        assert_eq!(Place::of(C920, Some(false), Some(&back)), Place::External);
+        for id in [r"\\?\SWD#VCAMDEVAPI#b1", r"\\?\root#camera#0000"] {
+            assert_eq!(Place::of(id, Some(true), None), Place::Virtual, "{id}");
+            assert_eq!(Place::of(id, Some(false), None), Place::Virtual, "{id}");
+            // One the computer's maker gave a place.
+            assert_eq!(Place::of(id, Some(true), Some(&front)), Place::BuiltIn);
+            assert_eq!(Place::of(id, Some(true), Some(&back)), Place::Rear);
+        }
     }
 
     fn f(pixels: PixelFormat, width: u32, fps: f64) -> Format {
@@ -430,6 +755,16 @@ mod tests {
     }
 
     #[test]
+    fn a_reason_comes_after_the_cameras_name() {
+        let busy = CameraError::Busy;
+        assert_eq!(
+            cam(C920, "HD Pro Webcam C920").cant(&busy),
+            "HD Pro Webcam C920: another app is using the camera"
+        );
+        assert_eq!(cam(C920, " ").cant(&busy), busy.to_string());
+    }
+
+    #[test]
     fn errors_say_what_failed() {
         let e = CameraError::Failed {
             step: "read",
@@ -440,6 +775,18 @@ mod tests {
         assert_eq!(
             CameraError::NotFound("C920".into()).to_string(),
             "no camera matches \"C920\""
+        );
+        assert_eq!(
+            CameraError::NoneByItself(Vec::new()).to_string(),
+            "no webcam found"
+        );
+        assert_eq!(
+            CameraError::NoneByItself(vec!["HP IR Camera".into()]).to_string(),
+            "no webcam found but HP IR Camera; to use it, put its name in the config as camera"
+        );
+        assert_eq!(
+            CameraError::CalibratedGone.to_string(),
+            "the camera it was calibrated with isn't plugged in where it was"
         );
         assert_eq!(
             CameraError::NoFormat.to_string(),

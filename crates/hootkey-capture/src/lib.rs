@@ -52,9 +52,9 @@ pub trait MonitorStream: Send {
     fn monitor(&self) -> MonitorId;
     /// Waits up to `timeout` for a frame that changed the screen. `Ok(None)`
     /// means none came: nothing changed, only the pointer moved, capture is
-    /// closed (see [`MonitorStream::switch`]), or access was lost and is
-    /// being won back. The frame borrows the stream, so it must be dropped
-    /// before the next call.
+    /// closed (see [`MonitorStream::switch`]), access was lost and is being
+    /// won back, or the monitor is rotated, on Windows. The frame borrows the
+    /// stream, so it must be dropped before the next call.
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<Frame<'_>>, CaptureError>;
     /// Reads this monitor's pixels. Usable on another thread while
     /// `next_frame` waits.
@@ -92,7 +92,8 @@ pub struct Frame<'a> {
 pub enum CaptureError {
     #[error("no monitor {0:?}")]
     UnknownMonitor(MonitorId),
-    /// Nothing to read yet: no image has come since capture opened.
+    /// Nothing to read yet: no image has come since capture opened, or since
+    /// the monitor was rotated, on Windows.
     #[error("no image yet")]
     NoImage,
     /// The copy of the screen stayed locked by the capture thread.

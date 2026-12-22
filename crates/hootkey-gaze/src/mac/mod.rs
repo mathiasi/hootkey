@@ -10,7 +10,7 @@
 use hootkey_core::Monitor;
 
 use crate::calibration::{Check, calibrated_monitors};
-use crate::camera::{CameraError, CameraInfo};
+use crate::camera::{CameraError, CameraInfo, CameraNow, NoCamera};
 use crate::mac_camera::pick;
 use crate::source::{Gaze, GazeConfig, ModelError, Platform, Timing, check_file};
 use crate::vision::ByVision;
@@ -46,9 +46,10 @@ pub fn check(config: &GazeConfig, monitors: &[Monitor]) -> Check {
     check_file::<MacPlatform>(
         config,
         || calibrated_monitors(monitors, |m| monitor_device(m.id)),
-        || {
+        |_| {
             let cameras = camera::cameras().map_err(|e| e.to_string())?;
-            Ok(pick(&cameras, &config.camera).map(|c| c.id.clone()))
+            Ok(pick(&cameras, &config.camera)
+                .map_or(CameraNow::Unplugged, |c| CameraNow::Reads(c.id.clone())))
         },
     )
 }
@@ -74,8 +75,11 @@ impl Platform for MacPlatform {
     type Camera = CmioCamera;
     type Reader = ByVision<AppleVision>;
 
-    fn camera(&mut self, choice: &str) -> Result<Option<CameraInfo>, CameraError> {
-        Ok(pick(&camera::cameras()?, choice).cloned())
+    fn camera(&mut self, choice: &str, _: Option<&str>) -> Result<CameraInfo, NoCamera> {
+        let cameras = camera::cameras().map_err(NoCamera::Unlisted)?;
+        pick(&cameras, choice)
+            .cloned()
+            .ok_or_else(|| NoCamera::NotThere(CameraError::NotFound(choice.to_owned())))
     }
 
     fn open(&mut self, camera: &CameraInfo) -> Result<CmioCamera, CameraError> {

@@ -2,8 +2,9 @@
 //! Hint labels: prefix-free key sequences, shortest first.
 //!
 //! [`assign`] makes the labels for a ranked list of elements, so the
-//! highest-ranked ones get the shortest labels (see `rank`), and [`narrow`]
-//! matches what has been typed so far.
+//! highest-ranked ones get the shortest labels (see `rank`), up to the
+//! alphabet's [`capacity`], and [`narrow`] matches what has been typed so
+//! far.
 
 use std::fmt;
 
@@ -64,8 +65,15 @@ pub enum LabelError {
     },
 }
 
+/// How many elements `alphabet` can label at once: one per sequence of
+/// [`Label::MAX_LEN`] keys, so 16 with two keys, 256 with four and 10,000
+/// with ten.
+pub fn capacity(alphabet: &[PhysicalKey]) -> usize {
+    (0..Label::MAX_LEN).fold(1, |n: usize, _| n.saturating_mul(alphabet.len()))
+}
+
 /// `count` prefix-free labels, shortest first, using as many short labels
-/// as possible.
+/// as possible. More than the alphabet's [`capacity`] is an error.
 ///
 /// It starts with one single-key label per alphabet key, and while there are
 /// too few, replaces the least preferred of the shortest labels with one
@@ -91,10 +99,7 @@ pub fn assign(count: usize, alphabet: &[PhysicalKey]) -> Result<Vec<Label>, Labe
         alphabet: k,
         max: Label::MAX_LEN,
     };
-    let capacity = u32::try_from(Label::MAX_LEN)
-        .ok()
-        .and_then(|len| k.checked_pow(len));
-    if capacity.is_some_and(|c| count > c) {
+    if count > capacity(alphabet) {
         return Err(too_many);
     }
 
@@ -261,6 +266,18 @@ mod tests {
             })
         );
         assert_eq!(assign(16, &[KeyA, KeyS]).map(|l| l.len()), Ok(16));
+    }
+
+    #[test]
+    fn an_alphabet_can_label_exactly_its_capacity() {
+        for (k, labels) in [(2, 16), (3, 81), (4, 256), (5, 625), (10, 10_000)] {
+            let alphabet = &DEFAULT_ALPHABET[..k];
+            assert_eq!(capacity(alphabet), labels, "{k} keys");
+            let all = assign(labels, alphabet).map(|l| l.len());
+            assert_eq!(all, Ok(labels), "{k} keys");
+            let more = assign(labels + 1, alphabet);
+            assert!(matches!(more, Err(LabelError::TooMany { .. })), "{k} keys");
+        }
     }
 
     #[test]
