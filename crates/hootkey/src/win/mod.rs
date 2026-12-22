@@ -51,7 +51,7 @@ use hootkey_vision::ClassicDetector;
 use crate::config::{self, Settings};
 use crate::exits::{self, RunFile};
 use crate::invokes::{ChoiceRecord, Composing, Ending, Invoke, Lines, MarkerSeen, Target};
-use crate::lifecycle::{Finished, Lifecycle, Pending};
+use crate::lifecycle::{Finished, Lifecycle, Pending, drop_waiting};
 use crate::paths::Paths;
 use crate::vision_tries::VisionTries;
 use crate::workers::{Next, Restarts};
@@ -645,12 +645,7 @@ impl App {
             let trying = r.vision_down.take().and_then(|d| d.trying);
             let a11y = r.a11y.clone();
             drop(r);
-            // The hook is gone. What it sent and wasn't handled yet belongs
-            // to the engine just stopped, not to the next start's.
-            let dropped = self.hook_rx.try_iter().count();
-            if dropped > 0 {
-                tracing::debug!(dropped, "key presses from the stopped hook");
-            }
+            drop_waiting(&self.hook_rx);
             // Its capture threads take up to a second to end, which the main
             // thread shouldn't wait for. Its loop holds the accessibility
             // provider until then, so a start right after this runs beside

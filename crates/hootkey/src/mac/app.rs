@@ -93,7 +93,7 @@ use crate::config::{self, Settings};
 use crate::displays::starts_again;
 use crate::exits::{self, RunFile};
 use crate::invokes::{ChoiceRecord, Composing, Ending, Invoke, Lines, MarkerSeen, Target};
-use crate::lifecycle::{Finished, Lifecycle, Pending};
+use crate::lifecycle::{Finished, Lifecycle, Pending, drop_waiting};
 use crate::paths::Paths;
 use crate::workers::{Next, Restarts};
 use crate::{instance, logging, vision};
@@ -731,6 +731,7 @@ impl App {
         self.show_camera();
         // The panels and the tap go with the engine.
         drop(r.engine);
+        drop_waiting(&self.hook_rx);
         drop(r.measure);
         // Its capture threads take up to a second to end. Its loop holds the
         // provider until then, so one being ended lasts that long too.
