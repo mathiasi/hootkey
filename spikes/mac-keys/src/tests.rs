@@ -661,7 +661,7 @@ fn inject(count: usize) -> Result<(), String> {
         start.elapsed().as_secs_f64()
     );
     // The control: the same with the grab over.
-    running.shared.grabbed.store(false, Ordering::Release);
+    running.shared.grabbed.end();
     let control = 20;
     if ui::on_main(ui::text_has_keyboard)? {
         press(control);

@@ -13,7 +13,7 @@ use known_folders::{KnownFolder, get_known_folder_path};
 use thiserror::Error;
 
 use crate::calibration::{Check, calibrated_monitors};
-use crate::camera::{CameraError, CameraInfo, pick_camera};
+use crate::camera::{CameraError, CameraInfo, NoCamera, camera_now, pick_camera};
 use crate::files::{ModelFiles, NotFound, search_dirs};
 use crate::follow::ByPoints;
 use crate::source::{Gaze, GazeConfig, ModelError, Platform, Timing, check_file};
@@ -59,25 +59,26 @@ pub fn start(config: GazeConfig) -> Result<Gaze, StartError> {
     )?)
 }
 
-/// The calibration file against the camera `config` names and these
-/// monitors, for asking the user to calibrate again when either changed
+/// The calibration file against the camera gaze would read for `config` and
+/// these monitors, for asking the user to calibrate again when either changed
 /// (M4, "Calibration"). Without a file it does nothing more. Else it lists
 /// the cameras, opening none, on a thread of its own for COM; with the
-/// camera unplugged, only the monitors are compared. A list that fails is
+/// camera unplugged, only the monitors are compared, unless `config` leaves
+/// the pick to Hootkey and it would pick another (D-rfmhg). A list that fails is
 /// [`Check::Unchecked`], not an unplugged camera. It waits for that list,
 /// so call it off the app's main thread.
 pub fn check(config: &GazeConfig, monitors: &[Monitor]) -> Check {
     check_file::<WinPlatform>(
         config,
         || calibrated_monitors(monitors, |m| monitor_device(&m.name)),
-        || {
+        |calibrated| {
             std::thread::scope(|s| {
                 std::thread::Builder::new()
                     .name("gaze-check".into())
                     .spawn_scoped(s, || {
                         let _com = Com::init().map_err(|e| e.to_string())?;
                         let cameras = camera::cameras().map_err(|e| e.to_string())?;
-                        Ok(pick_camera(&cameras, &config.camera).map(|c| c.id.clone()))
+                        Ok(camera_now(&cameras, &config.camera, calibrated))
                     })
                     .map_err(|e| e.to_string())?
                     .join()
@@ -111,9 +112,12 @@ impl Platform for WinPlatform {
     type Camera = MfCamera;
     type Reader = ByPoints<OrtModels>;
 
-    fn camera(&mut self, choice: &str) -> Result<Option<CameraInfo>, CameraError> {
-        self.com()?;
-        Ok(pick_camera(&camera::cameras()?, choice).cloned())
+    fn camera(&mut self, choice: &str, calibrated: Option<&str>) -> Result<CameraInfo, NoCamera> {
+        self.com().map_err(NoCamera::Unlisted)?;
+        let cameras = camera::cameras().map_err(NoCamera::Unlisted)?;
+        pick_camera(&cameras, choice, calibrated)
+            .cloned()
+            .map_err(NoCamera::NotThere)
     }
 
     fn open(&mut self, camera: &CameraInfo) -> Result<MfCamera, CameraError> {
@@ -147,7 +151,7 @@ mod tests {
     /// camera, so it runs only with the user's OK:
     /// `cargo test --release -p hootkey-gaze live -- --ignored --nocapture`,
     /// with `HOOTKEY_MODELS` set to the models' folder, and
-    /// `HOOTKEY_CAMERA` to pick a camera other than the C920.
+    /// `HOOTKEY_CAMERA` to pick another camera than "auto" does.
     #[test]
     #[ignore = "opens the camera: run it only with the user's OK"]
     fn the_live_camera_reads_and_the_models_find_the_face() {
@@ -156,9 +160,11 @@ mod tests {
             .unwrap_or_else(|_| GazeConfig::DEFAULT_CAMERA.to_owned());
         let mut p = WinPlatform::new(ModelFiles::in_dir(Path::new(&dir)));
         let cameras = camera::cameras().expect("the cameras are listed");
-        let names: Vec<&str> = cameras.iter().map(|c| c.name.as_str()).collect();
+        let names: Vec<&str> = cameras.iter().map(|(_, c)| c.name.as_str()).collect();
         println!("cameras: {names:?}");
-        let info = pick_camera(&cameras, &choice).expect("the camera").clone();
+        let info = pick_camera(&cameras, &choice, None)
+            .expect("the camera")
+            .clone();
         let mut models = OrtModels::load(&p.files).expect("the models load");
         let opened = Instant::now();
         let mut cam = p.open(&info).expect("the camera opens");

@@ -17,12 +17,25 @@
 //! the sample's locked buffer, and unlocked and released right after.
 //! Nothing is copied out.
 
-#![allow(unsafe_code, reason = "Media Foundation's COM calls")]
+#![allow(
+    unsafe_code,
+    reason = "Media Foundation's COM calls, and the device properties' calls"
+)]
 
 use std::marker::PhantomData;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use windows::Win32::Devices::DeviceAndDriverInstallation::{
+    CM_Get_DevNode_PropertyW, CM_Get_Device_Interface_PropertyW, CM_LOCATE_DEVNODE_NORMAL,
+    CM_Locate_DevNodeW, CONFIGRET, CR_SUCCESS,
+};
+use windows::Win32::Devices::Properties::{
+    DEVPKEY_Device_InLocalMachineContainer, DEVPKEY_Device_InstanceId,
+    DEVPKEY_Device_PhysicalDeviceLocation, DEVPROP_TYPE_BINARY, DEVPROP_TYPE_BOOLEAN,
+    DEVPROP_TYPE_STRING, DEVPROPTYPE,
+};
+use windows::Win32::Foundation::DEVPROPKEY;
 use windows::Win32::Media::MediaFoundation::{
     IMFActivate, IMFMediaEvent, IMFMediaSource, IMFMediaType, IMFSample, IMFSourceReader,
     IMFSourceReaderCallback, IMFSourceReaderCallback_Impl, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
@@ -36,11 +49,13 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
-use windows::core::{GUID, HRESULT, PWSTR};
+use windows::core::{GUID, HRESULT, HSTRING, PCWSTR, PWSTR};
 use windows_core::{Ref, implement};
 
 use super::mf::MediaFoundation;
-use crate::camera::{Camera, CameraError, CameraInfo, Format, Mailbox, Waited, Wake, pick_format};
+use crate::camera::{
+    Camera, CameraError, CameraInfo, Format, Mailbox, Place, Waited, Wake, pick_format,
+};
 use crate::frame::{Frame, PixelFormat};
 
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
@@ -198,9 +213,94 @@ fn devices() -> Result<Vec<(IMFActivate, CameraInfo)>, CameraError> {
     Ok(out)
 }
 
-/// The cameras listed now.
-pub fn cameras() -> Result<Vec<CameraInfo>, CameraError> {
-    Ok(devices()?.into_iter().map(|(_, info)| info).collect())
+/// The cameras listed now, and where each sits. Opens none.
+pub fn cameras() -> Result<Vec<(Place, CameraInfo)>, CameraError> {
+    Ok(devices()?
+        .into_iter()
+        .map(|(_, info)| (place(&info.id), info))
+        .collect())
+}
+
+/// Where the camera with this ID sits (D-rfmhg).
+fn place(id: &str) -> Place {
+    let (in_computer, pld) = place_facts(id);
+    Place::of(id, in_computer, pld.as_deref())
+}
+
+/// Whether Windows counts the camera as part of the computer, and its
+/// `_PLD`. None for what Windows doesn't say, and for a call that fails.
+fn place_facts(id: &str) -> (Option<bool>, Option<Vec<u8>>) {
+    let device = device(id);
+    let read = |key, kind| device.and_then(|d| device_property(d, key, kind));
+    let in_computer = read(
+        &DEVPKEY_Device_InLocalMachineContainer,
+        DEVPROP_TYPE_BOOLEAN,
+    )
+    .and_then(|v| v.first().map(|b| *b != 0));
+    let pld = read(&DEVPKEY_Device_PhysicalDeviceLocation, DEVPROP_TYPE_BINARY);
+    (in_computer, pld)
+}
+
+/// The device behind a camera's ID, which names one of its interfaces.
+fn device(id: &str) -> Option<u32> {
+    let id = HSTRING::from(id);
+    let instance = property(DEVPROP_TYPE_STRING, |kind, buffer, size| {
+        // SAFETY: `property` gives a buffer of `size` bytes, both valid for
+        // the call, and the ID is null-terminated.
+        unsafe {
+            CM_Get_Device_Interface_PropertyW(
+                &id,
+                &DEVPKEY_Device_InstanceId,
+                kind,
+                Some(buffer),
+                size,
+                0,
+            )
+        }
+    })?;
+    let mut instance: Vec<u16> = instance
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| u16::from_le_bytes(*b))
+        .collect();
+    // It comes with its null; one more does no harm.
+    instance.push(0);
+    let mut device = 0;
+    // SAFETY: an out-pointer to a u32, and a null-terminated string.
+    let r = unsafe {
+        CM_Locate_DevNodeW(
+            &mut device,
+            PCWSTR(instance.as_ptr()),
+            CM_LOCATE_DEVNODE_NORMAL,
+        )
+    };
+    (r == CR_SUCCESS).then_some(device)
+}
+
+fn device_property(device: u32, key: &DEVPROPKEY, kind: DEVPROPTYPE) -> Option<Vec<u8>> {
+    property(kind, |kind, buffer, size| {
+        // SAFETY: `property` gives a buffer of `size` bytes, both valid for
+        // the call.
+        unsafe { CM_Get_DevNode_PropertyW(device, key, kind, Some(buffer), size, 0) }
+    })
+}
+
+/// The bytes `call` leaves, if it succeeds and they are of the type `want`.
+/// The longest value read here is a device's instance ID, at most 200 UTF-16
+/// units and a null.
+fn property(
+    want: DEVPROPTYPE,
+    call: impl FnOnce(*mut DEVPROPTYPE, *mut u8, *mut u32) -> CONFIGRET,
+) -> Option<Vec<u8>> {
+    let mut kind = DEVPROPTYPE::default();
+    let mut buffer = [0u8; 512];
+    let mut size = buffer.len() as u32;
+    let r = call(&mut kind, buffer.as_mut_ptr(), &mut size);
+    if r != CR_SUCCESS || kind != want {
+        return None;
+    }
+    buffer.get(..size as usize).map(<[u8]>::to_vec)
 }
 
 fn pixels(subtype: &GUID) -> Option<PixelFormat> {
@@ -453,7 +553,7 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
-    use crate::camera::pick_camera;
+    use crate::camera::{AUTO, pick_camera};
 
     fn wake_in(waker: Arc<dyn Wake>, after: Duration) -> JoinHandle<()> {
         std::thread::spawn(move || {
@@ -472,6 +572,30 @@ mod tests {
         {}
     }
 
+    /// What this computer has, and what "auto" would calibrate with. Opens
+    /// no camera: `cargo test -p hootkey-gaze cameras_here -- --ignored
+    /// --nocapture`.
+    #[test]
+    #[ignore = "prints what this computer has"]
+    fn the_cameras_here_and_where_they_sit() {
+        let _com = Com::init().expect("COM");
+        let listed = cameras().expect("the cameras are listed");
+        for (place, c) in &listed {
+            let (in_computer, pld) = place_facts(&c.id);
+            println!("{place:?}: {} ({})", c.name, c.id);
+            println!("  in the computer: {in_computer:?}, _PLD: {pld:?}");
+        }
+        println!("auto: {:?}", pick_camera(&listed, AUTO, None));
+    }
+
+    #[test]
+    fn a_device_windows_doesnt_know_has_no_place_of_its_own() {
+        let id = r"\\?\usb#vid_0000&pid_0000#none#{e5323777-f976-4f5b-9b55-b94699c46e44}\global";
+        assert_eq!(device(id), None);
+        assert_eq!(place_facts(id), (None, None));
+        assert_eq!(place(id), Place::BuiltIn);
+    }
+
     /// The asynchronous reader, live (D-071): 25 frames; then, 5 times, a
     /// wake 50 ms after a frame ends the wait for the next, and the frame
     /// asked for comes to the read after; then the camera closes with a
@@ -479,14 +603,16 @@ mod tests {
     /// frame leaves memory. Opens the camera, so it runs only with the
     /// user's OK:
     /// `cargo test --release -p hootkey-gaze live_async -- --ignored --nocapture`,
-    /// with `HOOTKEY_CAMERA` to pick a camera other than the C920.
+    /// with `HOOTKEY_CAMERA` to pick another camera than "auto" does.
     #[test]
     #[ignore = "opens the camera: run it only with the user's OK"]
     fn live_async_reads_and_a_wake_ends_a_read() {
         let _com = Com::init().expect("COM");
-        let choice = std::env::var("HOOTKEY_CAMERA").unwrap_or_else(|_| "C920".into());
+        let choice = std::env::var("HOOTKEY_CAMERA").unwrap_or_else(|_| AUTO.into());
         let listed = cameras().expect("the cameras are listed");
-        let info = pick_camera(&listed, &choice).expect("the camera").clone();
+        let info = pick_camera(&listed, &choice, None)
+            .expect("the camera")
+            .clone();
         let opened = Instant::now();
         let mut cam = MfCamera::open(&info).expect("the camera opens");
         let open_ms = opened.elapsed().as_millis();

@@ -15,10 +15,20 @@ use std::sync::mpsc::Receiver;
 
 use hootkey_core::Timestamp;
 use hootkey_engine::{Engine, EngineError, Outcome};
-use hootkey_input::KeyboardGrab;
+use hootkey_input::{HookEvent, KeyboardGrab};
 use hootkey_overlay::{OverlayRenderer, Presented};
 
 use crate::invokes::{Composing, Ended, Ending, Invoke, InvokeRecord, MarkerSeen, Target};
+
+/// Once the engine and its hook are gone: what the hook sent and wasn't
+/// handled yet belongs to that engine, not to the next start's, which would
+/// show hints for its hotkey without the keyboard grabbed.
+pub fn drop_waiting(events: &Receiver<HookEvent>) {
+    let dropped = events.try_iter().count();
+    if dropped > 0 {
+        tracing::debug!(dropped, "key presses from the stopped hook");
+    }
+}
 
 /// An invoke whose hints are up, as it was at its hotkey.
 #[derive(Debug)]
@@ -300,6 +310,23 @@ mod tests {
         fn outcomes(&self) -> Vec<Ending> {
             self.lines.iter().map(|r| r.outcome).collect()
         }
+    }
+
+    #[test]
+    fn what_a_stopped_hook_sent_never_reaches_the_next_engine() {
+        let mut app = app(3);
+        let key = |k| {
+            app.keyboard.press(k, Modifiers::NONE);
+        };
+        key(PhysicalKey::CapsLock);
+        key(PhysicalKey::KeyA);
+        drop_waiting(&app.events);
+        // The next hook sends on the same channel.
+        app.press(PhysicalKey::KeyA);
+        assert!(!app.engine.is_showing());
+        app.press(PhysicalKey::CapsLock);
+        assert!(app.engine.is_showing());
+        assert_eq!(app.hotkeys, 1);
     }
 
     #[test]

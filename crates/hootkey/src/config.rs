@@ -32,7 +32,8 @@ macro_rules! by_platform {
     };
     (modifiers_help) => {
         "# The modifier held on a label's last key: \"Shift\", \"Ctrl\", \"Option\", \"Cmd\",\n\
-         # or \"\" to turn the action off."
+         # or \"\" to turn the action off. If two have the same one, only one\n\
+         # works: a right click before a double click, and either before a move."
     };
     (alt) => {
         "Option"
@@ -65,7 +66,8 @@ macro_rules! by_platform {
     };
     (modifiers_help) => {
         "# The modifier held on a label's last key: \"Shift\", \"Ctrl\", \"Alt\", \"Win\",\n\
-         # or \"\" to turn the action off."
+         # or \"\" to turn the action off. If two have the same one, only one\n\
+         # works: a right click before a double click, and either before a move."
     };
     (alt) => {
         "Alt"
@@ -79,8 +81,11 @@ macro_rules! by_platform {
 # saved. The tray menu's "Camera" switches this and writes it here.
 gaze = "off"
 
-# Which camera: a part of its name, as Windows lists it, or its device ID.
-camera = "C920"
+# Which camera: "auto" lets Hootkey pick it as you calibrate, an external
+# webcam before the computer's own, and then keeps to that one until you
+# calibrate again. For another, a part of its name, as Windows lists it, or
+# its device ID.
+camera = "auto"
 "##
     };
 }
@@ -94,7 +99,10 @@ pub const DEFAULT_FILE: &str = concat!(
     r##"
 # The label keys, by position: "Semicolon" is the key right of L on any
 # layout (Æ on a Danish keyboard). The first keys go to the elements nearest
-# the cursor.
+# the cursor. A label has up to four keys, so 4 label keys make 256 labels, 5
+# make 625 and 6 make 1296. With more than that to click, some get none. The
+# monitor you face, with the camera on, or else the cursor's is labelled
+# before the others, and on each the elements nearest the cursor first.
 alphabet = ["KeyA", "KeyS", "KeyD", "KeyF", "KeyJ", "KeyK", "KeyL", "Semicolon", "KeyG", "KeyH"]
 
 # How long an invoke may wait, in ms, for a walk of the window in front
@@ -318,7 +326,7 @@ pub struct Settings {
     )]
     pub gaze: bool,
     /// Which camera gaze reads: a part of its name, or its device ID, or
-    /// on the Mac "built-in".
+    /// "auto" on Windows and "built-in" on the Mac.
     #[cfg_attr(
         not(any(windows, target_os = "macos")),
         allow(dead_code, reason = "only Windows and the Mac read a camera")
@@ -328,10 +336,12 @@ pub struct Settings {
     pub log: String,
 }
 
-/// The camera M4 was planned with on Windows: `hootkey_gaze::GazeConfig`'s
-/// default, which this crate can't name everywhere.
+/// Hootkey picks it (D-rfmhg): `hootkey_gaze::GazeConfig`'s default, which
+/// this crate can't name everywhere. Until then it was "C920", which configs
+/// written by an older Hootkey still say; hootkey-gaze reads that as "auto",
+/// with a C920 first.
 #[cfg(not(target_os = "macos"))]
-pub const DEFAULT_CAMERA: &str = "C920";
+pub const DEFAULT_CAMERA: &str = "auto";
 /// The Mac's own camera, `hootkey_gaze::mac::BUILT_IN`: every Mac but the
 /// mini, Studio and Pro has one.
 #[cfg(target_os = "macos")]
@@ -494,8 +504,29 @@ fn in_range(v: f32, lo: f32, hi: f32) -> Result<f32, String> {
     }
 }
 
+/// Turns off each action whose modifier an action before it has, as
+/// [`Actions::pick`] would never do it, and notes which.
+fn one_action_each(notes: &mut Vec<String>, actions: &mut Actions) {
+    let mut taken: Vec<(ActionModifier, &str)> = Vec::new();
+    for (name, modifier) in [
+        ("actions.right_click", &mut actions.right_click),
+        ("actions.double_click", &mut actions.double_click),
+        ("actions.move_only", &mut actions.move_only),
+    ] {
+        let Some(m) = *modifier else {
+            continue;
+        };
+        if let Some((_, first)) = taken.iter().find(|(t, _)| *t == m) {
+            notes.push(format!("{name}: {first} has the same key, so this is off"));
+            *modifier = None;
+        } else {
+            taken.push((m, name));
+        }
+    }
+}
+
 /// The settings for `file`, and a note for every value that was bad and
-/// replaced by its default.
+/// replaced by its default, or turned off.
 pub fn resolve(file: &File) -> (Settings, Vec<String>) {
     let d = File::default();
     let mut notes = Vec::new();
@@ -517,7 +548,7 @@ pub fn resolve(file: &File) -> (Settings, Vec<String>) {
 
     let ad = Actions::default();
     let a = &file.actions;
-    let actions = Actions {
+    let mut actions = Actions {
         right_click: or_default(
             n,
             "actions.right_click",
@@ -538,6 +569,7 @@ pub fn resolve(file: &File) -> (Settings, Vec<String>) {
         ),
         restore_cursor: a.restore_cursor,
     };
+    one_action_each(n, &mut actions);
 
     let (f, ds) = (&file.style, &d.style);
     let colour = |n: &mut Vec<String>, what: &str, s: &str, default: &str| {
@@ -1843,6 +1875,41 @@ shadow = "#00000066"
             assert_eq!(problems.len(), 1, "{problems:?}");
         }
         assert_eq!(parse("").0.engine.alphabet, DEFAULT_ALPHABET.to_vec());
+    }
+
+    #[test]
+    fn an_action_with_a_key_that_another_has_is_off_and_noted() {
+        use ActionModifier::{Alt, Shift};
+        let off = |name: &str, first: &str| {
+            format!("actions.{name}: actions.{first} has the same key, so this is off")
+        };
+        for (text, actions, noted) in [
+            // Right click has Shift by default.
+            (
+                "double_click = \"Shift\"",
+                (Some(Shift), None, Some(Alt)),
+                vec![off("double_click", "right_click")],
+            ),
+            (
+                "right_click = \"Alt\"\ndouble_click = \"option\"",
+                (Some(Alt), None, None),
+                vec![
+                    off("double_click", "right_click"),
+                    off("move_only", "right_click"),
+                ],
+            ),
+            // Actions that are off share nothing.
+            (
+                "right_click = \"\"\ndouble_click = \"\"",
+                (None, None, Some(Alt)),
+                vec![],
+            ),
+        ] {
+            let (settings, notes) = parse(&format!("[actions]\n{text}\n"));
+            let a = settings.engine.actions;
+            assert_eq!((a.right_click, a.double_click, a.move_only), actions);
+            assert_eq!(notes, noted, "{text}");
+        }
     }
 
     #[test]

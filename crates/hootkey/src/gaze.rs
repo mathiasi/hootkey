@@ -5,7 +5,8 @@
 //! gaze thread and checks `gaze.json` in its own way; the rest is here.
 //!
 //! While gaze is on, a calibration is asked for when there is none, or
-//! when the camera or the monitors changed since. While it is off, nothing
+//! when the camera or the monitors changed since; on Windows with `camera =
+//! "auto"`, also when its camera is gone and another is there (D-rfmhg). While it is off, nothing
 //! is asked.
 //!
 //! With one monitor, as when a laptop leaves the desk, there is nothing to
@@ -14,6 +15,11 @@
 //! no calibration is asked for, as none can be made. The calibration item
 //! is greyed, and says that it needs two too. Back at the desk, the old one
 //! fits again.
+//!
+//! A gaze thread that panicked is started again by the app
+//! ([`crate::workers`]). Until then the camera's item says that it stopped,
+//! and while it waits for its next start the owl's dot does too
+//! ([`stopped_ask`]).
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -27,8 +33,17 @@ use hootkey_gaze::{Change, Check, GazeRead, GazeStatus, MONITOR, monitor_names};
 /// The ask when gaze is on without a calibration.
 pub const CALIBRATE_FIRST: &str = "calibrate the camera to use it";
 
+/// The ask when the calibration's camera isn't plugged in, and Hootkey would
+/// calibrate with another one (D-rfmhg). That may be the same webcam in
+/// another USB port, where Windows can give it a new ID.
+pub const CAMERA_GONE: &str = "plug the camera in where it was, or calibrate again";
+
 /// The calibration item's words.
 pub const CALIBRATE: &str = "Calibrate camera";
+
+/// For the owl's dot, while a gaze thread that panicked again waits for its
+/// next start. A reload starts it at once.
+pub const STOPPED: &str = "\"Camera\" stopped working; \"Reload config\" starts it again";
 
 /// Exactly one monitor: gaze has nothing to choose between. None, as while
 /// hints are paused, isn't one: nothing is known.
@@ -37,10 +52,11 @@ pub fn one_monitor(monitors: &[Monitor]) -> bool {
 }
 
 /// What gaze is doing, after "Camera: ". `read` is None when the gaze
-/// thread couldn't start.
+/// thread couldn't start, and `panicked` says that it ended by itself.
 pub fn camera_state(
     on: bool,
     calibrating: bool,
+    panicked: bool,
     read: Option<&GazeRead>,
     monitors: &[Monitor],
 ) -> String {
@@ -52,6 +68,9 @@ pub fn camera_state(
     }
     if one_monitor(monitors) {
         return format!("needs two {MONITOR}s");
+    }
+    if panicked {
+        return "stopped, will start again".into();
     }
     let Some(read) = read else {
         return "can't start".into();
@@ -83,6 +102,7 @@ fn monitor_name(id: MonitorId, monitors: &[Monitor]) -> String {
 pub fn ask_again(check: &Check) -> Option<String> {
     let why = match check {
         Check::Missing | Check::Fits | Check::Unchecked(_) => return None,
+        Check::Changed(Change::CameraGone) => return Some(CAMERA_GONE.into()),
         Check::Changed(Change::Monitors) => &format!("the {MONITOR}s changed"),
         Check::Changed(Change::Camera) => "it's another camera",
         Check::Unusable(_) => "gaze.json can't be used",
@@ -90,20 +110,50 @@ pub fn ask_again(check: &Check) -> Option<String> {
     Some(format!("calibrate the camera again: {why}"))
 }
 
+/// The check, while it still asks for anything. A camera that was gone asks
+/// only while gaze is lost: it may be back before the check runs again, as
+/// when a dock's monitors come up before its webcam.
+fn standing(check: Option<&Check>, gaze: Option<GazeStatus>) -> Option<&Check> {
+    let gone = Check::Changed(Change::CameraGone);
+    check.filter(|c| **c != gone || gaze == Some(GazeStatus::Lost))
+}
+
 /// The ask for a calibration: only while gaze is on, with more than one
-/// monitor, and once the calibration was checked.
-pub fn calibration_ask(on: bool, monitors: &[Monitor], check: Option<&Check>) -> Option<String> {
-    match check.filter(|_| on && !one_monitor(monitors))? {
+/// monitor, and once the calibration was checked. `gaze` is what the gaze
+/// thread is doing, None if it doesn't run.
+pub fn calibration_ask(
+    on: bool,
+    monitors: &[Monitor],
+    check: Option<&Check>,
+    gaze: Option<GazeStatus>,
+) -> Option<String> {
+    match standing(check, gaze).filter(|_| on && !one_monitor(monitors))? {
         Check::Missing => Some(CALIBRATE_FIRST.into()),
         c => ask_again(c),
     }
 }
 
+/// The ask while a gaze thread that panicked again `waits` for its next
+/// start: only while gaze is on, with more than one monitor. None is known
+/// while the hints don't run, and nothing reads gaze then.
+pub fn stopped_ask(on: bool, waits: bool, monitors: &[Monitor]) -> Option<&'static str> {
+    (on && waits && monitors.len() > 1).then_some(STOPPED)
+}
+
 /// The calibration item says "again": gaze is on, with more than one
 /// monitor, and the camera or the monitors changed since, or the file
 /// can't be used.
-pub fn asks_again(on: bool, monitors: &[Monitor], check: Option<&Check>) -> bool {
-    on && !one_monitor(monitors) && matches!(check, Some(Check::Changed(_) | Check::Unusable(_)))
+pub fn asks_again(
+    on: bool,
+    monitors: &[Monitor],
+    check: Option<&Check>,
+    gaze: Option<GazeStatus>,
+) -> bool {
+    on && !one_monitor(monitors)
+        && matches!(
+            standing(check, gaze),
+            Some(Check::Changed(_) | Check::Unusable(_))
+        )
 }
 
 /// Whether the hints pause gaze: they are paused, or can't run, as after a
@@ -148,12 +198,24 @@ pub fn log_check(check: &Check) {
     }
 }
 
-/// The check found a file it couldn't use, but gaze reads the camera with
-/// it: the file could only not be read just then, so the ask may be out of
-/// date.
+/// The check's answer may be out of date, so it runs again:
+/// - It asks for a calibration, but gaze reads the camera with the one there
+///   is: the file could only not be read just then, or the camera is back, or
+///   on the USB port it had.
+/// - The camera is lost: with `camera = "auto"` on Windows, whether there is
+///   another one decides the ask, and that can change meanwhile.
 pub fn check_again(check: Option<&Check>, gaze: Option<GazeStatus>) -> bool {
-    matches!(check, Some(Check::Unusable(_)))
-        && matches!(gaze, Some(GazeStatus::NoFace | GazeStatus::Tracking))
+    match gaze {
+        Some(GazeStatus::NoFace | GazeStatus::Tracking) => matches!(
+            check,
+            Some(Check::Missing | Check::Changed(_) | Check::Unusable(_))
+        ),
+        Some(GazeStatus::Lost) => matches!(
+            check,
+            Some(Check::Fits | Check::Unchecked(_) | Check::Changed(Change::CameraGone))
+        ),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -162,7 +224,7 @@ mod tests {
     // from `MONITOR`.
     #[test]
     fn the_mac_says_display_and_windows_monitor() {
-        let words = camera_state(true, false, None, &desk()[..1]);
+        let words = camera_state(true, false, false, None, &desk()[..1]);
         let item = calibrate_words(false, &desk()[..1]);
         if cfg!(target_os = "macos") {
             assert_eq!(words, "needs two displays");
@@ -215,8 +277,9 @@ mod tests {
     #[test]
     fn the_camera_item_says_what_gaze_is_doing() {
         let desk = desk();
-        let state =
-            |on, calibrating, r: Option<GazeRead>| camera_state(on, calibrating, r.as_ref(), &desk);
+        let state = |on, calibrating, r: Option<GazeRead>| {
+            camera_state(on, calibrating, false, r.as_ref(), &desk)
+        };
         let tracking = |m, usable| {
             let newest = if usable {
                 Newest::Usable(estimate(m))
@@ -257,11 +320,45 @@ mod tests {
         let alone = &desk[..1];
         let paused = read(GazeStatus::Paused, Newest::None);
         let needs = format!("needs two {MONITOR}s");
-        assert_eq!(camera_state(true, false, Some(&paused), alone), needs);
-        assert_eq!(camera_state(true, false, None, alone), needs);
-        assert_eq!(camera_state(false, false, Some(&paused), alone), "off");
+        let state = |on, r, monitors| camera_state(on, false, false, r, monitors);
+        assert_eq!(state(true, Some(&paused), alone), needs);
+        assert_eq!(state(true, None, alone), needs);
+        assert_eq!(state(false, Some(&paused), alone), "off");
         // None known, as with hints paused, isn't one.
-        assert_eq!(camera_state(true, false, Some(&paused), &[]), "paused");
+        assert_eq!(state(true, Some(&paused), &[]), "paused");
+    }
+
+    #[test]
+    fn the_camera_item_says_that_the_gaze_thread_stopped() {
+        let desk = desk();
+        // Whatever it was doing: only another thread does anything now.
+        for status in [
+            GazeStatus::Starting,
+            GazeStatus::Paused,
+            GazeStatus::Uncalibrated,
+            GazeStatus::Lost,
+        ] {
+            let read = read(status, Newest::None);
+            let state = |on, calibrating, monitors| {
+                camera_state(on, calibrating, true, Some(&read), monitors)
+            };
+            assert_eq!(state(true, false, &desk), "stopped, will start again");
+            assert_eq!(state(false, false, &desk), "off");
+            assert_eq!(state(true, true, &desk), "calibrating");
+            let needs = format!("needs two {MONITOR}s");
+            assert_eq!(state(true, false, &desk[..1]), needs);
+        }
+    }
+
+    #[test]
+    fn the_dot_says_so_only_while_a_gaze_thread_that_is_wanted_waits() {
+        let desk = desk();
+        assert_eq!(stopped_ask(true, true, &desk), Some(STOPPED));
+        assert_eq!(stopped_ask(true, false, &desk), None);
+        assert_eq!(stopped_ask(false, true, &desk), None);
+        assert_eq!(stopped_ask(true, true, &desk[..1]), None);
+        // The hints are paused, at the desk or away from it.
+        assert_eq!(stopped_ask(true, true, &[]), None);
     }
 
     #[test]
@@ -279,6 +376,10 @@ mod tests {
             ask_again(&Check::Changed(Change::Camera)).as_deref(),
             Some("calibrate the camera again: it's another camera")
         );
+        assert_eq!(
+            ask_again(&Check::Changed(Change::CameraGone)).as_deref(),
+            Some(CAMERA_GONE)
+        );
         let unusable = ask_again(&Check::Unusable("version 2".into())).unwrap();
         assert!(unusable.ends_with("gaze.json can't be used"));
     }
@@ -286,8 +387,9 @@ mod tests {
     #[test]
     fn a_calibration_is_asked_for_only_while_gaze_is_on() {
         let desk = desk();
-        let ask = |on, check| calibration_ask(on, &desk, check);
-        let again = |on, check| asks_again(on, &desk, check);
+        let tracking = Some(GazeStatus::Tracking);
+        let ask = |on, check| calibration_ask(on, &desk, check, tracking);
+        let again = |on, check| asks_again(on, &desk, check, tracking);
         let changed = Check::Changed(Change::Monitors);
         for check in [None, Some(&Check::Missing), Some(&changed)] {
             assert_eq!(ask(false, check), None);
@@ -320,8 +422,8 @@ mod tests {
         let alone = &desk[..1];
         let changed = Check::Changed(Change::Monitors);
         for check in [Check::Missing, changed, Check::Unusable("v2".into())] {
-            assert_eq!(calibration_ask(true, alone, Some(&check)), None);
-            assert!(!asks_again(true, alone, Some(&check)));
+            assert_eq!(calibration_ask(true, alone, Some(&check), None), None);
+            assert!(!asks_again(true, alone, Some(&check), None));
         }
         assert!(!can_calibrate(true, false, alone));
         assert!(can_calibrate(true, false, &desk));
@@ -329,7 +431,7 @@ mod tests {
         assert!(!can_calibrate(true, true, &desk), "the dots are up");
         // Back at the desk, it asks as before.
         assert_eq!(
-            calibration_ask(true, &desk, Some(&Check::Missing)).as_deref(),
+            calibration_ask(true, &desk, Some(&Check::Missing), None).as_deref(),
             Some(CALIBRATE_FIRST)
         );
     }
@@ -362,12 +464,15 @@ mod tests {
     }
 
     #[test]
-    fn an_unusable_file_is_checked_again_once_gaze_works_with_it() {
+    fn a_file_that_asks_for_a_calibration_is_checked_again_once_gaze_works_with_it() {
         let unusable = Check::Unusable("in use by another process".into());
+        let changed = [Change::Camera, Change::Monitors].map(Check::Changed);
+        let unchecked = Check::Unchecked("no list of cameras".into());
         for status in [GazeStatus::NoFace, GazeStatus::Tracking] {
-            assert!(check_again(Some(&unusable), Some(status)), "{status:?}");
-            let changed = Check::Changed(Change::Monitors);
-            for check in [None, Some(&Check::Fits), Some(&changed)] {
+            for check in [&unusable, &changed[0], &changed[1], &Check::Missing] {
+                assert!(check_again(Some(check), Some(status)), "{check:?}");
+            }
+            for check in [None, Some(&Check::Fits), Some(&unchecked)] {
                 assert!(!check_again(check, Some(status)), "{check:?}");
             }
         }
@@ -381,6 +486,54 @@ mod tests {
             Some(GazeStatus::Lost),
         ] {
             assert!(!check_again(Some(&unusable), status), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn a_camera_that_is_gone_asks_only_while_gaze_is_lost() {
+        let desk = desk();
+        let gone = Check::Changed(Change::CameraGone);
+        let ask = |on, monitors, gaze| calibration_ask(on, monitors, Some(&gone), gaze);
+        let again = |gaze| asks_again(true, &desk, Some(&gone), gaze);
+        let lost = Some(GazeStatus::Lost);
+        assert_eq!(ask(true, &desk, lost).as_deref(), Some(CAMERA_GONE));
+        assert!(again(lost));
+        assert_eq!(ask(false, &desk, lost), None);
+        assert_eq!(ask(true, &desk[..1], lost), None);
+        // Back, or not looked for: the check is from before.
+        for gaze in [
+            None,
+            Some(GazeStatus::Off),
+            Some(GazeStatus::Starting),
+            Some(GazeStatus::Paused),
+            Some(GazeStatus::NoFace),
+            Some(GazeStatus::Tracking),
+        ] {
+            assert_eq!(ask(true, &desk, gaze), None, "{gaze:?}");
+            assert!(!again(gaze), "{gaze:?}");
+        }
+    }
+
+    #[test]
+    fn the_check_follows_a_camera_that_goes_and_comes_back() {
+        let gone = Check::Changed(Change::CameraGone);
+        // Lost: is there another? That can change either way.
+        for check in [
+            Check::Fits,
+            Check::Unchecked("no list".into()),
+            gone.clone(),
+        ] {
+            let lost = Some(GazeStatus::Lost);
+            assert!(check_again(Some(&check), lost), "{check:?}");
+        }
+        for check in [None, Some(&Check::Missing)] {
+            assert!(!check_again(check, Some(GazeStatus::Lost)), "{check:?}");
+        }
+        // Gaze reads it again: the ask is out of date.
+        for asked in [Check::Changed(Change::Camera), gone] {
+            for status in [GazeStatus::NoFace, GazeStatus::Tracking] {
+                assert!(check_again(Some(&asked), Some(status)), "{status:?}");
+            }
         }
     }
 }

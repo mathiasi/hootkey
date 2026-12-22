@@ -22,6 +22,8 @@ tracing.workspace = true
 known-folders.workspace = true
 ort.workspace = true
 windows = { workspace = true, features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Properties",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Media_MediaFoundation",
