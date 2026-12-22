@@ -694,8 +694,8 @@ impl App {
         if let Some(mut r) = self.running.take() {
             // Before the overlays, which wait for their graphics drivers: one
             // may hang, and with the hook gone the hotkey can't grab the
-            // keyboard meanwhile. The watchdog's handles go here too, as they
-            // reach the threads of both.
+            // keyboard meanwhile. The watchdog's handles go here too, as one
+            // reaches the overlays' threads.
             self.watched
                 .stop_keyboard(&mut r.engine.parts_mut().keyboard);
             let vision = r.vision.take();

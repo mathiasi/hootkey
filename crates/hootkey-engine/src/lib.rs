@@ -468,7 +468,8 @@ where
     }
 
     /// The backends, to change: calibration (M4's step 6) draws its dots
-    /// on the overlays and grabs the keyboard while no hints are up.
+    /// on the overlays and grabs the keyboard while no hints are up, and an
+    /// app that stops the hints stops the keyboard before the overlays go.
     pub fn parts_mut(&mut self) -> &mut Parts<A, I, O, K, G, L> {
         &mut self.parts
     }

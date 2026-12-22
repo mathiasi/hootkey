@@ -145,8 +145,8 @@ impl WinKeyboard {
 /// hook out. A key whose key-down was swallowed still has its key-up
 /// swallowed, as after any release.
 ///
-/// Drop it with the keyboard: once the hook's thread has ended, another
-/// thread may get its id.
+/// Drop it as soon as the keyboard has stopped, not later: once the hook's
+/// thread has ended, another thread may get its id.
 #[derive(Clone, Debug)]
 pub struct GrabRelease {
     grab: Arc<Grab>,
