@@ -270,6 +270,9 @@ pub struct InvokeStats {
     /// a click (D-064).
     pub marked: Timestamp,
     pub hints: usize,
+    /// Elements that got no hint, ranked after all of `hints`: the alphabet
+    /// has too few keys to label them ([`labels::capacity`]).
+    pub left_out: usize,
     /// Of `hints`, those on vision's boxes.
     pub vision_hints: usize,
     /// Vision's boxes before the merge, over every monitor.
@@ -278,7 +281,8 @@ pub struct InvokeStats {
     /// since they were read, and found in a window no longer on top there
     /// (D-079).
     pub vision_dropped: usize,
-    /// Of `vision_dropped`, those the merge would have made hints.
+    /// Of `vision_dropped`, those the merge would have made hints, whether
+    /// or not the alphabet had labels left for them.
     pub vision_dropped_hints: usize,
     /// What vision's refresh of the target did, if it had one.
     pub refresh: Option<Refresh>,
@@ -647,6 +651,7 @@ where
             shown: vision,
             marked: vision,
             hints: 0,
+            left_out: 0,
             vision_hints: 0,
             vision_boxes,
             vision_dropped: seen.iter().map(|v| v.dropped.len()).sum(),
@@ -666,9 +671,12 @@ where
             return Ok(Outcome::NothingToHint);
         }
 
-        // Best-ranked first, so they get the shortest labels.
+        // Best-ranked first, so they get the shortest labels, and the last
+        // get none when the alphabet is too short to label them all.
         let ranking = rank::rank(&found, &self.monitors, ranked.as_slice(), cursor);
-        let labels = labels::assign(ranking.len(), &self.config.alphabet)?;
+        let alphabet = &self.config.alphabet;
+        let labels = labels::assign(ranking.len().min(labels::capacity(alphabet)), alphabet)?;
+        let left_out = ranking.len() - labels.len();
         let mut shown_hints: Vec<ShownHint> = labels
             .into_iter()
             .zip(ranking)
@@ -734,6 +742,7 @@ where
         stats.shown = shown;
         stats.marked = marked;
         stats.hints = hints;
+        stats.left_out = left_out;
         stats.vision_hints = vision_hints;
         stats.vision_dropped_hints = dropped_hints();
         self.last_invoke = Some(stats);
@@ -746,6 +755,14 @@ where
             elapsed_us,
             "hints shown"
         );
+        if left_out > 0 {
+            tracing::info!(
+                left_out,
+                hints,
+                label_keys = self.config.alphabet.len(),
+                "too few label keys for every element: the last-ranked got no hint"
+            );
+        }
         Ok(Outcome::Shown { hints, target })
     }
 

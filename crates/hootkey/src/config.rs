@@ -94,7 +94,10 @@ pub const DEFAULT_FILE: &str = concat!(
     r##"
 # The label keys, by position: "Semicolon" is the key right of L on any
 # layout (Æ on a Danish keyboard). The first keys go to the elements nearest
-# the cursor.
+# the cursor. A label has up to four keys, so 4 label keys make 256 labels, 5
+# make 625 and 6 make 1296. With more than that to click, some get none. The
+# monitor you face, with the camera on, or else the cursor's is labelled
+# before the others, and on each the elements nearest the cursor first.
 alphabet = ["KeyA", "KeyS", "KeyD", "KeyF", "KeyJ", "KeyK", "KeyL", "Semicolon", "KeyG", "KeyH"]
 
 # How long an invoke may wait, in ms, for a walk of the window in front
