@@ -20,8 +20,8 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180,
-    DXGI_MODE_ROTATION_ROTATE270, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_ROTATE90,
+    DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
@@ -33,10 +33,10 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::core::{Error, Interface, Result};
 
-use hootkey_core::space::Image;
 use hootkey_core::{Monitor, Point, Rect};
 
 use crate::rects::Move;
+use crate::turn::{InMemory, Rotation, Unturned, bytes_of};
 
 #[cfg(test)]
 pub mod fake;
@@ -75,6 +75,8 @@ pub struct Output {
     pub adapter: IDXGIAdapter1,
     pub output: IDXGIOutput,
     pub spot: Spot,
+    /// How the monitor was turned then. Its duplication says how it is now.
+    pub rotation: Rotation,
     /// The adapter's, if it told: no other adapter has it at the same time.
     pub luid: Option<LUID>,
     /// What listed it.
@@ -116,6 +118,7 @@ pub fn outputs() -> Result<Vec<Output>> {
                     adapter: adapter.clone(),
                     output,
                     spot: Spot::listed(&desc),
+                    rotation: named(desc.Rotation),
                     luid,
                     factory: factory.clone(),
                 });
@@ -267,16 +270,20 @@ pub fn duplicate(output: &IDXGIOutput, device: &ID3D11Device) -> Result<IDXGIOut
     unsafe { output.DuplicateOutput(device) }
 }
 
-/// How far the monitor is turned, in degrees, as `dup` says it. Its images
-/// are always those of the monitor at 0, with the desktop turned in them. One
-/// that doesn't say counts as 0.
-pub fn rotation(dup: &IDXGIOutputDuplication) -> u32 {
+/// How far the monitor is turned, as `dup` says it, for as long as `dup`
+/// lasts.
+pub fn rotation(dup: &IDXGIOutputDuplication) -> Rotation {
     // SAFETY: plain query on a live duplication.
-    match unsafe { dup.GetDesc() }.Rotation {
-        DXGI_MODE_ROTATION_ROTATE90 => 90,
-        DXGI_MODE_ROTATION_ROTATE180 => 180,
-        DXGI_MODE_ROTATION_ROTATE270 => 270,
-        _ => 0,
+    named(unsafe { dup.GetDesc() }.Rotation)
+}
+
+/// Windows' name for a turn as ours. Unspecified counts as upright.
+fn named(rotation: DXGI_MODE_ROTATION) -> Rotation {
+    match rotation {
+        DXGI_MODE_ROTATION_ROTATE90 => Rotation::By90,
+        DXGI_MODE_ROTATION_ROTATE180 => Rotation::By180,
+        DXGI_MODE_ROTATION_ROTATE270 => Rotation::By270,
+        _ => Rotation::By0,
     }
 }
 
@@ -401,7 +408,7 @@ pub fn release_sync(keyed: &IDXGIKeyedMutex, key: u64) {
     let _ = unsafe { keyed.ReleaseSync(key) };
 }
 
-fn as_box(r: &Rect<Image>) -> D3D11_BOX {
+fn as_box(r: &Rect<Unturned>) -> D3D11_BOX {
     D3D11_BOX {
         left: r.x as u32,
         top: r.y as u32,
@@ -425,7 +432,7 @@ pub fn copy_area(
     ctx: &ID3D11DeviceContext,
     to: &ID3D11Texture2D,
     from: &ID3D11Texture2D,
-    area: &Rect<Image>,
+    area: &Rect<Unturned>,
 ) {
     let (x, y) = (area.x as u32, area.y as u32);
     // SAFETY: textures of ctx's device, of one size and format; the box lies
@@ -484,20 +491,22 @@ pub struct Metadata {
     dirty: Vec<RECT>,
 }
 
-fn rect(r: &RECT) -> Rect<Image> {
+fn rect(r: &RECT) -> Rect<Unturned> {
     let w = u32::try_from(i64::from(r.right) - i64::from(r.left)).unwrap_or(0);
     let h = u32::try_from(i64::from(r.bottom) - i64::from(r.top)).unwrap_or(0);
     Rect::at(r.left, r.top, w, h)
 }
 
 impl Metadata {
-    /// The held frame's move and dirty rects, as reported. False if they
-    /// couldn't be read.
+    /// The held frame's move and dirty rects, as reported: in its image, on a
+    /// turned monitor too. Dirty rects were so on a real one; no move came
+    /// there, and Microsoft's sample (`DXGIDesktopDuplication`) takes both so.
+    /// False if they couldn't be read.
     pub fn read(
         &mut self,
         held: &Held<'_>,
-        moves: &mut Vec<Move>,
-        dirty: &mut Vec<Rect<Image>>,
+        moves: &mut Vec<Move<Unturned>>,
+        dirty: &mut Vec<Rect<Unturned>>,
     ) -> bool {
         moves.clear();
         dirty.clear();
@@ -587,26 +596,17 @@ pub fn try_map<'a>(
 }
 
 impl Mapped<'_> {
-    /// Copies `area`'s rows into `out`, packed. False, copying nothing, if
-    /// the area isn't inside the texture or `out` has the wrong size.
-    pub fn copy_rows(&self, area: &Rect<Image>, out: &mut [u8]) -> bool {
-        let row = area.w as usize * 4;
-        let inside = area.x >= 0
-            && area.y >= 0
-            && u64::from(area.x as u32) + u64::from(area.w) <= u64::from(self.size.0)
-            && u64::from(area.y as u32) + u64::from(area.h) <= u64::from(self.size.1);
-        if !inside || out.len() != row * area.h as usize || self.data.is_null() {
-            return false;
+    /// All of the texture. `None` if nothing was mapped after all.
+    pub fn image(&self) -> Option<InMemory<'_>> {
+        if self.data.is_null() {
+            return None;
         }
-        for (i, dst) in out.chunks_exact_mut(row.max(1)).enumerate() {
-            let offset = (area.y as usize + i) * self.pitch + area.x as usize * 4;
-            // SAFETY: mapped until this is dropped; the texture is `size`, with
-            // rows `pitch` bytes apart, and the area lies inside it (checked
-            // above), so these `row` bytes do too.
-            let src = unsafe { std::slice::from_raw_parts(self.data.add(offset), row) };
-            dst.copy_from_slice(src);
-        }
-        true
+        let len = bytes_of(self.pitch, self.size);
+        // SAFETY: mapped for reading until this is dropped, which the slice
+        // borrows; the texture is `size`, with rows `pitch` bytes apart, so
+        // its first pixel and its last are `len` bytes from end to end.
+        let bytes = unsafe { std::slice::from_raw_parts(self.data, len) };
+        InMemory::new(bytes, self.pitch, self.size)
     }
 }
 

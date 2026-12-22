@@ -42,9 +42,9 @@
 //! capture is closed or parked, its tiles are blind: they give nothing at
 //! the hotkey until a read sees the screen again. So are they once its
 //! stream ended by itself, which the switch tells ([`Switch::take_lost`]):
-//! nothing is read in the background until its next frame. On Windows that
-//! is also how a rotated monitor has no vision, as its image can't be used. A
-//! monitor whose stream can't be opened has none until one is added
+//! nothing is read in the background until its next frame. On Windows it
+//! also tells when a monitor was turned, as every box is then in the wrong
+//! place. A monitor whose stream can't be opened has none until one is added
 //! ([`Vision::add`]), and the others go on without it.
 
 use std::sync::atomic::{AtomicBool, Ordering};

@@ -30,6 +30,8 @@ mod reopen;
 mod retry;
 mod switch;
 mod thread;
+#[cfg(any(test, windows))]
+mod turn;
 #[cfg(windows)]
 pub mod win;
 
@@ -52,9 +54,9 @@ pub trait MonitorStream: Send {
     fn monitor(&self) -> MonitorId;
     /// Waits up to `timeout` for a frame that changed the screen. `Ok(None)`
     /// means none came: nothing changed, only the pointer moved, capture is
-    /// closed (see [`MonitorStream::switch`]), access was lost and is being
-    /// won back, or the monitor is rotated, on Windows. The frame borrows the
-    /// stream, so it must be dropped before the next call.
+    /// closed (see [`MonitorStream::switch`]), or access was lost and is
+    /// being won back. The frame borrows the stream, so it must be dropped
+    /// before the next call.
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<Frame<'_>>, CaptureError>;
     /// Reads this monitor's pixels. Usable on another thread while
     /// `next_frame` waits.
@@ -81,7 +83,7 @@ pub struct Frame<'a> {
     /// When this image was put on screen.
     pub presented_at: Timestamp,
     /// The image's size, in its own pixels ([`Image`]), as dirty rects and
-    /// reads are.
+    /// reads are. The right way up, however the monitor is turned.
     pub size_px: (u32, u32),
     /// What changed since the last frame, move rects at both ends included.
     /// The whole screen for the first image after capture opens.
@@ -93,7 +95,7 @@ pub enum CaptureError {
     #[error("no monitor {0:?}")]
     UnknownMonitor(MonitorId),
     /// Nothing to read yet: no image has come since capture opened, or since
-    /// the monitor was rotated, on Windows.
+    /// the monitor was turned, on Windows.
     #[error("no image yet")]
     NoImage,
     /// The copy of the screen stayed locked by the capture thread.
