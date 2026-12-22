@@ -467,7 +467,8 @@ pub struct WinStream {
     made: u32,
     /// The next image is copied whole and reported all dirty.
     whole: bool,
-    /// How the monitor is turned, as its newest duplication said.
+    /// How the monitor is turned, as its newest duplication said, or its
+    /// output's listing until one opened.
     rotation: Rotation,
     switch: Switch,
     /// The switch's, when this last looked.
@@ -500,6 +501,8 @@ impl WinStream {
         place: d3d::Output,
         read_on: ReadDevice,
     ) -> Result<Self, CaptureError> {
+        // Before anything opens: no image can be from before the clock.
+        let clock = Clock::new();
         let gpu = d3d::device(&place.adapter).map_err(os("D3D11CreateDevice"))?;
         let switch = Switch::new();
         // Opened once here, so an output that can't be duplicated at all
@@ -539,7 +542,7 @@ impl WinStream {
             switch,
             openings: Openings::default(),
             read_on,
-            clock: Clock::new(),
+            clock,
             metadata: Metadata::default(),
             moves: Vec::new(),
             reported: Vec::new(),

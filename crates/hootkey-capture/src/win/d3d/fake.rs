@@ -7,9 +7,9 @@
 //! monitor was rotated by then, though its output was listed before, and the
 //! image came unrotated. The rects of what changed are in that image too, as
 //! Microsoft's sample takes them. As in Spike G, a duplication's first frame
-//! has no image. Its second is stamped with when it opened, the earliest that
-//! can be. Unlike a real one, it then has a new image at every wait, and says
-//! that it changed only where a test told it to.
+//! has no image, only black. Its second is stamped with when it opened, the
+//! earliest that can be. Unlike a real one, it then has a new image at every
+//! wait, and says that it changed only where a test told it to.
 
 #![allow(
     unsafe_code,
@@ -111,6 +111,12 @@ impl State {
             let at = found_at(self.rotation, (x, y), monitor);
             pixels[(at.1 * w + at.0) as usize] = pixel(x, y, self.version);
         }
+        self.texture(device, &pixels)
+    }
+
+    fn texture(&self, device: &ID3D11Device, pixels: &[[u8; 4]]) -> Result<ID3D11Texture2D> {
+        let w = self.size.0;
+        assert_eq!(pixels.len(), (w * self.size.1) as usize);
         let data = D3D11_SUBRESOURCE_DATA {
             pSysMem: pixels.as_ptr().cast(),
             SysMemPitch: w * 4,
@@ -393,7 +399,8 @@ impl IDXGIOutputDuplication_Impl for FakeDuplication_Impl {
         if given == 0 {
             // SAFETY: the caller's out-pointer.
             unsafe { info.write(DXGI_OUTDUPL_FRAME_INFO::default()) };
-            return resource.write(Some(s.image(&self.device)?.cast()?));
+            let black = vec![[0; 4]; (s.size.0 * s.size.1) as usize];
+            return resource.write(Some(s.texture(&self.device, &black)?.cast()?));
         }
         s.frames += 1;
         let news = std::mem::take(&mut s.news);
