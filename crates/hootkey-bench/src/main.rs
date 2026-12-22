@@ -6,15 +6,19 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use hootkey_bench::boxes::Boxes;
+use hootkey_bench::labels::Labels;
 use hootkey_bench::rules::{CHOSEN, Rule};
 use hootkey_bench::{fixtures, gate, run};
 
 const USAGE: &str = "usage:
   hootkey-bench run [--fixtures DIR] [--corpus DIR]... [--rounds N] [--threshold X] [--tile PX] [--overlap PX]
-                    [--json] [--draw DIR] [--rule KEY]
+                    [--json] [--draw DIR] [--rule KEY] [--boxes FILE] [--max-extras N] [--labels FILE]
       With neither --fixtures nor --corpus, runs the committed fixtures.
       --rule makes the gaps with another known rule, to compare: a-leaf, b-any, c-text or
       d-named, Hootkey's.
+      --boxes scores the boxes in FILE in the detector's place, and --max-extras sets the threshold
+      to the lowest with at most N extras. --labels adds the hints in blind windows labelled by hand.
   hootkey-bench gate --base BIN [--head BIN] [--fixtures DIR] [--turns N] [--tolerance X]
       Each turn runs both benches, and they take turns to go first, so an odd N is rounded up.
   hootkey-bench collect [--label NAME] [--delay-s N] [--timeout-ms N] [--walks N] [--corpus DIR]
@@ -97,6 +101,9 @@ fn run_cmd(mut args: Args) -> Result<ExitCode, String> {
         config: Default::default(),
         draw: None,
         rule: CHOSEN.key(),
+        boxes: None,
+        labels: None,
+        max_extras: None,
     };
     let mut json = false;
     while let Some((name, v)) = args.next_pair()? {
@@ -106,6 +113,9 @@ fn run_cmd(mut args: Args) -> Result<ExitCode, String> {
             "--threshold" => opts.config.rules.min_confidence = num(&name, &v)?,
             "--tile" => opts.config.tile = num(&name, &v)?,
             "--overlap" => opts.config.overlap = num(&name, &v)?,
+            "--boxes" => opts.boxes = Some(Boxes::load(v.as_ref())?),
+            "--labels" => opts.labels = Some(Labels::load(v.as_ref())?),
+            "--max-extras" => opts.max_extras = Some(num(&name, &v)?),
             "--draw" => opts.draw = Some(PathBuf::from(v)),
             "--rule" => {
                 opts.rule = Rule::from_key(&v)

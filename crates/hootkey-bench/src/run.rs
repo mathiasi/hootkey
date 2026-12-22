@@ -11,11 +11,15 @@ use hootkey_core::space::Logical;
 use hootkey_vision::classic::confidence;
 use hootkey_vision::{ClassicDetector, Detection, DetectionKind, Detector};
 
+use crate::boxes::Boxes;
 use crate::coco::{self, Dataset};
 use crate::image::{self, Bgra};
+use crate::labels::{Blind, Labels};
 use crate::masks::Gaps;
 use crate::pipeline::{self, Config, Times};
-use crate::report::{self, AppRow, CategoryRow, ImageRow, Report, RuleRow, SweepRow};
+use crate::report::{
+    self, AppRow, BlindRow, CategoryRow, ImageRow, Report, RuleRow, SweepRow, TagRow,
+};
 use crate::rules::CHOSEN;
 use crate::score::{self, Score};
 
@@ -38,6 +42,13 @@ pub struct Options {
     /// The known rule the gaps are made with, by key: Hootkey's unless
     /// another is asked for, to compare.
     pub rule: &'static str,
+    /// Boxes to score in the detector's place. Nothing is searched or timed.
+    pub boxes: Option<Boxes>,
+    /// Hand labels for blind windows.
+    pub labels: Option<Labels>,
+    /// Sets the threshold: the lowest with at most this many extras over
+    /// all images, so that two detectors are compared at the same number.
+    pub max_extras: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -139,6 +150,43 @@ fn seam_loss(
     (whole.len(), lost)
 }
 
+/// The lowest of the boxes' confidences with at most `most` extras over all
+/// images. A box more is one extra more or none, so fewer boxes never have
+/// more extras. Above all of them if even the best has too many.
+fn threshold_for(
+    loaded: &[Loaded],
+    results: &[Vec<ImageResult>],
+    most: usize,
+) -> Result<f32, String> {
+    let mut all: Vec<f32> = results
+        .iter()
+        .flatten()
+        .flat_map(|r| r.boxes.iter().map(|b| b.confidence))
+        .collect();
+    all.sort_by(f32::total_cmp);
+    all.dedup();
+    let extras = |th: f32| -> usize {
+        loaded
+            .iter()
+            .zip(results)
+            .flat_map(|(l, rs)| l.ds.images.iter().zip(rs).map(move |(i, r)| (l, i, r)))
+            .map(|(l, i, r)| {
+                score::image(&l.ds, i, &r.gaps.owner, &r.boxes, &[], 0, th)
+                    .0
+                    .extras
+            })
+            .sum()
+    };
+    let at = all.partition_point(|&th| extras(th) > most);
+    match all.get(at) {
+        Some(&th) => Ok(th),
+        None => all
+            .last()
+            .map(|t| t.next_up())
+            .ok_or_else(|| "--max-extras: no boxes to set a threshold by".into()),
+    }
+}
+
 pub fn run(opts: &Options) -> Result<Report, String> {
     let mut loaded = Vec::new();
     for d in &opts.datasets {
@@ -146,7 +194,12 @@ pub fn run(opts: &Options) -> Result<Report, String> {
             loaded.push(load(&dir)?);
         }
     }
-    let cfg = &opts.config;
+    let mut cfg = opts.config;
+    let rounds = if opts.boxes.is_some() {
+        1
+    } else {
+        opts.rounds.max(1)
+    };
     let mut det = ClassicDetector::new(cfg.params);
     let mut times = Times::default();
     let mut results: Vec<Vec<ImageResult>> = Vec::new();
@@ -155,7 +208,7 @@ pub fn run(opts: &Options) -> Result<Report, String> {
         .iter()
         .map(|l| vec![Vec::new(); l.ds.images.len()])
         .collect();
-    for round in 0..opts.rounds.max(1) {
+    for round in 0..rounds {
         for (li, l) in loaded.iter().enumerate() {
             if round == 0 {
                 results.push(Vec::new());
@@ -163,7 +216,24 @@ pub fn run(opts: &Options) -> Result<Report, String> {
             for (k, (img, px)) in l.ds.images.iter().zip(&l.images).enumerate() {
                 let scale = img.scale();
                 let mut t = Times::default();
-                let (dets, tiles) = pipeline::detect(&mut det, px, scale, cfg, &mut t)?;
+                if let Some(given) = &opts.boxes {
+                    let boxes = given.of(&l.label, &img.file_name)?;
+                    let gaps = Gaps::new(&l.ds, img, opts.rule);
+                    let kept =
+                        pipeline::merge(&boxes, &gaps, &gaps.known_rects, &cfg.rules, &mut t);
+                    results[li].push(ImageResult {
+                        detections: Vec::new(),
+                        boxes,
+                        kept,
+                        gaps,
+                        tiles: 0,
+                        whole: 0,
+                        lost_at_seams: 0,
+                    });
+                    times.extend(&t);
+                    continue;
+                }
+                let (dets, tiles) = pipeline::detect(&mut det, px, scale, &cfg, &mut t)?;
                 monitor[li][k].extend(&t.monitor);
                 let boxes = pipeline::boxes(&dets, scale);
                 if round == 0 {
@@ -191,7 +261,15 @@ pub fn run(opts: &Options) -> Result<Report, String> {
         }
     }
 
+    if let Some(most) = opts.max_extras {
+        cfg.rules.min_confidence = threshold_for(&loaded, &results, most)?;
+        for r in results.iter_mut().flatten() {
+            r.kept = keep_vision(&r.boxes, &r.gaps, &r.gaps.known_rects, &cfg.rules);
+        }
+    }
     let threshold = cfg.rules.min_confidence;
+    let mut blind: BTreeMap<String, Blind> = BTreeMap::new();
+    let mut tags: BTreeMap<(String, String), (usize, usize)> = BTreeMap::new();
     let mut images = Vec::new();
     let mut apps: BTreeMap<String, (BTreeSet<(usize, usize)>, Score)> = BTreeMap::new();
     let mut total = Score::default();
@@ -206,6 +284,17 @@ pub fn run(opts: &Options) -> Result<Report, String> {
         };
         for (k, img) in l.ds.images.iter().enumerate() {
             let r = &results[li][k];
+            if let Some(labels) = &opts.labels {
+                let (per, by_tag) = labels.score(&l.label, img.id, &r.gaps, &r.boxes, &r.kept);
+                for (w, b) in per {
+                    blind.entry(exe(w)).or_default().add(&b);
+                }
+                for ((w, tag), (n, hit)) in by_tag {
+                    let e = tags.entry((exe(w), tag)).or_default();
+                    e.0 += n;
+                    e.1 += hit;
+                }
+            }
             for (i, found) in score::targets_found(&l.ds, img, &r.gaps.owner, &r.boxes, threshold) {
                 let a = &l.ds.annotations[i];
                 let name =
@@ -315,9 +404,12 @@ pub fn run(opts: &Options) -> Result<Report, String> {
     });
     Ok(Report {
         version: report::VERSION,
-        detector: det.name().into(),
+        detector: opts
+            .boxes
+            .as_ref()
+            .map_or_else(|| det.name().into(), |b| b.name.clone()),
         threshold,
-        rounds: opts.rounds.max(1),
+        rounds,
         stages: report::stages(&times),
         images,
         apps,
@@ -338,6 +430,19 @@ pub fn run(opts: &Options) -> Result<Report, String> {
                 exe,
                 rule: rule.into(),
                 hints,
+            })
+            .collect(),
+        blind: blind
+            .into_iter()
+            .map(|(exe, score)| BlindRow { exe, score })
+            .collect(),
+        blind_tags: tags
+            .into_iter()
+            .map(|((exe, tag), (controls, hinted))| TagRow {
+                exe,
+                tag,
+                controls,
+                hinted,
             })
             .collect(),
     })
@@ -415,5 +520,66 @@ mod tests {
         let whole = [el(0, 20, 0.8), el(100, 20, 0.8), el(200, 20, 0.2)];
         let tiled = [el(1, 20, 0.8)];
         assert_eq!(seam_loss(&whole, &tiled, 0.5), (2, 1));
+    }
+
+    /// One image, `400 × 100`, of a window with one button at 10–50.
+    fn one_button(boxes: Vec<VisionBox>) -> (Loaded, ImageResult) {
+        let ds = Dataset {
+            images: vec![coco::Image {
+                id: 1,
+                width: 400,
+                height: 100,
+                monitor_rect: [0, 0, 400, 100],
+                dpi: 96,
+                ..Default::default()
+            }],
+            annotations: vec![coco::Annotation {
+                image_id: 1,
+                bbox: [10, 10, 40, 20],
+                area: 800,
+                clickable: true,
+                shown: 1.0,
+                ..Default::default()
+            }],
+            windows: vec![coco::Window {
+                rect: [0, 0, 400, 100],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let gaps = Gaps::new(&ds, &ds.images[0], CHOSEN.key());
+        let l = Loaded {
+            label: "run".into(),
+            dir: PathBuf::new(),
+            ds,
+            images: Vec::new(),
+        };
+        let r = ImageResult {
+            detections: Vec::new(),
+            boxes,
+            kept: Vec::new(),
+            gaps,
+            tiles: 0,
+            whole: 0,
+            lost_at_seams: 0,
+        };
+        (l, r)
+    }
+
+    #[test]
+    fn the_threshold_is_the_lowest_with_no_more_extras_than_asked() {
+        let at = |x: i32, confidence: f32| VisionBox {
+            bounds: Rect::new(x - 2, 18, 4, 4),
+            click_point: Point::new(x, 20),
+            confidence,
+        };
+        // On nothing, on the button, on nothing, on nothing.
+        let (l, r) = one_button(vec![at(300, 0.9), at(20, 0.6), at(200, 0.5), at(100, 0.2)]);
+        let (l, r) = ([l], [vec![r]]);
+        assert_eq!(threshold_for(&l, &r, 1), Ok(0.6));
+        assert_eq!(threshold_for(&l, &r, 2), Ok(0.5));
+        assert_eq!(threshold_for(&l, &r, 9), Ok(0.2));
+        // Even the best is an extra, so nothing is left.
+        assert!(threshold_for(&l, &r, 0).unwrap() > 0.9);
     }
 }

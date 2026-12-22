@@ -1,0 +1,24 @@
+# Spike P's Python side. It runs only in the container that `Dockerfile` makes.
+[project]
+name = "learned-detector"
+version = "0.0.0"
+requires-python = "==3.13.*"
+dependencies = [
+    "torch==2.16.0",
+    "torchvision==0.29.2",
+    # Without `plus`, whose models aren't Apache-2.0.
+    "rfdetr==1.13.2",
+    "onnx==1.24.0",
+    # The version that Hootkey loads.
+    "onnxruntime==1.31.1",
+    "pillow",
+    "numpy",
+]
+
+[tool.uv]
+package = false
+# Wheels only, so that locking and installing run no code of a package.
+no-build = true
+# Nothing newer than this, so that a package has been out for a few days.
+exclude-newer = "2026-12-19T00:00:00Z"
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
