@@ -453,10 +453,18 @@ impl Worker {
         lock(&self.shared.state).walking = Some(k);
         let result = self.query.walk(desk::hwnd(k), rect);
         let gone = matches!(result, Err(WalkError::Failed(_))) && !desk::exists(k);
+        // Then some of what was found can already be where the window is
+        // now, and compose would move that along with it a second time. The
+        // older snapshot's elements were all read in one place.
+        let moved = result.is_ok() && desk::window_rect(k).is_some_and(|now| now != rect);
 
         let mut state = lock(&self.shared.state);
         state.walking = None;
         let outcome = match result {
+            Ok(_) if moved => {
+                mark_incomplete(&mut state, k);
+                Err(WalkOutcome::Moved)
+            }
             Ok(raw) => {
                 let items = clickable(&raw, rect);
                 let known = known(&raw, rect);
@@ -518,7 +526,12 @@ impl Worker {
                 report(WalkOutcome::Gone, 0, 0, 0);
             }
             Err(outcome) => {
-                self.sched.finished(k, Walked::Failed);
+                let how = if outcome == WalkOutcome::Moved {
+                    Walked::Moved
+                } else {
+                    Walked::Failed
+                };
+                self.sched.finished(k, how);
                 report(outcome, 0, 0, 0);
             }
         }

@@ -100,6 +100,9 @@ pub enum WalkOutcome {
     Hung,
     /// The window closed.
     Gone,
+    /// The window moved or changed size while it was walked; it keeps its
+    /// older snapshot, and is walked again.
+    Moved,
     Failed,
 }
 

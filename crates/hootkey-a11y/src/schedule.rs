@@ -79,7 +79,7 @@ pub enum Reason {
     Events,
     /// Someone asked, through `invalidate`.
     Requested,
-    /// The last walk failed.
+    /// The last walk failed, or its window moved meanwhile.
     Retry,
     /// The front window, walked again after a while without a change
     /// signal: on the Mac, one change in five comes without one (D-030).
@@ -163,6 +163,10 @@ pub enum Walked {
     Changed,
     /// It found the same as the walk before.
     Same,
+    /// The window moved or changed size meanwhile, so what it found counts
+    /// for nothing: some of it can be from before the move and some from
+    /// after.
+    Moved,
     /// It failed: a timeout, a hung app.
     Failed,
 }
@@ -419,8 +423,9 @@ impl<K: Copy + Eq + Hash + Ord> Scheduler<K> {
         })
     }
 
-    /// The walk of `k` ended. A failed walk is retried after the backoff;
-    /// a new window's is repeated until the window stands still.
+    /// The walk of `k` ended. A failed walk is retried after the backoff,
+    /// and one whose window moved as soon as the gap allows; a new window's
+    /// is repeated until the window stands still.
     pub fn finished(&mut self, k: K, how: Walked) {
         let idle = self.idle;
         let Some(slot) = self.slots.get_mut(&k) else {
@@ -431,6 +436,13 @@ impl<K: Copy + Eq + Hash + Ord> Scheduler<K> {
         match how {
             Walked::Failed => {
                 slot.failures = slot.failures.saturating_add(1);
+                self.want(k, start, Reason::Retry, true, 0);
+                return;
+            }
+            Walked::Moved => {
+                // The app answered. Not one of a new window's walks, which
+                // the next is compared with.
+                slot.failures = 0;
                 self.want(k, start, Reason::Retry, true, 0);
                 return;
             }
@@ -628,6 +640,26 @@ mod tests {
                 (5000, Reason::Retry),
                 (5500, Reason::Repeat)
             ]
+        );
+    }
+
+    #[test]
+    fn a_window_that_moved_while_it_was_walked_is_walked_again_and_keeps_its_repeats() {
+        use Walked::{Changed, Failed, Moved, Same};
+        assert_eq!(
+            walks_of_a_new_window(&[Moved, Moved, Changed, Same, Same]),
+            [
+                (0, Reason::New),
+                (500, Reason::Retry),
+                (1000, Reason::Retry),
+                (1500, Reason::Repeat)
+            ]
+        );
+        // The app answered, so the backoff is over.
+        let after_a_timeout = walks_of_a_new_window(&[Failed, Moved, Changed]);
+        assert_eq!(
+            after_a_timeout[1..3],
+            [(5000, Reason::Retry), (5500, Reason::Retry)]
         );
     }
 

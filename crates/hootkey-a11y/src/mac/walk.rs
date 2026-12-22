@@ -101,6 +101,8 @@ pub enum WalkError {
     Gone,
     /// The root isn't where the window is: another window of the app.
     Elsewhere,
+    /// The window moved or changed size while it was walked.
+    Moved,
     /// Stopped for something more urgent: a menu opened.
     Interrupted,
     Failed(i32),
@@ -213,6 +215,16 @@ pub(crate) fn same_rect(a: &ScreenRect, b: &ScreenRect) -> bool {
         && (a.top - b.top).abs() <= SAME_EDGE
         && (a.right - b.right).abs() <= SAME_EDGE
         && (a.bottom - b.bottom).abs() <= SAME_EDGE
+}
+
+/// Whether a window walked at `rect` is still there. If not, some of what
+/// was found can already be where the window is now, and compose would move
+/// that along with it a second time.
+pub fn still_at(root: &Element, rect: &ScreenRect, names: &Names) -> Result<(), WalkError> {
+    match frame(root, names)? {
+        Some(now) if same_rect(&now, rect) => Ok(()),
+        _ => Err(WalkError::Moved),
+    }
 }
 
 fn union(a: Option<ScreenRect>, b: ScreenRect) -> ScreenRect {

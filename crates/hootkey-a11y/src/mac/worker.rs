@@ -1049,6 +1049,7 @@ impl Worker {
                         WalkError::Timeout => WalkOutcome::Timeout,
                         WalkError::Failed(_) => WalkOutcome::Failed,
                         WalkError::Gone | WalkError::Elsewhere => WalkOutcome::NotFound,
+                        WalkError::Moved => WalkOutcome::Moved,
                         WalkError::Interrupted => WalkOutcome::Interrupted,
                     });
                     break;
@@ -1079,17 +1080,24 @@ impl Worker {
                 self.config.limits,
                 stop,
                 &self.names,
-            );
+            )
+            .and_then(|found| {
+                // A menu whose window changed is walked again after the
+                // next listing, and its first hints can't wait for that.
+                if what == What::Window {
+                    walk::still_at(&root, &rect, &self.names)?;
+                }
+                Ok(found)
+            });
+            let lost = matches!(found, Err(WalkError::Gone | WalkError::Elsewhere));
             result = found.map_err(|e| match e {
                 WalkError::Timeout => WalkOutcome::Timeout,
                 WalkError::Gone => WalkOutcome::Gone,
-                WalkError::Elsewhere => WalkOutcome::Moved,
+                WalkError::Elsewhere | WalkError::Moved => WalkOutcome::Moved,
                 WalkError::Interrupted => WalkOutcome::Interrupted,
                 WalkError::Failed(_) => WalkOutcome::Failed,
             });
-            if matches!(result, Err(WalkOutcome::Gone | WalkOutcome::Moved))
-                && let Some(w) = self.windows.get_mut(&id)
-            {
+            if lost && let Some(w) = self.windows.get_mut(&id) {
                 // Found again by bounds and order, once.
                 w.root = None;
                 if remembered {
@@ -1206,10 +1214,8 @@ impl Worker {
             }
             (Err(WalkOutcome::Moved), _) => {
                 // Listed again, then walked where it is now.
-                self.sched.finished(target, Walked::Changed);
-                let now = Timestamp::now();
-                self.relist_soon(now);
-                self.sched.request(target, now);
+                self.sched.finished(target, Walked::Moved);
+                self.relist_soon(Timestamp::now());
                 report.outcome = WalkOutcome::Moved;
             }
             (Err(outcome), _) => {
