@@ -14,7 +14,7 @@ use hootkey_core::GlobalPoint;
 
 use super::*;
 use crate::calibration::{CalibrationPoint, HeadSample, PointKind};
-use crate::camera::{Mailbox, Waited, Wake, pick_camera};
+use crate::camera::{Mailbox, Place, Waited, Wake, pick_camera};
 use crate::detect::Detection;
 use crate::face::FaceBox;
 use crate::follow::{ByPoints, FaceModels, Landmarks};
@@ -23,6 +23,9 @@ use crate::pose::{Angles, Pose};
 use crate::testing::landmarks;
 
 const CAMERA: &str = r"\\?\usb#vid_046d&pid_082d#cam-1";
+/// The computer's own camera, listed before [`CAMERA`] while
+/// [`World::own_too`] is set.
+const OWN: &str = r"\\?\usb#vid_04f2&pid_b7b4#cam-0";
 
 /// What the fakes do, set by the test.
 #[derive(Debug, Default)]
@@ -36,8 +39,14 @@ struct World {
     loads: AtomicU32,
     /// Another app has the camera: the first read fails.
     busy: AtomicBool,
-    /// No camera is listed.
+    /// The cameras can't be listed.
+    no_list: AtomicBool,
+    /// [`CAMERA`] isn't listed.
     unplugged: AtomicBool,
+    /// [`OWN`] is listed.
+    own_too: AtomicBool,
+    /// The cameras opened, by ID.
+    opened: Mutex<Vec<String>>,
     /// The camera's ID, if it isn't [`CAMERA`]: it is on another USB port.
     moved_to: Mutex<Option<String>>,
     /// Times the cameras were listed.
@@ -126,20 +135,34 @@ impl Platform for FakePlatform {
     type Camera = FakeCamera;
     type Reader = ByPoints<FakeModels>;
 
-    fn camera(&mut self, choice: &str) -> Result<Option<CameraInfo>, CameraError> {
+    fn camera(&mut self, choice: &str, calibrated: Option<&str>) -> Result<CameraInfo, NoCamera> {
         self.0.lists.fetch_add(1, Ordering::SeqCst);
-        if self.0.unplugged.load(Ordering::SeqCst) {
-            return Ok(None);
+        if self.0.no_list.load(Ordering::SeqCst) {
+            return Err(NoCamera::Unlisted(CameraError::Failed {
+                step: "list",
+                code: 0x8000_4005,
+                message: "no list".into(),
+            }));
         }
-        let moved_to = lock(&self.0.moved_to).clone();
-        let listed = [CameraInfo {
-            id: moved_to.unwrap_or_else(|| CAMERA.into()),
-            name: "HD Pro Webcam C920".into(),
-        }];
-        Ok(pick_camera(&listed, choice).cloned())
+        let camera = |id: &str, name: &str| CameraInfo {
+            id: id.into(),
+            name: name.into(),
+        };
+        let mut listed = Vec::new();
+        if self.0.own_too.load(Ordering::SeqCst) {
+            listed.push((Place::BuiltIn, camera(OWN, "Integrated Camera")));
+        }
+        if !self.0.unplugged.load(Ordering::SeqCst) {
+            let moved_to = lock(&self.0.moved_to).clone();
+            let id = moved_to.as_deref().unwrap_or(CAMERA);
+            listed.push((Place::External, camera(id, "HD Pro Webcam C920")));
+        }
+        pick_camera(&listed, choice, calibrated)
+            .cloned()
+            .map_err(NoCamera::NotThere)
     }
 
-    fn open(&mut self, _: &CameraInfo) -> Result<FakeCamera, CameraError> {
+    fn open(&mut self, camera: &CameraInfo) -> Result<FakeCamera, CameraError> {
         while self.0.open_gate.load(Ordering::SeqCst) {
             self.0.opening.store(true, Ordering::SeqCst);
             sleep(Duration::from_millis(2));
@@ -152,6 +175,7 @@ impl Platform for FakePlatform {
                 message: "access denied".into(),
             });
         }
+        lock(&self.0.opened).push(camera.id.clone());
         lock(&self.0.events).push((true, Instant::now()));
         self.0.opens.fetch_add(1, Ordering::SeqCst);
         self.0.open_now.store(true, Ordering::SeqCst);
@@ -394,17 +418,21 @@ fn start(name: &str) -> (Gaze, GazeControl, Arc<World>, File) {
 
 /// [`start`], with other timing.
 fn start_timed(name: &str, timing: Timing) -> (Gaze, GazeControl, Arc<World>, File) {
+    start_with(name, timing, GazeConfig::DEFAULT_CAMERA)
+}
+
+/// [`start_timed`], with another `camera` in the config.
+fn start_with(name: &str, timing: Timing, camera: &str) -> (Gaze, GazeControl, Arc<World>, File) {
     let file = File::new(name);
     file.write(&calibration(CAMERA));
     let world = Arc::new(World::default());
     *lock(&world.yaw) = Some(0.0);
     let w = Arc::clone(&world);
-    let gaze = Gaze::spawn(
-        move || FakePlatform(w),
-        GazeConfig::new(file.0.clone()),
-        timing,
-    )
-    .unwrap();
+    let config = GazeConfig {
+        camera: camera.into(),
+        ..GazeConfig::new(file.0.clone())
+    };
+    let gaze = Gaze::spawn(move || FakePlatform(w), config, timing).unwrap();
     let control = gaze.control();
     control.set_monitors(monitors());
     (gaze, control, world, file)
@@ -817,7 +845,8 @@ fn input_short_of_the_idle_time_keeps_it_running() {
 
 #[test]
 fn a_camera_back_on_its_usb_port_is_tracked_again() {
-    let (gaze, control, world, file) = start("moved");
+    // By its name: under "auto" it is lost, and looked for as any lost one.
+    let (gaze, control, world, file) = start_with("moved", TIMING, "webcam");
     *lock(&world.moved_to) = Some(format!("{CAMERA}-other-port"));
     control.set_on(true);
     until("uncalibrated", || gaze.status() == GazeStatus::Uncalibrated);
@@ -848,11 +877,11 @@ fn without_a_calibration_for_this_setup_the_camera_stays_closed() {
     until("uncalibrated", || gaze.status() == GazeStatus::Uncalibrated);
     assert_eq!(world.opens.load(Ordering::SeqCst), 0);
 
-    // Another camera's calibration doesn't do either.
+    // Another camera's calibration doesn't do either: "auto" waits for that
+    // camera.
     file.write(&calibration("another camera"));
     control.reload_calibration();
-    sleep(Duration::from_millis(50));
-    assert_eq!(gaze.status(), GazeStatus::Uncalibrated);
+    until("lost", || gaze.status() == GazeStatus::Lost);
     assert_eq!(world.opens.load(Ordering::SeqCst), 0);
 
     file.write(&calibration(CAMERA));
@@ -962,18 +991,19 @@ fn the_calibration_file_is_checked_against_todays_setup() {
     fn never<T>() -> T {
         panic!("asked for nothing")
     }
+    let no_camera = |_: &str| never();
     let file = File::new("check");
     let config = GazeConfig::new(file.0.clone());
     let good = calibration(CAMERA);
     let today = || Some(good.monitors.clone());
-    let camera = || Ok(Some(CAMERA.to_owned()));
+    let reads = |id: &str| Ok(CameraNow::Reads(id.to_owned()));
     assert_eq!(
-        check_file::<FakePlatform>(&config, never, never),
+        check_file::<FakePlatform>(&config, never, no_camera),
         Check::Missing
     );
     std::fs::write(&file.0, "{").unwrap();
     assert!(matches!(
-        check_file::<FakePlatform>(&config, never, never),
+        check_file::<FakePlatform>(&config, never, no_camera),
         Check::Unusable(_)
     ));
     file.write(&Calibration {
@@ -981,30 +1011,39 @@ fn the_calibration_file_is_checked_against_todays_setup() {
         ..good.clone()
     });
     assert_eq!(
-        check_file::<FakePlatform>(&config, never, never),
+        check_file::<FakePlatform>(&config, never, no_camera),
         Check::Unusable("the calibration was made on other points of the face".into())
     );
     file.write(&good);
-    let check = |monitors: Option<Vec<CalibratedMonitor>>, camera: Result<Option<&str>, &str>| {
-        let camera = camera.map(|c| c.map(str::to_owned)).map_err(str::to_owned);
-        check_file::<FakePlatform>(&config, || monitors, || camera)
+    let check = |monitors: Option<Vec<CalibratedMonitor>>, camera: Result<CameraNow, &str>| {
+        let camera = camera.map_err(str::to_owned);
+        check_file::<FakePlatform>(
+            &config,
+            || monitors,
+            |calibrated| {
+                assert_eq!(calibrated, CAMERA, "the calibration's");
+                camera
+            },
+        )
     };
-    assert_eq!(
-        check_file::<FakePlatform>(&config, today, camera),
-        Check::Fits
-    );
+    assert_eq!(check(today(), reads(CAMERA)), Check::Fits);
     // An unplugged camera isn't another one.
-    assert_eq!(check(today(), Ok(None)), Check::Fits);
+    assert_eq!(check(today(), Ok(CameraNow::Unplugged)), Check::Fits);
     assert_eq!(
-        check(today(), Ok(Some("another"))),
+        check(today(), reads("another")),
         Check::Changed(Change::Camera)
     );
+    assert_eq!(
+        check(today(), Ok(CameraNow::OthersOnly)),
+        Check::Changed(Change::CameraGone)
+    );
     let changed = Check::Changed(Change::Monitors);
-    assert_eq!(check(None, Ok(Some(CAMERA))), changed, "one without an ID");
+    assert_eq!(check(None, reads(CAMERA)), changed, "one without an ID");
     let fewer = today().map(|m| m[1..].to_vec());
-    assert_eq!(check(fewer.clone(), Ok(Some(CAMERA))), changed);
-    // No list of cameras: the monitors still count.
-    assert_eq!(check(fewer, Err("no list")), changed);
+    assert_eq!(check(fewer.clone(), reads(CAMERA)), changed);
+    // No list of cameras, or no camera: the monitors still count.
+    assert_eq!(check(fewer.clone(), Err("no list")), changed);
+    assert_eq!(check(fewer, Ok(CameraNow::OthersOnly)), changed);
     assert_eq!(
         check(today(), Err("no list")),
         Check::Unchecked("the cameras couldn't be listed: no list".into())
@@ -1246,6 +1285,106 @@ fn an_unplugged_camera_is_lost_until_it_is_back() {
     world.failing.store(false, Ordering::SeqCst);
     world.unplugged.store(false, Ordering::SeqCst);
     until("tracking", || tracking(&gaze));
+}
+
+/// `camera = "auto"` (D-rfmhg), which the tests' config has by default: the
+/// calibration's camera unplugged, with the computer's own there.
+#[test]
+fn an_unplugged_camera_isnt_replaced_by_another() {
+    let (gaze, control, world, _file) = start("not-replaced");
+    world.own_too.store(true, Ordering::SeqCst);
+    world.unplugged.store(true, Ordering::SeqCst);
+    control.set_on(true);
+    until("lost", || gaze.status() == GazeStatus::Lost);
+    let lists = world.lists.load(Ordering::SeqCst);
+    until("looked again", || {
+        world.lists.load(Ordering::SeqCst) > lists + 1
+    });
+    assert!(lock(&world.opened).is_empty());
+    // Back: it is read, with no new calibration.
+    world.unplugged.store(false, Ordering::SeqCst);
+    until("tracking", || tracking(&gaze));
+    assert_eq!(*lock(&world.opened), [CAMERA]);
+}
+
+#[test]
+fn a_calibration_hears_why_there_is_no_camera() {
+    let (_gaze, control, world, _file) = start("no-camera");
+    let lost = || {
+        let (tx, rx) = channel();
+        control.calibrate(tx);
+        rx.recv_timeout(Duration::from_secs(5)).expect("an event")
+    };
+    world.no_list.store(true, Ordering::SeqCst);
+    assert_eq!(
+        lost(),
+        CalibrationEvent::Lost(
+            "the cameras can't be listed: list failed with 0x80004005: no list".into()
+        )
+    );
+    world.no_list.store(false, Ordering::SeqCst);
+    world.unplugged.store(true, Ordering::SeqCst);
+    // The old calibration's camera isn't waited for.
+    assert_eq!(lost(), CalibrationEvent::Lost("no webcam found".into()));
+    // Picked, but it doesn't open: which one it was.
+    world.unplugged.store(false, Ordering::SeqCst);
+    world.open_fails_once.store(true, Ordering::SeqCst);
+    assert_eq!(
+        lost(),
+        CalibrationEvent::Lost(
+            "HD Pro Webcam C920: open failed with 0x80070005: access denied".into()
+        )
+    );
+}
+
+#[test]
+fn a_named_camera_needs_a_calibration_of_its_own() {
+    let file = File::new("named");
+    file.write(&calibration(OWN));
+    let world = Arc::new(World::default());
+    *lock(&world.yaw) = Some(0.0);
+    world.own_too.store(true, Ordering::SeqCst);
+    let platform = FakePlatform(Arc::clone(&world));
+    let config = GazeConfig {
+        camera: "webcam".into(),
+        ..GazeConfig::new(file.0.clone())
+    };
+    let gaze = Gaze::spawn(move || platform, config, TIMING).unwrap();
+    let control = gaze.control();
+    control.set_monitors(monitors());
+    control.set_on(true);
+    // The calibration's camera is there, but the config names the other.
+    until("uncalibrated", || gaze.status() == GazeStatus::Uncalibrated);
+    assert!(lock(&world.opened).is_empty());
+    file.write(&calibration(CAMERA));
+    control.reload_calibration();
+    until("tracking", || tracking(&gaze));
+    assert_eq!(*lock(&world.opened), [CAMERA]);
+}
+
+#[test]
+fn auto_reads_the_calibrations_camera_and_calibrates_an_external_one() {
+    let (gaze, control, world, file) = start("auto");
+    world.own_too.store(true, Ordering::SeqCst);
+    file.write(&calibration(OWN));
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    assert_eq!(*lock(&world.opened), [OWN], "not the external one");
+    // A new calibration doesn't keep to the old one's.
+    let (tx, rx) = channel();
+    control.calibrate(tx);
+    events(&rx, 2);
+    assert_eq!(*lock(&world.opened), [OWN, CAMERA]);
+    // Not saved: the old one's again.
+    control.end_calibration();
+    until("tracking", || tracking(&gaze));
+    assert_eq!(*lock(&world.opened), [OWN, CAMERA, OWN]);
+    // Another Hootkey's calibration, with the other camera.
+    file.write(&calibration(CAMERA));
+    control.reload_calibration();
+    until("the other camera", || lock(&world.opened).len() == 4);
+    until("tracking", || tracking(&gaze));
+    assert_eq!(lock(&world.opened)[3], CAMERA);
 }
 
 #[test]
@@ -1940,6 +2079,38 @@ fn a_panic_is_told_at_once_and_leaves_nothing_to_wait_for() {
     assert_eq!(reader.status(), GazeStatus::Off);
 }
 
+/// The app starts another thread with the same settings (D-dpway).
+#[test]
+fn the_thread_after_a_panic_keeps_to_the_calibrations_camera() {
+    let (gaze, control, world, file) = start("panic-again");
+    // "auto" would take the external one for a new calibration.
+    world.own_too.store(true, Ordering::SeqCst);
+    file.write(&calibration(OWN));
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    drop(panic_now(&gaze, &world));
+    until("the thread's end", || gaze.panicked());
+    world.models_panic.store(false, Ordering::SeqCst);
+    let again = || {
+        let platform = FakePlatform(Arc::clone(&world));
+        let gaze = Gaze::spawn(move || platform, GazeConfig::new(file.0.clone()), TIMING).unwrap();
+        gaze.control().set_monitors(monitors());
+        gaze.control().set_on(true);
+        gaze
+    };
+    let gaze = again();
+    until("tracking", || tracking(&gaze));
+    assert_eq!(*lock(&world.opened), [OWN, OWN]);
+    drop(gaze);
+    // Unplugged meanwhile: it is waited for, and the other one isn't read.
+    world.own_too.store(false, Ordering::SeqCst);
+    let gaze = again();
+    until("lost", || gaze.status() == GazeStatus::Lost);
+    world.own_too.store(true, Ordering::SeqCst);
+    until("tracking", || tracking(&gaze));
+    assert_eq!(*lock(&world.opened), [OWN, OWN, OWN]);
+}
+
 #[test]
 fn a_panic_before_the_camera_is_looked_for_is_told_too() {
     let make = || -> FakePlatform { panic!("the test's panic") };
@@ -2062,8 +2233,8 @@ impl Platform for VisionPlatform {
     type Camera = FakeCamera;
     type Reader = AsVision;
 
-    fn camera(&mut self, choice: &str) -> Result<Option<CameraInfo>, CameraError> {
-        self.0.camera(choice)
+    fn camera(&mut self, choice: &str, calibrated: Option<&str>) -> Result<CameraInfo, NoCamera> {
+        self.0.camera(choice, calibrated)
     }
 
     fn open(&mut self, camera: &CameraInfo) -> Result<FakeCamera, CameraError> {
@@ -2111,7 +2282,7 @@ fn a_reader_on_visions_points_takes_a_calibration_on_them() {
     let config = GazeConfig::new(file.0.clone());
     let check = || {
         let today = || Some(calibration(CAMERA).monitors);
-        check_file::<VisionPlatform>(&config, today, || Ok(Some(CAMERA.to_owned())))
+        check_file::<VisionPlatform>(&config, today, |_| Ok(CameraNow::Reads(CAMERA.into())))
     };
     assert_eq!(
         check(),
@@ -2355,7 +2526,7 @@ fn a_busy_camera_tells_the_calibration_why() {
             break why;
         }
     };
-    assert_eq!(why, "another app is using the camera");
+    assert_eq!(why, "HD Pro Webcam C920: another app is using the camera");
     world.busy.store(false, Ordering::SeqCst);
     events(&rx, 1);
 }

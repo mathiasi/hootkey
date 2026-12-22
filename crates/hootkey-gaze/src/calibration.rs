@@ -223,6 +223,10 @@ pub enum FileError {
 pub enum Change {
     /// The camera gaze would read isn't the one it was made with.
     Camera,
+    /// The camera it was made with isn't plugged in, but another that
+    /// Hootkey would pick for a new calibration is: only on Windows, with
+    /// `camera = "auto"` (D-rfmhg).
+    CameraGone,
     /// A monitor was added, taken away or moved, or is another one.
     Monitors,
 }

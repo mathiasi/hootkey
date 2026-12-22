@@ -192,10 +192,15 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use hootkey_gaze::{Change, Check};
+    use hootkey_gaze::{Change, Check, GazeConfig};
 
     use super::super::tray::PROBLEM_MAX;
     use crate::gaze::{CALIBRATE_FIRST, STOPPED, ask_again};
+
+    #[test]
+    fn the_default_camera_is_the_one_gaze_picks() {
+        assert_eq!(crate::config::DEFAULT_CAMERA, GazeConfig::DEFAULT_CAMERA);
+    }
 
     #[test]
     fn the_asks_fit_the_tooltip() {
@@ -205,6 +210,7 @@ mod tests {
         for c in [
             Check::Changed(Change::Monitors),
             Check::Changed(Change::Camera),
+            Check::Changed(Change::CameraGone),
         ] {
             let ask = ask_again(&c).unwrap();
             assert!(ask.len() <= PROBLEM_MAX, "{ask}");

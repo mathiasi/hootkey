@@ -515,8 +515,8 @@ impl App {
         self.check_calibration();
     }
 
-    /// Once a minute: the check again if gaze works with a calibration that it
-    /// asked to make again ([`check_again`]).
+    /// Once a minute: the check again if its answer may be out of date
+    /// ([`check_again`]).
     pub(super) fn recheck_calibration(&mut self) {
         let status = self.gaze.as_ref().map(|g| g.read().status);
         if check_again(self.gaze_check.as_ref(), status) {
@@ -537,18 +537,19 @@ impl App {
             camera_state(on, calibrating, panicked, read.as_ref(), monitors)
         });
         let check = self.gaze_check.as_ref();
+        let gaze = self.gaze.as_ref().map(|g| g.read().status);
         let view = CameraView {
             on,
             words,
             can_switch: !asking,
             can_calibrate: can_calibrate(self.running.is_some(), calibrating, monitors) && !asking,
-            calibrate: calibrate_words(asks_again(on, monitors, check), monitors),
+            calibrate: calibrate_words(asks_again(on, monitors, check, gaze), monitors),
             ask: self
                 .gaze_unsaved
                 .clone()
                 .or_else(|| self.gaze_problem.clone())
                 .or_else(|| stopped_ask(on, self.gaze_waits, monitors).map(Into::into))
-                .or_else(|| calibration_ask(on, monitors, check)),
+                .or_else(|| calibration_ask(on, monitors, check, gaze)),
             refused: self.refusal == Some(Refusal::Refused),
         };
         if let Some(menu) = &mut self.menu {

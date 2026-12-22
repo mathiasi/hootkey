@@ -8,7 +8,8 @@
 //! fits: while gaze is on with more than one monitor, the tray asks for
 //! another ([`crate::gaze::calibration_ask`]).
 //! That is checked off the main thread at each start of hints, as listing
-//! the cameras takes a moment.
+//! the cameras takes a moment, and again when a minute shows that the answer
+//! may be out of date ([`crate::gaze::check_again`]).
 //!
 //! Calibration needs hints running: it draws on their overlays and grabs
 //! the keyboard through their hook. A pause, the lock, new displays or a
