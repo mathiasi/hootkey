@@ -2,7 +2,9 @@
 //! The listener thread: one `AXObserver` per app, on the thread's own run
 //! loop, telling the worker which app sent what. A notification names an
 //! element, not its window, and asking for the window would cost a message
-//! to the app each time (M3 plan), so only the app is passed on.
+//! to the app each time (M3 plan), so only the app is passed on. How far
+//! each try at watching an app came goes to the worker too, which decides
+//! when to try again ([`crate::watch`]).
 
 #![allow(
     unsafe_code,
@@ -21,12 +23,14 @@ use std::thread::{self, JoinHandle};
 use hootkey_core::Timestamp;
 use objc2_application_services::{AXError, AXObserver, AXUIElement};
 use objc2_core_foundation::{
-    CFRetained, CFRunLoop, CFRunLoopSource, CFRunLoopSourceContext, CFString, kCFRunLoopDefaultMode,
+    CFRetained, CFRunLoop, CFRunLoopMode, CFRunLoopRunResult, CFRunLoopSource,
+    CFRunLoopSourceContext, CFString, kCFRunLoopDefaultMode,
 };
 
 use super::Msg;
-use super::ax::{self, SendElement};
+use super::ax::{self, Element, SendElement};
 use crate::A11yError;
+use crate::watch::{Answer, Answers, Try, Watched};
 
 /// Notification kinds as the scheduler takes them: codes like WinEvents'.
 /// What happens to windows and apps is below 0x8000; what happens inside
@@ -85,7 +89,10 @@ pub const NOTIFICATIONS: [(&str, u32); 18] = [
     ("AXLoadComplete", kind::LOAD_COMPLETE),
 ];
 
-/// The name of a kind, for logs.
+/// Passes of the run loop between two tries at watching an app, at most.
+const DELIVER_MAX: usize = 1000;
+
+/// The name of a kind, for logs and to ask for it.
 pub fn name_of(kind: u32) -> &'static str {
     NOTIFICATIONS
         .iter()
@@ -132,7 +139,7 @@ pub struct Notice {
 }
 
 enum Cmd {
-    Watch(i32, Scope),
+    Watch(Try<Scope>),
     Unwatch(i32),
     Stop,
 }
@@ -173,8 +180,9 @@ impl std::fmt::Debug for Watcher {
 }
 
 impl Watcher {
-    pub fn watch(&self, pid: i32, scope: Scope) {
-        if self.tx.send(Cmd::Watch(pid, scope)).is_ok() {
+    /// The worker gets a [`Msg::Watched`] back once it was tried.
+    pub fn watch(&self, t: Try<Scope>) {
+        if self.tx.send(Cmd::Watch(t)).is_ok() {
             self.wake.signal();
         }
     }
@@ -297,13 +305,31 @@ unsafe extern "C-unwind" fn on_wake(_: *mut c_void) {
 
 /// Notifications from one app, for as long as it is watched.
 struct Observer {
-    scope: Scope,
+    app: Element,
+    observer: CFRetained<AXObserver>,
     source: CFRetained<CFRunLoopSource>,
-    _observer: CFRetained<AXObserver>,
+    answers: Answers<u32>,
+}
+
+/// What an app's reply to one `add_notification` means.
+fn answer(status: AXError) -> Answer {
+    match status {
+        // The second when the app got to an earlier message that timed out
+        // here.
+        AXError::Success | AXError::NotificationAlreadyRegistered => Answer::Added,
+        AXError::NotificationUnsupported => Answer::Unsupported,
+        // A timeout, or no accessibility in that process, which fails at
+        // once: one still launching, or that isn't an app (D-062).
+        AXError::CannotComplete => Answer::Silent,
+        // `NotImplemented` too: apps have given it for calls that worked
+        // (Spike H), so it isn't taken for a no.
+        _ => Answer::Failed,
+    }
 }
 
 impl Observer {
-    fn new(pid: i32, scope: Scope, run_loop: &CFRunLoop) -> Result<Self, AXError> {
+    /// Hears nothing until [`ask`](Self::ask).
+    fn new(pid: i32, run_loop: &CFRunLoop) -> Result<Self, AXError> {
         let mut observer: *mut AXObserver = ptr::null_mut();
         // SAFETY: the callback has the documented type, and `observer`
         // outlives the call.
@@ -315,37 +341,98 @@ impl Observer {
         let observer = NonNull::new(observer).ok_or(AXError::Failure)?;
         // SAFETY: after success, the create call returns an owned observer.
         let observer = unsafe { CFRetained::from_raw(observer) };
-        let app = ax::application(pid);
-        let refcon = ptr::without_provenance_mut::<c_void>(usize::try_from(pid).unwrap_or(0));
-        let mut added = 0;
-        for (name, kind) in NOTIFICATIONS {
-            if !scope.wants(kind) {
-                continue;
-            }
-            // SAFETY: the refcon is a plain number that the callback reads
-            // as one, never as a pointer.
-            let status = unsafe {
-                observer.add_notification(&app, &CFString::from_static_str(name), refcon)
-            };
-            added += usize::from(status == AXError::Success);
-        }
-        if added == 0 {
-            return Err(AXError::NotificationUnsupported);
-        }
         // SAFETY: the observer is alive.
         let source = unsafe { observer.run_loop_source() };
         // SAFETY: a constant of the system's.
         run_loop.add_source(Some(&source), unsafe { kCFRunLoopDefaultMode });
         Ok(Self {
-            scope,
+            app: ax::application(pid),
+            observer,
             source,
-            _observer: observer,
+            answers: Answers::default(),
         })
+    }
+
+    /// Asks the app for what it doesn't send yet of what `t` wants. Also
+    /// returns the last error that another try may get past, for logs.
+    fn ask(&mut self, t: Try<Scope>) -> (Watched, Option<AXError>) {
+        let refcon = ptr::without_provenance_mut::<c_void>(usize::try_from(t.pid).unwrap_or(0));
+        let wanted = NOTIFICATIONS
+            .into_iter()
+            .map(|(_, kind)| kind)
+            .filter(|&kind| t.scope.wants(kind));
+        let mut error = None;
+        let how = self.answers.ask(wanted, t.misses, |kind| {
+            let name = CFString::from_static_str(name_of(kind));
+            // SAFETY: the refcon is a plain number that the callback reads
+            // as one, never as a pointer.
+            let status = unsafe { self.observer.add_notification(&self.app, &name, refcon) };
+            let answer = answer(status);
+            if matches!(answer, Answer::Silent | Answer::Failed) {
+                error = Some(status);
+            }
+            answer
+        });
+        (how, error)
     }
 
     fn remove(self, run_loop: &CFRunLoop) {
         // SAFETY: a constant of the system's.
         run_loop.remove_source(Some(&self.source), unsafe { kCFRunLoopDefaultMode });
+    }
+}
+
+/// Tries to watch an app. An observer that got nothing is dropped with its
+/// answers, so the next try starts from a new one; one that got something
+/// stays while the rest is asked for.
+fn watch(observers: &mut HashMap<i32, Observer>, t: Try<Scope>, run_loop: &CFRunLoop) -> Watched {
+    let observer = match observers.remove(&t.pid) {
+        Some(o) => Ok(o),
+        None => Observer::new(t.pid, run_loop),
+    };
+    let (how, error) = match observer {
+        Ok(mut o) => {
+            let (how, error) = o.ask(t);
+            if how > Watched::NotYet {
+                observers.insert(t.pid, o);
+            } else {
+                o.remove(run_loop);
+            }
+            (how, error)
+        }
+        Err(e) => (Watched::NotYet, Some(e)),
+    };
+    if how != Watched::Full {
+        tracing::debug!(
+            exe = %super::desk::exe_of(t.pid),
+            scope = ?t.scope,
+            watched = ?how,
+            error = error.map_or(0, ax::code),
+            misses = t.misses,
+            "app not watched in full"
+        );
+    }
+    how
+}
+
+/// Hands on the notifications that came while an app was asked, so that
+/// several apps that hang hold up the others' for one timeout, not one each.
+/// The wake source may be heard here too. Its command is in the channel by
+/// then, and [`listen`] reads that to the end before it waits.
+fn deliver(mode: Option<&CFRunLoopMode>) {
+    let mut empty = 0;
+    for _ in 0..DELIVER_MAX {
+        // One pass, which takes one message at most. A pass can also find
+        // nothing because it took the loop's own wake-up, so only the
+        // second in a row says that nothing is left.
+        match CFRunLoop::run_in_mode(mode, 0.0, true) {
+            CFRunLoopRunResult::Finished => return,
+            CFRunLoopRunResult::TimedOut => empty += 1,
+            _ => empty = 0,
+        }
+        if empty == 2 {
+            return;
+        }
     }
 }
 
@@ -380,7 +467,7 @@ fn listen(
     // SAFETY: a constant of the system's.
     let mode = unsafe { kCFRunLoopDefaultMode };
     run_loop.add_source(Some(&source), mode);
-    SINK.set(Some(to_worker));
+    SINK.set(Some(to_worker.clone()));
     MENU_OPENED.set(Some(menu_opened));
     let _ = ready.send(Some(Wake {
         run_loop: run_loop.clone(),
@@ -402,25 +489,11 @@ fn listen(
                         o.remove(&run_loop);
                     }
                 }
-                Cmd::Watch(pid, scope) => {
-                    if observers
-                        .get(&pid)
-                        .is_some_and(|o| o.scope == Scope::All || o.scope == scope)
-                    {
-                        continue;
-                    }
-                    if let Some(o) = observers.remove(&pid) {
-                        o.remove(&run_loop);
-                    }
-                    match Observer::new(pid, scope, &run_loop) {
-                        Ok(o) => {
-                            observers.insert(pid, o);
-                        }
-                        Err(e) => tracing::debug!(
-                            exe = %super::desk::exe_of(pid),
-                            error = ax::code(e),
-                            "no observer"
-                        ),
+                Cmd::Watch(t) => {
+                    let how = watch(&mut observers, t, &run_loop);
+                    let _ = to_worker.send(Msg::Watched(t, how));
+                    if how != Watched::Full {
+                        deliver(mode);
                     }
                 }
             }
@@ -446,6 +519,22 @@ mod tests {
         assert!(!kind::is_content(kind::WINDOW_MOVED));
         // A popover's notice brings a listing, not a walk of every window.
         assert!(!kind::is_content(kind::CREATED));
+    }
+
+    #[test]
+    fn a_timeout_is_told_from_a_notification_the_app_does_not_have() {
+        assert_eq!(answer(AXError::Success), Answer::Added);
+        assert_eq!(
+            answer(AXError::NotificationAlreadyRegistered),
+            Answer::Added
+        );
+        assert_eq!(answer(AXError::CannotComplete), Answer::Silent);
+        assert_eq!(
+            answer(AXError::NotificationUnsupported),
+            Answer::Unsupported
+        );
+        assert_eq!(answer(AXError::NotImplemented), Answer::Failed);
+        assert_eq!(answer(AXError::InvalidUIElement), Answer::Failed);
     }
 
     #[test]

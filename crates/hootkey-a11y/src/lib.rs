@@ -4,9 +4,10 @@
 //!
 //! The platform-free parts of a backend are here, so they are tested on
 //! every OS: which elements are [`clickable`], which windows are
-//! [`visibility`] candidates, when to walk a window ([`schedule`]), what the
-//! Mac's menu bar is made of ([`bars`]), and composing per-window snapshots
-//! into per-monitor ones ([`compose`]).
+//! [`visibility`] candidates, when to walk a window ([`schedule`]), when to
+//! ask an app for its notifications again ([`watch`]), what the Mac's menu
+//! bar is made of ([`bars`]), and composing per-window snapshots into
+//! per-monitor ones ([`compose`]).
 
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
@@ -27,6 +28,7 @@ pub mod mac;
 pub mod mock;
 pub mod schedule;
 pub mod visibility;
+pub mod watch;
 #[cfg(windows)]
 pub mod win;
 

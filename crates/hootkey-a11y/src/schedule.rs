@@ -305,6 +305,15 @@ impl<K: Copy + Eq + Hash + Ord> Scheduler<K> {
         self.want(k, now, Reason::Requested, true, 0);
     }
 
+    /// `k`'s app answers again after a time when it didn't: walked as soon
+    /// as the usual gap allows, however many walks failed until now.
+    pub fn answers_again(&mut self, k: K, now: Timestamp) {
+        if let Some(slot) = self.slots.get_mut(&k) {
+            slot.failures = 0;
+        }
+        self.request(k, now);
+    }
+
     /// Walk `k` again as soon as its gap allows, without a signal. Like a
     /// request, it doesn't count towards calming the window.
     pub fn poll(&mut self, k: K, now: Timestamp) {
@@ -794,6 +803,24 @@ mod tests {
         s.started(1, t(16150));
         s.finished(1, Walked::Changed);
         assert_eq!(s.due_at(1), None, "a success clears it");
+    }
+
+    #[test]
+    fn a_window_whose_app_answers_again_does_not_wait_out_the_backoff() {
+        let mut s = sched();
+        s.add(1, t(0), 0);
+        s.set_visible(1, true);
+        for at in [0, 5_000, 15_000] {
+            s.started(1, t(at));
+            s.finished(1, Walked::Failed);
+        }
+        assert_eq!(s.due_at(1), Some(t(35_000)));
+
+        s.answers_again(1, t(17_000));
+        assert_eq!(s.next(t(17_000)), Some(1));
+        s.started(1, t(17_000));
+        s.finished(1, Walked::Failed);
+        assert_eq!(s.due_at(1), Some(t(22_000)), "the first wait again");
     }
 
     #[test]

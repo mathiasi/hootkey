@@ -26,6 +26,7 @@ use crate::geom::ScreenRect;
 use crate::known::known;
 use crate::schedule::{Reason, Scheduler, Walked};
 use crate::visibility::visible_windows;
+use crate::watch::{Try, Watched, Watches};
 
 /// After a notification that may change which windows show, the list is
 /// read again this soon, so a burst costs one listing...
@@ -150,7 +151,6 @@ enum Wake {
 
 #[derive(Default)]
 struct App {
-    watched: Option<Scope>,
     wake: Wake,
     /// Menus that `AXMenuOpened` named, and when.
     menus: Vec<(Element, Timestamp)>,
@@ -251,6 +251,8 @@ struct Worker {
     sched: Scheduler<Target>,
     windows: HashMap<u32, Window>,
     apps: HashMap<i32, App>,
+    /// What each of `apps` is watched for, and how far that has come.
+    watches: Watches<Scope>,
     /// The menu bar's strips, one per display, by window server number.
     strips: Vec<(u32, ScreenRect)>,
     front_pid: Option<i32>,
@@ -296,6 +298,7 @@ impl Worker {
             names: Names::default(),
             windows: HashMap::new(),
             apps: HashMap::new(),
+            watches: Watches::default(),
             strips: Vec::new(),
             front_pid: None,
             rewalks: Vec::new(),
@@ -441,6 +444,7 @@ impl Worker {
             }
             Msg::Invalidate(monitor) => self.invalidate(monitor),
             Msg::Notice(n) => self.notice(n),
+            Msg::Watched(t, how) => self.watched(t, how),
         }
         true
     }
@@ -451,6 +455,29 @@ impl Worker {
             .map_or(at, |t| t.saturating_add(RELIST_MIN_GAP));
         let due = at.saturating_add(RELIST_SOON).max(earliest);
         self.relist_due = Some(self.relist_due.map_or(due, |d| d.min(due)));
+    }
+
+    /// How a try at watching an app went. The next one, if any, goes out
+    /// with a listing (`relist_apps`).
+    fn watched(&mut self, t: Try<Scope>, how: Watched) {
+        let now = Timestamp::now();
+        if !self.watches.tried(t, how, now) {
+            return;
+        }
+        tracing::debug!(
+            exe = %desk::exe_of(t.pid),
+            scope = ?t.scope,
+            watched = ?how,
+            misses = t.misses,
+            "app watched after a retry"
+        );
+        // What changed there until now came without a notification. A
+        // window off the screen is walked when it's back.
+        for (&id, w) in &self.windows {
+            if w.pid == t.pid {
+                self.sched.answers_again(Target::Window(id), now);
+            }
+        }
     }
 
     fn notice(&mut self, n: Notice) {
@@ -493,10 +520,7 @@ impl Worker {
         }
         // A window made, or what an app watched for status items' menus
         // only raised: such a menu opening, whose window may not show yet.
-        let status = self
-            .apps
-            .get(&n.pid)
-            .is_some_and(|a| a.watched == Some(Scope::Menus));
+        let status = self.watches.scope(n.pid) == Some(Scope::Menus);
         if n.kind == kind::WINDOW_CREATED
             || status && matches!(n.kind, kind::FOCUSED_WINDOW | kind::FOCUS)
         {
@@ -806,13 +830,13 @@ impl Worker {
         self.sched.request(Target::MenuBar, now);
     }
 
-    /// Watches the apps that show windows, and forgets those that ended.
+    /// Watches the apps that show windows, tries again those that couldn't
+    /// be watched before, and forgets those that ended.
     fn relist_apps(&mut self, listed: &[desk::Listed], pids: &HashSet<i32>, now: Timestamp) {
         for &pid in pids {
-            let app = self.apps.entry(pid).or_default();
-            if app.watched != Some(Scope::All) {
-                self.watcher.watch(pid, Scope::All);
-                app.watched = Some(Scope::All);
+            self.apps.entry(pid).or_default();
+            if let Some(t) = self.watches.want(pid, Scope::All) {
+                self.watcher.watch(t);
             }
         }
         for (pid, app) in &mut self.apps {
@@ -823,15 +847,20 @@ impl Worker {
             }
         }
         let watcher = &self.watcher;
+        let watches = &mut self.watches;
         let owners = &self.extras.owners;
-        self.apps.retain(|&pid, app| {
+        self.apps.retain(|&pid, _| {
             let alive =
                 pids.contains(&pid) || owners.contains(&pid) || desk::path_of(pid).is_some();
-            if !alive && app.watched.is_some() {
+            if !alive && watches.forget(pid) {
                 watcher.unwatch(pid);
             }
             alive
         });
+        // With a listing, so that the wait for a retry wakes nothing.
+        for t in self.watches.due(now) {
+            self.watcher.watch(t);
+        }
         let apps = &self.apps;
         desk::forget_exes_except(&|pid| {
             apps.contains_key(&pid) || listed.iter().any(|l| l.pid == pid)
@@ -873,10 +902,11 @@ impl Worker {
             && !hosts.is_empty()
             && desk::bundle_id(pid).is_some_and(|id| hosts.contains(&id));
         if owns || host {
-            let app = self.apps.entry(pid).or_default();
-            if app.watched.is_none() {
-                self.watcher.watch(pid, Scope::Menus);
-                app.watched = Some(Scope::Menus);
+            self.apps.entry(pid).or_default();
+            if self.watches.scope(pid).is_none()
+                && let Some(t) = self.watches.want(pid, Scope::Menus)
+            {
+                self.watcher.watch(t);
             }
         }
         if self.extras.asking.is_empty() && std::mem::take(&mut self.extras.found) {
