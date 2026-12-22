@@ -930,9 +930,6 @@ impl Worker {
         }
     }
 
-    /// The walk to start now: an open menu that is due, before anything
-    /// else, since it is on top and takes a few milliseconds; otherwise
-    /// the scheduler's pick, which puts the front window first.
     /// Until when windows aren't walked: a menu opened and its window
     /// hasn't shown yet ([`MENU_OPENING_HOLD`]).
     fn held_until(&self, now: Timestamp) -> Option<Timestamp> {
@@ -941,6 +938,10 @@ impl Worker {
             .filter(|&end| now < end)
     }
 
+    /// The walk to start now: an open menu that is due, before anything
+    /// else, since it is on top and takes a few milliseconds; otherwise
+    /// the scheduler's pick, which puts the front window first. While
+    /// walks are held ([`Self::held_until`]), only a menu.
     fn next_walk(&self, now: Timestamp) -> Option<Target> {
         let menu = self
             .windows
@@ -1448,7 +1449,6 @@ fn mark_incomplete(state: &mut State, id: u32) {
     }
 }
 
-/// How many items appeared, moved or went.
 /// The hints and the known area of one display's strip of the menu bar,
 /// from the elements of every bar the menu bar's walk read: those whose
 /// centre is on the strip.
@@ -1464,6 +1464,8 @@ pub(super) fn on_strip(raw: &[RawElement], strip: ScreenRect) -> (Vec<Item>, Vec
     (clickable(&on, strip), known(&on, strip))
 }
 
+/// How many items appeared or went; one that changed, as by moving, counts
+/// as both.
 pub(super) fn changed_count(old: &[Item], new: &[Item]) -> usize {
     let old: HashSet<&Item> = old.iter().collect();
     let new: HashSet<&Item> = new.iter().collect();

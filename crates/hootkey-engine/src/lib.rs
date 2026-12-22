@@ -800,7 +800,6 @@ where
         Ok(Outcome::Narrowed { remaining })
     }
 
-    /// Where a click on `e` goes, in global coordinates.
     /// All of `monitor`, in its own physical pixels (D-001).
     fn whole(&self, monitor: MonitorId) -> Result<Rect, EngineError> {
         self.monitors
@@ -810,6 +809,7 @@ where
             .ok_or(EngineError::UnknownMonitor(monitor))
     }
 
+    /// Where a click on `e` goes, in global coordinates.
     fn click_at(&self, e: &Element) -> Result<GlobalPoint, EngineError> {
         self.monitors
             .iter()

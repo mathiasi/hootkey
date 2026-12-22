@@ -1383,8 +1383,6 @@ impl App {
     }
 }
 
-/// From the display watch, inside AppKit's notification: on to the app
-/// once that is done.
 /// How long SIGUSR1 holds the main thread, with the `stall` feature.
 #[cfg(feature = "stall")]
 pub const STALL: Duration = Duration::from_secs(20);
@@ -1407,6 +1405,8 @@ fn stall_on_signal() {
     }
 }
 
+/// From the display watch, inside AppKit's notification: on to the app
+/// once that is done.
 fn on_screens_changed() {
     DispatchQueue::main().exec_async(|| {
         with_app(App::screens_changed);
