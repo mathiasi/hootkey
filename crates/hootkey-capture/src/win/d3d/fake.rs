@@ -2,11 +2,11 @@
 //! For tests: a monitor that can be turned, and its duplications, so that a
 //! whole stream runs on the software adapter and no screen is read.
 //!
-//! It does what a real one did on Windows 11 when it was turned by 180° and
-//! back: that ended its duplication, the next one said how the monitor was
-//! rotated by then, though its output was listed before, and the image came
-//! unrotated. Unlike a real one, it has a new image at every wait, and never
-//! says which part of it changed.
+//! It does what a real one did on Windows 11 when it was turned by 180° and by
+//! 90°, and back: each turn ended its duplication, the next one said how the
+//! monitor was rotated by then, though its output was listed before, and the
+//! image came unrotated. Unlike a real one, it has a new image at every wait,
+//! and never says which part of it changed.
 
 #![allow(
     unsafe_code,

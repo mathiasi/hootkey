@@ -50,7 +50,7 @@ Not in M2:
   - A wait in `AcquireNextFrame` can't be cancelled.
   - A frame's pixels are gone once it is released.
   - A process can duplicate an output only once. `--measure` already does, so it has to take its frames from the capture backend.
-  - A rotated monitor's image comes unrotated, with the desktop sideways or upside down in it. The backend doesn't turn it, so vision finds nothing there and `--measure` gets no t2; accessibility's hints are as elsewhere. It notices when a monitor is turned while Hootkey runs: that ends the duplication, and the next one says the rotation. So it went when the laptop's own panel, on the Intel GPU, was turned by 180° and back (2026-12-22): the next duplication opened within 30 ms and said the new rotation, on the output listed before the turn too. Not tried: a quarter turn, an NVIDIA monitor, and whether a tablet's panel that is built for portrait counts as rotated in landscape.
+  - A rotated monitor's image comes unrotated, with the desktop sideways or upside down in it. The backend doesn't turn it, so vision finds nothing there and `--measure` gets no t2; accessibility's hints are as elsewhere. It notices when a monitor is turned while Hootkey runs: that ends the duplication, and the next one says the rotation. So it went when the laptop's own panel, on the Intel GPU, was turned by 180° and by 90°, and back each time (2026-12-22): the next duplication opened within 0.1 s and said the new rotation, on the output listed before the turn too. Not tried: an NVIDIA monitor, and whether a tablet's panel that is built for portrait counts as rotated in landscape.
 
 ## How it works
 
