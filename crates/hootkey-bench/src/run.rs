@@ -11,7 +11,7 @@ use hootkey_core::space::Logical;
 use hootkey_vision::classic::confidence;
 use hootkey_vision::{ClassicDetector, Detection, DetectionKind, Detector};
 
-use crate::coco::{self, Dataset};
+use crate::coco::{self, Dataset, Image};
 use crate::image::{self, Bgra};
 use crate::masks::Gaps;
 use crate::pipeline::{self, Config, Times};
@@ -139,18 +139,25 @@ fn seam_loss(
     (whole.len(), lost)
 }
 
-pub fn run(opts: &Options) -> Result<Report, String> {
-    let mut loaded = Vec::new();
-    for d in &opts.datasets {
-        for dir in find(d)? {
-            loaded.push(load(&dir)?);
-        }
-    }
+/// What the rounds gave.
+struct Measured {
+    /// Every image of every round.
+    times: Times,
+    /// Per dataset and image, the first round's results.
+    results: Vec<Vec<ImageResult>>,
+    /// Per dataset and image, its whole monitor's time in each round.
+    monitor: Vec<Vec<Vec<f64>>>,
+}
+
+/// Every image through the pipeline in each round, at least one.
+fn measure(
+    det: &mut ClassicDetector,
+    loaded: &[Loaded],
+    opts: &Options,
+) -> Result<Measured, String> {
     let cfg = &opts.config;
-    let mut det = ClassicDetector::new(cfg.params);
     let mut times = Times::default();
     let mut results: Vec<Vec<ImageResult>> = Vec::new();
-    // Per dataset and image, its whole monitor's time in each round.
     let mut monitor: Vec<Vec<Vec<f64>>> = loaded
         .iter()
         .map(|l| vec![Vec::new(); l.ds.images.len()])
@@ -163,14 +170,14 @@ pub fn run(opts: &Options) -> Result<Report, String> {
             for (k, (img, px)) in l.ds.images.iter().zip(&l.images).enumerate() {
                 let scale = img.scale();
                 let mut t = Times::default();
-                let (dets, tiles) = pipeline::detect(&mut det, px, scale, cfg, &mut t)?;
+                let (dets, tiles) = pipeline::detect(det, px, scale, cfg, &mut t)?;
                 monitor[li][k].extend(&t.monitor);
                 let boxes = pipeline::boxes(&dets, scale);
                 if round == 0 {
                     let gaps = Gaps::new(&l.ds, img, opts.rule);
                     let kept =
                         pipeline::merge(&boxes, &gaps, &gaps.known_rects, &cfg.rules, &mut t);
-                    let whole_dets = pipeline::detect_whole(&mut det, px, scale)?;
+                    let whole_dets = pipeline::detect_whole(det, px, scale)?;
                     let (whole, lost_at_seams) =
                         seam_loss(&whole_dets, &dets, cfg.rules.min_confidence);
                     results[li].push(ImageResult {
@@ -190,105 +197,132 @@ pub fn run(opts: &Options) -> Result<Report, String> {
             }
         }
     }
+    Ok(Measured {
+        times,
+        results,
+        monitor,
+    })
+}
 
-    let threshold = cfg.rules.min_confidence;
-    let mut images = Vec::new();
-    let mut apps: BTreeMap<String, (BTreeSet<(usize, usize)>, Score)> = BTreeMap::new();
-    let mut total = Score::default();
-    let mut categories: BTreeMap<(String, String), (usize, usize)> = BTreeMap::new();
-    let mut hint_rules: BTreeMap<(String, &'static str), usize> = BTreeMap::new();
-    for (li, l) in loaded.iter().enumerate() {
+/// What the images add up to.
+#[derive(Default)]
+struct Tally {
+    total: Score,
+    /// Per executable, its windows, by dataset and place there, and their
+    /// score.
+    apps: BTreeMap<String, (BTreeSet<(usize, usize)>, Score)>,
+    /// Per executable and kind of control, the targets and those found.
+    categories: BTreeMap<(String, String), (usize, usize)>,
+    /// Per executable and rule, the hints it made.
+    hint_rules: BTreeMap<(String, &'static str), usize>,
+}
+
+impl Tally {
+    /// Adds an image of dataset `li`, and gives its own score.
+    fn add(
+        &mut self,
+        li: usize,
+        ds: &Dataset,
+        img: &Image,
+        r: &ImageResult,
+        threshold: f32,
+    ) -> Score {
         let exe = |w: usize| {
-            l.ds.windows
+            ds.windows
                 .get(w)
                 .map_or("?", |w| w.exe.as_str())
                 .to_string()
         };
-        for (k, img) in l.ds.images.iter().enumerate() {
-            let r = &results[li][k];
-            for (i, found) in score::targets_found(&l.ds, img, &r.gaps.owner, &r.boxes, threshold) {
-                let a = &l.ds.annotations[i];
-                let name =
-                    l.ds.categories
-                        .iter()
-                        .find(|c| c.id == a.category_id)
-                        .map_or_else(|| "?".to_string(), |c| c.name.clone());
-                let e = categories.entry((exe(a.window), name)).or_default();
-                e.0 += 1;
-                e.1 += usize::from(found);
-            }
-            for &h in &r.kept {
-                let p = r.boxes[h].click_point;
-                if let Some(w) = r.gaps.owner.get(p.x, p.y) {
-                    let rule = confidence::rule(r.boxes[h].confidence);
-                    *hint_rules.entry((exe(w), rule)).or_default() += 1;
-                }
-            }
-            let words = r
-                .detections
+        for (i, found) in score::targets_found(ds, img, &r.gaps.owner, &r.boxes, threshold) {
+            let a = &ds.annotations[i];
+            let name = ds
+                .categories
                 .iter()
-                .filter(|d| d.kind == DetectionKind::Word)
-                .count();
-            let (s, per) = score::image(
-                &l.ds,
-                img,
-                &r.gaps.owner,
-                &r.boxes,
-                &r.kept,
-                words,
-                threshold,
-            );
-            for (w, ws) in per {
-                let exe = l.ds.windows.get(w).map_or("?", |w| w.exe.as_str());
-                let e = apps.entry(exe.to_string()).or_default();
-                e.0.insert((li, w));
-                e.1.add(&ws);
-            }
-            total.add(&s);
-            let px = (img.width as usize * img.height as usize).max(1);
-            images.push(ImageRow {
-                dataset: l.label.clone(),
-                file: img.file_name.clone(),
-                width: img.width as usize,
-                height: img.height as usize,
-                scale: img.scale(),
-                tiles: r.tiles,
-                gap_share: r.gaps.gap_px() as f64 / px as f64,
-                score: s,
-                whole: r.whole,
-                lost_at_seams: r.lost_at_seams,
-                monitor_p50_us: report::percentile(&monitor[li][k], 0.5),
-            });
-            if let Some(dir) = &opts.draw {
-                let out = dir.join(&l.label);
-                std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-                crate::draw::detections(
-                    &out.join(&img.file_name),
-                    &l.images[k],
-                    &l.ds,
-                    img,
-                    r,
-                    threshold,
-                )?;
-                crate::draw::hints(
-                    &out.join(img.file_name.replace(".png", "-hints.json")),
-                    &l.ds,
-                    r,
-                )?;
+                .find(|c| c.id == a.category_id)
+                .map_or_else(|| "?".to_string(), |c| c.name.clone());
+            let e = self.categories.entry((exe(a.window), name)).or_default();
+            e.0 += 1;
+            e.1 += usize::from(found);
+        }
+        for &h in &r.kept {
+            let p = r.boxes[h].click_point;
+            if let Some(w) = r.gaps.owner.get(p.x, p.y) {
+                let rule = confidence::rule(r.boxes[h].confidence);
+                *self.hint_rules.entry((exe(w), rule)).or_default() += 1;
             }
         }
+        let words = r
+            .detections
+            .iter()
+            .filter(|d| d.kind == DetectionKind::Word)
+            .count();
+        let (s, per) = score::image(ds, img, &r.gaps.owner, &r.boxes, &r.kept, words, threshold);
+        for (w, ws) in per {
+            let e = self.apps.entry(exe(w)).or_default();
+            e.0.insert((li, w));
+            e.1.add(&ws);
+        }
+        self.total.add(&s);
+        s
     }
-    let sweep = SWEEP
+
+    /// The app with the most targets first.
+    fn app_rows(&self) -> Vec<AppRow> {
+        let mut apps: Vec<AppRow> = self
+            .apps
+            .iter()
+            .map(|(exe, (windows, score))| AppRow {
+                exe: exe.clone(),
+                windows: windows.len(),
+                score: *score,
+            })
+            .collect();
+        apps.sort_by(|a, b| {
+            b.score
+                .targets
+                .cmp(&a.score.targets)
+                .then(a.exe.cmp(&b.exe))
+        });
+        apps
+    }
+
+    fn category_rows(&self) -> Vec<CategoryRow> {
+        self.categories
+            .iter()
+            .map(|((exe, category), &(targets, found))| CategoryRow {
+                exe: exe.clone(),
+                category: category.clone(),
+                targets,
+                found,
+            })
+            .collect()
+    }
+
+    fn rule_rows(&self) -> Vec<RuleRow> {
+        self.hint_rules
+            .iter()
+            .map(|((exe, rule), &hints)| RuleRow {
+                exe: exe.clone(),
+                rule: (*rule).into(),
+                hints,
+            })
+            .collect()
+    }
+}
+
+/// All images' score at each threshold of [`SWEEP`], with the merge's other
+/// rules as in `rules`.
+fn sweep(loaded: &[Loaded], results: &[Vec<ImageResult>], rules: &MergeRules) -> Vec<SweepRow> {
+    SWEEP
         .iter()
         .map(|&th| {
             let mut s = Score::default();
             let rules = MergeRules {
                 min_confidence: th,
-                ..cfg.rules
+                ..*rules
             };
-            for (li, l) in loaded.iter().enumerate() {
-                for (k, img) in l.ds.images.iter().enumerate() {
-                    let r = &results[li][k];
+            for (l, results) in loaded.iter().zip(results) {
+                for (img, r) in l.ds.images.iter().zip(results) {
                     let kept = keep_vision(&r.boxes, &r.gaps, &r.gaps.known_rects, &rules);
                     s.add(&score::image(&l.ds, img, &r.gaps.owner, &r.boxes, &kept, 0, th).0);
                 }
@@ -298,48 +332,79 @@ pub fn run(opts: &Options) -> Result<Report, String> {
                 score: s,
             }
         })
-        .collect();
-    let mut apps: Vec<AppRow> = apps
-        .into_iter()
-        .map(|(exe, (windows, score))| AppRow {
-            exe,
-            windows: windows.len(),
-            score,
-        })
-        .collect();
-    apps.sort_by(|a, b| {
-        b.score
-            .targets
-            .cmp(&a.score.targets)
-            .then(a.exe.cmp(&b.exe))
-    });
+        .collect()
+}
+
+/// A picture of image `k`'s detections and hints, and a JSON list of the
+/// hints, in a folder of `dir` named after its dataset.
+fn draw(dir: &Path, l: &Loaded, k: usize, r: &ImageResult, threshold: f32) -> Result<(), String> {
+    let img = &l.ds.images[k];
+    let out = dir.join(&l.label);
+    std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    crate::draw::detections(
+        &out.join(&img.file_name),
+        &l.images[k],
+        &l.ds,
+        img,
+        r,
+        threshold,
+    )?;
+    crate::draw::hints(
+        &out.join(img.file_name.replace(".png", "-hints.json")),
+        &l.ds,
+        r,
+    )
+}
+
+pub fn run(opts: &Options) -> Result<Report, String> {
+    let mut loaded = Vec::new();
+    for d in &opts.datasets {
+        for dir in find(d)? {
+            loaded.push(load(&dir)?);
+        }
+    }
+    let cfg = &opts.config;
+    let threshold = cfg.rules.min_confidence;
+    let mut det = ClassicDetector::new(cfg.params);
+    let measured = measure(&mut det, &loaded, opts)?;
+
+    let mut images = Vec::new();
+    let mut tally = Tally::default();
+    for (li, l) in loaded.iter().enumerate() {
+        for (k, img) in l.ds.images.iter().enumerate() {
+            let r = &measured.results[li][k];
+            let score = tally.add(li, &l.ds, img, r, threshold);
+            let px = (img.width as usize * img.height as usize).max(1);
+            images.push(ImageRow {
+                dataset: l.label.clone(),
+                file: img.file_name.clone(),
+                width: img.width as usize,
+                height: img.height as usize,
+                scale: img.scale(),
+                tiles: r.tiles,
+                gap_share: r.gaps.gap_px() as f64 / px as f64,
+                score,
+                whole: r.whole,
+                lost_at_seams: r.lost_at_seams,
+                monitor_p50_us: report::percentile(&measured.monitor[li][k], 0.5),
+            });
+            if let Some(dir) = &opts.draw {
+                draw(dir, l, k, r, threshold)?;
+            }
+        }
+    }
     Ok(Report {
         version: report::VERSION,
         detector: det.name().into(),
         threshold,
         rounds: opts.rounds.max(1),
-        stages: report::stages(&times),
+        stages: report::stages(&measured.times),
         images,
-        apps,
-        total,
-        sweep,
-        categories: categories
-            .into_iter()
-            .map(|((exe, category), (targets, found))| CategoryRow {
-                exe,
-                category,
-                targets,
-                found,
-            })
-            .collect(),
-        hint_rules: hint_rules
-            .into_iter()
-            .map(|((exe, rule), hints)| RuleRow {
-                exe,
-                rule: rule.into(),
-                hints,
-            })
-            .collect(),
+        apps: tally.app_rows(),
+        total: tally.total,
+        sweep: sweep(&loaded, &measured.results, &cfg.rules),
+        categories: tally.category_rows(),
+        hint_rules: tally.rule_rows(),
     })
 }
 
