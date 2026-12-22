@@ -27,6 +27,9 @@ struct Part {
     failures: u32,
     /// After a failure, when to ask for it again.
     again_at: Option<Timestamp>,
+    /// Since it was last read, its app answered elsewhere, and it was asked
+    /// again for that ([`Bars::answers`]).
+    answered: bool,
 }
 
 /// What each part of the menu bar last held. A part that fails keeps that,
@@ -87,17 +90,42 @@ impl<K: Copy + Eq + Hash> Bars<K> {
         part.again_at = Some(now.saturating_add(wait));
     }
 
+    /// `k`'s app answered elsewhere, as when a window of it was walked. If `k`
+    /// failed, the app may have hung then and be back, so it is asked again
+    /// at once: only the first time, as some apps may never answer for it.
+    pub fn answers(&mut self, k: K) {
+        if let Some(part) = self.parts.get_mut(&k)
+            && part.again_at.is_some()
+            && !std::mem::replace(&mut part.answered, true)
+        {
+            part.failures = 0;
+            part.again_at = Some(Timestamp(0));
+        }
+    }
+
     /// Forgets the parts of apps that ended.
     pub fn retain(&mut self, alive: impl Fn(&K) -> bool) {
         self.parts.retain(|k, _| alive(k));
     }
 
-    /// The menu bar's elements: each part's newest.
+    /// The menu bar's elements: each part's newest. What a part that failed
+    /// held is left out where another has something to click now: when an
+    /// item goes away, those to its left move, and a hung app doesn't say
+    /// where its own went.
     pub fn raw(&self) -> Vec<RawElement> {
-        self.shown
-            .iter()
-            .filter_map(|k| self.parts.get(k))
-            .flat_map(|p| p.raw.iter().copied())
+        let parts = || self.shown.iter().filter_map(|k| self.parts.get(k));
+        let clicks = |e: &&RawElement| e.has_action || e.kind.role().is_some();
+        let read: Vec<&RawElement> = parts()
+            .filter(|p| p.failures == 0)
+            .flat_map(|p| p.raw.iter().filter(clicks))
+            .collect();
+        let taken = |e: &RawElement| {
+            let (x, y) = e.bounds.center();
+            clicks(&e) && read.iter().any(|r| r.bounds.contains(x, y))
+        };
+        parts()
+            .flat_map(|p| p.raw.iter().filter(|e| p.failures == 0 || !taken(e)))
+            .copied()
             .collect()
     }
 
@@ -134,8 +162,8 @@ pub const ASK_AGAIN: [Duration; 4] = [
 #[derive(Clone, Debug)]
 pub struct Asking<K> {
     pending: Vec<K>,
-    /// Every process seen, with how often it was asked again, and when it
-    /// is next.
+    /// Every process seen, with how often it was asked, and when it is next.
+    /// `None` too while it waits to be.
     seen: HashMap<K, (usize, Option<Timestamp>)>,
 }
 
@@ -161,8 +189,7 @@ impl<K: Copy + Eq + Hash> Asking<K> {
             };
             if due {
                 self.pending.push(k);
-                let next = ASK_AGAIN.get(times).map(|&d| now.saturating_add(d));
-                self.seen.insert(k, (times + 1, next));
+                self.seen.insert(k, (times, None));
             } else {
                 self.seen.entry(k).or_insert((0, None));
             }
@@ -173,9 +200,14 @@ impl<K: Copy + Eq + Hash> Asking<K> {
         self.pending.is_empty()
     }
 
-    /// The next process to ask.
-    pub fn pop(&mut self) -> Option<K> {
-        self.pending.pop()
+    /// The next process to ask, which is now.
+    pub fn pop(&mut self, now: Timestamp) -> Option<K> {
+        let k = self.pending.pop()?;
+        if let Some((times, next)) = self.seen.get_mut(&k) {
+            *next = ASK_AGAIN.get(*times).map(|&d| now.saturating_add(d));
+            *times += 1;
+        }
+        Some(k)
     }
 
     /// `k` has status items, so it isn't asked again.
@@ -189,6 +221,8 @@ impl<K: Copy + Eq + Hash> Asking<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hootkey_core::Role;
+
     use crate::clickable::Kind;
     use crate::geom::ScreenRect;
 
@@ -203,7 +237,7 @@ mod tests {
     fn item(x: i32) -> RawElement {
         RawElement {
             bounds: ScreenRect::new(x, 0, x + 20, 24),
-            kind: Kind::Text,
+            kind: Kind::Interactive(Role::Button),
             enabled: true,
             has_action: false,
         }
@@ -283,6 +317,60 @@ mod tests {
     }
 
     #[test]
+    fn a_hung_apps_item_goes_where_another_took_its_place() {
+        let mut b = bars();
+        // The bar itself is an element too, and holds them all.
+        let bar = RawElement {
+            bounds: ScreenRect::new(0, 0, 1000, 24),
+            kind: Kind::Other,
+            ..item(0)
+        };
+        b.show(vec![MENUS, HUNG, WIFI], t(0));
+        b.read(MENUS, vec![bar, item(10)], true);
+        b.read(HUNG, vec![item(900)], true);
+        b.read(WIFI, vec![item(876)], true);
+
+        // It hangs, and nothing else moved.
+        b.show(vec![MENUS, HUNG, WIFI], t(100));
+        b.read(MENUS, vec![bar, item(10)], true);
+        b.failed(HUNG, t(102));
+        b.read(WIFI, vec![item(876)], true);
+        assert_eq!(lefts(&b), [0, 10, 900, 876]);
+
+        // The item to its right goes, so the one to its left moves there.
+        b.read(WIFI, vec![item(896)], true);
+        assert_eq!(lefts(&b), [0, 10, 896]);
+    }
+
+    #[test]
+    fn an_app_that_answers_again_is_asked_at_once_but_only_once() {
+        let mut b = bars();
+        b.show(vec![MENUS], t(0));
+        // It has nothing to ask again for.
+        b.answers(MENUS);
+        for s in [0, 5, 15, 35] {
+            assert_eq!(b.show(vec![MENUS], t(s)), [MENUS]);
+            b.failed(MENUS, t(s));
+        }
+        assert_eq!(b.show(vec![MENUS], t(40)), []);
+        b.answers(MENUS);
+        assert!(b.again_at() <= Some(t(40)));
+        assert_eq!(b.show(vec![MENUS], t(40)), [MENUS]);
+        // Its windows answer, but not its menu bar.
+        b.failed(MENUS, t(40));
+        b.answers(MENUS);
+        assert_eq!(b.again_at(), Some(t(45)));
+        assert_eq!(b.show(vec![MENUS], t(45)), [MENUS]);
+        b.read(MENUS, vec![item(10)], true);
+        b.answers(MENUS);
+        assert_eq!(b.again_at(), None);
+        // The next time it hangs is another.
+        b.failed(MENUS, t(100));
+        b.answers(MENUS);
+        assert!(b.again_at() <= Some(t(100)));
+    }
+
+    #[test]
     fn only_the_parts_in_the_menu_bar_now_count() {
         let mut b = bars();
         b.show(vec![HUNG], t(0));
@@ -309,7 +397,7 @@ mod tests {
         let mut at = Vec::new();
         for s in secs.step_by(10) {
             a.scan(&alive, t(s), |_| true);
-            while let Some(k) = a.pop() {
+            while let Some(k) = a.pop(t(s)) {
                 assert_eq!(k, 7);
                 at.push(s);
             }
@@ -345,7 +433,10 @@ mod tests {
             looked += count.get();
         }
         assert_eq!(looked, 2, "each is looked up once");
-        assert_eq!((a.pop(), a.pop()), (Some(7), Some(7)));
+        // Still waiting at the second scan, so it isn't asked twice, and the
+        // next ask is 10 s after this one.
+        assert_eq!((a.pop(t(15)), a.pop(t(15))), (Some(7), None));
+        a.scan(&alive, t(20), |_| true);
         assert!(a.is_empty());
 
         // Ended with an ask waiting. Another process gets its number.

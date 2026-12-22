@@ -826,7 +826,7 @@ impl Worker {
 
     /// Asks one app whether it has status items, or shows their menus.
     fn extras_step(&mut self) {
-        let Some(pid) = self.extras.asking.pop() else {
+        let Some(pid) = self.extras.asking.pop(Timestamp::now()) else {
             return;
         };
         // One that has none, or gives an error, is asked again later.
@@ -1213,6 +1213,9 @@ impl Worker {
                 }
                 if what == What::Window {
                     report.woke = self.maybe_wake(pid, found.web_area);
+                    // It answers: so may its part of the menu bar now.
+                    self.bars.answers((Bar::Menus, pid));
+                    self.bars.answers((Bar::Status, pid));
                 }
                 report.subrole = subrole;
                 report.elements = found.elements;
