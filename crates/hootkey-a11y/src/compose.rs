@@ -15,7 +15,7 @@ use crate::A11ySnapshot;
 use crate::clickable::Item;
 use crate::gaps::{GapCells, cell_px};
 use crate::geom::{ScreenRect, largest, to_local_point, uncovered};
-use crate::visibility::visible_pieces;
+use crate::visibility::{enough_left, visible_pieces};
 
 /// A top-level window as it is now. Lists of these are topmost first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -253,8 +253,10 @@ pub fn compose<K: Copy + Eq + Hash>(
             // On each monitor for itself: the centre of a piece that hangs
             // off the screen can be off it too.
             let on_monitors = monitors.iter().enumerate().filter_map(|(j, m)| {
-                let piece = largest(&uncovered(bounds.intersect(&m.rect)?, &above))?;
-                Some((j, piece))
+                let on = bounds
+                    .intersect(&m.rect)
+                    .filter(|on| enough_left(&bounds, on))?;
+                Some((j, largest(&uncovered(on, &above))?))
             });
             let Some((j, piece)) =
                 on_monitors.reduce(|best, p| if p.1.area() > best.1.area() { p } else { best })
