@@ -29,7 +29,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS,
     KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAP_VIRTUAL_KEY_TYPE, MAPVK_VK_TO_VSC_EX,
     MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW, SendInput, ToUnicodeEx, VIRTUAL_KEY, VK_LCONTROL,
-    VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    VK_LMENU, VK_LSHIFT, VK_LWIN, VK_PACKET, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, FKF_FILTERKEYSON, GetForegroundWindow, GetMessageW,
@@ -362,9 +362,18 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
-/// True if the event is swallowed.
-fn handle(k: &KBDLLHOOKSTRUCT) -> bool {
-    let at = Timestamp::now();
+/// What the hook does with a key event that isn't Hootkey's own.
+///
+/// Text that another program sends as Unicode (`KEYEVENTF_UNICODE`), as text
+/// expanders do, comes as `VK_PACKET`, with a character where a key has its
+/// scan code: a ":" would be Caps Lock. It isn't a key, so it goes on to the
+/// app, also while hints are up. Swallowing it would lose it, which is why
+/// D-064 lets clicks through too. It can change what is under the hints, but
+/// D-064 accepts that within a window, and checks the window before a click.
+fn decide(state: &mut GrabState, k: &KBDLLHOOKSTRUCT, at: Timestamp) -> Decision {
+    if k.vkCode == u32::from(VK_PACKET.0) {
+        return Decision::Pass;
+    }
     let mut scan = k.scanCode & 0xFF;
     if scan == 0 {
         // Injected keys sent by virtual key alone carry no scan code.
@@ -374,12 +383,17 @@ fn handle(k: &KBDLLHOOKSTRUCT) -> bool {
     }
     let scan = scancode::from_hook(scan);
     let down = !k.flags.contains(LLKHF_UP);
+    state.on_key(RawKey { scan, down, at }, is_down)
+}
 
+/// True if the event is swallowed.
+fn handle(k: &KBDLLHOOKSTRUCT) -> bool {
+    let at = Timestamp::now();
     let mut hook = HOOK.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(ctx) = hook.as_mut() else {
         return false;
     };
-    let decision = ctx.state.on_key(RawKey { scan, down, at }, is_down);
+    let decision = decide(&mut ctx.state, k, at);
     if let Decision::Swallow(Some(event)) = decision {
         if matches!(event, HookEvent::Hotkey { .. }) {
             // The hotkey grabbed the keyboard: the mouse hook goes in once
@@ -611,16 +625,20 @@ impl InputInjector for WinInjector {
 
 #[cfg(test)]
 mod tests {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CAPITAL, VK_D, VK_F13};
     use windows::Win32::UI::WindowsAndMessaging::{
-        WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_XBUTTONUP,
+        KBDLLHOOKSTRUCT_FLAGS, LLKHF_INJECTED, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP,
+        WM_XBUTTONUP,
     };
+
+    use hootkey_core::Modifiers;
 
     use super::*;
 
     #[test]
     fn injected_function_keys_map_to_the_tables_scan_codes() {
         // Macro tools often send F13 to F24 by virtual key alone, with no
-        // scan code: `handle` asks Windows for it, and it must be the
+        // scan code: `decide` asks Windows for it, and it must be the
         // table's, or the hotkey wouldn't match.
         use PhysicalKey::*;
         let keys = [F13, F14, F15, F16, F17, F18, F19, F20, F21, F22, F23, F24];
@@ -628,6 +646,95 @@ mod tests {
             let scan = map_key(vk, MAPVK_VK_TO_VSC_EX, None);
             assert_eq!(scancode::to_physical(scan), key, "VK {vk:#x}");
         }
+    }
+
+    /// A key event as the hook gets it.
+    fn event(vk: VIRTUAL_KEY, scan: u32, down: bool) -> KBDLLHOOKSTRUCT {
+        KBDLLHOOKSTRUCT {
+            vkCode: u32::from(vk.0),
+            scanCode: scan,
+            flags: if down {
+                KBDLLHOOKSTRUCT_FLAGS(0)
+            } else {
+                LLKHF_UP
+            },
+            ..KBDLLHOOKSTRUCT::default()
+        }
+    }
+
+    /// Text another program sends with `KEYEVENTF_UNICODE`: each character
+    /// down and up, with the character where a key has its scan code.
+    fn text(text: &str) -> Vec<KBDLLHOOKSTRUCT> {
+        let sent = |unit, down| {
+            let mut k = event(VK_PACKET, u32::from(unit), down);
+            k.flags |= LLKHF_INJECTED;
+            k
+        };
+        text.encode_utf16()
+            .flat_map(|unit| [sent(unit, true), sent(unit, false)])
+            .collect()
+    }
+
+    /// Read as scan codes, ":" is Caps Lock and a space is D. "ĺ" is U+013A,
+    /// whose low byte is Caps Lock too.
+    const TEXT: &str = "12:30 to  xĺ!";
+
+    #[test]
+    fn another_programs_text_is_never_the_hotkey() {
+        let mut state = GrabState::new(Hotkey::CAPS_LOCK, Arc::default());
+        for k in text(TEXT) {
+            let decision = decide(&mut state, &k, Timestamp(0));
+            assert_eq!(decision, Decision::Pass, "{k:?}");
+            assert!(!state.is_grabbed(), "{k:?}");
+        }
+    }
+
+    #[test]
+    fn another_programs_text_reaches_the_app_while_hints_are_up() {
+        const CAPS: u32 = 0x3A;
+        const D: u32 = 0x20;
+        let grabbed = Arc::new(AtomicBool::new(false));
+        let mut state = GrabState::new(Hotkey::CAPS_LOCK, grabbed.clone());
+        let mut press = |k: &KBDLLHOOKSTRUCT| decide(&mut state, k, Timestamp(0));
+
+        let hotkey = press(&event(VK_CAPITAL, CAPS, true));
+        assert_eq!(
+            hotkey,
+            Decision::Swallow(Some(HookEvent::Hotkey { at: Timestamp(0) }))
+        );
+        for k in text(TEXT) {
+            assert_eq!(press(&k), Decision::Pass, "{k:?}");
+        }
+        // Keys are still Hootkey's.
+        let label = press(&event(VK_D, D, true));
+        assert!(
+            matches!(label, Decision::Swallow(Some(HookEvent::Key(k)))
+                if k.key == PhysicalKey::KeyD),
+            "{label:?}"
+        );
+        // The hints go with both keys still held: a ":" or a space is
+        // neither's repeat or key-up, which are still to come.
+        grabbed.store(false, Ordering::Release);
+        for k in text(TEXT) {
+            assert_eq!(press(&k), Decision::Pass, "{k:?}");
+        }
+        for up in [event(VK_CAPITAL, CAPS, false), event(VK_D, D, false)] {
+            assert_eq!(press(&up), Decision::Swallow(None), "{up:?}");
+        }
+    }
+
+    #[test]
+    fn a_key_sent_by_virtual_key_alone_is_still_the_hotkey() {
+        let hotkey = Hotkey {
+            modifiers: Modifiers::NONE,
+            key: PhysicalKey::F13,
+        };
+        let mut state = GrabState::new(hotkey, Arc::default());
+        let decision = decide(&mut state, &event(VK_F13, 0, true), Timestamp(0));
+        assert_eq!(
+            decision,
+            Decision::Swallow(Some(HookEvent::Hotkey { at: Timestamp(0) }))
+        );
     }
 
     #[test]
