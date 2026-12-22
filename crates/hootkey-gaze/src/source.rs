@@ -39,6 +39,10 @@
 //!   that gives no frame for [`Timing::stall`] is ended, and the camera
 //!   closed and tried again. A close that hangs holds the thread: no other
 //!   camera is opened, and on shows Lost after the stall (D-071).
+//! - **A panic** ends the thread. It reads Lost from then on, and a running
+//!   calibration is told, both before the camera closes. Nothing tries again
+//!   here: once the thread has ended, [`Gaze::panicked`] says so, and the app
+//!   starts another.
 //! - While off, paused or uncalibrated the thread waits on a condition
 //!   variable with no timeout: it uses no cycles until something changes.
 //!   Only for another camera's calibration it wakes to look again.
@@ -50,7 +54,7 @@
 
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -555,6 +559,8 @@ struct Shared {
     /// When the thread last read a frame or started the camera,
     /// [`Timestamp`] nanoseconds.
     progress: AtomicU64,
+    /// A panic is ending the thread, or has: nothing it set holds.
+    panicked: AtomicBool,
     slot: Slot,
     min_confidence: f32,
     idle_after: Duration,
@@ -675,6 +681,21 @@ impl Shared {
         (packed >> 8, s)
     }
 
+    /// Called as the thread's code is left, for whatever reason: after a
+    /// panic, what it published last no longer holds, and a running
+    /// calibration gets no more frames.
+    fn left(&self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        self.slot.clear();
+        self.panicked.store(true, Ordering::SeqCst);
+        if let Some(k) = &lock(&self.control).calibrating {
+            let why = "part of Hootkey stopped working".to_owned();
+            let _ = k.events.send(CalibrationEvent::Lost(why));
+        }
+    }
+
     fn progress(&self) {
         self.progress.store(Timestamp::now().0, Ordering::SeqCst);
     }
@@ -700,6 +721,9 @@ impl Shared {
             WANT_OFF => return GazeStatus::Off,
             WANT_PAUSED => return GazeStatus::Paused,
             _ => {}
+        }
+        if self.panicked.load(Ordering::Acquire) {
+            return GazeStatus::Lost;
         }
         let (made_for, s) = self.worker_status();
         // Set before gaze was last switched on, as by a frame read across
@@ -895,6 +919,7 @@ impl Gaze {
             status: AtomicU64::new(u64::from(status_code(GazeStatus::Off))),
             progress: AtomicU64::new(Timestamp::now().0),
             activated_at: AtomicU64::new(Timestamp::now().0),
+            panicked: AtomicBool::new(false),
             slot: Slot::default(),
             min_confidence: config.tuning.min_confidence,
             idle_after: timing.idle,
@@ -906,10 +931,8 @@ impl Gaze {
         let thread = std::thread::Builder::new()
             .name("gaze".into())
             .spawn(move || {
-                let worker = Worker::new(make(), Arc::clone(&on_thread), config, timing);
-                worker.run();
-                *lock(&on_thread.ended) = true;
-                on_thread.ended_changed.notify_all();
+                let _ending = Ending(Arc::clone(&on_thread));
+                Worker::new(make(), on_thread, config, timing).run();
             })?;
         Ok(Self {
             shared,
@@ -920,6 +943,13 @@ impl Gaze {
 
     pub fn control(&self) -> GazeControl {
         GazeControl(Arc::clone(&self.shared))
+    }
+
+    /// Whether the thread has ended, which before this is dropped only a
+    /// panic does. The camera is closed by then, and dropping this doesn't
+    /// wait. Only another [`Gaze`] reads the camera again.
+    pub fn panicked(&self) -> bool {
+        self.thread.as_ref().is_some_and(JoinHandle::is_finished)
     }
 
     /// Reads the estimate, for the engine (M4's step 7). Cheap to clone.
@@ -993,6 +1023,20 @@ impl Drop for Gaze {
     }
 }
 
+/// Says that the thread has ended, by a panic too, which skips the rest of
+/// the thread's code. Made first on the thread, so it goes last: the camera
+/// has closed by then. A calibration started during that close hears of the
+/// panic here.
+struct Ending(Arc<Shared>);
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        self.0.left();
+        *lock(&self.0.ended) = true;
+        self.0.ended_changed.notify_all();
+    }
+}
+
 /// What the frames are for.
 enum Sink {
     /// The estimate, from a calibration that fits. Boxed: a tracker is
@@ -1027,7 +1071,8 @@ enum NoTracker {
 
 /// The camera's [`Wake`](crate::camera::Wake), in the control while the
 /// thread reads it, so a change ends the read's wait at once (D-071).
-/// Taken out when the read ends, before the camera closes.
+/// Taken out when the read ends, before the camera closes. A panic is told
+/// then too, so a calibration can't end as done while the camera closes.
 struct Reading(Arc<Shared>);
 
 impl Reading {
@@ -1040,6 +1085,7 @@ impl Reading {
 impl Drop for Reading {
     fn drop(&mut self) {
         lock(&self.0.control).waker = None;
+        self.0.left();
     }
 }
 

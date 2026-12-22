@@ -243,6 +243,10 @@ struct App {
     /// The gaze thread: started when gaze is on, or for the first
     /// calibration. The engine reads it at each hotkey ([`gaze`]).
     gaze: Option<Gaze>,
+    /// Restarts of a gaze thread that panicked.
+    gaze_restarts: Restarts,
+    /// The last of them was too recent, so the next waits.
+    gaze_waits: bool,
     /// Why gaze is on and its thread couldn't start, for the tray.
     gaze_problem: Option<String>,
     /// Why the tray's last camera switch wasn't written to the config.
@@ -434,6 +438,7 @@ impl App {
             .or(self.config_problem.as_deref())
             .or(self.gaze_unsaved.as_deref())
             .or(self.gaze_problem.as_deref())
+            .or(crate::gaze::stopped_ask(on, self.gaze_waits, monitors))
             .or(ask.as_deref());
         let camera = self.camera_words();
         self.tray
@@ -1157,6 +1162,7 @@ impl App {
             tracing::warn!("can't update run.json: {e}");
         }
         self.check_workers();
+        self.check_gaze();
         let status = self.gaze.as_ref().map(|g| g.read().status);
         if crate::gaze::check_again(self.gaze_check.as_ref(), status) {
             self.check_calibration();
@@ -1460,6 +1466,8 @@ pub fn run(measure: bool) -> ExitCode {
         run_file,
         quit_why: "",
         gaze: None,
+        gaze_restarts: Restarts::default(),
+        gaze_waits: false,
         gaze_problem: None,
         gaze_unsaved: None,
         calibrate: None,
