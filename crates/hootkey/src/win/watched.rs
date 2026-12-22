@@ -12,7 +12,8 @@
 //!   ones in a [`Slot`] and the watchdog reads them there. The keyboard goes
 //!   in as soon as its hook runs, before the overlays start: each waits for
 //!   its monitor's graphics driver, which may hang, and the hotkey grabs the
-//!   keyboard meanwhile.
+//!   keyboard meanwhile. They wait for it as they end too, so the hook goes
+//!   before them.
 //! - **The hints are hidden from the watchdog's thread,** with the grab's
 //!   release: each monitor's overlay has a render thread of its own, which
 //!   takes the hide straight from it. Nothing ends the process, so a
@@ -58,8 +59,9 @@ pub struct Watching {
     pub hints: Option<Hider>,
 }
 
-/// Emptied before a running engine goes, whose hook and render threads the
-/// handles in it reach. A start that fails empties it right after they went.
+/// Emptied once a running engine's hook has gone, and before its render
+/// threads do, which the handles in it reach. A start that fails empties it
+/// right after both went.
 pub type Slot = watchdog::Slot<Watching>;
 
 struct App {

@@ -26,13 +26,15 @@
 //! stall is released at the next check, since the main thread has missed
 //! enough checks already.
 //!
-//! On Windows, hints that are still starting are watched too, from when they
-//! can grab the keyboard ([`Slot`]).
+//! On Windows, hints that start or stop are watched too, from when their hook
+//! can grab the keyboard until it has gone ([`Slot`]).
 
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
+
+use hootkey_input::KeyboardGrab;
 
 use crate::exits::ExitLine;
 
@@ -209,7 +211,7 @@ impl<T> Slot<T> {
         }
     }
 
-    pub fn empty(&self) {
+    fn empty(&self) {
         self.put(None);
     }
 
@@ -231,6 +233,14 @@ impl<T> Slot<T> {
     /// may hang too.
     pub fn during<R, E>(&self, start: impl FnOnce() -> Result<R, E>) -> Result<R, E> {
         start().inspect_err(|_| self.empty())
+    }
+
+    /// Stops `keyboard`, and only then empties this: until its hook has gone,
+    /// the hotkey can grab the keyboard. For before the rest of the hints is
+    /// dropped, which may hang.
+    pub fn stop_keyboard(&self, keyboard: &mut impl KeyboardGrab) {
+        keyboard.stop();
+        self.empty();
     }
 }
 
@@ -329,6 +339,9 @@ fn watch(w: &impl Watched, pace: Pace) {
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::mpsc;
+
+    use hootkey_core::Timestamp;
+    use hootkey_input::{HookEvent, Hotkey, InputError};
 
     use super::*;
 
@@ -697,6 +710,36 @@ mod tests {
         });
         assert_eq!(failed, Err("no GPU"));
         assert_eq!(*watched.lock().unwrap(), Some(1), "as its part went");
+        assert_eq!(slot.with(|n| *n), None);
+    }
+
+    /// A keyboard that notes what is watched as its hook goes.
+    struct Keys<'a> {
+        slot: &'a Slot<u8>,
+        watched: Option<u8>,
+    }
+
+    impl KeyboardGrab for Keys<'_> {
+        fn start(&mut self, _: Hotkey, _: mpsc::Sender<HookEvent>) -> Result<(), InputError> {
+            Ok(())
+        }
+        fn set_grabbed(&self, _: bool) {}
+        fn end_grab(&self, _: Timestamp) {}
+        fn stop(&mut self) {
+            self.watched = self.slot.with(|n| *n);
+        }
+    }
+
+    #[test]
+    fn a_keyboard_that_stops_is_watched_until_its_hook_has_gone() {
+        let slot = Slot::default();
+        slot.fill(1, None);
+        let mut keys = Keys {
+            slot: &slot,
+            watched: None,
+        };
+        slot.stop_keyboard(&mut keys);
+        assert_eq!(keys.watched, Some(1), "as its hook went");
         assert_eq!(slot.with(|n| *n), None);
     }
 

@@ -132,8 +132,8 @@ fn with_app(f: impl FnOnce(&mut App)) -> bool {
 }
 
 /// While running: the engine, which owns the hook and the overlays, the
-/// provider, and vision. Fields drop in order, so the hook goes first;
-/// [`App::stop`] takes vision out to drop it on a thread of its own.
+/// provider, and vision. [`App::stop`] stops the hook first, and takes vision
+/// out to drop it on a thread of its own.
 struct Running {
     engine: HootEngine,
     a11y: Arc<WinA11y>,
@@ -691,9 +691,13 @@ impl App {
         if let Some(f) = stopped {
             self.log_invoke(f);
         }
-        // Before them: its handles reach their threads.
-        self.watched.empty();
         if let Some(mut r) = self.running.take() {
+            // Before the overlays, which wait for their graphics drivers: one
+            // may hang, and with the hook gone the hotkey can't grab the
+            // keyboard meanwhile. The watchdog's handles go here too, as they
+            // reach the threads of both.
+            self.watched
+                .stop_keyboard(&mut r.engine.parts_mut().keyboard);
             let vision = r.vision.take();
             let trying = r.vision_down.take().and_then(|d| d.trying);
             let a11y = r.a11y.clone();
