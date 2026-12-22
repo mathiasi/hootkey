@@ -33,6 +33,11 @@ use crate::config;
 use crate::gaze::{camera_state, hints_pause};
 use crate::workers::Next;
 
+/// The owl's dot when gaze can't start, and why.
+fn cant_start(why: &str) -> String {
+    format!("the camera can't start: {why}")
+}
+
 impl App {
     /// The gaze thread's settings: the config's camera, and `gaze.json`.
     pub(super) fn gaze_config(&self) -> GazeConfig {
@@ -96,7 +101,7 @@ impl App {
             && let Err(e) = self.ensure_gaze()
         {
             tracing::warn!("gaze: can't start: {e}");
-            self.gaze_problem = Some(format!("the camera can't start: {e}"));
+            self.gaze_problem = Some(cant_start(&e));
         }
         self.feed_gaze();
     }
@@ -184,9 +189,11 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use hootkey_gaze::win::NO_MEDIA_FOUNDATION;
     use hootkey_gaze::{Change, Check, GazeConfig};
 
     use super::super::tray::PROBLEM_MAX;
+    use super::cant_start;
     use crate::gaze::{CALIBRATE_FIRST, STOPPED, ask_again};
 
     #[test]
@@ -195,9 +202,10 @@ mod tests {
     }
 
     #[test]
-    fn the_asks_fit_the_tooltip() {
+    fn the_asks_and_what_to_install_fit_the_tooltip() {
         // After "Hootkey: ".
         assert!(CALIBRATE_FIRST.len() <= PROBLEM_MAX);
+        assert!(cant_start(NO_MEDIA_FOUNDATION).len() <= PROBLEM_MAX);
         assert!(STOPPED.len() <= PROBLEM_MAX);
         for c in [
             Check::Changed(Change::Monitors),

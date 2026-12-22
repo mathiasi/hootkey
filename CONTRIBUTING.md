@@ -133,6 +133,7 @@ python3 scripts/crate-notices.py check
 
 - **`crate-notices.py`** needs Python 3.11 or later, which may be `python` on Windows, and both released targets' standard libraries: `rustup target add aarch64-apple-darwin x86_64-pc-windows-msvc`.
 - **For one crate or one test,** use `cargo test -p <crate> [name]`.
+- **Quit a Hootkey that runs from `target\debug` first,** as `cargo run` starts it: on Windows, the tests build `hootkey.exe` there too, and can't replace it while it runs.
 - **A test must be able to run beside every other one,** also those of other crates. Put the process id in the name of a temporary folder, and don't count on a wait ending on time: a busy computer wakes threads late.
 
 ## Code rules

@@ -261,6 +261,12 @@ pub fn pick_format(formats: &[Format]) -> Option<usize> {
     None
 }
 
+/// What to do about [`CameraError::NoMediaFoundation`]. It follows "the
+/// camera can't start: " in the tray's tooltip, which cuts what is longer.
+#[cfg(any(windows, test))]
+pub const NO_MEDIA_FOUNDATION: &str =
+    "add the Media Feature Pack under Optional features in Settings, then restart Windows";
+
 /// Why the camera can't be read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CameraError {
@@ -280,6 +286,10 @@ pub enum CameraError {
         allow(dead_code, reason = "on a Mac, apps share a camera")
     )]
     Busy,
+    /// Windows has no Media Foundation, as an N edition without its Media
+    /// Feature Pack hasn't (D-s5rax).
+    #[cfg(any(windows, test))]
+    NoMediaFoundation,
     /// It offers no format gaze reads.
     #[cfg(any(windows, test))]
     NoFormat,
@@ -317,6 +327,8 @@ impl fmt::Display for CameraError {
                 )
             }
             Self::Busy => write!(f, "another app is using the camera"),
+            #[cfg(any(windows, test))]
+            Self::NoMediaFoundation => write!(f, "{NO_MEDIA_FOUNDATION}"),
             #[cfg(any(windows, test))]
             Self::NoFormat => write!(
                 f,
@@ -775,6 +787,10 @@ mod tests {
         assert_eq!(
             CameraError::NotFound("C920".into()).to_string(),
             "no camera matches \"C920\""
+        );
+        assert_eq!(
+            CameraError::NoMediaFoundation.to_string(),
+            NO_MEDIA_FOUNDATION
         );
         assert_eq!(
             CameraError::NoneByItself(Vec::new()).to_string(),
