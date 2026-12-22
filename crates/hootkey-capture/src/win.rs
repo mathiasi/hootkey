@@ -33,10 +33,11 @@
 //! - **On a rotated monitor** the image still comes unrotated, with the desktop
 //!   sideways or upside down in it, and nothing here turns it. So the stream
 //!   gives no frames there, its readers have nothing to read, and its switch
-//!   says that it ended ([`Switch::report_lost`]). Each duplication says how
-//!   its monitor is rotated, and turning the monitor ends it (a mode change).
-//!   So it is kept open to hear of the next turn, and looked at once a wait.
-//!   Upright again, the monitor starts over with a whole image.
+//!   says that it ended ([`Switch::report_lost`]). A duplication says how its
+//!   monitor is rotated, and turning the monitor should end it, as a mode
+//!   change (by the documentation; no real monitor was turned yet). So it is
+//!   kept open to hear of the next turn, and looked at once a wait. Upright
+//!   again, the monitor starts over with a whole image.
 
 mod d3d;
 
@@ -584,11 +585,7 @@ impl WinStream {
         };
         let device = |dev: &Option<Dev>| dev.as_ref().map(|d| d.gpu.device.clone());
         let before = device(&self.dev);
-        // The monitor may have been turned since it was looked up: while it
-        // was lost, or while capture was closed, before the first try.
-        // Whether an output from before that tells is not documented.
-        let look_first = self.lost || retry.tries() == 0 || retry.lasting(now);
-        let opened = reopen::open(&desktop, &mut self.place, &mut self.dev, look_first);
+        let opened = reopen::open(&desktop, &mut self.place, &mut self.dev);
         let end = Instant::now();
         if device(&self.dev) != before {
             self.device_changed(before);
@@ -1382,16 +1379,15 @@ mod tests {
         for (i, rotated) in ROTATED.into_iter().enumerate() {
             m.monitor.turn(rotated);
             assert_eq!(m.sees(), None, "{rotated:?}");
-            let lost = m.stream.switch().take_lost().unwrap();
-            // Turned further, it is no news.
+            let lost = m.stream.switch().take_lost();
+            assert!(lost.is_some(), "{rotated:?}");
             m.monitor.turn(ROTATED[(i + 1) % 3]);
             assert_eq!(m.sees(), None, "after {rotated:?}");
-            assert_eq!(m.stream.switch().take_lost(), None);
 
             m.monitor.turn(IDENTITY);
-            // Newer than the loss, or it would count as from before it.
-            assert!(m.sees().unwrap() > lost, "{rotated:?}");
-            assert_eq!(m.stream.switch().take_lost(), None);
+            // Newer than any loss told, or it would count as from before it.
+            let seen = m.sees();
+            assert!(seen > lost.max(m.stream.switch().take_lost()), "{seen:?}");
         }
     }
 
@@ -1417,6 +1413,23 @@ mod tests {
             m.monitor.turn(IDENTITY);
             m.set(Capture::Open);
             assert!(m.sees().is_some(), "{off:?}");
+        }
+    }
+
+    /// As while the displays change: it is refused, and the turn is done only
+    /// after the first tries.
+    #[test]
+    fn a_turn_that_ends_while_opening_is_refused_is_seen() {
+        for off in [None, Some(Capture::Closed), Some(Capture::Parked)] {
+            let mut m = Turned::new(IDENTITY);
+            assert!(m.sees().is_some());
+            if let Some(off) = off {
+                m.set(off);
+            }
+            m.monitor.turn_after_refusals(3, ROTATE180);
+            m.set(Capture::Open);
+            assert_eq!(m.sees(), None, "{off:?}");
+            assert!(m.stream.switch().take_lost().is_some(), "{off:?}");
         }
     }
 

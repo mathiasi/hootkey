@@ -957,6 +957,7 @@ fn a_monitor_whose_stream_never_had_an_image_is_left_alone_until_its_first() {
         hotkey: true,
         capture: Vec::new(),
     });
+    assert!(until(|| rig.vision.shared.stats().wakes > 0));
     calm();
     let s = rig.vision.take_stats();
     assert_eq!((s.wakes, s.reads, s.read_errors), (1, 0, 0), "{s:?}");

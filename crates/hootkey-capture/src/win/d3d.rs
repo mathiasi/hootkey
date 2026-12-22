@@ -267,7 +267,7 @@ pub fn duplicate(output: &IDXGIOutput, device: &ID3D11Device) -> Result<IDXGIOut
     unsafe { output.DuplicateOutput(device) }
 }
 
-/// How far the monitor was turned when `dup` opened, in degrees. Its images
+/// How far the monitor is turned, in degrees, as `dup` says it. Its images
 /// are always those of the monitor at 0, with the desktop turned in them. One
 /// that doesn't say counts as 0.
 pub fn rotation(dup: &IDXGIOutputDuplication) -> u32 {

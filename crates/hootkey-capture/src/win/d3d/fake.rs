@@ -18,7 +18,7 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
-use windows::Win32::Foundation::{E_NOTIMPL, RECT};
+use windows::Win32::Foundation::{E_ACCESSDENIED, E_NOTIMPL, RECT};
 use windows::Win32::Graphics::Direct3D11::{D3D11_SUBRESOURCE_DATA, ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_GAMMA_CONTROL, DXGI_GAMMA_CONTROL_CAPABILITIES, DXGI_MODE_DESC,
@@ -64,6 +64,10 @@ struct State {
     turns: u32,
     /// The frames it gave.
     frames: u32,
+    /// How often it still refuses to be duplicated, and what it is turned to
+    /// at the last time.
+    refusals: u32,
+    then: DXGI_MODE_ROTATION,
 }
 
 impl Turning {
@@ -75,6 +79,8 @@ impl Turning {
             rotation,
             turns: 0,
             frames: 0,
+            refusals: 0,
+            then: rotation,
         }));
         MONITORS.with_borrow_mut(|m| m.push(Arc::downgrade(&state)));
         Self(state)
@@ -88,6 +94,14 @@ impl Turning {
         let mut s = self.state();
         s.rotation = rotation;
         s.turns += 1;
+    }
+
+    /// Ends its duplications, refuses the next `n` as during a change of the
+    /// displays, and is turned only as it refuses the last.
+    pub fn turn_after_refusals(&self, n: u32, rotation: DXGI_MODE_ROTATION) {
+        let mut s = self.state();
+        s.turns += 1;
+        (s.refusals, s.then) = (n, rotation);
     }
 
     /// How many frames it gave, over all its duplications.
@@ -213,12 +227,19 @@ impl IDXGIOutput1_Impl for FakeOutput_Impl {
         unused()
     }
     fn DuplicateOutput(&self, device: Ref<IUnknown>) -> Result<IDXGIOutputDuplication> {
-        let image = image(&device.ok()?.cast()?)?;
+        let mut s = self.of.state();
+        if s.refusals > 0 {
+            s.refusals -= 1;
+            if s.refusals == 0 {
+                s.rotation = s.then;
+            }
+            return Err(E_ACCESSDENIED.into());
+        }
         Ok(FakeDuplication {
             of: self.of.clone(),
             rotation: self.rotation,
-            turns: self.of.state().turns,
-            image,
+            turns: s.turns,
+            image: image(&device.ok()?.cast()?)?,
         }
         .into())
     }
