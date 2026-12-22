@@ -102,8 +102,8 @@ impl Rotation {
                     }
                 }
             }
-            Self::By90 => on_its_side(image, &from, out, |x| x, |y| from.h as usize - 1 - y),
-            Self::By270 => on_its_side(image, &from, out, |x| from.w as usize - 1 - x, |y| y),
+            Self::By90 => on_its_side(image, &from, out, |y| y, |x| from.h as usize - 1 - x),
+            Self::By270 => on_its_side(image, &from, out, |y| from.w as usize - 1 - y, |x| x),
         }
         true
     }
@@ -145,9 +145,9 @@ pub fn bytes_of(pitch: usize, (w, h): (u32, u32)) -> usize {
 /// another cache line than the one before it.
 const COLUMNS: usize = 16;
 
-/// Copies `from`, turned by a quarter. The monitor's line `x` is the image's
-/// column `column(x)`, and its column `y` the image's row `row(y)`, both
-/// counted from `from`'s corner.
+/// Copies `from`, turned by a quarter. The monitor's line `y` is the image's
+/// column `column(y)`, and its column `x` the image's row `row(x)`, all
+/// counted from the corner of what is copied.
 fn on_its_side(
     image: &InMemory<'_>,
     from: &Rect<Unturned>,

@@ -20,8 +20,8 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180,
-    DXGI_MODE_ROTATION_ROTATE270, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_ROTATE90,
+    DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
@@ -75,6 +75,8 @@ pub struct Output {
     pub adapter: IDXGIAdapter1,
     pub output: IDXGIOutput,
     pub spot: Spot,
+    /// How the monitor was turned then. Its duplication says how it is now.
+    pub rotation: Rotation,
     /// The adapter's, if it told: no other adapter has it at the same time.
     pub luid: Option<LUID>,
     /// What listed it.
@@ -116,6 +118,7 @@ pub fn outputs() -> Result<Vec<Output>> {
                     adapter: adapter.clone(),
                     output,
                     spot: Spot::listed(&desc),
+                    rotation: named(desc.Rotation),
                     luid,
                     factory: factory.clone(),
                 });
@@ -268,10 +271,15 @@ pub fn duplicate(output: &IDXGIOutput, device: &ID3D11Device) -> Result<IDXGIOut
 }
 
 /// How far the monitor is turned, as `dup` says it, for as long as `dup`
-/// lasts. One that doesn't say counts as upright.
+/// lasts.
 pub fn rotation(dup: &IDXGIOutputDuplication) -> Rotation {
     // SAFETY: plain query on a live duplication.
-    match unsafe { dup.GetDesc() }.Rotation {
+    named(unsafe { dup.GetDesc() }.Rotation)
+}
+
+/// Windows' name for a turn as ours. Unspecified counts as upright.
+fn named(rotation: DXGI_MODE_ROTATION) -> Rotation {
+    match rotation {
         DXGI_MODE_ROTATION_ROTATE90 => Rotation::By90,
         DXGI_MODE_ROTATION_ROTATE180 => Rotation::By180,
         DXGI_MODE_ROTATION_ROTATE270 => Rotation::By270,

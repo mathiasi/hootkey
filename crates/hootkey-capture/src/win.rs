@@ -284,7 +284,8 @@ impl ScreenCapture for WinCapture {
 /// The shadow readers open, as the capture thread last made it.
 #[derive(Clone)]
 struct Published {
-    /// Raised each time the shadow is made again; 0 before the first.
+    /// Raised each time the shadow is made again, or its images are turned
+    /// another way; 0 before the first.
     generation: u64,
     handle: usize,
     size: (u32, u32),
@@ -294,9 +295,9 @@ struct Published {
     adapter: IDXGIAdapter1,
     luid: Option<LUID>,
     /// When the shadow's image was put on screen, in [`Timestamp`]
-    /// nanoseconds, 0 before the first image. Changed only under the
-    /// shadow's keyed mutex, so a reader holding it sees the time of what
-    /// it copies.
+    /// nanoseconds, 0 before the first image. Set only under the shadow's
+    /// keyed mutex, so a reader holding it sees the time of what it copies.
+    /// Once another is published, this one is 0 for good.
     image_at: Arc<AtomicU64>,
 }
 
@@ -511,8 +512,7 @@ impl WinStream {
             }
             Err(e) => return Err(os("DuplicateOutput")(e)),
         };
-        // Not known until one opens; the first image corrects the size then.
-        let rotation = dup.as_ref().map(d3d::rotation).unwrap_or_default();
+        let rotation = dup.as_ref().map_or(place.rotation, d3d::rotation);
         let size = rotation.size(monitor.size_px);
         if rotation != Rotation::By0 {
             tracing::info!(
@@ -1651,12 +1651,19 @@ mod tests {
         }
     }
 
-    /// Until capture opens, nothing says how the monitor is turned.
+    /// As while the stream before it still has the monitor. It can be turned
+    /// meanwhile.
     #[test]
     fn a_rotated_monitor_that_opens_late_is_read_the_right_way_up() {
         for by in ALL {
             let mut m = Turned::of(IMAGE, by, true);
             assert!(m.stream.next_frame(Duration::ZERO).unwrap().is_none());
+            m.monitor.lock(false);
+            m.sees();
+            assert_eq!(m.stream.generation, 1, "{by:?} from the start");
+
+            let mut m = Turned::of(IMAGE, Rotation::By0, true);
+            m.turn(by);
             m.monitor.lock(false);
             m.sees();
         }
@@ -1670,10 +1677,7 @@ mod tests {
     fn turning_cost() {
         let mut turned = ALL.map(|by| Turned::of((2560, 1600), by, false));
         for m in &mut turned {
-            m.stream
-                .next_frame(Duration::from_secs(1))
-                .unwrap()
-                .unwrap();
+            m.sees();
         }
         for (what, n) in [("16 tiles", 16), ("the whole image", 1)] {
             let mut took = ALL.map(|_| Vec::new());

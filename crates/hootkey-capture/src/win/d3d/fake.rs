@@ -6,15 +6,17 @@
 //! 90°, and back: each turn ended its duplication, the next one said how the
 //! monitor was rotated by then, though its output was listed before, and the
 //! image came unrotated. The rects of what changed are in that image too, as
-//! Microsoft's sample takes them. Unlike a real one, it has a new image at
-//! every wait, and says that it changed only where a test told it to.
+//! Microsoft's sample takes them. As in Spike G, a duplication's first frame
+//! has no image. Its second is stamped with when it opened, the earliest that
+//! can be. Unlike a real one, it then has a new image at every wait, and says
+//! that it changed only where a test told it to.
 
 #![allow(
     unsafe_code,
     reason = "COM interfaces of our own, which write through their callers' pointers"
 )]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
@@ -76,7 +78,7 @@ struct State {
     version: u8,
     /// What its next frame says changed.
     news: Rects,
-    /// The frames it gave.
+    /// The images it gave.
     frames: u32,
 }
 
@@ -178,7 +180,7 @@ impl Turning {
         };
     }
 
-    /// How many frames it gave, over all its duplications.
+    /// How many images it gave, over all its duplications.
     pub fn frames(&self) -> u32 {
         self.state().frames
     }
@@ -192,6 +194,7 @@ impl Turning {
             adapter: s.adapter.clone(),
             output: output.into(),
             spot: s.spot.clone(),
+            rotation: s.rotation,
             // SAFETY: plain query on a live adapter.
             luid: Some(unsafe { s.adapter.GetDesc1() }.unwrap().AdapterLuid),
             // SAFETY: plain creation call.
@@ -200,7 +203,7 @@ impl Turning {
     }
 }
 
-fn named(rotation: Rotation) -> DXGI_MODE_ROTATION {
+fn windows_name(rotation: Rotation) -> DXGI_MODE_ROTATION {
     match rotation {
         Rotation::By0 => DXGI_MODE_ROTATION_IDENTITY,
         Rotation::By90 => DXGI_MODE_ROTATION_ROTATE90,
@@ -313,6 +316,8 @@ impl IDXGIOutput1_Impl for FakeOutput_Impl {
             rotation: s.rotation,
             turns: s.turns,
             device: device.ok()?.cast()?,
+            opened: counter().0,
+            given: Cell::new(0),
             held: RefCell::default(),
         }
         .into())
@@ -327,6 +332,9 @@ struct FakeDuplication {
     rotation: Rotation,
     turns: u32,
     device: ID3D11Device,
+    opened: i64,
+    /// How many frames it gave, with or without an image.
+    given: Cell<u32>,
     /// What its newest frame says changed.
     held: RefCell<Rects>,
 }
@@ -364,7 +372,7 @@ impl IDXGIObject_Impl for FakeDuplication_Impl {
 impl IDXGIOutputDuplication_Impl for FakeDuplication_Impl {
     fn GetDesc(&self, desc: *mut DXGI_OUTDUPL_DESC) {
         let now = DXGI_OUTDUPL_DESC {
-            Rotation: named(self.rotation),
+            Rotation: windows_name(self.rotation),
             ..Default::default()
         };
         // SAFETY: the caller's out-pointer.
@@ -381,11 +389,17 @@ impl IDXGIOutputDuplication_Impl for FakeDuplication_Impl {
         if s.turns != self.turns {
             return Err(DXGI_ERROR_ACCESS_LOST.into());
         }
+        let given = self.given.replace(self.given.get() + 1);
+        if given == 0 {
+            // SAFETY: the caller's out-pointer.
+            unsafe { info.write(DXGI_OUTDUPL_FRAME_INFO::default()) };
+            return resource.write(Some(s.image(&self.device)?.cast()?));
+        }
         s.frames += 1;
         let news = std::mem::take(&mut s.news);
         let size = size_of_val(&news.moves[..]) + size_of_val(&news.dirty[..]);
         let now = DXGI_OUTDUPL_FRAME_INFO {
-            LastPresentTime: counter().0,
+            LastPresentTime: if given == 1 { self.opened } else { counter().0 },
             AccumulatedFrames: 1,
             TotalMetadataBufferSize: size as u32,
             ..Default::default()
