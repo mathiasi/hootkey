@@ -128,7 +128,8 @@ try {
         $file = Join-Path $stage $d.Name
 
         Write-Host "downloading       $($d.Url)"
-        Invoke-WebRequest -Uri $d.Url -OutFile $file -MaximumRedirection 5
+        # Tried again after an HTTP error, as a server can be busy for a moment.
+        Invoke-WebRequest -Uri $d.Url -OutFile $file -MaximumRedirection 5 -MaximumRetryCount 3 -RetryIntervalSec 10
         $bytes = (Get-Item -LiteralPath $file).Length
         if ($bytes -ne $d.Bytes) { throw "$($d.Name): $bytes bytes, expected $($d.Bytes)" }
         $sum = Get-Sha256 $file

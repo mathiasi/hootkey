@@ -163,12 +163,12 @@ Releases are made by [release-please](https://github.com/googleapis/release-plea
 1. Each merge to main updates a release PR, `chore(main): release <version>`, with the next version in `Cargo.toml` and `Cargo.lock` and its entry in `CHANGELOG.md`. Only `feat`, `fix` and `perf` changes start one. Before 1.0, `feat` bumps the minor version, and so does a breaking change.
 2. Merging the release PR tags `v<version>` and publishes the GitHub Release. Before you do, check that [CodeQL](https://github.com/mathiasi/hootkey/actions/workflows/codeql.yml) has passed on main's newest commit, and that [code scanning](https://github.com/mathiasi/hootkey/security/code-scanning) has no open alerts. Pull requests don't get its Rust scan ([D-dv6q3](docs/decisions/2026-12-19-D-dv6q3.md)), and a run passes even when it finds something, so look at both.
 3. The workflow then builds and attaches:
-   - `hootkey-<version>-windows-x64.zip`: `hootkey.exe`, unsigned.
+   - `hootkey-<version>-windows-x64.zip`: `hootkey.exe`, unsigned, and `models`, with the ONNX Runtime and face models that "Camera" needs. `scripts/fetch-models.ps1` downloads them, and the build fails if one is missing or doesn't match its SHA-256 ([docs/MODELS.md](docs/MODELS.md)).
    - `hootkey-<version>-macos-arm64.zip`: `Hootkey.app`, signed with the release certificate.
    - `SHA256SUMS.txt`, and a build-provenance attestation: `gh attestation verify <zip> --repo mathiasi/hootkey`.
 
 Each zip also has `LICENSE` and `THIRD_PARTY_NOTICES.md`.
 
 - **The release certificate** is a self-signed one, in the `MACOS_SIGNING_PEM` secret as a PEM file with its key. Its designated requirement stays the same from release to release, so macOS keeps the permissions given to the last one. A new certificate means every user grants them again. Without the secret, the app is signed ad hoc, with a warning.
-- **A failed build** can be run again for an existing release: Actions → Release → Run workflow, with the tag. It replaces the release's assets.
+- **A failed build** can be run again for an existing release: Actions → Release → Run workflow, with the tag. It replaces the release's assets. For a release from before the Windows zip had `models`, also pick its tag under "Use workflow from", since its notices don't cover them; the build fails otherwise.
 - **A PR that changes the release files** runs the builds and zips as a dry run, with nothing published. The zips are on the run's page.
