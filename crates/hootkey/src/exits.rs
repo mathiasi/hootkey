@@ -11,7 +11,8 @@
 //!
 //! Windows itself records native crashes, and panics that abort because
 //! they happen in a callback, in the Application event log (checked
-//! 2026-11-23). It records nothing for a process that is killed.
+//! 2026-11-23). It records nothing for a process that is killed, or for a
+//! panic in the keyboard's or the mouse's hook, which is caught (D-r3p9b).
 
 use std::fs;
 use std::io::{self, Write};

@@ -7,13 +7,17 @@
 //! `WH_MOUSE_LL` hook, which reports the user's button-downs and wheel
 //! (D-064). Windows passes every mouse event through such a hook and waits
 //! for it, moves too, so it is there only while hints can be up.
+//!
+//! A panic in either hook's callback ends there ([`catch_panic`]): the event
+//! is passed on, and the keyboard is let go of.
 
 #![allow(
     unsafe_code,
     reason = "the low-level keyboard hook and the keyboard layout queries"
 )]
 
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -75,6 +79,10 @@ struct HookContext {
 /// Only one low-level hook per process; the callback reaches its state here.
 /// Only the hook thread locks it while the hook runs, so it is uncontended.
 static HOOK: Mutex<Option<HookContext>> = Mutex::new(None);
+
+/// Whether each hook's callback has panicked, which is logged once.
+static KEYBOARD_PANICKED: AtomicBool = AtomicBool::new(false);
+static MOUSE_PANICKED: AtomicBool = AtomicBool::new(false);
 
 /// The global keyboard hook. It runs on a thread of its own, which does
 /// nothing but run the hook: Windows silently removes a low-level hook whose
@@ -358,12 +366,52 @@ fn map_key(code: u32, how: MAP_VIRTUAL_KEY_TYPE, layout: Option<HKL>) -> u32 {
     unsafe { MapVirtualKeyExW(code, how, layout) }
 }
 
+/// Runs a hook callback's `body`, which says whether the event is swallowed.
+/// A panic in it ends here: past the callback it would end the process. The
+/// event is then passed on, the keyboard is let go of, and the first panic is
+/// logged. The process's panic hook has run by then, each time: the app's
+/// writes what panicked and where to disk, so a callback that panics at every
+/// key slows them all.
+fn catch_panic(hook: &str, panicked: &AtomicBool, body: impl FnOnce() -> bool) -> bool {
+    // What the body was changing when it panicked is whole, if not up to
+    // date: a channel, and the grab, which `after_panic` sets back.
+    catch_unwind(AssertUnwindSafe(body)).unwrap_or_else(|_| {
+        after_panic();
+        if !panicked.swap(true, Ordering::Relaxed) {
+            tracing::error!(
+                hook,
+                "caught a panic in a hook's callback; later ones of this hook aren't logged here"
+            );
+        }
+        false
+    })
+}
+
+/// After a panic in either callback: ends the grab, so that keys reach the
+/// apps until the next hotkey, and asks for the mouse hook to come out. It
+/// may be in, or a `MOUSE_ON` before this may be about to put it in. It gets
+/// every move, so one that panicked at each would hold the mouse up.
+///
+/// Nothing is sent: an Alt or Windows release is disguised in one call, the
+/// last thing the callback does. A panic comes before it, and the user's own
+/// release goes on to the app.
+fn after_panic() {
+    // The panic has let go of the lock, and poisoned it.
+    let mut hook = HOOK.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(ctx) = hook.as_mut() {
+        ctx.state.let_go();
+    }
+    drop(hook);
+    post(thread_id(), MOUSE_OFF);
+}
+
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         // SAFETY: for WH_KEYBOARD_LL with code >= 0, lparam points at a
         // KBDLLHOOKSTRUCT that is valid for this call.
         let k = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        if k.dwExtraInfo != MASK_MARKER && handle(k) {
+        if k.dwExtraInfo != MASK_MARKER && catch_panic("keyboard", &KEYBOARD_PANICKED, || handle(k))
+        {
             return LRESULT(1);
         }
     }
@@ -429,12 +477,14 @@ fn handle(k: &KBDLLHOOKSTRUCT) -> bool {
 
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
-        let at = Timestamp::now();
         // SAFETY: for WH_MOUSE_LL with code >= 0, lparam points to an
         // MSLLHOOKSTRUCT for the length of the call.
         let m = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
         if m.dwExtraInfo != CLICK_MARKER {
-            on_mouse(wparam.0 as u32, at);
+            catch_panic("mouse", &MOUSE_PANICKED, || {
+                on_mouse(wparam.0 as u32, Timestamp::now());
+                false
+            });
         }
     }
     // SAFETY: passing the event on unchanged.
@@ -648,6 +698,9 @@ impl InputInjector for WinInjector {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::MutexGuard;
+    use std::sync::mpsc::Receiver;
+
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CAPITAL, VK_D, VK_F13};
     use windows::Win32::UI::WindowsAndMessaging::{
         KBDLLHOOKSTRUCT_FLAGS, LLKHF_INJECTED, PM_REMOVE, PeekMessageW, WM_LBUTTONUP, WM_MOUSEMOVE,
@@ -825,6 +878,175 @@ mod tests {
 
     /// Held by each test that touches `HOOK`, which the whole process shares.
     static HOOK_TESTS: Mutex<()> = Mutex::new(());
+
+    /// A `HOOK` of one test's own, with Space alone as the hotkey: without Alt
+    /// or Windows in it, nothing is ever injected. No hook is installed. The
+    /// tests call the callbacks themselves, with events of their own.
+    struct TestHook {
+        _alone: MutexGuard<'static, ()>,
+        grab: Arc<Grab>,
+        /// While it is on, the waker panics, as code in a callback might.
+        panics: Arc<AtomicBool>,
+        reported: Receiver<HookEvent>,
+    }
+
+    impl TestHook {
+        fn new() -> Self {
+            let alone = HOOK_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
+            let grab = Arc::new(Grab::default());
+            let panics = Arc::new(AtomicBool::new(false));
+            let hotkey = Hotkey {
+                modifiers: Modifiers::NONE,
+                key: PhysicalKey::Space,
+            };
+            let (events, reported) = channel();
+            let on = panics.clone();
+            *HOOK.lock().unwrap() = Some(HookContext {
+                state: GrabState::new(hotkey, grab.clone()),
+                events,
+                waker: Some(Arc::new(move || {
+                    assert!(!on.load(Ordering::Relaxed), "forced by a test");
+                })),
+            });
+            for flag in [&KEYBOARD_PANICKED, &MOUSE_PANICKED] {
+                flag.store(false, Ordering::Relaxed);
+            }
+            // Gives this thread the message queue that the hook's has.
+            asked_of_this_thread();
+            Self {
+                _alone: alone,
+                grab,
+                panics,
+                reported,
+            }
+        }
+
+        fn is_grabbed(&self) -> bool {
+            self.grab.is_on()
+        }
+
+        /// Which hooks' callbacks have panicked: the keyboard's, the mouse's.
+        fn panicked(&self) -> (bool, bool) {
+            let flag = |f: &AtomicBool| f.load(Ordering::Relaxed);
+            (flag(&KEYBOARD_PANICKED), flag(&MOUSE_PANICKED))
+        }
+
+        /// What was reported since the last time, oldest first.
+        fn reported(&self) -> Vec<HookEvent> {
+            self.reported.try_iter().collect()
+        }
+
+        fn panics(&self, on: bool) {
+            self.panics.store(on, Ordering::Relaxed);
+        }
+
+        /// Calls the keyboard hook's callback, as Windows would. True if it
+        /// passes the event on.
+        fn passes(&self, scan: u32, down: bool) -> bool {
+            let k = event(VIRTUAL_KEY(0), scan, down);
+            // SAFETY: `k` is what the callback expects, and outlives the call.
+            let out = unsafe { hook_proc(0, WPARAM(0), LPARAM(&raw const k as isize)) };
+            out != LRESULT(1)
+        }
+
+        /// The same for the mouse hook's.
+        fn mouse_passes(&self, message: u32) -> bool {
+            let m = MSLLHOOKSTRUCT::default();
+            let message = WPARAM(message as usize);
+            // SAFETY: as in `passes`.
+            let out = unsafe { mouse_proc(0, message, LPARAM(&raw const m as isize)) };
+            out != LRESULT(1)
+        }
+    }
+
+    impl Drop for TestHook {
+        fn drop(&mut self) {
+            clear_hook();
+            // A forced panic poisoned it, which would fail the next test.
+            HOOK.clear_poison();
+        }
+    }
+
+    const SPACE: u32 = 0x39;
+    const A: u32 = 0x1E;
+
+    #[test]
+    fn a_panic_in_the_keyboard_hook_lets_go_of_the_keyboard() {
+        let hook = TestHook::new();
+        assert!(!hook.passes(SPACE, true), "the hotkey");
+        assert!(!hook.passes(SPACE, false));
+        assert!(!hook.passes(A, true), "a label's key");
+        assert!(!hook.passes(A, false));
+        assert!(hook.is_grabbed());
+        assert_eq!(asked_of_this_thread(), [MOUSE_ON]);
+        assert_eq!(hook.reported().len(), 2);
+        assert_eq!(hook.panicked(), (false, false));
+
+        hook.panics(true);
+        assert!(hook.passes(A, true), "the key it panicked on");
+        assert!(!hook.is_grabbed());
+        assert_eq!(asked_of_this_thread(), [MOUSE_OFF]);
+        assert_eq!(hook.panicked(), (true, false));
+        // The rest of that key, and the next ones, reach the app too.
+        assert!(hook.passes(A, false));
+        assert!(hook.passes(A, true) && hook.passes(A, false));
+        // The waker panicked after the report, so that key is reported too.
+        let left = hook.reported();
+        assert!(matches!(left[..], [HookEvent::Key(_)]), "{left:?}");
+
+        // Once nothing panics any more, the hotkey works again.
+        hook.panics(false);
+        assert!(!hook.passes(SPACE, true));
+        let next = hook.reported();
+        assert!(matches!(next[..], [HookEvent::Hotkey { .. }]), "{next:?}");
+        assert!(hook.is_grabbed());
+        assert_eq!(asked_of_this_thread(), [MOUSE_ON]);
+    }
+
+    #[test]
+    fn a_panic_at_the_hotkey_itself_leaves_no_mouse_hook_and_no_key_down() {
+        let hook = TestHook::new();
+        hook.panics(true);
+        assert!(hook.passes(SPACE, true));
+        assert!(!hook.is_grabbed());
+        // The hook that was asked for is asked to come out again, after it.
+        assert_eq!(asked_of_this_thread(), [MOUSE_ON, MOUSE_OFF]);
+        assert!(hook.passes(SPACE, false), "its key-up");
+        // Reported before the waker panicked, and left for the app to read.
+        let left = hook.reported();
+        assert!(matches!(left[..], [HookEvent::Hotkey { .. }]), "{left:?}");
+    }
+
+    #[test]
+    fn a_panic_in_the_mouse_hook_passes_the_click_on_and_ends_the_grab() {
+        let hook = TestHook::new();
+        assert!(!hook.passes(SPACE, true) && !hook.passes(SPACE, false));
+        asked_of_this_thread();
+        hook.reported();
+
+        // It gets every move, so one that panicked at each would write each
+        // to disk: it has to come out.
+        hook.panics(true);
+        assert!(hook.mouse_passes(WM_LBUTTONDOWN));
+        assert!(!hook.is_grabbed());
+        assert_eq!(asked_of_this_thread(), [MOUSE_OFF]);
+        assert_eq!(hook.panicked(), (false, true));
+        assert!(hook.passes(A, true) && hook.passes(A, false));
+        let left = hook.reported();
+        assert!(matches!(left[..], [HookEvent::Mouse { .. }]), "{left:?}");
+
+        // Once nothing panics any more, a click is reported again.
+        hook.panics(false);
+        assert!(!hook.passes(SPACE, true) && !hook.passes(SPACE, false));
+        assert!(hook.mouse_passes(WM_LBUTTONDOWN));
+        let next = hook.reported();
+        let clicked = matches!(
+            next[..],
+            [HookEvent::Hotkey { .. }, HookEvent::Mouse { .. }]
+        );
+        assert!(clicked, "{next:?}");
+        assert!(hook.is_grabbed());
+    }
 
     /// Through `handle`, with a `HOOK` of the test's own. No hook is
     /// installed, and nothing is injected.
