@@ -9,6 +9,11 @@ which "Camera" uses; the macOS zip has none of the three. The agent skills in
 is Hootkey's own. Each of them keeps its own license, given below with its
 copyright notice.
 
+The Rust code built into the app has its licenses in two files beside this one
+in the release zips: `THIRD_PARTY_CRATES.txt` for the crates, and
+`RUST_STANDARD_LIBRARY.html` for Rust's standard library. The release build
+makes them with `scripts/crate-notices.py`.
+
 ## Nunito
 
 - Copied to: `crates/hootkey-overlay/fonts/Nunito-ExtraBold.ttf`, and built
