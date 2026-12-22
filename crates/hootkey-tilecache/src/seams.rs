@@ -141,173 +141,259 @@ pub(crate) fn join_pieces(
     tiles: &[TileDetections<'_>],
     keep: impl Fn(usize, usize) -> bool,
 ) -> (Vec<Detection<Logical>>, Vec<Piece>) {
-    let mut items: Vec<Item> = Vec::new();
-    let mut dets: Vec<Detection<Logical>> = Vec::new();
-    // For each piece cut by its tile, the other tiles that saw it whole and
-    // cut it on fewer sides.
-    let mut better: Vec<Vec<usize>> = Vec::new();
-    let screen = Rect::at(0, 0, monitor.0, monitor.1);
-    // The tiles that overlap the one at hand: eight inside a grid, and up to
-    // 15 near its shifted last row and column. What lies in it can be in no
-    // others, and asking every tile about every detection was most of the
-    // join's time on a large monitor (#91).
-    let mut near: Vec<usize> = Vec::new();
-    for (t, td) in tiles.iter().enumerate() {
-        let tile = td.tile;
-        near.clear();
-        if !td.detections.is_empty() {
-            let others = tiles.iter().enumerate().filter(|&(o, _)| o != t);
-            near.extend(
-                others
-                    .filter(|(_, other)| other.tile.intersection(&tile).is_some())
-                    .map(|(o, _)| o),
-            );
-        }
-        let kept = td.detections.iter().enumerate();
-        for (index, d) in kept.filter(|&(k, _)| keep(t, k)) {
-            let d = d.on_monitor(&tile);
-            let b = d.bounds;
-            let own = cuts(&b, &tile, &screen);
-            let mut shared = false;
-            let mut seen_better = Vec::new();
-            for &o in &near {
-                let other = &tiles[o];
-                if own != 0 && inside(&b, &other.tile) {
-                    shared = true;
-                    let c = cuts(&b, &other.tile, &screen);
-                    if c & !own == 0 && c != own {
-                        seen_better.push(o);
-                    }
-                } else if !shared && other.tile.intersection(&b).is_some() {
-                    shared = true;
-                    if own == 0 {
-                        break;
+    let found = Found::collect(monitor, tiles, keep);
+    let grid = Grid::new(monitor, &found.items);
+    let dropped = found.slivers(&grid);
+    let mut parent = found.pair_up(&grid, &dropped);
+    let (joined, pieces) = found.join_groups(&mut parent, &dropped);
+    in_reading_order(&joined, pieces)
+}
+
+/// The detections to join, on the monitor. The lists are in the same order.
+struct Found {
+    items: Vec<Item>,
+    dets: Vec<Detection<Logical>>,
+    /// For each piece cut by its tile, the other tiles that saw it whole and
+    /// cut it on fewer sides.
+    better: Vec<Vec<usize>>,
+}
+
+impl Found {
+    /// The detections that `keep` takes, with what the other tiles saw of
+    /// each.
+    fn collect(
+        monitor: (u32, u32),
+        tiles: &[TileDetections<'_>],
+        keep: impl Fn(usize, usize) -> bool,
+    ) -> Self {
+        let mut items: Vec<Item> = Vec::new();
+        let mut dets: Vec<Detection<Logical>> = Vec::new();
+        let mut better: Vec<Vec<usize>> = Vec::new();
+        let screen = Rect::at(0, 0, monitor.0, monitor.1);
+        // The tiles that overlap the one at hand: eight inside a grid, and up to
+        // 15 near its shifted last row and column. What lies in it can be in no
+        // others, and asking every tile about every detection was most of the
+        // join's time on a large monitor (#91).
+        let mut near: Vec<usize> = Vec::new();
+        for (t, td) in tiles.iter().enumerate() {
+            let tile = td.tile;
+            near.clear();
+            if !td.detections.is_empty() {
+                let others = tiles.iter().enumerate().filter(|&(o, _)| o != t);
+                near.extend(
+                    others
+                        .filter(|(_, other)| other.tile.intersection(&tile).is_some())
+                        .map(|(o, _)| o),
+                );
+            }
+            let kept = td.detections.iter().enumerate();
+            for (index, d) in kept.filter(|&(k, _)| keep(t, k)) {
+                let d = d.on_monitor(&tile);
+                let b = d.bounds;
+                let own = cuts(&b, &tile, &screen);
+                let mut shared = false;
+                let mut seen_better = Vec::new();
+                for &o in &near {
+                    let other = &tiles[o];
+                    if own != 0 && inside(&b, &other.tile) {
+                        shared = true;
+                        let c = cuts(&b, &other.tile, &screen);
+                        if c & !own == 0 && c != own {
+                            seen_better.push(o);
+                        }
+                    } else if !shared && other.tile.intersection(&b).is_some() {
+                        shared = true;
+                        if own == 0 {
+                            break;
+                        }
                     }
                 }
+                items.push(Item {
+                    b,
+                    tile: t,
+                    index,
+                    cut_x: own & (LEFT | RIGHT) != 0,
+                    cut_y: own & (TOP | BOTTOM) != 0,
+                    shared,
+                });
+                better.push(seen_better);
+                dets.push(d);
             }
-            items.push(Item {
-                b,
-                tile: t,
-                index,
-                cut_x: own & (LEFT | RIGHT) != 0,
-                cut_y: own & (TOP | BOTTOM) != 0,
-                shared,
-            });
-            better.push(seen_better);
-            dets.push(d);
+        }
+        Self {
+            items,
+            dets,
+            better,
         }
     }
 
-    // Pairs only among items in more than one tile, by a coarse grid over
-    // the monitor. A box past its edge goes in the edge's cells.
+    /// Which pieces are slivers that give way: true for those to drop.
+    ///
+    /// A sliver gives way to what a tile that saw it whole found over it.
+    /// What it gives way to must not be a sliver itself, so two pieces
+    /// that each lie in the other's tile are both kept.
+    fn slivers(&self, grid: &Grid) -> Vec<bool> {
+        let Self {
+            items,
+            dets,
+            better,
+        } = self;
+        let mut dropped = vec![false; items.len()];
+        for (i, it) in items.iter().enumerate() {
+            if better[i].is_empty() {
+                continue;
+            }
+            dropped[i] = grid.cells_of(&it.b).any(|c| {
+                grid.cells[c].iter().any(|&j| {
+                    better[j].is_empty()
+                        && better[i].contains(&items[j].tile)
+                        && dets[j].kind == dets[i].kind
+                        && items[j].b.intersection(&it.b).is_some()
+                })
+            });
+        }
+        dropped
+    }
+
+    /// Puts the pieces of one element in one group: each piece's parent, for
+    /// [`find`]. A group's root is its first piece.
+    fn pair_up(&self, grid: &Grid, dropped: &[bool]) -> Vec<usize> {
+        let Self { items, dets, .. } = self;
+        let mut parent: Vec<usize> = (0..items.len()).collect();
+        for members in &grid.cells {
+            for (k, &i) in members.iter().enumerate() {
+                for &j in &members[k + 1..] {
+                    let (a, b) = (&items[i], &items[j]);
+                    if a.tile == b.tile || dets[i].kind != dets[j].kind || dropped[i] || dropped[j]
+                    {
+                        continue;
+                    }
+                    let same = a.b.iou(&b.b) >= 0.5 || cut_pair(a, b);
+                    if same {
+                        let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
+                        if ri != rj {
+                            parent[ri.max(rj)] = ri.min(rj);
+                        }
+                    }
+                }
+            }
+        }
+        parent
+    }
+
+    /// Each group as one detection, in the order of their first pieces, and
+    /// the pieces of all of them.
+    fn join_groups(
+        &self,
+        parent: &mut [usize],
+        dropped: &[bool],
+    ) -> (Vec<Detection<Logical>>, Vec<Piece>) {
+        let Self { items, dets, .. } = self;
+        let mut out: Vec<Detection<Logical>> = Vec::new();
+        let mut members: Vec<u32> = Vec::new();
+        let mut largest: Vec<u64> = Vec::new();
+        let mut slot: Vec<Option<usize>> = vec![None; items.len()];
+        let mut pieces: Vec<Piece> = Vec::with_capacity(items.len());
+        for (i, d) in dets.iter().enumerate() {
+            if dropped[i] {
+                continue;
+            }
+            let root = find(parent, i);
+            pieces.push(Piece {
+                tile: items[i].tile,
+                index: items[i].index,
+                of: slot[root].unwrap_or(out.len()),
+            });
+            match slot[root] {
+                None => {
+                    slot[root] = Some(out.len());
+                    out.push(*d);
+                    members.push(1);
+                    largest.push(d.bounds.area());
+                }
+                Some(k) => {
+                    // The piece that saw most of the element decides what it is:
+                    // a tile that saw only a sliver of a long line can't tell.
+                    let o = &mut out[k];
+                    if d.bounds.area() > largest[k] {
+                        largest[k] = d.bounds.area();
+                        o.confidence = d.confidence;
+                    }
+                    o.bounds = union(&o.bounds, &d.bounds);
+                    members[k] += 1;
+                }
+            }
+        }
+        // A joined element is clicked in the middle of the joined box.
+        for (o, &m) in out.iter_mut().zip(&members) {
+            if m > 1 {
+                o.click_point = o.bounds.center();
+            }
+        }
+        (out, pieces)
+    }
+}
+
+/// The items that are in more than one tile, by the cells of a coarse grid
+/// over the monitor that they are in: only those can pair, and only with one
+/// in the same cell.
+struct Grid {
+    cols: i64,
+    rows: i64,
+    /// Places in the items, row by row.
+    cells: Vec<Vec<usize>>,
+}
+
+impl Grid {
     const CELL: i64 = 64;
-    let cols = ((i64::from(monitor.0) + CELL - 1) / CELL).max(1);
-    let rows = ((i64::from(monitor.1) + CELL - 1) / CELL).max(1);
-    let cells_of = |b: &Rect<Logical>| {
-        let col = |v: i64| v.div_euclid(CELL).clamp(0, cols - 1);
-        let row = |v: i64| v.div_euclid(CELL).clamp(0, rows - 1);
+
+    fn new(monitor: (u32, u32), items: &[Item]) -> Self {
+        let cols = ((i64::from(monitor.0) + Self::CELL - 1) / Self::CELL).max(1);
+        let rows = ((i64::from(monitor.1) + Self::CELL - 1) / Self::CELL).max(1);
+        let mut grid = Self {
+            cols,
+            rows,
+            cells: vec![Vec::new(); (cols * rows) as usize],
+        };
+        for (i, it) in items.iter().enumerate().filter(|(_, it)| it.shared) {
+            for c in grid.cells_of(&it.b) {
+                grid.cells[c].push(i);
+            }
+        }
+        grid
+    }
+
+    /// The cells `b` is in. A box past the monitor's edge goes in the edge's
+    /// cells.
+    fn cells_of(&self, b: &Rect<Logical>) -> impl Iterator<Item = usize> + use<> {
+        let (cols, rows) = (self.cols, self.rows);
+        let col = |v: i64| v.div_euclid(Self::CELL).clamp(0, cols - 1);
+        let row = |v: i64| v.div_euclid(Self::CELL).clamp(0, rows - 1);
         let (x0, x1) = (col(i64::from(b.x)), col(right(b) - 1));
         let (y0, y1) = (row(i64::from(b.y)), row(bottom(b) - 1));
         (y0..=y1).flat_map(move |y| (x0..=x1).map(move |x| (y * cols + x) as usize))
-    };
-    let mut cells: Vec<Vec<usize>> = vec![Vec::new(); (cols * rows) as usize];
-    for (i, it) in items.iter().enumerate().filter(|(_, it)| it.shared) {
-        for c in cells_of(&it.b) {
-            cells[c].push(i);
-        }
     }
+}
 
-    // A sliver gives way to what a tile that saw it whole found over it.
-    // What it gives way to must not be a sliver itself, so two pieces
-    // that each lie in the other's tile are both kept.
-    let mut dropped = vec![false; items.len()];
-    for (i, it) in items.iter().enumerate() {
-        if better[i].is_empty() {
-            continue;
-        }
-        dropped[i] = cells_of(&it.b).any(|c| {
-            cells[c].iter().any(|&j| {
-                better[j].is_empty()
-                    && better[i].contains(&items[j].tile)
-                    && dets[j].kind == dets[i].kind
-                    && items[j].b.intersection(&it.b).is_some()
-            })
-        });
-    }
-
-    let mut parent: Vec<usize> = (0..items.len()).collect();
-    for members in &cells {
-        for (k, &i) in members.iter().enumerate() {
-            for &j in &members[k + 1..] {
-                let (a, b) = (&items[i], &items[j]);
-                if a.tile == b.tile || dets[i].kind != dets[j].kind || dropped[i] || dropped[j] {
-                    continue;
-                }
-                let same = a.b.iou(&b.b) >= 0.5 || cut_pair(a, b);
-                if same {
-                    let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
-                    if ri != rj {
-                        parent[ri.max(rj)] = ri.min(rj);
-                    }
-                }
-            }
-        }
-    }
-
-    let mut out: Vec<Detection<Logical>> = Vec::new();
-    let mut members: Vec<u32> = Vec::new();
-    let mut largest: Vec<u64> = Vec::new();
-    let mut slot: Vec<Option<usize>> = vec![None; items.len()];
-    let mut pieces: Vec<Piece> = Vec::with_capacity(items.len());
-    for (i, d) in dets.iter().enumerate() {
-        if dropped[i] {
-            continue;
-        }
-        let root = find(&mut parent, i);
-        pieces.push(Piece {
-            tile: items[i].tile,
-            index: items[i].index,
-            of: slot[root].unwrap_or(out.len()),
-        });
-        match slot[root] {
-            None => {
-                slot[root] = Some(out.len());
-                out.push(*d);
-                members.push(1);
-                largest.push(d.bounds.area());
-            }
-            Some(k) => {
-                // The piece that saw most of the element decides what it is:
-                // a tile that saw only a sliver of a long line can't tell.
-                let o = &mut out[k];
-                if d.bounds.area() > largest[k] {
-                    largest[k] = d.bounds.area();
-                    o.confidence = d.confidence;
-                }
-                o.bounds = union(&o.bounds, &d.bounds);
-                members[k] += 1;
-            }
-        }
-    }
-    // A joined element is clicked in the middle of the joined box.
-    for (o, &m) in out.iter_mut().zip(&members) {
-        if m > 1 {
-            o.click_point = o.bounds.center();
-        }
-    }
-    let mut order: Vec<usize> = (0..out.len()).collect();
+/// The joined ones sorted top to bottom, then left to right, with their
+/// pieces' places in that list.
+fn in_reading_order(
+    joined: &[Detection<Logical>],
+    mut pieces: Vec<Piece>,
+) -> (Vec<Detection<Logical>>, Vec<Piece>) {
+    let mut order: Vec<usize> = (0..joined.len()).collect();
     order.sort_by_key(|&k| {
-        let b = out[k].bounds;
+        let b = joined[k].bounds;
         (b.y, b.x, b.w, b.h)
     });
-    let mut place = vec![0; out.len()];
+    let mut place = vec![0; joined.len()];
     for (to, &from) in order.iter().enumerate() {
         place[from] = to;
     }
     for p in &mut pieces {
         p.of = place[p.of];
     }
-    (order.into_iter().map(|k| out[k]).collect(), pieces)
+    (order.into_iter().map(|k| joined[k]).collect(), pieces)
 }
 
 #[cfg(test)]

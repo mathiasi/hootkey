@@ -12,6 +12,13 @@ pub fn counts_as_visible(piece: &ScreenRect) -> bool {
     piece.width() >= MIN_VISIBLE_PX && piece.height() >= MIN_VISIBLE_PX
 }
 
+/// Whether `on`, what the screen's edge leaves of `bounds`, is worth a click:
+/// not a pixel or two of it, unless it is no larger itself.
+pub fn enough_left(bounds: &ScreenRect, on: &ScreenRect) -> bool {
+    on.width() >= bounds.width().min(MIN_VISIBLE_PX)
+        && on.height() >= bounds.height().min(MIN_VISIBLE_PX)
+}
+
 /// The parts of `windows[index]` inside `area` that the windows above it
 /// (lower indices) don't cover.
 pub fn visible_pieces(windows: &[ScreenRect], index: usize, area: &ScreenRect) -> Vec<ScreenRect> {
@@ -90,5 +97,20 @@ mod tests {
         assert_eq!(visible_windows(&windows, &[LEFT, PANEL]), vec![true, true]);
         let pieces = visible_pieces(&windows, 1, &PANEL);
         assert!(pieces.is_empty());
+    }
+
+    #[test]
+    fn a_pixel_or_two_at_the_screens_edge_isnt_enough_unless_that_is_all() {
+        let screen = ScreenRect::new(0, 0, 1920, 1080);
+        let left = |l, t, r, b| {
+            let bounds = ScreenRect::new(l, t, r, b);
+            enough_left(&bounds, &bounds.intersect(&screen).unwrap())
+        };
+        assert!(!left(1917, 100, 2400, 130), "a row 3 px in");
+        assert!(left(1916, 100, 2400, 130), "4 px in");
+        assert!(!left(100, 1078, 200, 1100));
+        // A splitter 2 px high that goes on to the next screen.
+        assert!(left(1500, 100, 2400, 102));
+        assert!(left(1917, 100, 1919, 130), "all of it");
     }
 }
