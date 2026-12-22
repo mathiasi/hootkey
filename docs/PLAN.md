@@ -50,6 +50,7 @@ Not in M2:
   - A wait in `AcquireNextFrame` can't be cancelled.
   - A frame's pixels are gone once it is released.
   - A process can duplicate an output only once. `--measure` already does, so it has to take its frames from the capture backend.
+  - A rotated monitor's image comes unrotated, with the desktop sideways or upside down in it. The backend doesn't turn it, so vision finds nothing there and `--measure` gets no t2; accessibility's hints are as elsewhere. It notices when a monitor is turned while Hootkey runs.
 
 ## How it works
 
@@ -117,6 +118,7 @@ In `hootkey-engine`, against the traits, so the mocks can test it.
 | `vision = "on-demand"` in the config | off | as on battery saver |
 | `vision = "off"`, or the tray's switch | capture closed everywhere | accessibility only |
 | Locked, or a UAC prompt | capture closed until it can be reopened | hotkey not available |
+| A rotated monitor, on Windows | off there | accessibility only |
 
 M1's full-screen rule counts Alt-Tab as a full-screen app. With this it would also close capture, and every tile would be dirty afterwards, so that is fixed first.
 
