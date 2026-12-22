@@ -97,6 +97,7 @@ use crate::exits::{self, RunFile};
 use crate::invokes::{ChoiceRecord, Composing, Ending, Invoke, Lines, MarkerSeen, Target};
 use crate::lifecycle::{Finished, Lifecycle, Pending, drop_waiting};
 use crate::paths::Paths;
+use crate::starts::Starts;
 use crate::workers::{Next, Restarts};
 use crate::{instance, logging, vision};
 
@@ -280,6 +281,7 @@ struct App {
     instance_held: bool,
     /// Restarts for a worker that panicked.
     restarts: Restarts,
+    starts: Starts,
     /// Calibrating the camera, or its note on screen.
     calibrate: Option<Calibrate>,
     /// Counts calibration's changes: a timer set before the last one does
@@ -559,6 +561,7 @@ impl App {
         });
         match built {
             Ok(r) => {
+                self.starts.worked();
                 self.running = Some(r);
                 self.feed_gaze();
                 self.check_calibration();
@@ -572,7 +575,11 @@ impl App {
                 tracing::info!("hints are ready");
             }
             Err(e) => {
-                tracing::error!("couldn't start the hints: {e}");
+                if self.starts.failed(Instant::now(), &e) {
+                    tracing::error!("couldn't start the hints, so they are tried again: {e}");
+                } else {
+                    tracing::debug!("the hints still can't start: {e}");
+                }
                 self.set_state(State {
                     failed: true,
                     ..self.state
@@ -1154,7 +1161,8 @@ impl App {
 
     /// Once a second: Accessibility, Screen Recording and secure input, as
     /// M3.md says, a grab that something else ended, the tap switched off by
-    /// macOS, full-screen apps and vision's power. Once a minute the walks,
+    /// macOS, full-screen apps and vision's power. Also hints that couldn't
+    /// start, now and then ([`crate::starts`]). Once a minute the walks,
     /// the tap's and vision's numbers and the run record.
     fn tick(&mut self) {
         // Before the state is copied: taking hints down changes it.
@@ -1188,9 +1196,13 @@ impl App {
                 tracing::warn!("Accessibility went; the hints stop");
                 self.shut();
             }
-        } else if self.running.is_none() && !now.paused && !now.failed {
+        } else if self.running.is_none() && !now.paused {
+            // Nobody waits for hints on a lock screen.
+            let again = !self.power.away() && self.starts.again(Instant::now());
             // Switched on: the hints start without a restart.
-            self.start(None);
+            if !now.failed || again {
+                self.start(None);
+            }
         }
         self.look_at_recording();
         self.follow_window();
@@ -1616,6 +1628,7 @@ pub fn run(measure: bool) -> ExitCode {
         caps_guard: None,
         instance_held,
         restarts: Restarts::default(),
+        starts: Starts::default(),
         calibrate: None,
         calibration_n: 0,
         gaze: None,

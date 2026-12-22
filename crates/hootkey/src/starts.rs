@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! When hints that couldn't start are tried again. The reason may pass by
+//! itself: with Caps Lock as the hotkey, the Mac's hints need a keyboard to
+//! remap (D-072), and one that is connected later tells nobody.
+//!
+//! The waits double from [`FIRST_WAIT`] to [`LONGEST_WAIT`]. Each try starts
+//! an accessibility worker, so it isn't made every second. The longest is
+//! still short, as whoever connects a keyboard waits for the hints. A display
+//! change, a reload and the end of a pause have them tried at once.
+
+#![forbid(unsafe_code)]
+
+use std::time::{Duration, Instant};
+
+const FIRST_WAIT: Duration = Duration::from_secs(5);
+const LONGEST_WAIT: Duration = Duration::from_secs(60);
+
+/// The starts that failed since the hints last ran.
+#[derive(Debug, Default)]
+pub struct Starts(Option<Failed>);
+
+#[derive(Debug)]
+struct Failed {
+    why: String,
+    /// When to try again.
+    due: Instant,
+    /// After the next failure.
+    wait: Duration,
+}
+
+impl Starts {
+    /// A start failed at `now`. True if that is news for the log: the one
+    /// before worked, or failed for another reason.
+    pub fn failed(&mut self, now: Instant, why: &str) -> bool {
+        let before = self.0.take().filter(|f| f.why == why);
+        let news = before.is_none();
+        let wait = before.map_or(FIRST_WAIT, |f| f.wait);
+        self.0 = Some(Failed {
+            why: why.into(),
+            due: now + wait,
+            wait: (wait * 2).min(LONGEST_WAIT),
+        });
+        news
+    }
+
+    pub fn worked(&mut self) {
+        self.0 = None;
+    }
+
+    /// Whether to try again at `now`.
+    pub fn again(&self, now: Instant) -> bool {
+        self.0.as_ref().is_some_and(|f| now >= f.due)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The seconds at which a start is tried, and those with a line in the
+    /// log, if each fails for `why` and the app looks every second.
+    fn failing(starts: &mut Starts, from: Instant, why: &str, seconds: u64) -> (Vec<u64>, usize) {
+        let (mut tried, mut lines) = (Vec::new(), 0);
+        for at in 1..=seconds {
+            let now = from + Duration::from_secs(at);
+            if starts.again(now) {
+                tried.push(at);
+                lines += usize::from(starts.failed(now, why));
+            }
+        }
+        (tried, lines)
+    }
+
+    #[test]
+    fn a_failed_start_is_tried_again_at_longer_and_longer_waits_up_to_a_minute() {
+        let start = Instant::now();
+        let mut starts = Starts::default();
+        assert!(!starts.again(start), "none failed");
+        assert!(starts.failed(start, "no keyboard"));
+        let (tried, lines) = failing(&mut starts, start, "no keyboard", 300);
+        assert_eq!(tried, [5, 15, 35, 75, 135, 195, 255]);
+        assert_eq!(lines, 0, "the first had it");
+    }
+
+    #[test]
+    fn another_reason_is_news_and_the_waits_start_over() {
+        let start = Instant::now();
+        let mut starts = Starts::default();
+        starts.failed(start, "no keyboard");
+        failing(&mut starts, start, "no keyboard", 100);
+        let later = start + Duration::from_secs(100);
+        assert!(starts.failed(later, "no screens"));
+        let (tried, _) = failing(&mut starts, later, "no screens", 40);
+        assert_eq!(tried, [5, 15, 35]);
+    }
+
+    #[test]
+    fn nothing_is_tried_once_the_hints_run_and_a_later_failure_is_news() {
+        let start = Instant::now();
+        let mut starts = Starts::default();
+        starts.failed(start, "no keyboard");
+        starts.worked();
+        assert!(!starts.again(start + LONGEST_WAIT));
+        assert!(starts.failed(start + LONGEST_WAIT, "no keyboard"));
+    }
+}
