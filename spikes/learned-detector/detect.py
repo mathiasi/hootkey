@@ -14,10 +14,10 @@ SAME = 0.55       # AetherUI's own NMS overlap, used for both.
 class UiDetr:
     """As on its model card: RF-DETR Medium at 1600 x 1600, squashed."""
 
-    def __init__(self, cpu):
+    def __init__(self, cpu, antialias=False):
         import torch
         from rfdetr import RFDETRMedium
-        self.torch = torch
+        self.torch, self.antialias = torch, antialias
         # trust_checkpoint stays off: the file is only read in safe mode.
         # Nor is num_classes given: with 1, the head is grown to two copies of
         # its one class, and each box takes two of the 300 places.
@@ -27,7 +27,7 @@ class UiDetr:
             sys.exit(f"the class head has {head.out_features} classes, not 1")
 
     def __call__(self, rgb):
-        d = self.m.predict(rgb.copy(), threshold=LEAST, include_source_image=False)
+        d = self.m.predict(rgb.copy(), threshold=LEAST, include_source_image=False, antialias=self.antialias)
         return np.concatenate([d.xyxy, d.confidence[:, None]], 1) if len(d) else np.zeros((0, 5))
 
 
@@ -95,8 +95,9 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("net", choices=["ui-detr-1", "aether"]); p.add_argument("how", choices=["whole", "four"])
     p.add_argument("out"); p.add_argument("dirs", nargs="+"); p.add_argument("--cpu", action="store_true"); p.add_argument("--limit", type=int)
+    p.add_argument("--antialias", action="store_true", help="UI-DETR-1: smooth when shrinking, as older RF-DETR releases did")
     a = p.parse_args()
-    net = (UiDetr if a.net == "ui-detr-1" else Aether)(a.cpu)
+    net = UiDetr(a.cpu, a.antialias) if a.net == "ui-detr-1" else Aether(a.cpu)
     images, times = {}, []
     for d in a.dirs:
         ds = json.load(open(os.path.join(d, "annotations.json"), encoding="utf-8"))

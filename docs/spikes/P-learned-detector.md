@@ -1,6 +1,6 @@
 # Spike P: is a learned detector worth it, and fast enough?
 
-Status, 2026-12-22: measured. This is M5's step 1 in [M5.md](../plans/M5.md). Nothing was trained.
+Status, 2026-12-22: measured, and checked by an independent reviewer (a second Claude agent), who recomputed the main numbers and got the same. This is M5's step 1 in [M5.md](../plans/M5.md). Nothing was trained.
 
 - **By the plan's rule, M5 stops here.** Two of its three rows miss, and all three have to pass:
 
@@ -19,11 +19,11 @@ The tool is [spikes/learned-detector](../../spikes/learned-detector/README.md), 
 
 - **The machine:** an i7-12700H with an RTX A2000 8 GB, Windows 11 Enterprise (build 26300). The models ran in a Linux container without a network, and the corpus was mounted read-only.
 - **The 9 images** are Spike F's, from 2026-12-01: the only ones with blind windows, 3 of Bambu Studio and 3 of Fusion 360.
-- **Hand labels** in those 6 windows: 301 controls, and 55 places marked "can't tell", which count for neither side. They were made before any model ran, and only for controls that accessibility doesn't report as clickable. 147 of the 301 are in a gap. The merge drops hints on the others, whoever finds them, so 147 is the most anyone can reach.
+- **Hand labels** in those 6 windows: 301 controls, and 55 places marked "can't tell", which count for neither side. Claude made them before any model ran, and you haven't checked them. They are only for controls that accessibility doesn't report as clickable. 147 of the 301 are in a gap. The merge drops hints on the others, whoever finds them, so 147 is the most anyone can reach.
 - **A wrong hint** is one on nothing that clicks, or a second one on a control that has one.
 - **The threshold** of each model is the lowest with at most 813 extras over the 9 images, today's number. `--max-extras` finds it.
-- **UI-DETR-1** ran as on its model card, squashed to 1600×1600. **AetherUI v4-S** ran as in its package, fitted into 768×768, with dark screens made lighter. Each ran on the whole monitor, and on four overlapping quarters.
-- **GroundCUA:** 10 screenshots from each of 20 apps, picked at random with a fixed seed. Of their 11,871 boxes, the 4,743 typed as a button, menu, input, navigation or sidebar, and of a usable size, are the targets. A detection on any other box is neither found nor extra.
+- **UI-DETR-1** ran as on its model card, squashed to 1600×1600. Smoothing while shrinking, as older versions of RF-DETR did, changes little: 1,239 found instead of 1,229, 125 controls and 85 wrong hints. **AetherUI v4-S** ran as in its package, fitted into 768×768, with dark screens made lighter. Each ran on the whole monitor, and on four overlapping quarters.
+- **GroundCUA:** 10 screenshots from each of 20 apps, picked at random with a fixed seed. Of their 11,871 boxes, the 4,743 typed as a button, menu, input, navigation or sidebar, and of a usable size, are the targets. The first detection on any other box is neither found nor extra, and a second one on it is an extra. 81 of the 200 pictures have no box with one of those types, so the share found comes from the other 119.
 
 ## Results
 
@@ -42,7 +42,10 @@ The tool is [spikes/learned-detector](../../spikes/learned-detector/README.md), 
 - **No threshold rescues the second row.** From 0.20 to 0.50, no model reaches 135 controls. The most is AetherUI in four parts at 0.20: 130, with 125 wrong hints.
 - **The first row isn't missed because of how extras are counted.** 507 of today's 813 are in the two blind apps, where accessibility doesn't report many real controls. In the other five apps alone, at about today's 306 extras there, UI-DETR-1 finds 76% (1,057 of 1,384, with 314) and today's detector 71% (986).
 - **The mistakes differ.** Today's detector puts many hints on Bambu Studio's 3D model and its lettering. UI-DETR-1 puts none there in one window and a few in the other. It marks the "mm" beside number fields, gives a button and its text a hint each, and misses the five tilted icons beside the plate in both windows.
-- **Fusion 360 says little here.** Accessibility covers all but 3 of its 149 labelled controls. Today's detector gives 32 wrong hints there, UI-DETR-1 one.
+- **One kind of icon decides "fewer controls".** Today's detector finds all 10 of the icons drawn on the plate (five, on two screens), and UI-DETR-1 finds 1. On everything else UI-DETR-1 is ahead, 127 to 125.
+- **With a clean-up of second hints, the first row is a coin toss, and the second still misses.** Tried after the results, dropping a box that is mostly inside a more confident one, or the other way round: UI-DETR-1 finds 80 to 83%, depending on the settings and on whether both runs are combined. In the blind windows it then has 121 to 129 controls and 68 to 87 wrong hints.
+- **The 9 images are few.** Resampling them puts UI-DETR-1's lead over today's detector anywhere from about 2 to 11 points.
+- **Fusion 360 says little here.** Accessibility covers all but 3 of its 149 labelled controls, so the second row is really about one app, Bambu Studio, with the same project on two screens. Today's detector gives 32 wrong hints there, UI-DETR-1 one.
 
 **GroundCUA,** each at no more than today's 9,524 extras:
 
@@ -50,8 +53,9 @@ The tool is [spikes/learned-detector](../../spikes/learned-detector/README.md), 
 | --- | --- | --- | --- | --- | --- |
 | Controls found, of 4,743 | 4,025 (85%) | 4,505 (95%) | 4,518 (95%) | 4,321 (91%) | 4,313 (91%) |
 
-- **At about the same share found,** UI-DETR-1 in four parts (threshold 0.40, 87%) has 717 hints on nothing that GroundCUA lists, and today's detector 2,234. Second hints are 4,777 against 6,548. Today's are counted over the hints that the merge keeps, at most 200 a picture.
-- **UI-DETR-1 hasn't seen these.** Its card lists 2,656 training screenshots from six sets, none of them GroundCUA. AetherUI's makers name no sources, only "18,568 images across 7 OSes", so for it that isn't known.
+- **At about the same share found,** UI-DETR-1 in four parts (threshold 0.40, 87%) has 717 hints on nothing that GroundCUA lists, and today's detector 2,234. Second hints are 4,777 against 6,548. Today's are counted over the hints that the merge keeps, at most 200 a picture. With the same limit, UI-DETR-1 has 714 and 4,738.
+- **Not every app gains.** In FreeCAD, the closest to your blind apps, UI-DETR-1 finds about as many as today's detector (231 or 224, against 229 of 258).
+- **UI-DETR-1 most likely hasn't seen these.** Its card lists 2,656 training screenshots from six sets, none of them GroundCUA, and four of the six are named after the web. AetherUI's makers name no sources, only "18,568 images across 7 OSes", so for it that isn't known.
 - **GroundCUA's types tell a control from a label only in part:** 4,851 boxes (41%) have none, and 1,136 are "Others".
 
 **Speed,** p50 per tile on one core, with the pixels' conversion and picking the peaks included (n = 240):
@@ -65,18 +69,30 @@ The tool is [spikes/learned-detector](../../spikes/learned-detector/README.md), 
 
 - A second performance core gave the same within 4%. Both runtimes gave the same output for the same file.
 - Int8 is the usual QDQ format. The other one, `ConvInteger`, took ONNX Runtime 11 to 42 ms, and RTen about as long as float.
-- At the 200 tiles a minute that vision searches on average, the 100,731-parameter network would cost 0.5% of a core.
+- At the 200 tiles a minute that vision searches on average, the 100,731-parameter network would cost 0.5% of a performance core, or 1.0% of an efficiency core, which is the plan's limit. Which one Windows would give a low-priority thread wasn't measured.
 
 ## What it means
 
-- **The plan's reason for stopping:** if networks hundreds of times the student's size can't do it on your screenshots, the student hardly will. UI-DETR-1 has about 340 times the parameters of the network that is fast enough.
-- **What speaks against stopping:** on the 20 other apps the big network can do it, and it was trained on websites only. The blind windows here are two screens of one app, and three windows of another with almost nothing in a gap. Two of today's detector's rules were chosen on those Bambu Studio images.
-- **What the user would gain at best,** with a student as good as UI-DETR-1: in these 6 windows, 89 wrong hints instead of 135, and 7 controls fewer with a hint.
+- **The rule says stop,** and its exception, a single row that misses narrowly, doesn't apply: the second row misses with every setting tried.
+- **The plan's reason for that rule doesn't hold up.** It said that if networks hundreds of times the student's size can't do it, the student hardly will. On the 20 other apps the big network clearly can.
+- **The better reason is how little there is to win here.** 5% of your actions used a vision hint. A student as good as UI-DETR-1, at a 340th of its size, would give these windows 89 wrong hints instead of 135, and 7 fewer controls. Against that stand 30 new images, a 21.6 GB download, the training, and a runtime and a model to ship.
+- **What could overturn it:** hand labels for about 10 more blind windows from at least 5 other apps, Explorer's Task View and a remote desktop among them, scored with the boxes of the models we have. That needs no training.
+
+## Ideas for later
+
+- **A small network that filters today's hints instead of replacing them.** Keeping only the hints where AetherUI (four parts, confidence at least 0.1) also has a box:
+
+  | | Controls with a hint | Hints on nothing | Second hints |
+  | --- | --- | --- | --- |
+  | Blind windows | 135 → 125 | 114 → 35 | 21 → 12 |
+
+  It would judge a few places instead of searching every tile. AetherUI is far too big to ship, no small filter has been tried, and the setting was picked after seeing the results.
+- **3D views.** Most of today's hints on nothing sit on models and grids. Dropping flat and tall boxes isn't the way: by the review's count that would cost 155 found controls on GroundCUA.
+- **Units beside a field,** such as "mm": the merge could drop a hint right beside a field that accessibility knows.
 
 ## Not measured
 
 - **The M1.** The timing there matters only if M5 goes on.
 - **A trained student.** How close 100,000 parameters come to 34 million isn't known.
 - **AetherUI on a GPU,** and its newer v5, which its makers call faster but not better.
-- **UI-DETR-1 with a clean-up of second hints.** 41 of its 89 wrong hints are of that kind. It wouldn't change the rule's outcome, since the controls it finds stay under 135 at every threshold tried.
 - **UI-DETR-1's file** holds one Python type that PyTorch's strictest mode refuses, `argparse.Namespace`. RF-DETR's own loader allows it with its default settings, still without running code from the file, and that is how it was opened.
