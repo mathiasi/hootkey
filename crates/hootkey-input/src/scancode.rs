@@ -2,10 +2,11 @@
 //! PC scan codes (set 1) ↔ [`PhysicalKey`].
 //!
 //! A scan code names a key position, whatever the layout prints on it. This
-//! is what Windows' low-level keyboard hook reports, and Linux evdev codes
-//! are the same numbers for these keys. Extended keys (the second Ctrl and
-//! Alt, the Windows keys, the arrows, numpad Enter, ...) carry [`EXTENDED`],
-//! as `MapVirtualKeyEx` expects.
+//! is what Windows' low-level keyboard hook reports, except for right Shift
+//! ([`from_hook`]), and Linux evdev codes are the same numbers for these
+//! keys. Extended keys (the second Ctrl and Alt, the Windows keys, the
+//! arrows, numpad Enter, ...) carry [`EXTENDED`], as `MapVirtualKeyEx`
+//! expects.
 
 use hootkey_core::PhysicalKey;
 
@@ -132,9 +133,11 @@ pub enum ModifierKey {
 /// The scan code used here for one from Windows' keyboard hook, where
 /// [`EXTENDED`] stands for the hook's extended flag.
 ///
-/// The flag means an E0 prefix, except on right Shift: its scan code is a
-/// plain 0x36, but Windows' layouts mark it extended all the same (216 of
-/// Windows 11's 217, checked 2026-12-22). None of them has a key at E0 36.
+/// The flag means an E0 prefix, except on two keys that Windows' layouts mark
+/// extended without one: right Shift, a plain 0x36, and Num Lock, a plain
+/// 0x45 (216 of Windows 11's 217 layout files, checked 2026-12-22). Only right
+/// Shift is converted, as nothing here knows Num Lock by its scan code. None
+/// of the layouts has a key at E0 36.
 pub fn from_hook(scan: u32) -> u32 {
     const MARKED_RIGHT_SHIFT: u32 = EXTENDED | 0x36;
     match scan {
