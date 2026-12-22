@@ -125,8 +125,8 @@ impl Switch {
     }
 
     /// The stream has ended by itself, or couldn't start, though the switch
-    /// is open: from `at` on it sees nothing, until its next frame. So it is
-    /// on Windows while its monitor is rotated.
+    /// is open: from `at` on it sees nothing, until its next frame. On
+    /// Windows, turning its monitor ends it so.
     pub fn report_lost(&self, at: Timestamp) {
         let mut s = self.state();
         s.lost = s.lost.max(Some(at));

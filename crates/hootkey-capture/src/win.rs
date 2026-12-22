@@ -34,12 +34,13 @@
 //!   again with a new device. Opened again before the stream looked, only the
 //!   duplication goes ([`Switch::look`]).
 //! - **On a rotated monitor** the image still comes unrotated, with the desktop
-//!   sideways or upside down in it, and nothing here turns it. So the stream
-//!   gives no frames there, its readers have nothing to read, and its switch
-//!   says that it ended ([`Switch::report_lost`]). Turning the monitor ends
-//!   the duplication, and the next one says how it is rotated now. So it is
-//!   kept open to hear of the next turn, and looked at once a wait. Upright
-//!   again, the monitor starts over with a whole image.
+//!   sideways or upside down in it. The shadow keeps it so. What changed is
+//!   given where it is on the monitor, and a reader turns the pixels as it
+//!   copies them out of staging, on the CPU ([`crate::turn`]).
+//! - **Turning the monitor** ends the duplication, and the next one says how
+//!   it is rotated now. What was seen before is then in the wrong places, so
+//!   the switch says that the stream ended ([`Switch::report_lost`]), and
+//!   there is nothing to read until the first whole image.
 
 mod d3d;
 
@@ -59,6 +60,7 @@ use windows::core::HRESULT;
 
 use crate::rects::{Move, changed, clip, whole_image_pays};
 use crate::reopen::{self, Needs};
+use crate::turn::{Rotation, Unturned};
 use crate::{
     Capture, CaptureError, Frame, MonitorStream, Openings, PixelBuffer, PixelReader, Retry,
     ScreenCapture, Switch,
@@ -286,6 +288,8 @@ struct Published {
     generation: u64,
     handle: usize,
     size: (u32, u32),
+    /// How the monitor is turned in its images.
+    rotation: Rotation,
     /// The adapter it is on, for a reader that needs a device there.
     adapter: IDXGIAdapter1,
     luid: Option<LUID>,
@@ -312,10 +316,9 @@ impl ShadowState {
         *lock(&self.now) = Some(p);
     }
 
-    /// No shadow to read: the stream let its device go, or its monitor is
-    /// rotated. What the readers have open goes too, as nobody may read until
-    /// there is one again, and a device of their own would keep the driver's
-    /// thread awake (D-037).
+    /// The stream let its device go. What the readers have open goes too, as
+    /// nobody may read until there is a shadow again, and a device of their
+    /// own would keep the driver's thread awake (D-037).
     fn clear(&self) {
         *lock(&self.now) = None;
         // Only now, so a read that still found the shadow is waited for, and
@@ -375,7 +378,10 @@ struct Dev {
 
 impl Dev {
     fn new(adapter: &IDXGIAdapter1, size: (u32, u32)) -> Result<Self, CaptureError> {
-        let gpu = d3d::device(adapter).map_err(os("D3D11CreateDevice"))?;
+        Self::on(d3d::device(adapter).map_err(os("D3D11CreateDevice"))?, size)
+    }
+
+    fn on(gpu: Gpu, size: (u32, u32)) -> Result<Self, CaptureError> {
         let shadow = d3d::shared_texture(&gpu.device, size).map_err(os("the shadow texture"))?;
         Ok(Self { gpu, shadow })
     }
@@ -445,7 +451,7 @@ pub struct WinStream {
     place: d3d::Output,
     /// `None` while parked, and after a loss until a new one can be made.
     dev: Option<Dev>,
-    /// The shadow's size: the newest image's.
+    /// The shadow's size: the newest image's, as it comes.
     size: (u32, u32),
     generation: u64,
     image_at: Arc<AtomicU64>,
@@ -460,17 +466,18 @@ pub struct WinStream {
     made: u32,
     /// The next image is copied whole and reported all dirty.
     whole: bool,
-    /// How far the monitor is turned, in degrees, as its newest duplication
-    /// said. Unless it is 0, there are no frames and nothing to read.
-    rotation: u32,
+    /// How the monitor is turned, as its newest duplication said.
+    rotation: Rotation,
     switch: Switch,
     /// The switch's, when this last looked.
     openings: Openings,
     read_on: ReadDevice,
     clock: Clock,
     metadata: Metadata,
-    moves: Vec<Move>,
-    reported: Vec<Rect<Image>>,
+    moves: Vec<Move<Unturned>>,
+    reported: Vec<Rect<Unturned>>,
+    /// What the newest frame changed, in its image and on the monitor.
+    changed: Vec<Rect<Unturned>>,
     dirty: Vec<Rect<Image>>,
 }
 
@@ -479,6 +486,7 @@ impl std::fmt::Debug for WinStream {
         f.debug_struct("WinStream")
             .field("monitor", &self.monitor)
             .field("size", &self.size)
+            .field("rotation", &self.rotation)
             .field("open", &self.dup.is_some())
             .field("device", &self.dev.is_some())
             .finish_non_exhaustive()
@@ -491,11 +499,11 @@ impl WinStream {
         place: d3d::Output,
         read_on: ReadDevice,
     ) -> Result<Self, CaptureError> {
-        let dev = Dev::new(&place.adapter, monitor.size_px)?;
+        let gpu = d3d::device(&place.adapter).map_err(os("D3D11CreateDevice"))?;
         let switch = Switch::new();
         // Opened once here, so an output that can't be duplicated at all
         // fails now rather than going quiet.
-        let (dup, retry) = match d3d::duplicate(&place.output, &dev.gpu.device) {
+        let (dup, retry) = match d3d::duplicate(&place.output, &gpu.device) {
             Ok(d) => (Some(d), None),
             Err(e) if d3d::passes(&e) => {
                 switch.report_lost(Timestamp::now());
@@ -503,12 +511,22 @@ impl WinStream {
             }
             Err(e) => return Err(os("DuplicateOutput")(e)),
         };
+        // Not known until one opens; the first image corrects the size then.
+        let rotation = dup.as_ref().map(d3d::rotation).unwrap_or_default();
+        let size = rotation.size(monitor.size_px);
+        if rotation != Rotation::By0 {
+            tracing::info!(
+                monitor = monitor.id.0,
+                degrees = rotation.degrees(),
+                "the monitor is rotated"
+            );
+        }
         let mut s = Self {
             monitor: monitor.id,
             spot: d3d::Spot::of(monitor),
             place,
-            dev: Some(dev),
-            size: monitor.size_px,
+            dev: Some(Dev::on(gpu, size)?),
+            size,
             generation: 0,
             image_at: Arc::default(),
             published: Arc::default(),
@@ -517,7 +535,7 @@ impl WinStream {
             lost: false,
             made: 0,
             whole: true,
-            rotation: 0,
+            rotation,
             switch,
             openings: Openings::default(),
             read_on,
@@ -525,19 +543,23 @@ impl WinStream {
             metadata: Metadata::default(),
             moves: Vec::new(),
             reported: Vec::new(),
+            changed: Vec::new(),
             dirty: Vec::new(),
         };
         s.publish();
-        s.follow_rotation();
         Ok(s)
     }
 
-    /// Hands a new shadow to the readers, or none while there is no device or
-    /// the monitor is rotated.
+    /// Hands the readers the shadow as it is now, without an image yet, or
+    /// none while there is no device.
     fn publish(&mut self) {
         self.generation += 1;
+        // A read that is under way finds no image either. After a turn, the
+        // next one goes into the same texture, and that read would turn it as
+        // the one before.
+        self.image_at.store(0, Ordering::Release);
         self.image_at = Arc::default();
-        let Some(dev) = self.dev.as_ref().filter(|_| self.rotation == 0) else {
+        let Some(dev) = &self.dev else {
             self.published.clear();
             return;
         };
@@ -545,36 +567,31 @@ impl WinStream {
             generation: self.generation,
             handle: dev.shadow.handle,
             size: dev.shadow.size,
+            rotation: self.rotation,
             adapter: self.place.adapter.clone(),
             luid: self.place.luid,
             image_at: self.image_at.clone(),
         });
     }
 
-    /// Takes over how the monitor is rotated from the duplication that just
-    /// opened. If that ends or begins what can be read, the readers hear of
-    /// it, and so does whoever has the switch when it ends.
-    fn follow_rotation(&mut self) {
-        let Some(dup) = &self.dup else {
-            return;
-        };
-        let was = std::mem::replace(&mut self.rotation, d3d::rotation(dup));
-        if (was == 0) == (self.rotation == 0) {
+    /// Takes over how the monitor is rotated from `dup`, which a try that
+    /// began at `asked` opened. After a turn, nothing that was seen before is
+    /// where it was, though the image may be of the same size: the readers
+    /// have no image until the next, and whoever has the switch hears that
+    /// the stream ended. That is told as of `asked`, so that no image of `dup`
+    /// can be older.
+    fn follow_rotation(&mut self, dup: &IDXGIOutputDuplication, asked: Timestamp) {
+        let now = d3d::rotation(dup);
+        if now == self.rotation {
             return;
         }
+        self.rotation = now;
         self.publish();
-        if self.rotation == 0 {
-            tracing::info!(
-                monitor = self.monitor.0,
-                "the monitor is upright again, so vision reads it again"
-            );
-            return;
-        }
-        self.switch.report_lost(Timestamp::now());
+        self.switch.report_lost(asked);
         tracing::info!(
             monitor = self.monitor.0,
-            degrees = self.rotation,
-            "the monitor is rotated, which vision can't read: no vision hints there"
+            degrees = now.degrees(),
+            "the monitor was turned"
         );
     }
 
@@ -599,6 +616,7 @@ impl WinStream {
         };
         let device = |dev: &Option<Dev>| dev.as_ref().map(|d| d.gpu.device.clone());
         let before = device(&self.dev);
+        let asked = Timestamp::now();
         let opened = reopen::open(&desktop, &mut self.place, &mut self.dev, retry.lasting(now));
         let end = Instant::now();
         if device(&self.dev) != before {
@@ -606,10 +624,10 @@ impl WinStream {
         }
         match opened {
             Ok(d) => {
+                self.follow_rotation(&d, asked);
                 self.dup = Some(d);
                 self.retry = Some(retry);
                 self.whole = true;
-                self.follow_rotation();
                 true
             }
             Err(e) => {
@@ -751,11 +769,14 @@ impl WinStream {
                 .metadata
                 .read(held, &mut self.moves, &mut self.reported);
         if whole {
-            self.dirty.clear();
-            self.dirty.push(screen);
+            self.changed.clear();
+            self.changed.push(screen);
         } else {
-            changed(&self.moves, &self.reported, size, &mut self.dirty);
+            changed(&self.moves, &self.reported, size, &mut self.changed);
         }
+        let on_monitor = |r| self.rotation.to_monitor(r, size);
+        self.dirty.clear();
+        self.dirty.extend(self.changed.iter().map(on_monitor));
         let at = self.clock.at(held.info.LastPresentTime);
 
         // There is a duplication, so there is a device.
@@ -773,7 +794,7 @@ impl WinStream {
         if whole {
             d3d::copy_all(ctx, &shadow.texture, &image);
         } else {
-            for r in &self.dirty {
+            for r in &self.changed {
                 d3d::copy_area(ctx, &shadow.texture, &image, r);
             }
         }
@@ -834,14 +855,6 @@ impl MonitorStream for WinStream {
             let Some(held) = held else {
                 return Ok(None);
             };
-            if self.rotation != 0 {
-                // Of no use, and the next one won't be either: a turn is heard
-                // at the next wait, however many frames came until then.
-                drop(held);
-                let left = deadline.saturating_duration_since(Instant::now());
-                self.switch.wait_change(capture, left.min(crate::WAIT));
-                return Ok(None);
-            }
             let taken = self.take(&held);
             // Released at once: the shadow has what it needs.
             drop(held);
@@ -849,7 +862,7 @@ impl MonitorStream for WinStream {
                 Some(presented_at) if !self.dirty.is_empty() => Ok(Some(Frame {
                     monitor: self.monitor,
                     presented_at,
-                    size_px: self.size,
+                    size_px: self.rotation.size(self.size),
                     dirty: &self.dirty,
                 })),
                 _ => Ok(None),
@@ -873,6 +886,7 @@ struct Opened {
     keyed: windows::Win32::Graphics::Dxgi::IDXGIKeyedMutex,
     staging: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
     size: (u32, u32),
+    rotation: Rotation,
     image_at: Arc<AtomicU64>,
 }
 
@@ -933,8 +947,7 @@ impl WinReader {
         if self.device.follow()? {
             open.shadow = None;
         }
-        // `None` if the stream let its device go, and what was open with it,
-        // or if the monitor is rotated.
+        // `None` if the stream let its device go, and what was open with it.
         let p = self.published.get().ok_or(CaptureError::NoImage)?;
         if open.shadow.as_ref().map(|o| o.generation) == Some(p.generation) {
             return Ok(());
@@ -952,6 +965,7 @@ impl WinReader {
             keyed,
             staging,
             size: p.size,
+            rotation: p.rotation,
             image_at: p.image_at,
         });
         let own = open.stand_in.is_some();
@@ -999,8 +1013,9 @@ impl WinReader {
         self.open(open, out)?;
         let o = open.shadow.as_ref().ok_or(CaptureError::NoImage)?;
         wanted.clear();
-        wanted.extend(areas.iter().filter_map(|a| clip(a, o.size)));
-        let whole = whole_image_pays(wanted, o.size);
+        let monitor = o.rotation.size(o.size);
+        wanted.extend(areas.iter().filter_map(|a| clip(a, monitor)));
+        let whole = whole_image_pays(wanted, monitor);
         let on = open.device(&self.device);
         let (ctx, lock) = (&on.gpu.ctx, &on.lock);
         let at = {
@@ -1014,7 +1029,8 @@ impl WinReader {
                     d3d::copy_all(ctx, &o.staging, &o.texture);
                 } else {
                     for a in wanted.iter() {
-                        d3d::copy_area(ctx, &o.staging, &o.texture, a);
+                        let a = o.rotation.to_image(a, o.size);
+                        d3d::copy_area(ctx, &o.staging, &o.texture, &a);
                     }
                 }
             }
@@ -1040,8 +1056,11 @@ impl WinReader {
             }
             thread::yield_now();
         };
+        let image = mapped
+            .image()
+            .ok_or_else(|| CaptureError::Os("Map gave no image".into()))?;
         for a in wanted.iter() {
-            if !mapped.copy_rows(a, out.push(*a)) {
+            if !o.rotation.copy(&image, a, out.push(*a)) {
                 return Err(CaptureError::Os(
                     "an area outside the staging texture".into(),
                 ));
@@ -1059,18 +1078,16 @@ impl WinReader {
 #[cfg(test)]
 mod tests {
     use windows::Win32::Foundation::{E_ACCESSDENIED, E_INVALIDARG};
-    use windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_IDENTITY as IDENTITY,
-        DXGI_MODE_ROTATION_ROTATE90 as ROTATE90, DXGI_MODE_ROTATION_ROTATE180 as ROTATE180,
-        DXGI_MODE_ROTATION_ROTATE270 as ROTATE270, DXGI_MODE_ROTATION_UNSPECIFIED as UNSPECIFIED,
-    };
     use windows::Win32::Graphics::Dxgi::{
         DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_UNSUPPORTED,
     };
 
+    use hootkey_core::Point;
+
     use super::d3d::fake::{self, Turning};
     use super::*;
     use crate::reopen::Source;
+    use crate::turn::tests::{ALL, tiles};
 
     #[test]
     fn only_a_passing_failure_with_the_same_adapters_needs_no_lookup() {
@@ -1282,6 +1299,7 @@ mod tests {
                 generation,
                 handle: self.capture.shadow.handle,
                 size: (8, 8),
+                rotation: Rotation::By0,
                 adapter: d3d::software(),
                 luid,
                 image_at: Arc::new(AtomicU64::new(1)),
@@ -1387,65 +1405,101 @@ mod tests {
         assert!(rig.read(40) == (true, rig.overlays()), "the new one serves");
     }
 
+    /// The images of the monitor a test turns: not a multiple of a tile.
+    const IMAGE: (u32, u32) = (531, 309);
+
     /// A stream of a monitor that a test turns, on the software adapter, and a
     /// reader of it.
     struct Turned {
         monitor: Turning,
         stream: WinStream,
         reader: WinReader,
+        /// How it is turned now.
+        by: Rotation,
+        image: (u32, u32),
     }
 
     impl Turned {
-        fn new(rotation: DXGI_MODE_ROTATION) -> Self {
-            let (w, h) = fake::IMAGE;
-            let on_its_side = [ROTATE90, ROTATE270].contains(&rotation);
+        fn new(by: Rotation) -> Self {
+            Self::of(IMAGE, by, false)
+        }
+
+        fn of(image: (u32, u32), by: Rotation, locked: bool) -> Self {
             let m = Monitor {
                 // As the overlay reports it.
-                size_px: if on_its_side { (h, w) } else { (w, h) },
+                size_px: by.size(image),
                 ..monitor("turned", 0.0)
             };
-            let turning = Turning::new(d3d::Spot::of(&m), rotation);
+            let turning = Turning::new(d3d::Spot::of(&m), image, by);
+            turning.lock(locked);
             let device = ReadDevice::own(&d3d::software()).unwrap();
             let stream = WinStream::new(&m, turning.listed(), device.clone()).unwrap();
             Self {
                 monitor: turning,
                 reader: stream.reader_on(device),
                 stream,
+                by,
+                image,
             }
         }
 
-        fn read(&mut self) -> (Result<Timestamp, CaptureError>, PixelBuffer) {
+        fn turn(&mut self, by: Rotation) {
+            self.monitor.turn(by);
+            self.by = by;
+        }
+
+        /// The whole monitor, as it is turned now.
+        fn whole(&self) -> Rect<Image> {
+            let (w, h) = self.by.size(self.image);
+            Rect::at(0, 0, w, h)
+        }
+
+        fn read(
+            &mut self,
+            areas: &[Rect<Image>],
+        ) -> Result<(Timestamp, PixelBuffer), CaptureError> {
             let mut out = PixelBuffer::default();
-            // Inside the image, and inside the monitor on its side too.
-            let read = self.reader.read(&[Rect::at(1, 1, 4, 4)], &mut out);
-            (read, out)
+            let at = self.reader.read(areas, &mut out)?;
+            Ok((at, out))
+        }
+
+        /// Reads `areas` and checks each pixel of them, which is to be of the
+        /// change that `version` says for its place.
+        fn shows(
+            &mut self,
+            areas: &[Rect<Image>],
+            version: impl Fn(Point<Image>) -> u8,
+        ) -> Timestamp {
+            let (at, out) = self.read(areas).unwrap();
+            assert_eq!(out.len(), areas.len());
+            for (part, area) in out.iter().zip(areas) {
+                assert_eq!(part.area, *area);
+                let mut pixels = part.bgra.as_chunks().0.iter();
+                for (y, x) in (0..area.h).flat_map(|y| (0..area.w).map(move |x| (y, x))) {
+                    let at = Point::at(area.x + x as i32, area.y + y as i32);
+                    let right = fake::pixel(at.x as u32, at.y as u32, version(at));
+                    assert_eq!(pixels.next(), Some(&right), "{:?} {at:?}", self.by);
+                }
+            }
+            at
         }
 
         /// Runs the stream until it took a frame of the monitor as it is
-        /// turned now. When what it gave was on screen, if it gave it on, all
-        /// dirty and to read. Otherwise there is nothing to read.
-        fn sees(&mut self) -> Option<Timestamp> {
+        /// turned now, which is all new, and there to read the right way up.
+        /// When it was on screen.
+        fn sees(&mut self) -> Timestamp {
             let (before, start) = (self.monitor.frames(), Instant::now());
-            let mut got = None;
+            let (whole, mut got) = (self.whole(), None);
             while self.monitor.frames() == before {
                 assert!(start.elapsed() < Duration::from_secs(10), "no frame");
                 let frame = self.stream.next_frame(Duration::from_millis(5));
                 got = frame.unwrap().map(|f| {
-                    let (w, h) = fake::IMAGE;
-                    assert_eq!((f.size_px, f.dirty), ((w, h), &[Rect::at(0, 0, w, h)][..]));
+                    assert_eq!((f.size_px, f.dirty), ((whole.w, whole.h), &[whole][..]));
                     f.presented_at
                 });
             }
-            let (read, out) = self.read();
-            if let Some(at) = got {
-                assert_eq!(read.unwrap(), at);
-                assert!(out.get(0).unwrap().bgra.iter().all(|&b| b == fake::BYTE));
-            } else {
-                assert!(matches!(read, Err(CaptureError::NoImage)), "{read:?}");
-                assert!(out.is_empty());
-                assert!(self.stream.published.get().is_none());
-            }
-            got
+            assert_eq!(self.shows(&[whole], |_| 1), got.unwrap());
+            got.unwrap()
         }
 
         fn set(&mut self, capture: Capture) {
@@ -1456,80 +1510,194 @@ mod tests {
         }
     }
 
-    const ROTATED: [DXGI_MODE_ROTATION; 3] = [ROTATE90, ROTATE180, ROTATE270];
-
     #[test]
-    fn a_monitor_gives_frames_only_if_it_starts_upright() {
-        for upright in [UNSPECIFIED, IDENTITY] {
-            let mut m = Turned::new(upright);
-            assert!(m.sees().is_some(), "{upright:?}");
-            assert_eq!(m.stream.switch().take_lost(), None);
-        }
-        for rotated in ROTATED {
-            let mut m = Turned::new(rotated);
-            // Before its first frame, so nothing is tried meanwhile.
-            assert!(m.stream.switch().take_lost().is_some(), "{rotated:?}");
-            assert_eq!(m.sees(), None, "{rotated:?}");
-            assert_eq!(m.sees(), None, "{rotated:?}");
-            assert_eq!(m.stream.switch().take_lost(), None, "told once");
-            m.monitor.turn(IDENTITY);
-            assert!(m.sees().is_some(), "{rotated:?}");
+    fn a_monitor_is_read_the_right_way_up_however_it_is_turned() {
+        for by in ALL {
+            let mut m = Turned::new(by);
+            m.sees();
+            assert_eq!(m.stream.switch().take_lost(), None, "{by:?}");
+            // The shadow was of the image's size from the start.
+            assert_eq!(m.stream.generation, 1, "{by:?}");
+
+            let tiles = tiles((m.whole().w, m.whole().h));
+            assert_eq!(tiles.len(), 6);
+            // Together they copy the whole image, and alone only their own.
+            assert!(whole_image_pays(&tiles, IMAGE));
+            m.shows(&tiles, |_| 1);
+            for tile in tiles {
+                assert!(!whole_image_pays(&[tile], IMAGE));
+                m.reader.open.lock().unwrap().shadow = None;
+                m.shows(&[tile], |_| 1);
+            }
         }
     }
 
     #[test]
-    fn a_monitor_turned_while_it_runs_gives_nothing_until_it_is_turned_back() {
-        let mut m = Turned::new(IDENTITY);
-        assert!(m.sees().is_some());
-        for (i, rotated) in ROTATED.into_iter().enumerate() {
-            m.monitor.turn(rotated);
-            assert_eq!(m.sees(), None, "{rotated:?}");
-            let lost = m.stream.switch().take_lost();
-            assert!(lost.is_some(), "{rotated:?}");
-            m.monitor.turn(ROTATED[(i + 1) % 3]);
-            assert_eq!(m.sees(), None, "after {rotated:?}");
-
-            m.monitor.turn(IDENTITY);
-            // Newer than any loss told, or it would count as from before it.
-            let seen = m.sees();
-            assert!(seen > lost.max(m.stream.switch().take_lost()), "{seen:?}");
+    fn an_area_is_clipped_to_the_monitor_as_it_is_turned() {
+        for by in ALL {
+            let mut m = Turned::new(by);
+            m.sees();
+            let (w, h) = by.size(IMAGE);
+            let asked = [
+                Rect::at(w as i32 - 5, h as i32 - 9, 40, 40),
+                Rect::at(w as i32, 0, 4, 4),
+                Rect::at(0, h as i32, 4, 4),
+                Rect::at(-3, -2, 10, 10),
+            ];
+            let (_, out) = m.read(&asked).unwrap();
+            let there: Vec<_> = out.iter().map(|p| p.area).collect();
+            let inside = [
+                Rect::at(w as i32 - 5, h as i32 - 9, 5, 9),
+                Rect::at(0, 0, 7, 8),
+            ];
+            assert_eq!(there, inside, "{by:?}");
+            m.shows(&inside, |_| 1);
         }
+    }
+
+    #[test]
+    fn what_changed_is_given_where_it_is_on_a_turned_monitor() {
+        for by in ALL {
+            let mut m = Turned::new(by);
+            m.sees();
+            let (w, h) = by.size(IMAGE);
+            let dirty = [
+                Rect::at(0, 0, 20, 10),
+                Rect::at(w as i32 - 7, 30, 7, 50),
+                Rect::at(100, h as i32 - 3, 40, 3),
+            ];
+            let (from, to) = (Point::at(40, 60), Rect::at(150, 120, 33, 21));
+            m.monitor.change(&[(from, to)], &dirty);
+            let frame = m.stream.next_frame(Duration::ZERO).unwrap().unwrap();
+            let left = Rect::at(from.x, from.y, to.w, to.h);
+            let all = [to, left, dirty[0], dirty[1], dirty[2]];
+            assert_eq!((frame.size_px, frame.dirty), ((w, h), &all[..]), "{by:?}");
+
+            // Every pixel is new, but only what the frame said is copied.
+            let whole = m.whole();
+            m.shows(&[whole], |p| {
+                if all.iter().any(|r| r.contains(p)) {
+                    2
+                } else {
+                    1
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_monitor_turned_while_it_runs_is_seen_anew() {
+        for (from, to) in ALL.iter().flat_map(|a| ALL.map(|b| (*a, b))) {
+            if from == to {
+                continue;
+            }
+            let mut m = Turned::new(from);
+            let before = m.sees();
+            m.turn(to);
+            let after = m.sees();
+            // What was read before it is from before the loss, and what is read
+            // now isn't.
+            let lost = m.stream.switch().take_lost().unwrap();
+            assert!(before < lost && lost < after, "{from:?} to {to:?}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_read_between_a_turn_and_the_next_image() {
+        let mut m = Turned::new(Rotation::By0);
+        let at = m.sees();
+        let open_again = |s: &mut WinStream| {
+            s.lose(&DXGI_ERROR_ACCESS_LOST.into(), Instant::now());
+            s.retry = None;
+            assert!(s.reopen(Instant::now()));
+        };
+        // Not turned, it still shows what it did.
+        open_again(&mut m.stream);
+        assert_eq!(m.shows(&[Rect::at(1, 2, 30, 20)], |_| 1), at);
+
+        let old = m.stream.published.get().unwrap();
+        m.turn(Rotation::By180);
+        open_again(&mut m.stream);
+        let read = m.read(&[Rect::at(1, 2, 30, 20)]);
+        assert!(matches!(read, Err(CaptureError::NoImage)), "{read:?}");
+        // The next image goes into the same texture, where a read that began
+        // before the turn would turn it the old way.
+        let new = m.stream.published.get().unwrap();
+        assert_eq!((new.handle, new.size), (old.handle, old.size));
+        assert_eq!(old.image_at.load(Ordering::Acquire), 0);
+        m.sees();
+        assert_eq!(old.image_at.load(Ordering::Acquire), 0);
     }
 
     #[test]
     fn a_monitor_turned_while_capture_is_off_is_found_so_when_it_opens() {
         // Parked, it opens with a new device and shadow.
         for off in [Capture::Closed, Capture::Parked] {
-            let mut m = Turned::new(IDENTITY);
-            assert!(m.sees().is_some());
-            m.set(off);
-            m.monitor.turn(ROTATE180);
-            m.set(Capture::Open);
-            assert_eq!(m.sees(), None, "{off:?}");
-            assert!(m.stream.switch().take_lost().is_some(), "{off:?}");
+            let mut m = Turned::new(Rotation::By0);
+            m.sees();
+            for by in [Rotation::By180, Rotation::By90, Rotation::By0] {
+                m.set(off);
+                m.turn(by);
+                m.set(Capture::Open);
+                m.sees();
+                assert!(m.stream.switch().take_lost().is_some(), "{off:?} {by:?}");
 
-            // As it was, it is no news.
-            m.set(off);
-            m.set(Capture::Open);
-            assert_eq!(m.sees(), None, "{off:?}");
-            assert_eq!(m.stream.switch().take_lost(), None, "{off:?}");
-
-            m.set(off);
-            m.monitor.turn(IDENTITY);
-            m.set(Capture::Open);
-            assert!(m.sees().is_some(), "{off:?}");
+                // As it was, it is no news.
+                m.set(off);
+                m.set(Capture::Open);
+                m.sees();
+                assert_eq!(m.stream.switch().take_lost(), None, "{off:?} {by:?}");
+            }
         }
     }
 
-    /// The fake has a new image at every wait, as a video does.
+    /// Until capture opens, nothing says how the monitor is turned.
     #[test]
-    fn a_busy_rotated_monitor_is_looked_at_once_a_wait() {
-        let mut m = Turned::new(ROTATE90);
-        for n in 1..=2 {
-            let (wait, start) = (Duration::from_millis(30), Instant::now());
-            assert!(m.stream.next_frame(wait).unwrap().is_none());
-            assert!(start.elapsed() >= wait);
-            assert_eq!(m.monitor.frames(), n);
+    fn a_rotated_monitor_that_opens_late_is_read_the_right_way_up() {
+        for by in ALL {
+            let mut m = Turned::of(IMAGE, by, true);
+            assert!(m.stream.next_frame(Duration::ZERO).unwrap().is_none());
+            m.monitor.lock(false);
+            m.sees();
+        }
+    }
+
+    /// What a read costs on a monitor turned each way, on the software
+    /// adapter. A measurement: `cargo test --release -p hootkey-capture --
+    /// --ignored --nocapture turning_cost`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn turning_cost() {
+        let mut turned = ALL.map(|by| Turned::of((2560, 1600), by, false));
+        for m in &mut turned {
+            m.stream
+                .next_frame(Duration::from_secs(1))
+                .unwrap()
+                .unwrap();
+        }
+        for (what, n) in [("16 tiles", 16), ("the whole image", 1)] {
+            let mut took = ALL.map(|_| Vec::new());
+            // In turns, so that whatever else the computer does hits them all.
+            for _ in 0..100 {
+                for (m, took) in turned.iter_mut().zip(&mut took) {
+                    let whole = m.whole();
+                    let mut areas = tiles((whole.w, whole.h));
+                    areas.truncate(n);
+                    if n == 1 {
+                        areas = vec![whole];
+                    }
+                    let mut out = PixelBuffer::default();
+                    m.reader.read(&areas, &mut out).unwrap();
+                    let start = Instant::now();
+                    m.reader.read(&areas, &mut out).unwrap();
+                    took.push(start.elapsed());
+                }
+            }
+            for (by, took) in ALL.iter().zip(&mut took) {
+                took.sort();
+                let (p50, p95) = (took[took.len() / 2], took[took.len() * 95 / 100]);
+                println!("{what} at {}°: p50 {p50:.2?}, p95 {p95:.2?}", by.degrees());
+            }
         }
     }
 
