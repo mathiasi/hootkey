@@ -925,7 +925,7 @@ fn a_refusal_is_told_once_for_all_monitors_and_a_stop_counts_most() {
     ] {
         for (w, refusal) in rig.vision.shared.monitors.iter().zip(refusals) {
             if let Some(r) = refusal {
-                w.switch.get().unwrap().report_refused(r);
+                w.switch().unwrap().report_refused(r);
             }
         }
         assert_eq!(rig.vision.take_refused(), Some(told), "{refusals:?}");
@@ -1859,7 +1859,10 @@ fn a_monitor_that_cannot_be_captured_leaves_the_others_their_vision() {
     // The hotkey there has nothing to wait for.
     let shot = rig.hotkey();
     assert!(shot.boxes.is_empty());
-    assert_eq!(shot.refresh.unwrap().read, 0);
+    let refresh = shot.refresh.unwrap();
+    assert_eq!(refresh.read, 0);
+    assert!(refresh.wanted > 0);
+    assert_eq!(refresh.why.blind, refresh.wanted, "not a slow background");
     assert_eq!(
         rig.vision.take_stats().read_errors,
         1,

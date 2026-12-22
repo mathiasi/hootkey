@@ -196,19 +196,24 @@ impl std::fmt::Debug for WinCapture {
 
 impl WinCapture {
     /// Finds each monitor's output by its name and where it is on the desktop.
+    /// One that isn't there, as in the middle of a display change, is unknown
+    /// when it is opened. An error if none is there.
     pub fn new(monitors: &[Monitor]) -> Result<Self, CaptureError> {
         let mut outputs = d3d::outputs().map_err(os("listing outputs"))?;
         let mut targets = Vec::new();
         for m in monitors {
             let spot = d3d::Spot::of(m);
-            let i = outputs
-                .iter()
-                .position(|o| o.spot == spot)
-                .ok_or(CaptureError::UnknownMonitor(m.id))?;
-            targets.push(Target {
-                monitor: m.clone(),
-                output: outputs.swap_remove(i),
-            });
+            if let Some(i) = outputs.iter().position(|o| o.spot == spot) {
+                targets.push(Target {
+                    monitor: m.clone(),
+                    output: outputs.swap_remove(i),
+                });
+            }
+        }
+        if targets.is_empty()
+            && let Some(m) = monitors.first()
+        {
+            return Err(CaptureError::UnknownMonitor(m.id));
         }
         Ok(Self {
             targets,
@@ -1110,6 +1115,23 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn a_monitor_that_is_not_there_leaves_the_others() {
+        let there = hootkey_overlay::win::monitors().unwrap();
+        let gone = monitor("gone", -20_000.0);
+        let all: Vec<Monitor> = [std::slice::from_ref(&gone), &there[..]].concat();
+        let ids = |m: &[Monitor]| m.iter().map(|m| m.id).collect::<Vec<_>>();
+        match WinCapture::new(&all) {
+            Ok(c) => assert_eq!(ids(&c.monitors().unwrap()), ids(&there)),
+            Err(_) => assert!(there.is_empty()),
+        }
+        assert!(WinCapture::new(&[gone]).is_err());
+    }
+
+    /// Held by a test that uses [`streams`]: a process can capture a monitor
+    /// only once at a time.
+    static SCREENS: Mutex<()> = Mutex::new(());
+
     /// The streams of the monitors there are, which may be none, or none that
     /// can be captured. No test takes a frame from them.
     fn streams() -> impl Iterator<Item = WinStream> {
@@ -1122,6 +1144,7 @@ mod tests {
 
     #[test]
     fn a_stream_with_nothing_to_give_tells_its_switch() {
+        let _screens = SCREENS.lock();
         for mut s in streams() {
             let put_off = s.dup.is_none();
             assert_eq!(s.switch.take_lost().is_some(), put_off, "at the start");
@@ -1136,6 +1159,8 @@ mod tests {
             // first since the switch opened.
             s.spot = d3d::Spot::of(&monitor("gone", -20_000.0));
             s.dev = None;
+            // Due now, also if it couldn't open at the start either.
+            s.retry = None;
             assert!(!s.reopen(Instant::now()));
             assert!(s.switch.take_lost().is_some());
         }
@@ -1145,6 +1170,7 @@ mod tests {
     /// frame.
     #[test]
     fn a_stream_opens_again_though_it_never_saw_its_switch_closed() {
+        let _screens = SCREENS.lock();
         for mut s in streams().filter(|s| s.dup.is_some()) {
             assert_eq!(s.follow(), Capture::Open);
             assert!(s.dup.is_some());

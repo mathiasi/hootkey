@@ -341,15 +341,19 @@ impl VisionStart {
     fn open(mut self, missing: &[MonitorId]) -> Result<Vec<Opened>, String> {
         let capture = self.capture()?;
         let mut opened = Vec::new();
-        let mut why = String::new();
+        let mut failed = Vec::new();
         for &id in missing {
             match Opened::open(&capture, id, |stream| self.tap(stream)) {
                 Ok(o) => opened.push(o),
-                Err(e) => why = format!("monitor {}: {e}", id.0),
+                Err(e) => failed.push(format!("monitor {}: {e}", id.0)),
             }
         }
         if opened.is_empty() {
-            return Err(why);
+            return Err(failed.join("; "));
+        }
+        // The app's line has only those that opened.
+        for why in failed {
+            tracing::warn!("vision goes on without {why}");
         }
         Ok(opened)
     }

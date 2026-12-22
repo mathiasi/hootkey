@@ -47,7 +47,7 @@
 //! the others go on without it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -381,7 +381,7 @@ struct Watched {
     /// in.
     image: (u32, u32),
     /// Its stream's. None until one could be opened.
-    switch: OnceLock<Switch>,
+    switch: Mutex<Option<Switch>>,
     /// Its stream's, until the worker takes it.
     reader: Mutex<Option<Box<dyn PixelReader>>>,
     /// Locked with [`Watched::state`].
@@ -394,7 +394,7 @@ impl Watched {
     /// before the next stream's first frame.
     fn state(&self) -> MutexGuard<'_, MonitorState> {
         let mut s = lock(&self.state);
-        if let Some(at) = self.switch.get().and_then(Switch::take_lost) {
+        if let Some(at) = lock(&self.switch).as_ref().and_then(Switch::take_lost) {
             s.cache.lost(at);
             s.ended = true;
         }
@@ -402,7 +402,11 @@ impl Watched {
     }
 
     fn is_open(&self) -> bool {
-        self.switch.get().is_some_and(Switch::is_open)
+        lock(&self.switch).as_ref().is_some_and(Switch::is_open)
+    }
+
+    fn switch(&self) -> Option<Switch> {
+        lock(&self.switch).clone()
     }
 }
 
@@ -836,19 +840,23 @@ impl Vision {
         for m in monitors {
             let own = || Scale::new(m.scale);
             let capture_scale = options.capture_scale.unwrap_or_else(own);
-            let cache = TileCache::new(m, capture_scale, options.params.cache, now)?;
+            let mut cache = TileCache::new(m, capture_scale, options.params.cache, now)?;
+            let missing = failed.iter().any(|(id, _)| *id == m.id);
+            if missing {
+                cache.lost(now);
+            }
             watched.push(Watched {
                 id: m.id,
                 screen: m.bounds(),
                 image: cache.image_size(),
-                switch: OnceLock::new(),
+                switch: Mutex::default(),
                 reader: Mutex::default(),
                 state: Mutex::new(MonitorState {
                     read_from: vec![None; cache.len()],
                     press: Press::default(),
                     cache,
                     hold: Hold::Free,
-                    ended: failed.iter().any(|(id, _)| *id == m.id),
+                    ended: missing,
                 }),
             });
         }
@@ -905,7 +913,8 @@ impl Vision {
 
     /// Starts the capture thread of a monitor that had none, which is one of
     /// those given at the start. `capture` is what it does until
-    /// [`Vision::apply`] changes it.
+    /// [`Vision::apply`] changes it. If it fails, the monitor is
+    /// [`missing`](Self::missing) still.
     pub fn add(&mut self, opened: Opened, capture: Capture) -> Result<(), VisionError> {
         let Opened {
             stream,
@@ -919,27 +928,35 @@ impl Vision {
             .ok_or(CaptureError::UnknownMonitor(id))?;
         let switch = stream.switch();
         switch.set(capture);
-        // Before its thread starts, whose first frame wakes the worker. The
-        // first switch stays: a monitor gets one stream.
+        // Before its thread starts, whose first frame wakes the worker.
         let w = &self.shared.monitors[i];
         *lock(&w.reader) = Some(reader);
-        let _ = w.switch.set(switch);
+        *lock(&w.switch) = Some(switch);
         let shared = self.shared.clone();
-        let thread = CaptureThread::spawn(stream, WAIT, move |f| {
+        let spawned = CaptureThread::spawn(stream, WAIT, move |f| {
             if let Some(t) = &mut tap {
                 t(f);
             }
             shared.frame(i, f);
-        })?;
-        self.threads.push(thread);
-        Ok(())
+        });
+        match spawned {
+            Ok(thread) => {
+                self.threads.push(thread);
+                Ok(())
+            }
+            Err(e) => {
+                *lock(&w.switch) = None;
+                *lock(&w.reader) = None;
+                Err(e.into())
+            }
+        }
     }
 
     /// The monitors that couldn't be captured, and still have no stream.
     pub fn missing(&self) -> Vec<MonitorId> {
         let monitors = self.shared.monitors.iter();
         monitors
-            .filter(|w| w.switch.get().is_none())
+            .filter(|w| w.switch().is_none())
             .map(|w| w.id)
             .collect()
     }
@@ -954,9 +971,9 @@ impl Vision {
         self.switches().map(|(id, _)| id)
     }
 
-    fn switches(&self) -> impl Iterator<Item = (MonitorId, &Switch)> + '_ {
+    fn switches(&self) -> impl Iterator<Item = (MonitorId, Switch)> + '_ {
         let monitors = self.shared.monitors.iter();
-        monitors.filter_map(|w| Some((w.id, w.switch.get()?)))
+        monitors.filter_map(|w| Some((w.id, w.switch()?)))
     }
 
     /// Each monitor's capture now.
@@ -989,7 +1006,7 @@ impl Vision {
     pub fn apply(&self, plan: &PowerPlan) {
         for (id, capture) in &plan.capture {
             if let Some(w) = self.shared.monitors.iter().find(|w| w.id == *id)
-                && let Some(switch) = w.switch.get()
+                && let Some(switch) = w.switch()
                 && switch.get() != *capture
             {
                 let was_open = switch.is_open();
