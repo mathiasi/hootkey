@@ -23,7 +23,7 @@ hootkey-vision = { path = "crates/hootkey-vision" }
 # Completion handlers on the Mac: ScreenCaptureKit's, for `--measure` (M3).
 block2 = "0.6.2"
 # The main queue and the quit signals' source on the Mac (M3).
-dispatch2 ={ version = "0.3.1", default-features = false, features = ["std"] }
+dispatch2 = { version = "0.3.1", default-features = false, features = ["std"] }
 embed-resource = "3.0.12"
 # Clicks on Windows (D-012) and the Mac (D-032). On Windows it brings
 # windows 0.61, a duplicate that deny.toml only warns about.
@@ -46,7 +46,7 @@ objc2-core-graphics = { version = "0.3.2", default-features = false, features = 
 # them (M3 step 6). Gaze on the Mac (M4): the camera's frames.
 objc2-core-media = { version = "0.3.2", default-features = false, features = ["std"] }
 objc2-core-video = { version = "0.3.2", default-features = false, features = ["std"] }
-objc2-core-text ={ version = "0.3.2", default-features = false, features = ["std"] }
+objc2-core-text = { version = "0.3.2", default-features = false, features = ["std"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std"] }
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std"] }
 objc2-screen-capture-kit = { version = "0.3.2", default-features = false, features = ["std"] }

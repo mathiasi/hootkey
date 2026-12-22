@@ -59,12 +59,18 @@ pub const END_AFTER: u32 = 12;
 pub enum Hints {
     /// End the process after [`END_AFTER`] checks: the Mac's, where AppKit
     /// can't be used from another thread (D-033). Elsewhere only in tests.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(
+        not(target_os = "macos"),
+        allow(dead_code, reason = "only the Mac ends the process over hints")
+    )]
     End,
     /// Hide them with the grab's release, after [`RELEASE_AFTER`], and go on
     /// watching: Windows', where each monitor's overlay has a thread of its
     /// own (D-073). Elsewhere only in tests.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(
+        not(windows),
+        allow(dead_code, reason = "only Windows hides hints from the watchdog")
+    )]
     Hide,
 }
 

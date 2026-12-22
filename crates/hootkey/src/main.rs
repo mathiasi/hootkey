@@ -26,53 +26,95 @@
 mod calibration;
 // Only the apps on Windows and the Mac read the config and write invoke
 // lines; Linux has none yet.
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+#[cfg_attr(
+    not(any(windows, target_os = "macos")),
+    expect(dead_code, reason = "only Windows and the Mac read the config")
+)]
 mod config;
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+#[cfg_attr(
+    not(any(windows, target_os = "macos")),
+    allow(dead_code, reason = "only Windows and the Mac follow display changes")
+)]
 mod displays;
 #[cfg(any(target_os = "macos", test))]
 mod dump;
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(
+    not(any(windows, target_os = "macos")),
+    expect(dead_code, reason = "only Windows and the Mac record how runs end")
+)]
 mod exits;
 // What both apps say about gaze, and tested everywhere.
 #[cfg(any(windows, target_os = "macos", test))]
 mod gaze;
 // The tray's and the menu bar's owl, platform-free so that it is tested
 // everywhere.
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+#[cfg_attr(
+    not(any(windows, target_os = "macos")),
+    allow(dead_code, reason = "only Windows and the Mac show the owl")
+)]
 mod icons;
 // Only the Mac uses it, though it is tested on Linux too.
 #[cfg(unix)]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(dead_code, reason = "only the Mac takes this lock")
+)]
 mod instance;
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+#[cfg_attr(
+    not(any(windows, target_os = "macos")),
+    allow(dead_code, reason = "only Windows and the Mac write invoke lines")
+)]
 mod invokes;
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+#[cfg_attr(
+    not(any(windows, target_os = "macos")),
+    allow(dead_code, reason = "only Windows and the Mac write these files")
+)]
 mod jsonl;
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+#[cfg_attr(
+    not(any(windows, target_os = "macos")),
+    allow(dead_code, reason = "only Windows and the Mac show hints")
+)]
 mod lifecycle;
 #[cfg(any(windows, target_os = "macos"))]
 mod logging;
 #[cfg(target_os = "macos")]
 mod mac;
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+#[cfg_attr(
+    not(any(windows, target_os = "macos")),
+    expect(dead_code, reason = "only Windows and the Mac need every path")
+)]
 mod paths;
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+#[cfg_attr(
+    not(any(windows, target_os = "macos")),
+    expect(dead_code, reason = "only Windows and the Mac run vision")
+)]
 mod vision;
 // Only Windows uses it, and it is platform-free so that it is tested
 // everywhere.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "only Windows tries vision again")
+)]
 mod vision_tries;
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+#[cfg_attr(
+    not(any(windows, target_os = "macos")),
+    allow(dead_code, reason = "only Windows and the Mac walk windows")
+)]
 mod walks;
 // The apps' on Windows and the Mac (D-033, D-073), and platform-free so
 // that it is tested everywhere.
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+#[cfg_attr(
+    not(any(windows, target_os = "macos")),
+    expect(dead_code, reason = "only Windows and the Mac watch for hangs")
+)]
 mod watchdog;
 #[cfg(windows)]
 mod win;
 // Platform-free, so that it is tested everywhere.
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+#[cfg_attr(
+    not(any(windows, target_os = "macos")),
+    allow(dead_code, reason = "only Windows and the Mac restart hints")
+)]
 mod workers;
 
 use std::io::Write;
