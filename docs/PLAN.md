@@ -50,7 +50,11 @@ Not in M2:
   - A wait in `AcquireNextFrame` can't be cancelled.
   - A frame's pixels are gone once it is released.
   - A process can duplicate an output only once. `--measure` already does, so it has to take its frames from the capture backend.
-  - A rotated monitor's image comes unrotated, with the desktop sideways or upside down in it. The backend doesn't turn it, so vision finds nothing there and `--measure` gets no t2; accessibility's hints are as elsewhere. It notices when a monitor is turned while Hootkey runs: that ends the duplication, and the next one says the rotation. So it went when the laptop's own panel, on the Intel GPU, was turned by 180° and by 90°, and back each time (2026-12-22): the next duplication opened within 0.1 s and said the new rotation, on the output listed before the turn too. Not tried: an NVIDIA monitor, and whether a tablet's panel that is built for portrait counts as rotated in landscape.
+  - A rotated monitor's image comes unrotated, with the desktop sideways or upside down in it. The backend keeps it so, and turns what it gives: the rects of what changed, and the pixels as a read copies them out, on the CPU.
+    - **Cost:** at 90°, a read of 16 tiles took 0.6 ms longer than the 1.0–1.1 ms at 0°, and one of a whole 2560 × 1600 image 1.7 ms longer than its 4.1–4.2 ms. At 270° it was 0.5 and 2.2–2.4 ms, and at 180° 0.2 ms and nothing. These are p50 of 100 reads, in two runs on Windows' software renderer (2026-12-22, `turning_cost` in `win.rs`), so a GPU's own copy isn't in them. On the laptop's Intel GPU the same day, during the check below, p50 for 16 tiles was 1.7, 2.2, 1.9 and 2.3 ms at 0°, 90°, 180° and 270°, and for the whole image 4.8, 6.3, 5.2 and 7.7 ms.
+    - **Turning a monitor while Hootkey runs** ends the duplication, and the next one says the rotation. So it went when the laptop's own panel, on the Intel GPU, was turned by 180° and by 90°, and back each time (2026-12-22): the next duplication opened within 0.1 s and said the new rotation, on the output listed before the turn too. What vision found before the turn is dropped as soon as the duplication ends, and everything is read anew once the next one opens.
+    - **Checked on a real monitor**, that same panel, against what GDI reads from the screen (2026-12-22, about 15 s in each rotation): the picture is the right way up in all three, 270° included. Dirty rects are in the unrotated image, as in Microsoft's sample (`DXGIDesktopDuplication`): taken so, they held every pixel that changed, and at 270° none of them if taken to be on the monitor. Some 400 of the 4.1 million pixels, nearly the same number in every check of a rotation, differed from GDI's while turned but not at 0°; why isn't known. In the first check after the turn to 270°, 774,105 did, and in the next one 380.
+    - **Not seen on a real monitor:** the turned hints themselves, and move rects, which Windows never sent; they are taken to be in the unrotated image too. Tests with a fake monitor cover all four rotations. Also not tried: an NVIDIA monitor, and whether a tablet's panel that is built for portrait counts as rotated in landscape.
 
 ## How it works
 
@@ -118,7 +122,6 @@ In `hootkey-engine`, against the traits, so the mocks can test it.
 | `vision = "on-demand"` in the config | off | as on battery saver |
 | `vision = "off"`, or the tray's switch | capture closed everywhere | accessibility only |
 | Locked, or a UAC prompt | capture closed until it can be reopened | hotkey not available |
-| A rotated monitor, on Windows | off there | accessibility only |
 
 M1's full-screen rule counts Alt-Tab as a full-screen app. With this it would also close capture, and every tile would be dirty afterwards, so that is fixed first.
 

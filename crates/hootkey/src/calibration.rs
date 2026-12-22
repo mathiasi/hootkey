@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Calibrating the camera, as both apps do it (M4's step 6 on Windows, step
 //! 11 on the Mac): what they say and decide. Each starts it from its menu,
-//! times its ticks and notes, grabs the keyboard and plays the sounds in its
-//! own way; the rest is here.
+//! times its ticks and notes and plays the sounds in its own way; the rest
+//! is here.
 //!
 //! The gaze thread reads the camera for calibration whether gaze is on or
 //! not, and [`Flow`] says which dot is up. The dots are drawn on the hint
 //! overlays, so no window is made and none takes focus, and the keyboard is
 //! grabbed as for hints: Esc or the hotkey cancels, and other keys go
-//! nowhere ([`input`]).
+//! nowhere ([`take_input`]). Its end ends that grab, but not one made by a
+//! hotkey that still waits for the main thread ([`grab`]).
 //!
 //! At the end the report is drawn on the primary monitor and logged, and a
 //! calibration that fits is saved to `gaze.json` beside the config
@@ -30,7 +31,8 @@ use std::sync::mpsc::Receiver;
 
 use hootkey_core::{Monitor, MonitorId, PhysicalKey, Timestamp};
 use hootkey_gaze::{Calibration, CalibrationEvent, Finished, Flow, MONITOR, Sound, View};
-use hootkey_input::HookEvent;
+use hootkey_input::grab::NO_HOTKEY;
+use hootkey_input::{HookEvent, KeyboardGrab};
 use hootkey_overlay::OverlayRenderer;
 
 /// How often the flow is looked at while the dots are up.
@@ -278,8 +280,36 @@ pub enum Input {
     CloseNote,
 }
 
+/// Grabs the keyboard for the dots or a note, or ends that grab (D-xwap3).
+/// Either way, a hotkey that still waits for the main thread keeps the grab
+/// it made until it is handled: it may be for hints.
+pub fn grab(keyboard: &impl KeyboardGrab, on: bool) {
+    if on {
+        keyboard.set_grabbed(true);
+    } else {
+        keyboard.end_grab(NO_HOTKEY);
+    }
+}
+
+/// What the app does for `e`, an event of the hook's, while `calibrate` is
+/// going, if it is. A hotkey that ends calibration shows no hints, so its
+/// grab ends here. A later one's stays.
+pub fn take_input<S>(
+    calibrate: Option<&Calibrate<S>>,
+    e: &HookEvent,
+    keyboard: &impl KeyboardGrab,
+) -> Input {
+    let input = input(calibrate, e);
+    if matches!(input, Input::Cancel(_) | Input::CloseNote)
+        && let HookEvent::Hotkey { at } = e
+    {
+        keyboard.end_grab(*at);
+    }
+    input
+}
+
 /// What `e` does while `calibrate` is going, if it is.
-pub fn input<S>(calibrate: Option<&Calibrate<S>>, e: &HookEvent) -> Input {
+fn input<S>(calibrate: Option<&Calibrate<S>>, e: &HookEvent) -> Input {
     match (calibrate, e) {
         (None, _) => Input::NotOurs,
         (Some(Calibrate::Dots(_)), HookEvent::Key(k)) if k.down && k.key == PhysicalKey::Escape => {
@@ -297,9 +327,10 @@ pub fn input<S>(calibrate: Option<&Calibrate<S>>, e: &HookEvent) -> Input {
 mod tests {
     use std::sync::mpsc::channel;
 
-    use hootkey_core::{GlobalPoint, Point};
+    use hootkey_core::{GlobalPoint, Modifiers, Point};
     use hootkey_gaze::{Angles, FacePoints, FlowTiming, Pose};
-    use hootkey_input::KeyEvent;
+    use hootkey_input::mock::MockKeyboard;
+    use hootkey_input::{Hotkey, KeyEvent};
     use hootkey_overlay::mock::{MockOverlay, OverlayCall};
 
     use super::*;
@@ -611,6 +642,16 @@ mod tests {
         assert!(why.starts_with("the dot couldn't be drawn: "), "{why}");
     }
 
+    fn dots_up() -> Calibrate<()> {
+        let flow = Flow::new(
+            &[monitor(5, 2560.0), monitor(6, 0.0)],
+            Timestamp(0),
+            FlowTiming::DEFAULT,
+        )
+        .unwrap();
+        Calibrate::Dots(Box::new(Dots::new(flow, channel().1, ())))
+    }
+
     #[test]
     fn esc_or_the_hotkey_ends_the_dots_and_any_key_closes_the_note() {
         let key = |key, down| {
@@ -628,13 +669,7 @@ mod tests {
         let a_up = key(PhysicalKey::KeyA, false);
         assert_eq!(input::<()>(None, &esc), Input::NotOurs);
 
-        let flow = Flow::new(
-            &[monitor(5, 2560.0), monitor(6, 0.0)],
-            Timestamp(0),
-            FlowTiming::DEFAULT,
-        )
-        .unwrap();
-        let dots = Calibrate::Dots(Box::new(Dots::new(flow, channel().1, ())));
+        let dots = dots_up();
         assert_eq!(input(Some(&dots), &esc), Input::Cancel("Esc"));
         assert_eq!(input(Some(&dots), &hotkey), Input::Cancel("the hotkey"));
         for e in [a, a_up, click, key(PhysicalKey::Escape, false)] {
@@ -645,6 +680,160 @@ mod tests {
         assert_eq!(input(Some(&note), &a_up), Input::Swallowed);
         for e in [a, esc, hotkey, click] {
             assert_eq!(input(Some(&note), &e), Input::CloseNote, "{e:?}");
+        }
+    }
+
+    /// Both apps' part: calibration going, with the keyboard grabbed for it,
+    /// and the hook's events, which the main thread handles later.
+    struct App {
+        calibrate: Option<Calibrate<()>>,
+        keyboard: MockKeyboard,
+        events: Receiver<HookEvent>,
+    }
+
+    impl App {
+        fn with(calibrate: Calibrate<()>) -> Self {
+            let (tx, events) = channel();
+            let mut keyboard = MockKeyboard::new();
+            keyboard.start(Hotkey::CAPS_LOCK, tx).unwrap();
+            grab(&keyboard, true);
+            Self {
+                calibrate: Some(calibrate),
+                keyboard,
+                events,
+            }
+        }
+
+        fn press(&self, key: PhysicalKey) -> bool {
+            self.keyboard.press(key, Modifiers::NONE)
+        }
+
+        /// The dots are over, and their note goes up and grabs again.
+        fn note(&mut self) {
+            self.calibrate = Some(Calibrate::Note);
+            grab(&self.keyboard, true);
+        }
+
+        /// Calibration ends, by an event or not: cancelled, its note closed
+        /// or timed out, or one that can't be shown.
+        fn end(&mut self) {
+            self.calibrate = None;
+            grab(&self.keyboard, false);
+        }
+
+        /// The main thread gets to the oldest event.
+        fn next(&mut self) -> Input {
+            let e = self.events.try_recv().unwrap();
+            let input = take_input(self.calibrate.as_ref(), &e, &self.keyboard);
+            match input {
+                Input::Cancel(_) | Input::CloseNote => self.end(),
+                Input::Swallowed | Input::NotOurs => {}
+            }
+            input
+        }
+
+        /// The oldest event is the hotkey, for the hints: they come up with
+        /// the keyboard grabbed, and their end lets it go.
+        fn hints_of_their_own(&mut self, case: &str) {
+            assert!(self.press(PhysicalKey::KeyA), "{case}: a label's key");
+            let e = self.events.try_recv().unwrap();
+            assert_eq!(
+                take_input(self.calibrate.as_ref(), &e, &self.keyboard),
+                Input::NotOurs,
+                "{case}"
+            );
+            let HookEvent::Hotkey { at } = e else {
+                panic!("{case}: {e:?}");
+            };
+            assert!(self.keyboard.is_grabbed(), "{case}: hints without a grab");
+            self.keyboard.end_grab(at);
+            assert!(!self.keyboard.is_grabbed(), "{case}: grabbed for good");
+        }
+    }
+
+    #[test]
+    fn a_hotkey_pressed_before_the_dots_are_cancelled_keeps_its_grab() {
+        for by in [PhysicalKey::Escape, PhysicalKey::CapsLock] {
+            let case = format!("{by:?}");
+            let mut app = App::with(dots_up());
+            assert!(app.press(by));
+            assert!(app.press(PhysicalKey::CapsLock));
+            assert!(matches!(app.next(), Input::Cancel(_)), "{case}");
+            app.hints_of_their_own(&case);
+        }
+        // Ended by no key, as by a full-screen app in front.
+        let mut app = App::with(dots_up());
+        assert!(app.press(PhysicalKey::CapsLock));
+        app.end();
+        app.hints_of_their_own("no key");
+    }
+
+    #[test]
+    fn a_hotkey_pressed_before_the_note_closes_keeps_its_grab() {
+        for by in [PhysicalKey::KeyA, PhysicalKey::CapsLock] {
+            let case = format!("{by:?}");
+            let mut app = App::with(Calibrate::Note);
+            assert!(app.press(by));
+            assert!(app.press(PhysicalKey::CapsLock));
+            assert_eq!(app.next(), Input::CloseNote, "{case}");
+            app.hints_of_their_own(&case);
+        }
+        let mut app = App::with(Calibrate::Note);
+        assert!(app.keyboard.mouse());
+        assert!(app.press(PhysicalKey::CapsLock));
+        assert_eq!(app.next(), Input::CloseNote);
+        app.hints_of_their_own("a click");
+        // Its time was up, or it wasn't drawn.
+        let mut app = App::with(Calibrate::Note);
+        assert!(app.press(PhysicalKey::CapsLock));
+        app.end();
+        app.hints_of_their_own("no key");
+    }
+
+    #[test]
+    fn a_note_that_goes_up_leaves_a_waiting_hotkey_its_grab() {
+        // Both pressed with the dots up, and handled only once the note is:
+        // the first closes it, and the second is for hints.
+        let mut app = App::with(dots_up());
+        assert!(app.press(PhysicalKey::CapsLock));
+        assert!(app.press(PhysicalKey::CapsLock));
+        app.note();
+        assert_eq!(app.next(), Input::CloseNote);
+        app.hints_of_their_own("two hotkeys");
+    }
+
+    #[test]
+    fn calibration_always_lets_go_of_its_own_grab() {
+        for by in [
+            None,
+            Some(PhysicalKey::Escape),
+            // The hotkey is calibration's here, so its grab ends too.
+            Some(PhysicalKey::CapsLock),
+        ] {
+            let end = |app: &mut App| match by {
+                Some(key) => {
+                    assert!(app.press(key));
+                    app.next();
+                }
+                None => app.end(),
+            };
+            let mut dots = App::with(dots_up());
+            end(&mut dots);
+            assert!(!dots.keyboard.is_grabbed(), "the dots, {by:?}");
+
+            let mut note = App::with(dots_up());
+            note.note();
+            assert!(note.keyboard.is_grabbed());
+            end(&mut note);
+            assert!(!note.keyboard.is_grabbed(), "the note, {by:?}");
+
+            // The key waited as the note grabbed again.
+            let Some(key) = by else { continue };
+            let mut waited = App::with(dots_up());
+            assert!(waited.press(key));
+            waited.note();
+            assert_eq!(waited.next(), Input::CloseNote);
+            assert!(!waited.keyboard.is_grabbed(), "it waited, {by:?}");
         }
     }
 }

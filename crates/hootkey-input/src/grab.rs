@@ -53,9 +53,14 @@ use crate::{HookEvent, Hotkey, KeyEvent};
 /// [`GrabState::set_slowest_repeat`].
 const REPEATS_WITHIN: Duration = Duration::from_secs(3);
 
-/// Whether the keyboard is grabbed, and by the hotkey of when. One number, so
-/// that seeing whose grab it is and ending it is one step: the hook grabs on
-/// its own thread, and the engine and the app's watchdog let go on theirs.
+/// The time of a grab made without a hotkey, as calibration's is. It is before
+/// every hotkey's, so [`Grab::end_up_to`] this ends no hotkey's grab.
+pub const NO_HOTKEY: Timestamp = Timestamp(0);
+
+/// Whether the keyboard is grabbed, and by the hotkey of when, or without one
+/// ([`NO_HOTKEY`]). One number, so that seeing whose grab it is and ending it
+/// is one step: the hook grabs on its own thread, and the engine and the app's
+/// watchdog let go on theirs.
 #[derive(Debug)]
 pub struct Grab(AtomicU64);
 
@@ -95,7 +100,15 @@ impl Grab {
     /// [`KeyboardGrab::set_grabbed`](crate::KeyboardGrab::set_grabbed).
     pub(crate) fn set(&self, grabbed: bool) {
         if grabbed {
-            self.grab(Timestamp::now());
+            // Only if it isn't grabbed yet: in place of a waiting hotkey's
+            // time, the hints it may be for would lose their grab when this
+            // one ends.
+            let _ = self.0.compare_exchange(
+                Self::NONE,
+                NO_HOTKEY.0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
         } else {
             self.end();
         }
@@ -426,6 +439,26 @@ mod tests {
         grab.grab(Timestamp(7));
         assert!(!grab.end_up_to(Timestamp(5)));
         assert!(grab.end_up_to(Timestamp(8)));
+    }
+
+    #[test]
+    fn a_grab_without_a_hotkey_never_takes_a_hotkeys_place() {
+        let grab = Grab::default();
+        grab.set(true);
+        assert!(grab.is_on());
+        assert!(grab.end_up_to(NO_HOTKEY), "its own");
+        assert!(!grab.is_on());
+        // The hotkey takes it over, and it doesn't take it back.
+        grab.set(true);
+        grab.grab(Timestamp(5));
+        grab.set(true);
+        assert!(!grab.end_up_to(NO_HOTKEY), "the hotkey's");
+        assert!(grab.is_on());
+        assert!(grab.end_up_to(Timestamp(5)));
+        // Whoever made it, `false` ends it.
+        grab.grab(Timestamp(7));
+        grab.set(false);
+        assert!(!grab.is_on());
     }
 
     #[test]

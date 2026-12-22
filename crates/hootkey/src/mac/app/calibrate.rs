@@ -38,7 +38,7 @@ use dispatch2::{DispatchQueue, DispatchTime};
 use hootkey_core::{Monitor, Timestamp};
 use hootkey_gaze::mac::{CameraAccess, camera_access, monitor_device};
 use hootkey_gaze::{Calibration, Flow, FlowTiming, Sound, calibrated_monitors};
-use hootkey_input::{HookEvent, KeyboardGrab};
+use hootkey_input::HookEvent;
 use hootkey_overlay::OverlayRenderer;
 use hootkey_overlay::mac::monitors;
 use objc2::MainThreadMarker;
@@ -339,8 +339,8 @@ impl App {
 
     /// Shows `text` on the primary display, with the keyboard grabbed so
     /// that any key or a click closes it, for [`NOTE_FOR_MS`] at most. A
-    /// note the overlay refuses lets the keyboard go, as does one not drawn
-    /// in [`NOTE_DRAWN_MS`].
+    /// note the overlay refuses ends the grab, as does one not drawn in
+    /// [`NOTE_DRAWN_MS`].
     fn show_calibration_note(&mut self, text: &str) {
         // It goes on the panels in their place.
         self.take_down(Ending::Cancel);
@@ -374,8 +374,8 @@ impl App {
         }
     }
 
-    /// [`NOTE_DRAWN_MS`] after a note went up: one not drawn by then lets
-    /// the keyboard go.
+    /// [`NOTE_DRAWN_MS`] after a note went up: one not drawn by then ends
+    /// the grab.
     fn check_calibration_note(&mut self, n: u64) {
         if n != self.calibration_n || !matches!(self.calibrate, Some(Calibrate::Note)) {
             return;
@@ -393,7 +393,7 @@ impl App {
         }
     }
 
-    /// Takes the note down and lets the keyboard go.
+    /// Takes the note down and ends its grab.
     fn close_calibration_note(&mut self) {
         if !matches!(self.calibrate, Some(Calibrate::Note)) {
             return;
@@ -435,7 +435,11 @@ impl App {
     /// A tap event while calibrating or its note is up: true if it was
     /// calibration's, so hints don't see it.
     pub(super) fn calibration_input(&mut self, e: HookEvent) -> bool {
-        match calibration::input(self.calibrate.as_ref(), &e) {
+        let Some(r) = &self.running else {
+            return false;
+        };
+        let keyboard = &r.engine.parts().keyboard;
+        match calibration::take_input(self.calibrate.as_ref(), &e, keyboard) {
             Input::NotOurs => false,
             Input::Swallowed => true,
             Input::Cancel(why) => {
@@ -449,9 +453,11 @@ impl App {
         }
     }
 
+    /// Grabs the keyboard for calibration, or ends that grab. A waiting
+    /// hotkey's stays, as [`calibration::grab`] says.
     fn grab(&self, on: bool) {
         if let Some(r) = &self.running {
-            r.engine.parts().keyboard.set_grabbed(on);
+            calibration::grab(&r.engine.parts().keyboard, on);
         }
     }
 }
