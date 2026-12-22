@@ -2,12 +2,11 @@
 //! For tests: a monitor that can be turned, and its duplications, so that a
 //! whole stream runs on the software adapter and no screen is read.
 //!
-//! It does what the documentation says of a real one: the image comes
-//! unrotated, a duplication says how the monitor is rotated, and turning the
-//! monitor ends it. Where that is silent, it does the worst: an output goes on
-//! saying the rotation it was listed with, so one from before a turn is wrong.
-//! Unlike a real one, it has a new image at every wait, and never says which
-//! part of it changed.
+//! It does what a real one did on Windows 11 when it was turned by 180° and
+//! back: that ended its duplication, the next one said how the monitor was
+//! rotated by then, though its output was listed before, and the image came
+//! unrotated. Unlike a real one, it has a new image at every wait, and never
+//! says which part of it changed.
 
 #![allow(
     unsafe_code,
@@ -18,7 +17,7 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
-use windows::Win32::Foundation::{E_ACCESSDENIED, E_NOTIMPL, RECT};
+use windows::Win32::Foundation::{E_NOTIMPL, RECT};
 use windows::Win32::Graphics::Direct3D11::{D3D11_SUBRESOURCE_DATA, ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_GAMMA_CONTROL, DXGI_GAMMA_CONTROL_CAPABILITIES, DXGI_MODE_DESC,
@@ -45,7 +44,7 @@ thread_local! {
     static MONITORS: RefCell<Vec<Weak<Mutex<State>>>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The outputs of this thread's monitors, as they are turned now.
+/// The outputs of this thread's monitors.
 pub fn listed() -> Vec<Output> {
     let there: Vec<_> = MONITORS.with_borrow(|m| m.iter().filter_map(Weak::upgrade).collect());
     there.into_iter().map(|m| Turning(m).listed()).collect()
@@ -64,10 +63,6 @@ struct State {
     turns: u32,
     /// The frames it gave.
     frames: u32,
-    /// How often it still refuses to be duplicated, and what it is turned to
-    /// at the last time.
-    refusals: u32,
-    then: DXGI_MODE_ROTATION,
 }
 
 impl Turning {
@@ -79,8 +74,6 @@ impl Turning {
             rotation,
             turns: 0,
             frames: 0,
-            refusals: 0,
-            then: rotation,
         }));
         MONITORS.with_borrow_mut(|m| m.push(Arc::downgrade(&state)));
         Self(state)
@@ -96,27 +89,15 @@ impl Turning {
         s.turns += 1;
     }
 
-    /// Ends its duplications, refuses the next `n` as during a change of the
-    /// displays, and is turned only as it refuses the last.
-    pub fn turn_after_refusals(&self, n: u32, rotation: DXGI_MODE_ROTATION) {
-        let mut s = self.state();
-        s.turns += 1;
-        (s.refusals, s.then) = (n, rotation);
-    }
-
     /// How many frames it gave, over all its duplications.
     pub fn frames(&self) -> u32 {
         self.state().frames
     }
 
-    /// Its output on the software adapter, as it is turned now.
+    /// Its output on the software adapter.
     pub fn listed(&self) -> Output {
         let s = self.state();
-        let output: IDXGIOutput1 = FakeOutput {
-            of: self.clone(),
-            rotation: s.rotation,
-        }
-        .into();
+        let output: IDXGIOutput1 = FakeOutput { of: self.clone() }.into();
         Output {
             adapter_index: 0,
             adapter: s.adapter.clone(),
@@ -138,8 +119,6 @@ fn unused<T>() -> Result<T> {
 #[implement(IDXGIOutput1)]
 struct FakeOutput {
     of: Turning,
-    /// How the monitor was turned when this was listed.
-    rotation: DXGI_MODE_ROTATION,
 }
 
 impl IDXGIObject_Impl for FakeOutput_Impl {
@@ -227,17 +206,10 @@ impl IDXGIOutput1_Impl for FakeOutput_Impl {
         unused()
     }
     fn DuplicateOutput(&self, device: Ref<IUnknown>) -> Result<IDXGIOutputDuplication> {
-        let mut s = self.of.state();
-        if s.refusals > 0 {
-            s.refusals -= 1;
-            if s.refusals == 0 {
-                s.rotation = s.then;
-            }
-            return Err(E_ACCESSDENIED.into());
-        }
+        let s = self.of.state();
         Ok(FakeDuplication {
             of: self.of.clone(),
-            rotation: self.rotation,
+            rotation: s.rotation,
             turns: s.turns,
             image: image(&device.ok()?.cast()?)?,
         }
@@ -263,9 +235,9 @@ fn image(device: &ID3D11Device) -> Result<ID3D11Texture2D> {
 #[implement(IDXGIOutputDuplication)]
 struct FakeDuplication {
     of: Turning,
-    /// Its output's.
+    /// How the monitor was turned when this was opened, and how often it had
+    /// been.
     rotation: DXGI_MODE_ROTATION,
-    /// How often the monitor had been turned when this was opened.
     turns: u32,
     image: ID3D11Texture2D,
 }

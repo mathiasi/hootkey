@@ -19,9 +19,9 @@
 //!   `AcquireNextFrame` gives: the duplication is dropped and opened again,
 //!   every 20 ms for half a second and then every 250 ms ([`crate::Retry`]),
 //!   through `E_ACCESSDENIED`. After an open, the first frame has no image,
-//!   and the first image is copied whole and reported all dirty. The monitor
-//!   is looked up again before each try, in case the output has gone stale
-//!   without saying so, or is from before the monitor was turned.
+//!   and the first image is copied whole and reported all dirty. After the
+//!   half second the monitor is looked up again at each try, in case the
+//!   output has gone stale without saying so.
 //! - **Device lost** (a GPU reset, a new driver), or the monitor is on another
 //!   adapter: the same tries make a new device and shadow. Each time a device
 //!   is made, the adapter and the output are looked up again, since a new
@@ -33,9 +33,8 @@
 //! - **On a rotated monitor** the image still comes unrotated, with the desktop
 //!   sideways or upside down in it, and nothing here turns it. So the stream
 //!   gives no frames there, its readers have nothing to read, and its switch
-//!   says that it ended ([`Switch::report_lost`]). A duplication says how its
-//!   monitor is rotated, and turning the monitor should end it, as a mode
-//!   change (by the documentation; no real monitor was turned yet). So it is
+//!   says that it ended ([`Switch::report_lost`]). Turning the monitor ends
+//!   the duplication, and the next one says how it is rotated now. So it is
 //!   kept open to hear of the next turn, and looked at once a wait. Upright
 //!   again, the monitor starts over with a whole image.
 
@@ -585,7 +584,7 @@ impl WinStream {
         };
         let device = |dev: &Option<Dev>| dev.as_ref().map(|d| d.gpu.device.clone());
         let before = device(&self.dev);
-        let opened = reopen::open(&desktop, &mut self.place, &mut self.dev);
+        let opened = reopen::open(&desktop, &mut self.place, &mut self.dev, retry.lasting(now));
         let end = Instant::now();
         if device(&self.dev) != before {
             self.device_changed(before);
@@ -1413,23 +1412,6 @@ mod tests {
             m.monitor.turn(IDENTITY);
             m.set(Capture::Open);
             assert!(m.sees().is_some(), "{off:?}");
-        }
-    }
-
-    /// As while the displays change: it is refused, and the turn is done only
-    /// after the first tries.
-    #[test]
-    fn a_turn_that_ends_while_opening_is_refused_is_seen() {
-        for off in [None, Some(Capture::Closed), Some(Capture::Parked)] {
-            let mut m = Turned::new(IDENTITY);
-            assert!(m.sees().is_some());
-            if let Some(off) = off {
-                m.set(off);
-            }
-            m.monitor.turn_after_refusals(3, ROTATE180);
-            m.set(Capture::Open);
-            assert_eq!(m.sees(), None, "{off:?}");
-            assert!(m.stream.switch().take_lost().is_some(), "{off:?}");
         }
     }
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! One try at opening a monitor's duplication: the monitor is looked up, and
-//! opened on the device there is or on a new one. Platform-free, so that the
+//! One try at opening a monitor's duplication: on the device there is, or on
+//! a new one after looking the monitor up again. Platform-free, so that the
 //! choice between them is tested everywhere; `win` has the calls.
 
 #![forbid(unsafe_code)]
@@ -37,20 +37,22 @@ pub trait Source {
     ) -> Result<Self::Duplication, (Self::Error, Needs)>;
 }
 
-/// Tries once to open a duplication. It looks the monitor up first, and leaves
-/// the new place and device behind. Without a device after a failure, the
-/// next try makes one.
+/// Tries once to open a duplication. Whenever it makes a device, it looks the
+/// monitor up first, and leaves the new place and device behind. Without a
+/// device after a failure, the next try makes one.
 ///
-/// That is because the place may be stale and not say so: it could refuse as a
-/// locked one does, or open and be lost before it answers its first wait, for
-/// good. And it may not know that the monitor was turned. If the monitor
-/// isn't found, it may still open where it was, on the device there is.
+/// `lasting` tries have failed for so long that the place may be stale,
+/// whatever the failures say: it could refuse as a locked one does, or open
+/// and be lost before it answers its first wait, for good. So the monitor is
+/// looked up first. If it isn't found, it may still open where it was.
 pub fn open<S: Source>(
     source: &S,
     place: &mut S::Place,
     device: &mut Option<S::Device>,
+    lasting: bool,
 ) -> Result<S::Duplication, S::Error> {
-    if device.is_some()
+    if lasting
+        && device.is_some()
         && let Ok(now) = source.find()
     {
         move_to(source, place, device, now);
@@ -199,26 +201,28 @@ mod tests {
     }
 
     #[test]
-    fn a_passing_failure_keeps_the_device_and_takes_one_lookup_a_try() {
+    fn a_passing_failure_keeps_the_device_and_looks_nothing_up() {
         let (pc, mut place, mut device) = Computer::new();
         pc.locked.set(true);
         for _ in 0..5 {
-            assert_eq!(open(&pc, &mut place, &mut device), Err("another desktop"));
+            assert_eq!(
+                open(&pc, &mut place, &mut device, false),
+                Err("another desktop")
+            );
         }
         pc.locked.set(false);
-        assert!(open(&pc, &mut place, &mut device).is_ok());
-        assert_eq!(pc.calls(), (6, 0, 6));
+        assert!(open(&pc, &mut place, &mut device, false).is_ok());
+        assert_eq!(pc.calls(), (0, 0, 6));
     }
 
     #[test]
     fn after_a_new_driver_one_try_opens_on_the_new_adapter_and_output() {
         let (pc, mut place, mut device) = Computer::new();
         pc.change(Some(2));
-        // Looked up again for the new device.
-        let now = Place { gpu: 2, listing: 2 };
-        assert_eq!(open(&pc, &mut place, &mut device), Ok(now));
+        let now = Place { gpu: 2, listing: 1 };
+        assert_eq!(open(&pc, &mut place, &mut device, false), Ok(now));
         assert_eq!((place, device), (now, Some(Device(2))));
-        assert_eq!(pc.calls(), (2, 1, 1));
+        assert_eq!(pc.calls(), (1, 1, 2));
     }
 
     #[test]
@@ -226,7 +230,7 @@ mod tests {
         let (pc, mut place, _) = Computer::new();
         pc.change(Some(2));
         let mut device = None;
-        assert!(open(&pc, &mut place, &mut device).is_ok());
+        assert!(open(&pc, &mut place, &mut device, false).is_ok());
         assert_eq!(device, Some(Device(2)));
         assert_eq!(pc.calls(), (1, 1, 1));
     }
@@ -235,8 +239,8 @@ mod tests {
     fn a_stale_output_on_the_same_gpu_keeps_the_device() {
         let (pc, mut place, mut device) = Computer::new();
         pc.change(Some(1));
-        assert!(open(&pc, &mut place, &mut device).is_ok());
-        assert_eq!(pc.calls(), (1, 0, 1));
+        assert!(open(&pc, &mut place, &mut device, false).is_ok());
+        assert_eq!(pc.calls(), (1, 0, 2));
     }
 
     /// Windows' own driver can stand in until the new one starts.
@@ -244,10 +248,10 @@ mod tests {
     fn a_live_device_on_the_wrong_gpu_is_replaced() {
         let (pc, mut place, mut device) = Computer::new();
         pc.change(Some(0));
-        assert!(open(&pc, &mut place, &mut device).is_ok());
+        assert!(open(&pc, &mut place, &mut device, false).is_ok());
         assert_eq!(device, Some(Device(0)));
         pc.change(Some(2));
-        assert!(open(&pc, &mut place, &mut device).is_ok());
+        assert!(open(&pc, &mut place, &mut device, false).is_ok());
         assert_eq!(device, Some(Device(2)));
         assert_eq!(*pc.made.borrow(), [0, 2]);
     }
@@ -257,28 +261,39 @@ mod tests {
         let (pc, mut place, mut device) = Computer::new();
         pc.change(None);
         for _ in 0..4 {
-            assert_eq!(open(&pc, &mut place, &mut device), Err("no monitor"));
+            assert_eq!(open(&pc, &mut place, &mut device, false), Err("no monitor"));
             assert_eq!(device, None, "the lost one is let go");
         }
-        // The first tries the device there was too, and looks again.
-        assert_eq!(pc.calls(), (5, 0, 1));
+        assert_eq!(pc.calls(), (4, 0, 1));
         pc.change(Some(2));
-        assert!(open(&pc, &mut place, &mut device).is_ok());
+        assert!(open(&pc, &mut place, &mut device, false).is_ok());
         assert_eq!(*pc.made.borrow(), [2]);
     }
 
-    /// It would refuse as a locked one does, or open and then be lost, or not
-    /// know that the monitor was turned.
+    /// It refuses as a locked one does, or opens and is then lost.
     #[test]
-    fn a_stale_output_that_hides_it_is_not_tried() {
+    fn a_stale_output_that_hides_it_is_found_out_once_the_tries_last() {
         for answer in [Err(Needs::Time), Ok(())] {
             let (pc, mut place, mut device) = Computer::new();
             pc.change(Some(1));
             pc.stale.set(answer);
-            let now = Place { gpu: 1, listing: 1 };
-            assert_eq!(open(&pc, &mut place, &mut device), Ok(now), "{answer:?}");
-            assert_eq!(pc.calls(), (1, 0, 1), "the device is kept");
+            let (before, now) = (place, Place { gpu: 1, listing: 1 });
+            let _ = open(&pc, &mut place, &mut device, false);
+            assert_eq!((place, pc.listings.get()), (before, 0), "{answer:?}");
+            assert_eq!(open(&pc, &mut place, &mut device, true), Ok(now));
+            assert_eq!(pc.calls(), (1, 0, 2), "the device is kept");
         }
+    }
+
+    #[test]
+    fn a_long_lock_keeps_the_device_and_takes_one_lookup_a_try() {
+        let (pc, mut place, mut device) = Computer::new();
+        pc.locked.set(true);
+        for _ in 0..5 {
+            let opened = open(&pc, &mut place, &mut device, true);
+            assert_eq!(opened, Err("another desktop"));
+        }
+        assert_eq!(pc.calls(), (5, 0, 5));
     }
 
     #[test]
@@ -287,7 +302,7 @@ mod tests {
         // The same GPU as far as the lookup says, as after a reset.
         place.gpu = 2;
         pc.change(Some(2));
-        assert!(open(&pc, &mut place, &mut device).is_ok());
+        assert!(open(&pc, &mut place, &mut device, true).is_ok());
         assert_eq!(device, Some(Device(2)));
     }
 
@@ -296,20 +311,8 @@ mod tests {
         let (pc, mut place, mut device) = Computer::new();
         pc.hidden.set(true);
         let was = place;
-        assert_eq!(open(&pc, &mut place, &mut device), Ok(was));
+        assert_eq!(open(&pc, &mut place, &mut device, true), Ok(was));
         assert_eq!(pc.calls(), (1, 0, 1));
-    }
-
-    #[test]
-    fn a_refused_place_costs_no_device_while_no_lookup_finds_the_monitor() {
-        let (pc, mut place, mut device) = Computer::new();
-        pc.change(Some(1));
-        pc.hidden.set(true);
-        assert_eq!(open(&pc, &mut place, &mut device), Err("no monitor"));
-        assert_eq!(pc.calls(), (2, 0, 1));
-        pc.hidden.set(false);
-        assert!(open(&pc, &mut place, &mut device).is_ok());
-        assert_eq!(pc.calls(), (3, 0, 2), "the device is kept");
     }
 
     #[test]
@@ -318,10 +321,10 @@ mod tests {
         pc.change(Some(2));
         pc.locked.set(true);
         for _ in 0..3 {
-            assert!(open(&pc, &mut place, &mut device).is_err());
+            assert!(open(&pc, &mut place, &mut device, false).is_err());
         }
         pc.locked.set(false);
-        assert!(open(&pc, &mut place, &mut device).is_ok());
+        assert!(open(&pc, &mut place, &mut device, false).is_ok());
         assert_eq!(*pc.made.borrow(), [2]);
     }
 }
