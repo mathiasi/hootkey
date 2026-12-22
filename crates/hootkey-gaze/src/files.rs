@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Where gaze finds ONNX Runtime and the face models at run time (D-068).
-//! `scripts/fetch-models.ps1` fetches them, checked against their SHA-256
-//! sums (docs/MODELS.md); the build never does.
+//! The release zip has them in `models`. `scripts/fetch-models.ps1` fetches
+//! them, checked against their SHA-256 sums (docs/MODELS.md), for the zip and
+//! for a build from source; `cargo build` never does.
 //!
 //! The folders are fixed: `models` beside `hootkey.exe`, then
 //! `%LOCALAPPDATA%\Hootkey\models`. No folder above the program's is
@@ -76,7 +77,8 @@ impl ModelFiles {
     }
 }
 
-/// No folder held every file.
+/// No folder held every file. Its words say first what to do with the
+/// release zip, since the tray's tooltip has room for little more.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotFound {
     pub searched: Vec<PathBuf>,
@@ -86,15 +88,15 @@ impl fmt::Display for NotFound {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "ONNX Runtime and the face models aren't in any of these folders: "
+            "the models folder is missing or incomplete. Unzip Hootkey's whole \
+             zip again, with models beside hootkey.exe. If you built Hootkey \
+             yourself, run scripts/fetch-models.ps1 with -Dest set to one of \
+             the folders it looks in: "
         )?;
         for (i, d) in self.searched.iter().enumerate() {
             write!(f, "{}{}", if i > 0 { ", " } else { "" }, d.display())?;
         }
-        write!(
-            f,
-            ". Run scripts/fetch-models.ps1 with -Dest set to one of them."
-        )
+        Ok(())
     }
 }
 
@@ -145,7 +147,10 @@ mod tests {
         );
         assert_eq!(in_b.runtime, b.join("onnxruntime").join("onnxruntime.dll"));
         let none = ModelFiles::find(std::slice::from_ref(&a), |_| false).unwrap_err();
-        assert_eq!(none.searched, [a]);
-        assert!(none.to_string().contains("fetch-models.ps1"));
+        assert_eq!(none.searched, std::slice::from_ref(&a));
+        let words = none.to_string();
+        assert!(words.starts_with("the models folder is missing or incomplete. Unzip"));
+        assert!(words.contains("fetch-models.ps1"));
+        assert!(words.ends_with(&a.display().to_string()));
     }
 }

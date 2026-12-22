@@ -44,7 +44,7 @@ use hootkey_engine::{Choice, Engine, InvokeStats, Outcome, Parts};
 use hootkey_gaze::{Check, Gaze, GazeReader, GazeSource};
 use hootkey_input::win::{WinInjector, WinKeyboard, WinLayout};
 use hootkey_input::{HookEvent, KeyboardGrab, KeyboardLayout};
-use hootkey_overlay::win::{CurrentDevice, WinOverlay, fullscreen_monitor, monitors};
+use hootkey_overlay::win::{CurrentDevice, Hider, WinOverlay, fullscreen_monitor, monitors};
 use hootkey_overlay::{Presented, label_texts};
 use hootkey_vision::ClassicDetector;
 
@@ -132,8 +132,8 @@ fn with_app(f: impl FnOnce(&mut App)) -> bool {
 }
 
 /// While running: the engine, which owns the hook and the overlays, the
-/// provider, and vision. Fields drop in order, so the hook goes first;
-/// [`App::stop`] takes vision out to drop it on a thread of its own.
+/// provider, and vision. [`App::stop`] stops the hook first, and takes vision
+/// out to drop it on a thread of its own.
 struct Running {
     engine: HootEngine,
     a11y: Arc<WinA11y>,
@@ -262,7 +262,8 @@ struct App {
     checks_rx: Receiver<(u64, Check)>,
     /// Checks of `gaze.json` started, so only the newest one's answer counts.
     checks: u64,
-    /// What the watchdog checks: the running engine's keyboard and overlay.
+    /// What the watchdog checks: the keyboard and the overlay of the engine
+    /// that runs or starts.
     watched: watched::Slot,
     /// The watchdog's thread, for the hook's waker to wake at a grab.
     watchdog: Option<Thread>,
@@ -410,10 +411,10 @@ impl App {
         }
     }
 
-    /// The watchdog released the grab, or hid the hints, while the main
-    /// thread didn't answer (D-073). Keys reach the apps again, so hints or
-    /// a calibration still going end, unless the hotkey has grabbed again
-    /// since.
+    /// Hints or a calibration are up, but the keyboard isn't grabbed: the
+    /// watchdog released it while the main thread didn't answer (D-073), or
+    /// a hook's callback panicked (D-r3p9b). Keys reach the apps again, so
+    /// they end, unless the hotkey has grabbed again since.
     fn released(&mut self) {
         let Some(r) = &self.running else {
             return;
@@ -422,7 +423,7 @@ impl App {
             return;
         }
         if self.calibrate.is_some() {
-            self.cancel_calibration("the main thread stopped answering");
+            self.cancel_calibration("the keyboard was let go");
         }
         if self.take_down(Ending::Released) {
             tracing::warn!("the keyboard was released with hints up; they're taken down");
@@ -534,7 +535,8 @@ impl App {
             return;
         }
         let built = self.provider().and_then(|(monitors, a11y)| {
-            self.build(monitors, a11y.clone())
+            self.watched
+                .during(|| self.build(monitors, a11y.clone()))
                 .inspect_err(|_| self.end_aside("hootkey-a11y-stop", a11y))
         });
         match built {
@@ -574,6 +576,11 @@ impl App {
         Ok((monitors, Arc::new(a11y)))
     }
 
+    /// The engine and vision. The watchdog has what to release from when the
+    /// hook runs; run this in [`watchdog::Slot::during`], which takes it away
+    /// if this fails.
+    ///
+    /// [`watchdog::Slot::during`]: crate::watchdog::Slot::during
     fn build(&self, monitors: Vec<Monitor>, a11y: Arc<WinA11y>) -> Result<Running, String> {
         let layout = WinLayout::foreground();
         let glyphs: Vec<char> = self
@@ -607,10 +614,15 @@ impl App {
         });
         // Before the overlays: a hotkey pressed while they start is handled once
         // the hints run, and doesn't switch caps lock on. If they can't start,
-        // what was typed after it is lost.
+        // what was typed after it is lost. If the start isn't done about a second
+        // after it, the watchdog releases the keyboard, and hints that come up
+        // then go at once.
         keyboard
             .start(self.settings.hotkey, self.hook_tx.clone())
             .map_err(|e| format!("keyboard hook: {e}"))?;
+        // Before anything that may hang, as a graphics driver may while the
+        // overlays start.
+        self.watch(&keyboard, None);
         let injector = WinInjector::new().map_err(|e| format!("mouse input: {e}"))?;
 
         let parts = Parts {
@@ -626,10 +638,8 @@ impl App {
             .map_err(|e| e.to_string())?;
         tracing::info!(monitors = count, "engine started");
         // After `Engine::new`, which started the render threads.
-        self.watched.set(Some(watched::Watching {
-            grab: engine.parts().keyboard.grab_release(),
-            hints: engine.parts().overlay.hider(),
-        }));
+        let parts = engine.parts();
+        self.watch(&parts.keyboard, Some(parts.overlay.hider()));
         // Hints work without vision: capture failing isn't a problem to show.
         let vision = vision_wanted.then(|| {
             let measure = self.measure.then_some(&self.seen_tx);
@@ -661,6 +671,15 @@ impl App {
         })
     }
 
+    /// Gives the watchdog the keyboard to release and the hints to hide.
+    fn watch(&self, keyboard: &WinKeyboard, hints: Option<Hider>) {
+        let watching = watched::Watching {
+            grab: keyboard.grab_release(),
+            hints,
+        };
+        self.watched.fill(watching, self.watchdog.as_ref());
+    }
+
     /// Stops the hints, ending an invoke that is up.
     fn stop(&mut self) {
         // It draws on the overlays and grabs through the hook, which go now.
@@ -672,9 +691,13 @@ impl App {
         if let Some(f) = stopped {
             self.log_invoke(f);
         }
-        // Before them: its handles reach their threads.
-        self.watched.set(None);
         if let Some(mut r) = self.running.take() {
+            // Before the overlays, which wait for their graphics drivers: one
+            // may hang, and with the hook gone the hotkey can't grab the
+            // keyboard meanwhile. The watchdog's handles go here too, as one
+            // reaches the overlays' threads.
+            self.watched
+                .stop_keyboard(&mut r.engine.parts_mut().keyboard);
             let vision = r.vision.take();
             let trying = r.vision_down.take().and_then(|d| d.trying);
             let a11y = r.a11y.clone();
@@ -972,6 +995,8 @@ impl App {
     /// Every second. Also hints that couldn't start, now and then
     /// ([`crate::starts`]).
     fn tick(&mut self) {
+        // A hook whose callback panicked tells nobody that it let go.
+        self.released();
         self.watch_session();
         self.follow_lock();
         // Not on a lock screen: `start` keeps them off there.

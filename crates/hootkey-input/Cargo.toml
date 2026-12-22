@@ -17,6 +17,7 @@ thiserror.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 enigo.workspace = true
+tracing.workspace = true
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_System_LibraryLoader",

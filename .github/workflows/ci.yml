@@ -71,6 +71,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: bash scripts/check-spdx.sh
 
+  crate-notices:
+    # Each crate built into a release has a licence text to go with it.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # `rustc` installs the toolchain pinned in rust-toolchain.toml, which
+      # has the Windows target; the check reads both targets' libraries.
+      - run: rustc --version && rustup target add aarch64-apple-darwin
+      - run: python3 scripts/crate-notices.py check
+
   decisions:
     runs-on: ubuntu-24.04
     steps:

@@ -24,7 +24,7 @@ use std::thread;
 use hootkey_core::{Monitor, Timestamp};
 use hootkey_gaze::win::monitor_device;
 use hootkey_gaze::{Calibration, Check, Flow, FlowTiming, Sound, calibrated_monitors};
-use hootkey_input::{HookEvent, KeyboardGrab};
+use hootkey_input::HookEvent;
 use hootkey_overlay::OverlayRenderer;
 use hootkey_overlay::win::monitors;
 
@@ -237,10 +237,10 @@ impl App {
 
     /// Shows `text` on the primary monitor, with the keyboard grabbed so
     /// that any key closes it, for [`NOTE_FOR_MS`] at most. A note the
-    /// overlay refuses, or one whose timer Windows refuses, lets the
-    /// keyboard go: a key would close a note that isn't there, and nothing
-    /// would take it down but a key. So does one not drawn in
-    /// [`NOTE_DRAWN_MS`], as [`App::check_calibration_note`] finds.
+    /// overlay refuses, or one whose timer Windows refuses, ends the grab: a
+    /// key would close a note that isn't there, and nothing would take it
+    /// down but a key. So does one not drawn in [`NOTE_DRAWN_MS`], as
+    /// [`App::check_calibration_note`] finds.
     fn show_calibration_note(&mut self, text: &str) {
         // A full-screen app that came to the front while this thread was
         // busy, as during a slow save, isn't handled yet: its foreground
@@ -279,7 +279,7 @@ impl App {
     }
 
     /// [`NOTE_DRAWN_MS`] after a note went up: one not drawn by then, such
-    /// as one its render thread couldn't lay out, lets the keyboard go.
+    /// as one its render thread couldn't lay out, ends the grab.
     pub(super) fn check_calibration_note(&mut self) {
         if !matches!(self.calibrate, Some(Calibrate::Note)) {
             return;
@@ -297,7 +297,7 @@ impl App {
         }
     }
 
-    /// Takes the note down and lets the keyboard go.
+    /// Takes the note down and ends its grab.
     pub(super) fn close_calibration_note(&mut self) {
         self.window.kill_timer(TIMER_NOTE);
         self.window.kill_timer(TIMER_NOTE_DRAWN);
@@ -336,7 +336,11 @@ impl App {
     /// A hook event while calibrating or its note is up: true if it was
     /// calibration's, so hints don't see it.
     pub(super) fn calibration_input(&mut self, e: HookEvent) -> bool {
-        match calibration::input(self.calibrate.as_ref(), &e) {
+        let Some(r) = &self.running else {
+            return false;
+        };
+        let keyboard = &r.engine.parts().keyboard;
+        match calibration::take_input(self.calibrate.as_ref(), &e, keyboard) {
             Input::NotOurs => false,
             Input::Swallowed => true,
             Input::Cancel(why) => {
@@ -350,9 +354,11 @@ impl App {
         }
     }
 
+    /// Grabs the keyboard for calibration, or ends that grab. A waiting
+    /// hotkey's stays, as [`calibration::grab`] says.
     fn grab(&self, on: bool) {
         if let Some(r) = &self.running {
-            r.engine.parts().keyboard.set_grabbed(on);
+            calibration::grab(&r.engine.parts().keyboard, on);
         }
     }
 

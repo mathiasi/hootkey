@@ -914,8 +914,10 @@ impl KeyboardGrab for MacKeyboard {
             tap.stop();
             let _ = handle.join();
         }
-        self.end_remap();
+        // Before Caps Lock is put back, which may take a while: with the tap
+        // gone, nothing is grabbed for a watchdog to release.
         self.grab.end();
+        self.end_remap();
     }
 }
 

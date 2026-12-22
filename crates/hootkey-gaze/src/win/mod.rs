@@ -3,8 +3,9 @@
 //! the face models on ONNX Runtime, and the monitors' device IDs, under
 //! the platform-free gaze thread ([`crate::Gaze`]).
 //!
-//! No `forbid(unsafe_code)` here: it would bind `camera`, `displays` and
-//! `mf`, which allow it with their reason. The workspace denies it in this file.
+//! No `forbid(unsafe_code)` here: it would bind `camera`, `displays`, `mf`
+//! and `vcruntime`, which allow it with their reason. The workspace denies it
+//! in this file.
 
 use std::path::Path;
 
@@ -22,6 +23,7 @@ mod camera;
 mod displays;
 mod mf;
 mod models;
+mod vcruntime;
 
 pub use crate::camera::NO_MEDIA_FOUNDATION;
 pub use displays::monitor_device;

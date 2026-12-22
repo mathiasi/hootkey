@@ -990,7 +990,7 @@ fn a_monitor_whose_stream_ended_is_left_alone_until_its_next_image() {
     }));
 }
 
-/// As on a monitor that was rotated when Hootkey started, on Windows.
+/// As one that couldn't start.
 #[test]
 fn a_monitor_whose_stream_never_had_an_image_is_left_alone_until_its_first() {
     let rig = Rig::new(&[1], false, MockA11y::new());

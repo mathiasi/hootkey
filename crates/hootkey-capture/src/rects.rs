@@ -4,30 +4,30 @@
 
 #![forbid(unsafe_code)]
 
-use hootkey_core::space::Image;
+use hootkey_core::space::{Image, Space};
 use hootkey_core::{Point, Rect};
 
 /// Pixels a frame moved from `from` to `to`, as Desktop Duplication reports
 /// them (for example a scroll or a dragged window).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Move {
-    pub from: Point<Image>,
-    pub to: Rect<Image>,
+pub struct Move<S: Space = Image> {
+    pub from: Point<S>,
+    pub to: Rect<S>,
 }
 
 /// `area` inside a `size` image, or `None` if none of it is.
-pub fn clip(area: &Rect<Image>, size: (u32, u32)) -> Option<Rect<Image>> {
+pub fn clip<S: Space>(area: &Rect<S>, size: (u32, u32)) -> Option<Rect<S>> {
     area.intersection(&Rect::at(0, 0, size.0, size.1))
 }
 
 /// What a frame changed, into `out`: each move at both ends, then the dirty
 /// rects, clipped to the screen. Move rects count as dirty so the tile cache
 /// can't keep a stale tile (PLAN.md, Capture; this replaces D-007).
-pub fn changed(
-    moves: &[Move],
-    dirty: &[Rect<Image>],
+pub fn changed<S: Space>(
+    moves: &[Move<S>],
+    dirty: &[Rect<S>],
     size: (u32, u32),
-    out: &mut Vec<Rect<Image>>,
+    out: &mut Vec<Rect<S>>,
 ) {
     out.clear();
     for m in moves {
@@ -104,7 +104,7 @@ mod tests {
 
     #[test]
     fn a_move_is_dirty_at_both_ends() {
-        let m = Move {
+        let m = Move::<Image> {
             from: Point::at(100, 200),
             to: Rect::at(100, 150, 400, 300),
         };
@@ -122,7 +122,7 @@ mod tests {
 
     #[test]
     fn rects_are_clipped_to_the_screen_and_empty_ones_dropped() {
-        let mut out = vec![Rect::at(1, 1, 1, 1)];
+        let mut out: Vec<Rect<Image>> = vec![Rect::at(1, 1, 1, 1)];
         let dirty = [
             Rect::at(-10, -10, 20, 20),
             Rect::at(2550, 1430, 50, 50),
@@ -138,7 +138,7 @@ mod tests {
 
     #[test]
     fn a_move_from_off_screen_keeps_only_its_visible_end() {
-        let m = Move {
+        let m = Move::<Image> {
             from: Point::at(-500, 0),
             to: Rect::at(0, 0, 100, 100),
         };
@@ -169,10 +169,10 @@ mod tests {
     #[test]
     fn clipping_keeps_what_is_inside() {
         assert_eq!(
-            clip(&Rect::at(-4, 8, 10, 10), (100, 100)),
+            clip::<Image>(&Rect::at(-4, 8, 10, 10), (100, 100)),
             Some(Rect::at(0, 8, 6, 10))
         );
-        assert_eq!(clip(&Rect::at(100, 0, 10, 10), (100, 100)), None);
+        assert_eq!(clip::<Image>(&Rect::at(100, 0, 10, 10), (100, 100)), None);
     }
 
     #[test]

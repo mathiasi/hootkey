@@ -12,15 +12,19 @@ on:
     branches: [main]
   pull_request:
     paths:
+      - .cargo/config.toml
       - .github/workflows/release.yml
       - .release-please-manifest.json
       - release-please-config.json
+      - assets/crate-licenses/**
+      - scripts/crate-notices.py
+      - scripts/fetch-models.ps1
       - scripts/mac-build.sh
       - scripts/mac-bundle.sh
   workflow_dispatch:
     inputs:
       tag:
-        description: An existing release's tag, such as v0.1.0, to build and upload its assets again. Run the workflow from that tag too if it is older than D-s5rax
+        description: An existing release's tag, such as v0.6.0, to build and upload its assets again
         required: true
 
 permissions:
@@ -84,6 +88,11 @@ jobs:
             echo "::error::the tag $TAG doesn't match the workspace's version, $version"
             exit 1
           fi
+          # A tag from before the zips had all their notices.
+          if [[ ! -f scripts/crate-notices.py ]]; then
+            echo "::error::$TAG lacks files this workflow uses. For an older release, run the workflow from its tag."
+            exit 1
+          fi
           echo "VERSION=$version" >>"$GITHUB_ENV"
       - name: Build
         shell: bash
@@ -91,12 +100,19 @@ jobs:
           # The Mac's minimum, as in scripts/mac-build.sh; Windows ignores it.
           MACOSX_DEPLOYMENT_TARGET: "14.0"
         run: cargo build --release --locked -p hootkey
+      # THIRD_PARTY_CRATES.txt and RUST_STANDARD_LIBRARY.html, for the target
+      # just built. It fails when a crate has no licence text.
+      - name: The crates' notices
+        shell: bash
+        run: python3 scripts/crate-notices.py write dist/stage
 
-      - name: Check that hootkey.exe starts without Media Foundation
+      - name: Check that hootkey.exe starts without what Windows may lack
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          # Windows N editions don't have it, so only "Camera" may load it (D-s5rax).
+          # The Visual C++ runtime, which .cargo/config.toml puts inside it
+          # (D-x6e8d), and Media Foundation, which N editions leave out, so
+          # only "Camera" may load it (D-s5rax).
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $dumpbin = & $vswhere -latest -products * -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -Last 1
           if (-not $dumpbin) { throw "No dumpbin.exe in Visual Studio here" }
@@ -105,16 +121,27 @@ jobs:
           $dlls
           # Every program imports kernel32, so without it the list is wrong.
           if ($dlls -notcontains 'kernel32.dll') { throw "dumpbin's list of imports isn't one" }
-          $media = @($dlls -match '^mf')
-          if ($media) { throw "hootkey.exe imports $($media -join ', '). For an older release, run the workflow from its tag." }
+          $lacking = @($dlls -match '^(vcruntime|msvcp|mf)')
+          if ($lacking) { throw "hootkey.exe imports $($lacking -join ', '). For an older release, run the workflow from its tag." }
 
       - name: Zip for Windows
         if: runner.os == 'Windows'
         shell: pwsh
+        # The downloads have no time limit of their own.
+        timeout-minutes: 15
         run: |
           $stage = New-Item -ItemType Directory -Force dist/stage
           Copy-Item target/release/hootkey.exe, LICENSE, THIRD_PARTY_NOTICES.md $stage
-          Compress-Archive -Path "$stage/*" -DestinationPath "dist/hootkey-$env:VERSION-windows-x64.zip"
+          # Gaze's ONNX Runtime and face models, in `models` beside the
+          # program, where it looks first (docs/MODELS.md). A download that
+          # fails or doesn't match its SHA-256 throws, which fails the build.
+          scripts/fetch-models.ps1 -Dest "$stage/models"
+          $zip = "dist/hootkey-$env:VERSION-windows-x64.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zip
+          # The zip itself, unpacked: all of gaze's files, with the right sums.
+          Expand-Archive -Path $zip -DestinationPath dist/unzipped
+          pwsh -NoProfile -File scripts/fetch-models.ps1 -Check -Dest dist/unzipped/models
+          if ($LASTEXITCODE -ne 0) { throw "$zip doesn't hold gaze's files as they should be" }
 
       # The version .devcontainer/mac.Dockerfile pins.
       - name: Install rcodesign
