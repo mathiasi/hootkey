@@ -3,19 +3,20 @@
 //! this program is its own harness. It makes no tap and posts no events.
 
 #[cfg(not(target_os = "macos"))]
-fn main() {}
+fn main() {
+    println!("test result: ok. Nothing to test on this system");
+}
 
 #[cfg(target_os = "macos")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use hootkey_input::KeyboardLayout;
     use hootkey_input::mac::{MacKeyboard, MacLayout};
 
     let keyboard = MacKeyboard::new()?;
     let mut layout = MacLayout::new(keyboard.last_keyboard())?;
-    // Text that a program types is told from A and Space by these (D-qars4).
-    assert!(layout.own_texts_match_the_labels(), "{layout:?}, new");
-    layout.refresh();
-    assert!(layout.own_texts_match_the_labels(), "{layout:?}, refreshed");
-    println!("test result: ok. A's and Space's own texts are what the layout shows");
+    // D-qars4.
+    layout
+        .check_text_rule()
+        .map_err(|e| format!("{layout:?}: {e}"))?;
+    println!("test result: ok. A and Space are keys, and other text with their codes is text");
     Ok(())
 }
