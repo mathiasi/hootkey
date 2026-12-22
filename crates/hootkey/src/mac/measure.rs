@@ -207,7 +207,7 @@ fn wait(
     what: &str,
     start: impl FnOnce(&block2::DynBlock<dyn Fn(*mut NSError)>),
 ) -> Result<(), String> {
-    let (sender, receiver) = mpsc::channel();
+    let (sender, receiver) = handler_channel();
     let handler = RcBlock::new(move |error: *mut NSError| {
         // SAFETY: null, or valid for the length of the call.
         let error = unsafe { error.as_ref() }.map(|e| e.localizedDescription().to_string());

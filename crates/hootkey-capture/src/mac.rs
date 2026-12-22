@@ -246,16 +246,24 @@ unsafe impl Send for SentContent {}
 ///
 /// ```
 /// use hootkey_capture::mac::{SentContent, handler_channel};
-///
-/// let (sender, receiver) = handler_channel::<SentContent>();
-/// ```
-///
-/// ```compile_fail,E0277
-/// use hootkey_capture::mac::handler_channel;
 /// use objc2::rc::Retained;
 /// use objc2_screen_capture_kit::SCShareableContent;
 ///
-/// let (sender, receiver) = handler_channel::<Retained<SCShareableContent>>();
+/// fn answer(content: Retained<SCShareableContent>) {
+///     let (sender, receiver) = handler_channel();
+///     let _ = sender.send(SentContent(content));
+/// }
+/// ```
+///
+/// ```compile_fail,E0277
+/// use hootkey_capture::mac::{SentContent, handler_channel};
+/// use objc2::rc::Retained;
+/// use objc2_screen_capture_kit::SCShareableContent;
+///
+/// fn answer(content: Retained<SCShareableContent>) {
+///     let (sender, receiver) = handler_channel();
+///     let _ = sender.send(content);
+/// }
 /// ```
 pub fn handler_channel<T: Send>() -> (mpsc::Sender<T>, mpsc::Receiver<T>) {
     mpsc::channel()
@@ -287,7 +295,7 @@ fn ended(e: &NSError, asked: Instant) -> End {
 
 /// Asks what can be captured now, and passes the answer on from one of the
 /// framework's threads. Either way it's news for [`allowed`].
-fn ask_for_content(answered: impl Fn(Result<Retained<SCShareableContent>, End>) + 'static) {
+fn ask_for_content(answered: impl Fn(Result<Retained<SCShareableContent>, End>) + Send + 'static) {
     let asked = Instant::now();
     let handler = RcBlock::new(
         move |content: *mut SCShareableContent, error: *mut NSError| {
@@ -517,7 +525,7 @@ impl Stream {
 
     /// Asks the stream to stop. It's alive until macOS has answered, which
     /// `answered` is told: the error's code, or `None` if it stopped.
-    fn ask_to_stop(self: &Arc<Self>, answered: impl Fn(Option<isize>) + 'static) {
+    fn ask_to_stop(self: &Arc<Self>, answered: impl Fn(Option<isize>) + Send + 'static) {
         let alive = self.clone();
         let handler = RcBlock::new(move |error: *mut NSError| {
             let _alive = &alive;
@@ -531,7 +539,7 @@ impl Stream {
     /// Stops the stream and waits until nothing more comes from it. False if
     /// macOS didn't stop it in time.
     fn stop(self: &Arc<Self>) -> bool {
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = handler_channel();
         self.ask_to_stop(move |error| {
             let _ = sender.send(error);
         });
