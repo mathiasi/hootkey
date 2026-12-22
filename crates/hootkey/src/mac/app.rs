@@ -306,17 +306,14 @@ struct App {
     file_gaze: bool,
 }
 
-/// Logs what was done with each remap of Caps Lock left over. Says whether
-/// any is still left.
-fn log_leftovers(done: Vec<Result<String, String>>) -> bool {
-    let mut left = false;
+/// Logs what was done with each remap of Caps Lock left over. Gives why, for
+/// each that is still left.
+fn log_leftovers(done: Vec<Result<String, String>>) -> Vec<String> {
+    let mut left = Vec::new();
     for done in done {
         match done {
             Ok(what) => tracing::warn!("a remap of Caps Lock was left over: {what}"),
-            Err(e) => {
-                left = true;
-                tracing::error!("a remap of Caps Lock was left over and couldn't be put back: {e}");
-            }
+            Err(e) => left.push(e),
         }
     }
     left
@@ -531,12 +528,14 @@ impl App {
         let needs_remap = macremap::needs_remap(self.settings.hotkey);
         // Before the guard: one started now would share an unresolved
         // leftover's name if that run had this process's ID.
-        let leftovers = if needs_remap {
-            self.resolve_leftovers()
-        } else {
-            Ok(())
-        };
-        if needs_remap && leftovers.is_ok() && !self.caps_guard.as_mut().is_some_and(Guard::alive) {
+        if needs_remap && let Err(e) = self.resolve_leftovers() {
+            if let Some(a11y) = kept {
+                self.retire(a11y);
+            }
+            self.start_failed(&e);
+            return;
+        }
+        if needs_remap && !self.caps_guard.as_mut().is_some_and(Guard::alive) {
             match Guard::spawn(&self.paths.caps_lock_remap()) {
                 Ok(guard) => self.caps_guard = Some(guard),
                 Err(e) => tracing::warn!(
@@ -555,13 +554,12 @@ impl App {
                 .map_err(|e| format!("accessibility: {e}")),
         };
         let built = a11y.and_then(|a11y| {
-            leftovers
-                .and_then(|()| self.build(monitors, a11y.clone()))
+            self.build(monitors, a11y.clone())
                 .inspect_err(|_| self.retire(a11y))
         });
         match built {
             Ok(r) => {
-                self.starts.worked();
+                self.starts.reset();
                 self.running = Some(r);
                 self.feed_gaze();
                 self.check_calibration();
@@ -574,18 +572,21 @@ impl App {
                 });
                 tracing::info!("hints are ready");
             }
-            Err(e) => {
-                if self.starts.failed(Instant::now(), &e) {
-                    tracing::error!("couldn't start the hints, so they are tried again: {e}");
-                } else {
-                    tracing::debug!("the hints still can't start: {e}");
-                }
-                self.set_state(State {
-                    failed: true,
-                    ..self.state
-                });
-            }
+            Err(e) => self.start_failed(&e),
         }
+    }
+
+    /// The hints couldn't start: [`App::tick`] tries again ([`Starts`]).
+    fn start_failed(&mut self, why: &str) {
+        if self.starts.failed(Instant::now(), why) {
+            tracing::error!("couldn't start the hints, so they are tried again: {why}");
+        } else {
+            tracing::debug!("the hints still can't start: {why}");
+        }
+        self.set_state(State {
+            failed: true,
+            ..self.state
+        });
     }
 
     /// Before each remap and its guard: puts back what other runs left,
@@ -601,18 +602,19 @@ impl App {
                     .into(),
             );
         }
-        if log_leftovers(guard::restore_leftovers(
+        let left = log_leftovers(guard::restore_leftovers(
             &self.paths,
             self.caps_guard.is_some(),
-        )) {
-            return Err(
-                "keyboard tap: another run's Caps Lock remap, left over or still going, couldn't \
-                 be put back, so Caps Lock isn't remapped until it is (see above); \
-                 hotkey = \"Cmd+Shift+Space\" in the config needs no remap"
-                    .into(),
-            );
+        ));
+        if left.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        Err(format!(
+            "keyboard tap: another run's Caps Lock remap, left over or still going, couldn't \
+             be put back, so Caps Lock isn't remapped until it is ({}); \
+             hotkey = \"Cmd+Shift+Space\" in the config needs no remap",
+            left.join("; ")
+        ))
     }
 
     fn build(&self, monitors: Vec<Monitor>, a11y: Arc<MacA11y>) -> Result<Running, String> {
@@ -1218,16 +1220,10 @@ impl App {
     }
 
     /// Restarts the hints if accessibility's worker or a thread of vision's
-    /// panicked, or has the menu bar say so, and tries again after such a
-    /// restart failed ([`crate::workers`]).
+    /// panicked, or has the menu bar say so ([`crate::workers`]). If such a
+    /// restart fails, [`App::tick`] tries again.
     fn check_workers(&mut self) {
         let Some(r) = &mut self.running else {
-            let wanted = !self.state.paused && self.state.trusted;
-            if wanted && self.restarts.again(Instant::now()) {
-                tracing::info!("the restart after a worker's panic failed; trying again");
-                self.start(None);
-                self.restarts.ended(self.running.is_some());
-            }
             return;
         };
         let accessibility = r.a11y.worker_panicked();
@@ -1318,6 +1314,7 @@ impl App {
                     failed: false,
                     ..self.state
                 });
+                self.starts.reset();
                 if paused {
                     self.shut();
                 } else {
@@ -1368,6 +1365,7 @@ impl App {
                 if camera_changed {
                     self.drop_gaze();
                 }
+                self.starts.reset();
                 self.restart();
                 self.apply_gaze();
             }
@@ -1545,7 +1543,9 @@ pub fn run(measure: bool) -> ExitCode {
     // could be taken for one left over.
     let instance_held = _instance.is_some();
     if instance_held {
-        log_leftovers(guard::restore_leftovers(&paths, false));
+        for e in log_leftovers(guard::restore_leftovers(&paths, false)) {
+            tracing::error!("a remap of Caps Lock was left over and couldn't be put back: {e}");
+        }
     }
     if measure && !capture::allowed() {
         // Lists Hootkey under Screen Recording, switched off.

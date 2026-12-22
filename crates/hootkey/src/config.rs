@@ -32,7 +32,7 @@ macro_rules! by_platform {
     };
     (modifiers_help) => {
         "# The modifier held on a label's last key: \"Shift\", \"Ctrl\", \"Option\", \"Cmd\",\n\
-         # or \"\" to turn the action off."
+         # or \"\" to turn the action off. Of two with the same one, only the first is on."
     };
     (alt) => {
         "Option"
@@ -65,7 +65,7 @@ macro_rules! by_platform {
     };
     (modifiers_help) => {
         "# The modifier held on a label's last key: \"Shift\", \"Ctrl\", \"Alt\", \"Win\",\n\
-         # or \"\" to turn the action off."
+         # or \"\" to turn the action off. Of two with the same one, only the first is on."
     };
     (alt) => {
         "Alt"

@@ -43,7 +43,9 @@ impl Starts {
         news
     }
 
-    pub fn worked(&mut self) {
+    /// The hints started, or the user asks for them, as with a reload: the
+    /// next failure is news, and the waits start over.
+    pub fn reset(&mut self) {
         self.0 = None;
     }
 
@@ -99,7 +101,7 @@ mod tests {
         let start = Instant::now();
         let mut starts = Starts::default();
         starts.failed(start, "no keyboard");
-        starts.worked();
+        starts.reset();
         assert!(!starts.again(start + LONGEST_WAIT));
         assert!(starts.failed(start + LONGEST_WAIT, "no keyboard"));
     }
