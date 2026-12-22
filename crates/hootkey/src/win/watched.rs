@@ -9,7 +9,10 @@
 //!   when the queue is empty, so it would miss checks at 250 ms.
 //! - **The keyboard and the overlay** change with each start of the engine
 //!   (a reload, a display change, an unlock), so the app puts the newest
-//!   ones in a [`Slot`] and the watchdog reads them there.
+//!   ones in a [`Slot`] and the watchdog reads them there. The keyboard goes
+//!   in as soon as its hook runs, before the overlays start: each waits for
+//!   its monitor's graphics driver, which may hang, and the hotkey grabs the
+//!   keyboard meanwhile.
 //! - **The hints are hidden from the watchdog's thread,** with the grab's
 //!   release: each monitor's overlay has a render thread of its own, which
 //!   takes the hide straight from it. Nothing ends the process, so a
@@ -20,7 +23,6 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::Thread;
 
 use hootkey_input::win::GrabRelease;
@@ -46,32 +48,19 @@ pub fn take_released() -> bool {
     RELEASED.swap(false, Ordering::AcqRel)
 }
 
-/// What the watchdog checks: the running engine's keyboard and overlay.
+/// What the watchdog checks: the keyboard and the overlay of the engine that
+/// runs or starts.
 #[derive(Clone, Debug)]
 pub struct Watching {
     pub grab: GrabRelease,
-    pub hints: Hider,
+    /// None while the overlays start: it reaches only render threads that
+    /// have started, and nothing is up yet.
+    pub hints: Option<Hider>,
 }
 
-/// Where the app puts what the watchdog checks; empty while the engine
-/// isn't running. Emptied before the engine goes, whose hook and render
-/// threads the handles in it reach.
-#[derive(Clone, Debug, Default)]
-pub struct Slot(Arc<Mutex<Option<Watching>>>);
-
-impl Slot {
-    pub fn set(&self, watching: Option<Watching>) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = watching;
-    }
-
-    fn with<T>(&self, f: impl FnOnce(&Watching) -> T) -> Option<T> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .map(f)
-    }
-}
+/// Emptied before a running engine goes, whose hook and render threads the
+/// handles in it reach. A start that fails empties it right after they went.
+pub type Slot = watchdog::Slot<Watching>;
 
 struct App {
     exits: PathBuf,
@@ -105,7 +94,9 @@ impl Watched for App {
     }
 
     fn shown(&self) -> bool {
-        self.slot.with(|w| w.hints.shown()).unwrap_or(false)
+        self.slot
+            .with(|w| w.hints.as_ref().is_some_and(Hider::shown))
+            .unwrap_or(false)
     }
 
     fn release(&self) {
@@ -119,7 +110,7 @@ impl Watched for App {
     }
 
     fn take_down(&self) {
-        self.slot.with(|w| w.hints.hide());
+        self.slot.with(|w| w.hints.as_ref().map(Hider::hide));
         self.tell();
     }
 }
