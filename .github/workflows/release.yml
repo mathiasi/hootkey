@@ -12,6 +12,7 @@ on:
     branches: [main]
   pull_request:
     paths:
+      - .cargo/config.toml
       - .github/workflows/release.yml
       - .release-please-manifest.json
       - release-please-config.json
@@ -104,6 +105,22 @@ jobs:
       - name: The crates' notices
         shell: bash
         run: python3 scripts/crate-notices.py write dist/stage
+
+      - name: Check that hootkey.exe needs no Visual C++ runtime
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # .cargo/config.toml puts the runtime inside it (D-x6e8d).
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products * -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -Last 1
+          if (-not $dumpbin) { throw "No dumpbin.exe in Visual Studio here" }
+          $dlls = & $dumpbin /nologo /dependents target/release/hootkey.exe | ForEach-Object Trim | Where-Object { $_ -match '^\S+\.dll$' }
+          if ($LASTEXITCODE -ne 0) { throw "dumpbin failed ($LASTEXITCODE)" }
+          $dlls
+          # Every program imports kernel32, so without it the list is wrong.
+          if ($dlls -notcontains 'kernel32.dll') { throw "dumpbin's list of imports isn't one" }
+          $runtime = @($dlls -match '^(vcruntime|msvcp)')
+          if ($runtime) { throw "hootkey.exe imports $($runtime -join ', '). For an older release, run the workflow from its tag." }
 
       - name: Zip for Windows
         if: runner.os == 'Windows'

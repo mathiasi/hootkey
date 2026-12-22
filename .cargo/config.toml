@@ -1,0 +1,7 @@
+# Every Windows build from inside this repository has the C runtime inside it,
+# so hootkey.exe starts on a PC without Microsoft's Visual C++ runtime, and
+# the tests run what the release ships (D-x6e8d). An array, which cargo-xwin
+# can add its own flags to. RUSTFLAGS in the environment replaces these flags;
+# release.yml checks the exe it zips.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
