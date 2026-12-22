@@ -128,8 +128,6 @@ fn version(file: &HSTRING) -> Option<Version> {
 
 #[cfg(test)]
 mod tests {
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-
     use super::*;
 
     #[test]
@@ -159,12 +157,16 @@ mod tests {
 
     #[test]
     fn a_loaded_modules_version_is_read_from_its_file() {
-        // The Visual C++ runtime's other half, which this program imports.
+        // The Visual C++ runtime's other half, which this computer has to
+        // have for this test: the program has its own inside it (D-x6e8d).
         // Not kernel32: the version Windows gives for its own files can
         // depend on which Windows the program's manifest names.
-        // SAFETY: a null-terminated literal.
-        let module = unsafe { GetModuleHandleW(w!("VCRUNTIME140.dll")) }.unwrap();
-        let v = version(&file(module)).unwrap();
+        // SAFETY: a null-terminated literal, and Microsoft's own start-up
+        // code.
+        let module = unsafe { LoadLibraryW(w!("VCRUNTIME140.dll")) }.unwrap();
+        // SAFETY: the handle is this call's own reference to the module.
+        let module = unsafe { Owned::new(module) };
+        let v = version(&file(*module)).unwrap();
         // The 140 in its name is toolset 14, whose minor version was 0 only
         // in 2015.
         assert!(v > Version(14, 0) && v < Version(15, 0), "{v}");
