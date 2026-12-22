@@ -170,6 +170,12 @@ impl Rig {
         Some(self.engine.handle(event).unwrap())
     }
 
+    /// What the engine makes of the oldest event it hasn't handled.
+    fn next(&mut self) -> Outcome {
+        let event = self.events.try_recv().unwrap();
+        self.engine.handle(event).unwrap()
+    }
+
     /// What the provider finds on top at every point from now.
     fn set_under(&self, under: Option<Under>) {
         self.engine.parts().a11y.set_under(under);
@@ -397,6 +403,96 @@ fn the_users_mouse_takes_the_hints_down_and_lets_keys_through() {
     );
     assert_eq!(rig.press(PhysicalKey::KeyA), None);
     assert_eq!(rig.mouse(), None, "not reported without the grab");
+}
+
+/// What ends the hints that are up, before the engine has handled any of it.
+#[derive(Clone, Copy, Debug)]
+enum Ends {
+    Escape,
+    Mouse,
+    /// A label's last key.
+    Label,
+    /// The hotkey, which toggles them off.
+    Hotkey,
+}
+
+/// Hints are up, and `ends` and then the hotkey come before the engine has
+/// handled either.
+fn hotkey_right_after(ends: Ends) -> Rig {
+    let mut rig = rig(3, 0, None);
+    rig.hotkey();
+    let reported = match ends {
+        Ends::Escape => rig.keyboard.press(PhysicalKey::Escape, Modifiers::NONE),
+        Ends::Mouse => rig.keyboard.mouse(),
+        Ends::Label => rig.keyboard.press(PhysicalKey::KeyA, Modifiers::NONE),
+        Ends::Hotkey => rig.keyboard.press(HOTKEY.key, HOTKEY.modifiers),
+    };
+    assert!(reported, "{ends:?}");
+    assert!(rig.keyboard.press(HOTKEY.key, HOTKEY.modifiers));
+    rig
+}
+
+#[test]
+fn a_hotkey_pressed_before_the_last_hints_end_keeps_its_grab() {
+    for ends in [Ends::Escape, Ends::Mouse, Ends::Label, Ends::Hotkey] {
+        let mut rig = hotkey_right_after(ends);
+        let ended = rig.next();
+        assert!(
+            matches!(
+                (ends, ended),
+                (Ends::Escape | Ends::Hotkey, Outcome::Cancelled)
+                    | (Ends::Mouse, Outcome::Mouse)
+                    | (Ends::Label, Outcome::Clicked { .. })
+            ),
+            "{ends:?}: {ended:?}"
+        );
+        assert!(!rig.engine.is_showing(), "{ends:?}");
+        // A label typed at once, before the new hints are up, is theirs and
+        // not the app's.
+        let label = rig.keyboard.press(PhysicalKey::KeyA, Modifiers::NONE);
+        assert!(label, "{ends:?}: the key reached the app");
+
+        assert!(matches!(rig.next(), Outcome::Shown { .. }), "{ends:?}");
+        assert!(rig.keyboard.is_grabbed(), "{ends:?}: hints without a grab");
+        assert!(matches!(rig.next(), Outcome::Clicked { .. }), "{ends:?}");
+        assert!(!rig.keyboard.is_grabbed(), "{ends:?}: the last one's end");
+    }
+}
+
+#[test]
+fn hints_the_app_takes_down_leave_a_waiting_hotkey_its_grab() {
+    let mut rig = rig(3, 0, None);
+    rig.hotkey();
+    assert!(rig.keyboard.press(HOTKEY.key, HOTKEY.modifiers));
+    // Another window came to the front, for one.
+    rig.engine.cancel();
+    assert!(rig.keyboard.is_grabbed());
+    assert!(matches!(rig.next(), Outcome::Shown { .. }));
+    assert!(rig.keyboard.is_grabbed());
+}
+
+#[test]
+fn nothing_to_hint_leaves_a_waiting_hotkey_its_grab() {
+    let mut rig = rig(0, 0, None);
+    assert!(rig.keyboard.press(HOTKEY.key, HOTKEY.modifiers));
+    assert!(rig.keyboard.press(HOTKEY.key, HOTKEY.modifiers));
+    assert_eq!(rig.next(), Outcome::NothingToHint);
+    assert!(rig.keyboard.is_grabbed(), "the second one's");
+    assert_eq!(rig.next(), Outcome::NothingToHint);
+    assert!(!rig.keyboard.is_grabbed());
+}
+
+#[test]
+fn a_grab_let_go_on_purpose_is_not_made_again() {
+    // The main thread hung on an Esc and the hotkey, and the watchdog gave
+    // the keyboard back (D-033, D-073). The user may be typing by now. The
+    // app takes these hints down once it has seen the release.
+    let mut rig = hotkey_right_after(Ends::Escape);
+    rig.keyboard.set_grabbed(false);
+    assert_eq!(rig.next(), Outcome::Cancelled);
+    assert!(!rig.keyboard.is_grabbed());
+    assert!(matches!(rig.next(), Outcome::Shown { .. }));
+    assert!(!rig.keyboard.is_grabbed());
 }
 
 #[test]
@@ -1312,4 +1408,108 @@ fn the_gazed_monitor_is_shown_first() {
     let mut rig = rig(3, 2, Some(LEFT));
     rig.hotkey();
     assert_eq!(rig.shown_on(), [(LEFT, 2), (PRIMARY, 3)]);
+}
+
+/// Element `i` on `monitor`, by how near it is to a cursor on the line
+/// between the two: rightwards on PRIMARY, and leftwards on LEFT.
+fn nearest(monitor: MonitorId, i: usize) -> Element {
+    let step = 2 * i32::try_from(i).unwrap();
+    let x = if monitor == PRIMARY {
+        10 + step
+    } else {
+        2530 - step
+    };
+    let bounds = Rect::new(x, 100, 20, 20);
+    Element {
+        bounds,
+        click_point: bounds.center(),
+        ..button(monitor, 0)
+    }
+}
+
+/// A rig with `alphabet` and the cursor on PRIMARY's left edge, where
+/// accessibility lists the [`nearest`] `primary` and `left` elements,
+/// farthest first.
+fn rig_with_keys(alphabet: &[PhysicalKey], primary: usize, left: usize) -> Rig {
+    let config = Config {
+        alphabet: alphabet.to_vec(),
+        ..Config::default()
+    };
+    let rig = rig_full(0, 0, None, GlobalPoint::new(0.0, 110.0), config);
+    for (monitor, n) in [(PRIMARY, primary), (LEFT, left)] {
+        let elements = (0..n).rev().map(|i| nearest(monitor, i)).collect();
+        rig.engine.parts().a11y.set_elements(monitor, elements);
+    }
+    rig
+}
+
+/// k keys make k^4 labels of up to four keys. With more elements than that,
+/// one or many, the best-ranked have hints: the cursor's monitor before the
+/// other, and on each the nearest to the cursor first.
+#[test]
+fn with_too_few_labels_the_best_ranked_elements_get_them() {
+    use PhysicalKey::{KeyA, KeyD, KeyF, KeyS};
+    let two: &[PhysicalKey] = &[KeyA, KeyS];
+    let four: &[PhysicalKey] = &[KeyA, KeyS, KeyD, KeyF];
+    for (alphabet, primary, left, shown, left_out) in [
+        // As many as there are labels: nothing is left out.
+        (two, 13, 3, (13, 3), 0),
+        (two, 13, 4, (13, 3), 1),
+        (two, 17, 0, (16, 0), 1),
+        (two, 13, 864, (13, 3), 861),
+        (two, 777, 100, (16, 0), 861),
+        (four, 250, 6, (250, 6), 0),
+        (four, 250, 7, (250, 6), 1),
+        (four, 257, 0, (256, 0), 1),
+        (four, 250, 627, (250, 6), 621),
+        (four, 777, 100, (256, 0), 621),
+    ] {
+        let case = format!("{} keys, {primary} and {left}", alphabet.len());
+        let mut rig = rig_with_keys(alphabet, primary, left);
+        let hints = shown.0 + shown.1;
+        assert_eq!(
+            rig.hotkey(),
+            Some(Outcome::Shown {
+                hints,
+                target: PRIMARY
+            }),
+            "{case}"
+        );
+        let stats = rig.engine.last_invoke().unwrap();
+        assert_eq!((stats.hints, stats.left_out), (hints, left_out), "{case}");
+
+        let mut labels = std::collections::HashSet::new();
+        let mut on = std::collections::HashMap::<MonitorId, Vec<Rect>>::new();
+        for call in rig.overlay.calls() {
+            if let OverlayCall::Show { monitor, hints } = call {
+                labels.extend(hints.iter().map(|h| h.label));
+                on.insert(monitor, hints.iter().map(|h| h.target).collect());
+            }
+        }
+        assert_eq!(labels.len(), hints, "{case}");
+        for (monitor, n) in [(PRIMARY, shown.0), (LEFT, shown.1)] {
+            let want: Vec<Rect> = (0..n).map(|i| nearest(monitor, i).bounds).collect();
+            assert_eq!(on.remove(&monitor).unwrap_or_default(), want, "{case}");
+        }
+    }
+}
+
+#[test]
+fn vision_hints_without_a_label_are_not_counted_as_shown() {
+    let mut rig = rig_with_keys(&[PhysicalKey::KeyA, PhysicalKey::KeyS], 10, 0);
+    let gaps = vec![Rect::new(0, 300, 2560, 1000)];
+    rig.engine.parts().a11y.set_known(PRIMARY, Vec::new(), gaps);
+    // Ten boxes, all farther from the cursor than the ten elements, whose
+    // 16 labels leave room for six.
+    rig.engine.set_vision(std::sync::Arc::new(Seen {
+        boxes: (0..10)
+            .map(|i| (PRIMARY, vb(100 + 200 * i, 400, 60, 20, 0.8)))
+            .collect(),
+        ..Seen::default()
+    }));
+
+    assert!(matches!(rig.hotkey(), Some(Outcome::Shown { .. })));
+    let stats = rig.engine.last_invoke().unwrap();
+    assert_eq!((stats.hints, stats.vision_hints), (16, 6));
+    assert_eq!((stats.vision_boxes, stats.left_out), (10, 4));
 }

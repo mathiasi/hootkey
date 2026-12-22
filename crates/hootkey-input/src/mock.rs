@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Recording injector, scriptable keyboard hook and a US QWERTY layout.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use hootkey_core::{GlobalPoint, Modifiers, PhysicalKey, Timestamp};
 
+use crate::grab::Grab;
 use crate::{
     HookEvent, Hotkey, InputError, InputInjector, KeyEvent, KeyboardGrab, KeyboardLayout,
     MouseButton,
@@ -97,7 +97,9 @@ pub struct MockKeyboard {
 
 #[derive(Debug, Default)]
 struct KeyboardState {
-    grabbed: AtomicBool,
+    grab: Grab,
+    /// When the last key or mouse event came.
+    last: Mutex<Timestamp>,
     started: Mutex<Option<(Hotkey, Sender<HookEvent>)>>,
 }
 
@@ -107,7 +109,16 @@ impl MockKeyboard {
     }
 
     pub fn is_grabbed(&self) -> bool {
-        self.shared.grabbed.load(Ordering::Acquire)
+        self.shared.grab.is_on()
+    }
+
+    /// The time now, but later than the last event's. Two events here can come
+    /// within one step of the clock, which no real ones do.
+    fn next_time(&self) -> Timestamp {
+        let last = &self.shared.last;
+        let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
+        *last = Timestamp::now().max(Timestamp(last.0 + 1));
+        *last
     }
 
     /// Simulates a key press. Returns true if the hook swallowed it.
@@ -120,9 +131,9 @@ impl MockKeyboard {
         let Some((hotkey, tx)) = started.as_ref() else {
             return false;
         };
-        let at = Timestamp::now();
+        let at = self.next_time();
         if key == hotkey.key && modifiers == hotkey.modifiers {
-            self.shared.grabbed.store(true, Ordering::Release);
+            self.shared.grab.grab(at);
             // A closed channel means the engine is gone; the press is still ours.
             let _ = tx.send(HookEvent::Hotkey { at });
             return true;
@@ -154,7 +165,7 @@ impl MockKeyboard {
             return false;
         }
         let _ = tx.send(HookEvent::Mouse {
-            at: Timestamp::now(),
+            at: self.next_time(),
         });
         true
     }
@@ -175,7 +186,11 @@ impl KeyboardGrab for MockKeyboard {
     }
 
     fn set_grabbed(&self, grabbed: bool) {
-        self.shared.grabbed.store(grabbed, Ordering::Release);
+        self.shared.grab.set(grabbed);
+    }
+
+    fn end_grab(&self, hotkey: Timestamp) {
+        self.shared.grab.end_up_to(hotkey);
     }
 
     fn stop(&mut self) {
@@ -184,7 +199,7 @@ impl KeyboardGrab for MockKeyboard {
             .started
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
-        self.shared.grabbed.store(false, Ordering::Release);
+        self.shared.grab.end();
     }
 }
 

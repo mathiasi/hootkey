@@ -193,7 +193,8 @@ pub enum GazeStatus {
     /// unsure.
     Tracking,
     /// The camera is unplugged or another app has it, or the calibration
-    /// file can't be read just now; gaze tries again.
+    /// file can't be read just now; gaze tries again. Or the gaze thread
+    /// panicked, and only another one reads the camera again.
     Lost,
 }
 

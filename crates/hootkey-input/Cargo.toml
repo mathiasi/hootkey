@@ -57,5 +57,11 @@ windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# On the main thread, where the Mac's keyboard layout is read and which the
+# test harness doesn't give.
+[[test]]
+name = "main_thread"
+harness = false
+
 [lints]
 workspace = true

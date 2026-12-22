@@ -168,15 +168,16 @@ pub fn menu_bar(
     let names = Names::default();
     let me = i32::try_from(std::process::id()).ok();
     let mut bars = Vec::new();
-    let mut timeouts = 0usize;
+    // The parts there may be that aren't in it. An app that ended has none.
+    let mut failed = 0usize;
     let app = walk::focused_app(&names)
         .filter(|&pid| Some(pid) != me)
         .or(front);
     if let Some(pid) = app {
         match walk::menu_bar(pid, &names) {
-            Ok(bar) => bars.push((Bar::Menus, bar)),
-            Err(WalkError::Timeout) => timeouts += 1,
-            Err(_) => {}
+            Ok(Some(bar)) => bars.push((Bar::Menus, bar)),
+            Ok(None) | Err(WalkError::Gone) => {}
+            Err(_) => failed += 1,
         }
     }
     for pid in desk::processes() {
@@ -185,8 +186,8 @@ pub fn menu_bar(
         }
         match walk::extras_menu_bar(pid, &names) {
             Ok(Some(bar)) => bars.push((Bar::Status, bar)),
-            Ok(None) => {}
-            Err(_) => timeouts += 1,
+            Ok(None) | Err(WalkError::Gone) => {}
+            Err(_) => failed += 1,
         }
     }
     let mut all = Found::default();
@@ -200,11 +201,11 @@ pub fn menu_bar(
                 all.raw.extend(f.raw);
                 all.roles.extend(f.roles);
             }
-            Err(WalkError::Timeout) => timeouts += 1,
-            Err(_) => {}
+            Err(WalkError::Gone) => {}
+            Err(_) => failed += 1,
         }
     }
-    all.truncated |= timeouts > 0;
+    all.truncated |= failed > 0;
     strips
         .iter()
         .map(|strip| {

@@ -16,7 +16,7 @@
 //! Each dot's time starts when the overlay has drawn it; the first's not
 //! before the camera's first frame either, as the camera takes about a
 //! second to give one (D-068). Until then the first dot is up, captioned
-//! "Starting the camera". A frame is a sample of the dot that was on screen
+//! "Starting" and the camera's name. A frame is a sample of the dot that was on screen
 //! when it was read, if that was in the dot's samples' time. So frames read
 //! while the next dot is being drawn, or while a late tick keeps the last
 //! one up, go to no dot.
@@ -48,7 +48,8 @@ pub enum CalibrationEvent {
     },
     /// A frame was read at `at`: the head's pose, or None without a face.
     Frame { at: Timestamp, pose: Option<Pose> },
-    /// The camera can't be read, and why. The thread tries again later.
+    /// The camera can't be read, and why. The thread tries again later,
+    /// unless it panicked.
     Lost(String),
 }
 
@@ -149,6 +150,9 @@ pub struct Flow {
     timing: FlowTiming,
     created: Timestamp,
     camera: Option<String>,
+    /// The camera's name, for the first captions: a pick the user doesn't
+    /// want shows before the dots are looked at.
+    camera_name: Option<String>,
     face_points: FacePoints,
     /// The first frame's time: the samples' times count from here.
     first: Option<Timestamp>,
@@ -205,6 +209,7 @@ impl Flow {
             timing,
             created: now,
             camera: None,
+            camera_name: None,
             face_points: FacePoints::default(),
             first: None,
             shown: Vec::new(),
@@ -264,8 +269,8 @@ impl Flow {
         match e {
             CalibrationEvent::Opened {
                 camera,
+                name,
                 face_points,
-                ..
             } => {
                 // Another camera once frames have come, after a pause the
                 // flow didn't end: its samples and the first's can't be
@@ -278,6 +283,7 @@ impl Flow {
                     return;
                 }
                 self.camera = Some(camera);
+                self.camera_name = Some(name).filter(|n| !n.trim().is_empty());
                 self.face_points = face_points;
                 self.lost = None;
             }
@@ -368,15 +374,17 @@ impl Flow {
                 let why = match &self.lost {
                     Some(why) => format!("the camera didn't start: {why}"),
                     None => format!(
-                        "the camera gave no frame in {} s",
+                        "{} gave no frame in {} s",
+                        self.camera_name.as_deref().unwrap_or("the camera"),
                         self.timing.start.as_secs()
                     ),
                 };
                 return self.fail(why);
             }
-            let caption = match &self.lost {
-                Some(why) => format!("Waiting for the camera: {why}\nEsc cancels"),
-                None => "Starting the camera\nEsc cancels".to_owned(),
+            let caption = match (&self.lost, &self.camera_name) {
+                (Some(why), _) => format!("Waiting for the camera: {why}\nEsc cancels"),
+                (None, Some(name)) => format!("Starting {name}\nEsc cancels"),
+                (None, None) => "Starting the camera\nEsc cancels".to_owned(),
             };
             return self.dot_view(0, caption);
         };
@@ -413,7 +421,17 @@ impl Flow {
         } else {
             "Look at the dot"
         };
-        let caption = format!("{first_line}\n{} of {} · Esc cancels", i + 1, self.dots());
+        // The camera's name stays through the first dot: it takes only about
+        // a second to start.
+        let camera = match &self.camera_name {
+            Some(name) if i == 0 => format!(" · {name}"),
+            _ => String::new(),
+        };
+        let caption = format!(
+            "{first_line}\n{} of {}{camera} · Esc cancels",
+            i + 1,
+            self.dots()
+        );
         self.dot_view(i, caption)
     }
 
@@ -796,14 +814,36 @@ mod tests {
             "{v:?}"
         );
         assert_eq!(dot(&v).0, MonitorId(1), "the first dot meanwhile");
-        // The camera opens at last; the dots' times start at its first frame.
+        // The camera opens at last, and is named until the second dot; the
+        // dots' times start at its first frame.
         f.event(opened());
+        let v = tick(&mut f, 3500).view;
+        assert_eq!(caption(&v), "Starting C920\nEsc cancels");
         f.event(frame(4000, Some(25.0)));
         let v = tick(&mut f, 4100).view;
-        assert!(caption(&v).starts_with("Look at each dot until it moves"));
-        assert!(caption(&v).contains("1 of 9"));
+        assert_eq!(
+            caption(&v),
+            "Look at each dot until it moves\n1 of 9 · C920 · Esc cancels"
+        );
         feed(&mut f, 4200, 7000, 25.0);
-        assert!(caption(&tick(&mut f, 7100).view).contains("2 of 9"));
+        assert_eq!(
+            caption(&tick(&mut f, 7100).view),
+            "Look at the dot\n2 of 9 · Esc cancels"
+        );
+    }
+
+    #[test]
+    fn a_camera_without_a_name_is_the_camera() {
+        let mut f = flow();
+        f.event(CalibrationEvent::Opened {
+            camera: "cam".into(),
+            name: " ".into(),
+            face_points: FacePoints::default(),
+        });
+        let v = tick(&mut f, 500).view;
+        assert_eq!(caption(&v), "Starting the camera\nEsc cancels");
+        f.event(frame(600, Some(25.0)));
+        assert!(caption(&tick(&mut f, 700).view).ends_with("1 of 9 · Esc cancels"));
     }
 
     #[test]
@@ -824,7 +864,7 @@ mod tests {
 
     #[test]
     fn a_first_frame_goes_by_when_it_was_read() {
-        let late = View::Failed("the camera gave no frame in 10 s".into());
+        let late = View::Failed("C920 gave no frame in 10 s".into());
         let mut f = flow();
         f.event(opened());
         f.event(frame(10_001, Some(25.0)));

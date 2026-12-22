@@ -2,10 +2,11 @@
 //! PC scan codes (set 1) ↔ [`PhysicalKey`].
 //!
 //! A scan code names a key position, whatever the layout prints on it. This
-//! is what Windows' low-level keyboard hook reports, and Linux evdev codes
-//! are the same numbers for these keys. Extended keys (the second Ctrl and
-//! Alt, the Windows keys, the arrows, numpad Enter, ...) carry [`EXTENDED`],
-//! as `MapVirtualKeyEx` expects.
+//! is what Windows' low-level keyboard hook reports, except for right Shift
+//! ([`from_hook`]), and Linux evdev codes are the same numbers for these
+//! keys. Extended keys (the second Ctrl and Alt, the Windows keys, the
+//! arrows, numpad Enter, ...) carry [`EXTENDED`], as `MapVirtualKeyEx`
+//! expects.
 
 use hootkey_core::PhysicalKey;
 
@@ -129,6 +130,22 @@ pub enum ModifierKey {
     RightMeta,
 }
 
+/// The scan code used here for one from Windows' keyboard hook, where
+/// [`EXTENDED`] stands for the hook's extended flag.
+///
+/// The flag means an E0 prefix, except on two keys that Windows' layouts mark
+/// extended without one: right Shift, a plain 0x36, and Num Lock, a plain
+/// 0x45 (216 of Windows 11's 217 layout files, checked 2026-12-22). Only right
+/// Shift is converted, as nothing here knows Num Lock by its scan code. None
+/// of the layouts has a key at E0 36.
+pub fn from_hook(scan: u32) -> u32 {
+    const MARKED_RIGHT_SHIFT: u32 = EXTENDED | 0x36;
+    match scan {
+        MARKED_RIGHT_SHIFT => 0x36,
+        _ => scan,
+    }
+}
+
 pub fn modifier(scan: u32) -> Option<ModifierKey> {
     use ModifierKey::*;
     Some(match scan {
@@ -146,6 +163,7 @@ pub fn modifier(scan: u32) -> Option<ModifierKey> {
 
 #[cfg(test)]
 mod tests {
+    use super::ModifierKey::RightShift;
     use super::*;
     use hootkey_core::{DEFAULT_ALPHABET, PhysicalKey};
 
@@ -193,5 +211,16 @@ mod tests {
         assert_eq!(modifier(EXTENDED | 0x1D), Some(ModifierKey::RightCtrl));
         assert_eq!(modifier(EXTENDED | 0x38), Some(ModifierKey::RightAlt));
         assert_eq!(modifier(0x1E), None);
+    }
+
+    #[test]
+    fn only_right_shift_loses_the_hooks_extended_flag() {
+        assert_eq!(from_hook(EXTENDED | 0x36), 0x36);
+        assert_eq!(modifier(from_hook(EXTENDED | 0x36)), Some(RightShift));
+        for scan in (0..=0xFF).chain(EXTENDED..=EXTENDED | 0xFF) {
+            if scan != EXTENDED | 0x36 {
+                assert_eq!(from_hook(scan), scan, "{scan:#x}");
+            }
+        }
     }
 }

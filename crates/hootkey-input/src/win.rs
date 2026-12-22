@@ -33,19 +33,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS,
     KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAP_VIRTUAL_KEY_TYPE, MAPVK_VK_TO_VSC_EX,
     MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW, SendInput, ToUnicodeEx, VIRTUAL_KEY, VK_LCONTROL,
-    VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    VK_LMENU, VK_LSHIFT, VK_LWIN, VK_PACKET, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, FKF_FILTERKEYSON, GetForegroundWindow, GetMessageW,
-    GetWindowThreadProcessId, HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP, MSG,
-    MSLLHOOKSTRUCT, PostThreadMessageW, SPI_GETFILTERKEYS, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SetWindowsHookExW, SystemParametersInfoW, TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL,
-    WINDOWS_HOOK_ID, WM_APP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
-    WM_QUIT, WM_RBUTTONDOWN, WM_XBUTTONDOWN,
+    GetSystemMetrics, GetWindowThreadProcessId, HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP,
+    MSG, MSLLHOOKSTRUCT, PostThreadMessageW, SM_SWAPBUTTON, SPI_GETFILTERKEYS,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetWindowsHookExW, SystemParametersInfoW,
+    TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOWS_HOOK_ID, WM_APP, WM_LBUTTONDOWN,
+    WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_XBUTTONDOWN,
 };
 use windows::core::{Owned, PCWSTR};
 
-use crate::grab::{Decision, GrabState, RawKey};
+use crate::grab::{Decision, Grab, GrabState, RawKey};
 use crate::scancode::{self, EXTENDED, ModifierKey};
 use crate::{
     HookEvent, Hotkey, InputError, InputInjector, KeyboardGrab, KeyboardLayout, MouseButton,
@@ -88,7 +88,7 @@ static MOUSE_PANICKED: AtomicBool = AtomicBool::new(false);
 /// nothing but run the hook: Windows silently removes a low-level hook whose
 /// callback is too slow.
 pub struct WinKeyboard {
-    grabbed: Arc<AtomicBool>,
+    grab: Arc<Grab>,
     waker: Option<Waker>,
     thread: Option<(u32, JoinHandle<()>)>,
 }
@@ -96,7 +96,7 @@ pub struct WinKeyboard {
 impl std::fmt::Debug for WinKeyboard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WinKeyboard")
-            .field("grabbed", &self.grabbed.load(Ordering::Acquire))
+            .field("grabbed", &self.grab.is_on())
             .field("running", &self.thread.is_some())
             .finish()
     }
@@ -111,7 +111,7 @@ impl Default for WinKeyboard {
 impl WinKeyboard {
     pub fn new() -> Self {
         Self {
-            grabbed: Arc::new(AtomicBool::new(false)),
+            grab: Arc::default(),
             waker: None,
             thread: None,
         }
@@ -134,7 +134,7 @@ impl WinKeyboard {
 
     /// Whether the keyboard is grabbed now.
     pub fn is_grabbed(&self) -> bool {
-        self.grabbed.load(Ordering::Acquire)
+        self.grab.is_on()
     }
 
     /// For another thread to end the grab, as the app's watchdog does when
@@ -142,7 +142,7 @@ impl WinKeyboard {
     /// [`KeyboardGrab::start`], so that it can reach the hook's thread.
     pub fn grab_release(&self) -> GrabRelease {
         GrabRelease {
-            grabbed: self.grabbed.clone(),
+            grab: self.grab.clone(),
             hook: self.thread.as_ref().map(|(tid, _)| *tid),
         }
     }
@@ -157,18 +157,18 @@ impl WinKeyboard {
 /// thread may get its id.
 #[derive(Clone, Debug)]
 pub struct GrabRelease {
-    grabbed: Arc<AtomicBool>,
+    grab: Arc<Grab>,
     /// The hook's thread, if it was started.
     hook: Option<u32>,
 }
 
 impl GrabRelease {
     pub fn is_grabbed(&self) -> bool {
-        self.grabbed.load(Ordering::Acquire)
+        self.grab.is_on()
     }
 
     pub fn release(&self) {
-        self.grabbed.store(false, Ordering::Release);
+        self.grab.end();
         if let Some(tid) = self.hook {
             post(tid, MOUSE_OFF);
         }
@@ -182,7 +182,7 @@ impl KeyboardGrab for WinKeyboard {
             return Err(InputError::AlreadyStarted);
         }
         *hook = Some(HookContext {
-            state: GrabState::new(hotkey, self.grabbed.clone()),
+            state: GrabState::new(hotkey, self.grab.clone()),
             events,
             waker: self.waker.clone(),
         });
@@ -227,9 +227,18 @@ impl KeyboardGrab for WinKeyboard {
     }
 
     fn set_grabbed(&self, grabbed: bool) {
-        self.grabbed.store(grabbed, Ordering::Release);
+        self.grab.set(grabbed);
         if let Some((tid, _)) = &self.thread {
             post(*tid, if grabbed { MOUSE_ON } else { MOUSE_OFF });
+        }
+    }
+
+    fn end_grab(&self, hotkey: Timestamp) {
+        // A later hotkey's grab keeps the mouse hook too.
+        if self.grab.end_up_to(hotkey)
+            && let Some((tid, _)) = &self.thread
+        {
+            post(*tid, MOUSE_OFF);
         }
     }
 
@@ -242,7 +251,7 @@ impl KeyboardGrab for WinKeyboard {
             // instance's, as when `start` refused this one.
             clear_hook();
         }
-        self.grabbed.store(false, Ordering::Release);
+        self.grab.end();
     }
 }
 
@@ -410,9 +419,18 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
-/// True if the event is swallowed.
-fn handle(k: &KBDLLHOOKSTRUCT) -> bool {
-    let at = Timestamp::now();
+/// What the hook does with a key event that isn't Hootkey's own.
+///
+/// Text that another program sends as Unicode (`KEYEVENTF_UNICODE`), as text
+/// expanders do, comes as `VK_PACKET`, with a character where a key has its
+/// scan code: a ":" would be Caps Lock. It isn't a key, so it goes on to the
+/// app, also while hints are up. Swallowing it would lose it, which is why
+/// D-064 lets clicks through too. It can change what is under the hints, but
+/// D-064 accepts that within a window, and checks the window before a click.
+fn decide(state: &mut GrabState, k: &KBDLLHOOKSTRUCT, at: Timestamp) -> Decision {
+    if k.vkCode == u32::from(VK_PACKET.0) {
+        return Decision::Pass;
+    }
     let mut scan = k.scanCode & 0xFF;
     if scan == 0 {
         // Injected keys sent by virtual key alone carry no scan code.
@@ -420,13 +438,19 @@ fn handle(k: &KBDLLHOOKSTRUCT) -> bool {
     } else if k.flags.contains(LLKHF_EXTENDED) {
         scan |= EXTENDED;
     }
+    let scan = scancode::from_hook(scan);
     let down = !k.flags.contains(LLKHF_UP);
+    state.on_key(RawKey { scan, down, at }, is_down)
+}
 
+/// True if the event is swallowed.
+fn handle(k: &KBDLLHOOKSTRUCT) -> bool {
+    let at = Timestamp::now();
     let mut hook = HOOK.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(ctx) = hook.as_mut() else {
         return false;
     };
-    let decision = ctx.state.on_key(RawKey { scan, down, at }, is_down);
+    let decision = decide(&mut ctx.state, k, at);
     if let Decision::Swallow(Some(event)) = decision {
         if matches!(event, HookEvent::Hotkey { .. }) {
             // The hotkey grabbed the keyboard: the mouse hook goes in once
@@ -619,6 +643,23 @@ fn input_error<E: std::fmt::Display>(e: E) -> InputError {
     InputError::Os(e.to_string())
 }
 
+/// Whether the left and right buttons are swapped in Windows' settings now.
+fn buttons_swapped() -> bool {
+    // SAFETY: plain query.
+    unsafe { GetSystemMetrics(SM_SWAPBUTTON) != 0 }
+}
+
+/// The button to send for `button`. Windows takes an injected left or right
+/// button for the one on the mouse, and swaps it if the two are `swapped`, so
+/// the other one is sent then.
+fn button_to_send(button: MouseButton, swapped: bool) -> Button {
+    match (button, swapped) {
+        (MouseButton::Left, false) | (MouseButton::Right, true) => Button::Left,
+        (MouseButton::Right, false) | (MouseButton::Left, true) => Button::Right,
+        (MouseButton::Middle, _) => Button::Middle,
+    }
+}
+
 impl WinInjector {
     pub fn new() -> Result<Self, InputError> {
         let settings = Settings {
@@ -644,11 +685,8 @@ impl InputInjector for WinInjector {
     }
 
     fn click(&mut self, button: MouseButton, count: u8) -> Result<(), InputError> {
-        let button = match button {
-            MouseButton::Left => Button::Left,
-            MouseButton::Right => Button::Right,
-            MouseButton::Middle => Button::Middle,
-        };
+        // Asked at each click: the setting can change while Hootkey runs.
+        let button = button_to_send(button, buttons_swapped());
         for _ in 0..count {
             self.enigo
                 .button(button, Direction::Click)
@@ -663,17 +701,20 @@ mod tests {
     use std::sync::MutexGuard;
     use std::sync::mpsc::Receiver;
 
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CAPITAL, VK_D, VK_F13};
     use windows::Win32::UI::WindowsAndMessaging::{
-        KBDLLHOOKSTRUCT_FLAGS, PM_REMOVE, PeekMessageW, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP,
-        WM_XBUTTONUP,
+        KBDLLHOOKSTRUCT_FLAGS, LLKHF_INJECTED, PM_REMOVE, PeekMessageW, WM_LBUTTONUP, WM_MOUSEMOVE,
+        WM_RBUTTONUP, WM_XBUTTONUP,
     };
+
+    use hootkey_core::Modifiers;
 
     use super::*;
 
     #[test]
     fn injected_function_keys_map_to_the_tables_scan_codes() {
         // Macro tools often send F13 to F24 by virtual key alone, with no
-        // scan code: `handle` asks Windows for it, and it must be the
+        // scan code: `decide` asks Windows for it, and it must be the
         // table's, or the hotkey wouldn't match.
         use PhysicalKey::*;
         let keys = [F13, F14, F15, F16, F17, F18, F19, F20, F21, F22, F23, F24];
@@ -681,6 +722,95 @@ mod tests {
             let scan = map_key(vk, MAPVK_VK_TO_VSC_EX, None);
             assert_eq!(scancode::to_physical(scan), key, "VK {vk:#x}");
         }
+    }
+
+    /// A key event as the hook gets it.
+    fn event(vk: VIRTUAL_KEY, scan: u32, down: bool) -> KBDLLHOOKSTRUCT {
+        KBDLLHOOKSTRUCT {
+            vkCode: u32::from(vk.0),
+            scanCode: scan,
+            flags: if down {
+                KBDLLHOOKSTRUCT_FLAGS(0)
+            } else {
+                LLKHF_UP
+            },
+            ..KBDLLHOOKSTRUCT::default()
+        }
+    }
+
+    /// Text another program sends with `KEYEVENTF_UNICODE`: each character
+    /// down and up, with the character where a key has its scan code.
+    fn text(text: &str) -> Vec<KBDLLHOOKSTRUCT> {
+        let sent = |unit, down| {
+            let mut k = event(VK_PACKET, u32::from(unit), down);
+            k.flags |= LLKHF_INJECTED;
+            k
+        };
+        text.encode_utf16()
+            .flat_map(|unit| [sent(unit, true), sent(unit, false)])
+            .collect()
+    }
+
+    /// Read as scan codes, ":" is Caps Lock and a space is D. "ĺ" is U+013A,
+    /// whose low byte is Caps Lock too.
+    const TEXT: &str = "12:30 to  xĺ!";
+
+    #[test]
+    fn another_programs_text_is_never_the_hotkey() {
+        let mut state = GrabState::new(Hotkey::CAPS_LOCK, Arc::default());
+        for k in text(TEXT) {
+            let decision = decide(&mut state, &k, Timestamp(0));
+            assert_eq!(decision, Decision::Pass, "{k:?}");
+            assert!(!state.is_grabbed(), "{k:?}");
+        }
+    }
+
+    #[test]
+    fn another_programs_text_reaches_the_app_while_hints_are_up() {
+        const CAPS: u32 = 0x3A;
+        const D: u32 = 0x20;
+        let grab = Arc::new(Grab::default());
+        let mut state = GrabState::new(Hotkey::CAPS_LOCK, grab.clone());
+        let mut press = |k: &KBDLLHOOKSTRUCT| decide(&mut state, k, Timestamp(0));
+
+        let hotkey = press(&event(VK_CAPITAL, CAPS, true));
+        assert_eq!(
+            hotkey,
+            Decision::Swallow(Some(HookEvent::Hotkey { at: Timestamp(0) }))
+        );
+        for k in text(TEXT) {
+            assert_eq!(press(&k), Decision::Pass, "{k:?}");
+        }
+        // Keys are still Hootkey's.
+        let label = press(&event(VK_D, D, true));
+        assert!(
+            matches!(label, Decision::Swallow(Some(HookEvent::Key(k)))
+                if k.key == PhysicalKey::KeyD),
+            "{label:?}"
+        );
+        // The hints go with both keys still held: a ":" or a space is
+        // neither's repeat or key-up, which are still to come.
+        grab.end();
+        for k in text(TEXT) {
+            assert_eq!(press(&k), Decision::Pass, "{k:?}");
+        }
+        for up in [event(VK_CAPITAL, CAPS, false), event(VK_D, D, false)] {
+            assert_eq!(press(&up), Decision::Swallow(None), "{up:?}");
+        }
+    }
+
+    #[test]
+    fn a_key_sent_by_virtual_key_alone_is_still_the_hotkey() {
+        let hotkey = Hotkey {
+            modifiers: Modifiers::NONE,
+            key: PhysicalKey::F13,
+        };
+        let mut state = GrabState::new(hotkey, Arc::default());
+        let decision = decide(&mut state, &event(VK_F13, 0, true), Timestamp(0));
+        assert_eq!(
+            decision,
+            Decision::Swallow(Some(HookEvent::Hotkey { at: Timestamp(0) }))
+        );
     }
 
     #[test]
@@ -692,6 +822,44 @@ mod tests {
         release.release();
         assert!(!keyboard.is_grabbed());
         assert!(!release.is_grabbed());
+    }
+
+    /// What this thread was asked to do with the mouse hook since the last
+    /// time, oldest first.
+    fn asked_of_this_thread() -> Vec<u32> {
+        let mut msg = MSG::default();
+        let mut asked = Vec::new();
+        // SAFETY: a valid out-pointer; only this thread's own messages.
+        while unsafe { PeekMessageW(&mut msg, None, MOUSE_ON, MOUSE_OFF, PM_REMOVE) }.as_bool() {
+            asked.push(msg.message);
+        }
+        asked
+    }
+
+    /// No hook is installed: this thread stands in for the hook's, to see
+    /// what it is asked.
+    #[test]
+    fn the_mouse_hook_stays_for_a_later_hotkeys_grab() {
+        // The first look gives this thread its message queue.
+        assert!(asked_of_this_thread().is_empty());
+        let mut keyboard = WinKeyboard::new();
+        keyboard.thread = Some((thread_id(), thread::spawn(|| {})));
+        let (first, second) = (Timestamp(5), Timestamp(7));
+
+        // As the hook does at each hotkey, before the engine hears of it.
+        keyboard.grab.grab(first);
+        keyboard.grab.grab(second);
+        keyboard.end_grab(first);
+        assert!(keyboard.is_grabbed());
+        let asked = asked_of_this_thread();
+        assert!(asked.is_empty(), "the mouse hook has to stay: {asked:?}");
+
+        keyboard.end_grab(second);
+        assert!(!keyboard.is_grabbed());
+        assert_eq!(asked_of_this_thread(), [MOUSE_OFF]);
+
+        // Without a thread, its end leaves `HOOK`, another test's, alone.
+        keyboard.thread = None;
     }
 
     #[test]
@@ -716,7 +884,7 @@ mod tests {
     /// tests call the callbacks themselves, with events of their own.
     struct TestHook {
         _alone: MutexGuard<'static, ()>,
-        grabbed: Arc<AtomicBool>,
+        grab: Arc<Grab>,
         /// While it is on, the waker panics, as code in a callback might.
         panics: Arc<AtomicBool>,
         reported: Receiver<HookEvent>,
@@ -725,16 +893,16 @@ mod tests {
     impl TestHook {
         fn new() -> Self {
             let alone = HOOK_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
-            let grabbed = Arc::new(AtomicBool::new(false));
+            let grab = Arc::new(Grab::default());
             let panics = Arc::new(AtomicBool::new(false));
             let hotkey = Hotkey {
-                modifiers: hootkey_core::Modifiers::NONE,
+                modifiers: Modifiers::NONE,
                 key: PhysicalKey::Space,
             };
             let (events, reported) = channel();
             let on = panics.clone();
             *HOOK.lock().unwrap() = Some(HookContext {
-                state: GrabState::new(hotkey, grabbed.clone()),
+                state: GrabState::new(hotkey, grab.clone()),
                 events,
                 waker: Some(Arc::new(move || {
                     assert!(!on.load(Ordering::Relaxed), "forced by a test");
@@ -744,17 +912,17 @@ mod tests {
                 flag.store(false, Ordering::Relaxed);
             }
             // Gives this thread the message queue that the hook's has.
-            asked_for_mouse();
+            asked_of_this_thread();
             Self {
                 _alone: alone,
-                grabbed,
+                grab,
                 panics,
                 reported,
             }
         }
 
         fn is_grabbed(&self) -> bool {
-            self.grabbed.load(Ordering::Acquire)
+            self.grab.is_on()
         }
 
         /// Which hooks' callbacks have panicked: the keyboard's, the mouse's.
@@ -775,15 +943,7 @@ mod tests {
         /// Calls the keyboard hook's callback, as Windows would. True if it
         /// passes the event on.
         fn passes(&self, scan: u32, down: bool) -> bool {
-            let k = KBDLLHOOKSTRUCT {
-                scanCode: scan,
-                flags: if down {
-                    KBDLLHOOKSTRUCT_FLAGS(0)
-                } else {
-                    LLKHF_UP
-                },
-                ..KBDLLHOOKSTRUCT::default()
-            };
+            let k = event(VIRTUAL_KEY(0), scan, down);
             // SAFETY: `k` is what the callback expects, and outlives the call.
             let out = unsafe { hook_proc(0, WPARAM(0), LPARAM(&raw const k as isize)) };
             out != LRESULT(1)
@@ -807,18 +967,6 @@ mod tests {
         }
     }
 
-    /// What this thread was asked to do with the mouse hook since the last
-    /// time, oldest first.
-    fn asked_for_mouse() -> Vec<u32> {
-        let mut msg = MSG::default();
-        let mut asked = Vec::new();
-        // SAFETY: a valid out-pointer; only this thread's own messages.
-        while unsafe { PeekMessageW(&mut msg, None, MOUSE_ON, MOUSE_OFF, PM_REMOVE) }.as_bool() {
-            asked.push(msg.message);
-        }
-        asked
-    }
-
     const SPACE: u32 = 0x39;
     const A: u32 = 0x1E;
 
@@ -830,14 +978,14 @@ mod tests {
         assert!(!hook.passes(A, true), "a label's key");
         assert!(!hook.passes(A, false));
         assert!(hook.is_grabbed());
-        assert_eq!(asked_for_mouse(), [MOUSE_ON]);
+        assert_eq!(asked_of_this_thread(), [MOUSE_ON]);
         assert_eq!(hook.reported().len(), 2);
         assert_eq!(hook.panicked(), (false, false));
 
         hook.panics(true);
         assert!(hook.passes(A, true), "the key it panicked on");
         assert!(!hook.is_grabbed());
-        assert_eq!(asked_for_mouse(), [MOUSE_OFF]);
+        assert_eq!(asked_of_this_thread(), [MOUSE_OFF]);
         assert_eq!(hook.panicked(), (true, false));
         // The rest of that key, and the next ones, reach the app too.
         assert!(hook.passes(A, false));
@@ -852,7 +1000,7 @@ mod tests {
         let next = hook.reported();
         assert!(matches!(next[..], [HookEvent::Hotkey { .. }]), "{next:?}");
         assert!(hook.is_grabbed());
-        assert_eq!(asked_for_mouse(), [MOUSE_ON]);
+        assert_eq!(asked_of_this_thread(), [MOUSE_ON]);
     }
 
     #[test]
@@ -862,7 +1010,7 @@ mod tests {
         assert!(hook.passes(SPACE, true));
         assert!(!hook.is_grabbed());
         // The hook that was asked for is asked to come out again, after it.
-        assert_eq!(asked_for_mouse(), [MOUSE_ON, MOUSE_OFF]);
+        assert_eq!(asked_of_this_thread(), [MOUSE_ON, MOUSE_OFF]);
         assert!(hook.passes(SPACE, false), "its key-up");
         // Reported before the waker panicked, and left for the app to read.
         let left = hook.reported();
@@ -873,7 +1021,7 @@ mod tests {
     fn a_panic_in_the_mouse_hook_passes_the_click_on_and_ends_the_grab() {
         let hook = TestHook::new();
         assert!(!hook.passes(SPACE, true) && !hook.passes(SPACE, false));
-        asked_for_mouse();
+        asked_of_this_thread();
         hook.reported();
 
         // It gets every move, so one that panicked at each would write each
@@ -881,7 +1029,7 @@ mod tests {
         hook.panics(true);
         assert!(hook.mouse_passes(WM_LBUTTONDOWN));
         assert!(!hook.is_grabbed());
-        assert_eq!(asked_for_mouse(), [MOUSE_OFF]);
+        assert_eq!(asked_of_this_thread(), [MOUSE_OFF]);
         assert_eq!(hook.panicked(), (false, true));
         assert!(hook.passes(A, true) && hook.passes(A, false));
         let left = hook.reported();
@@ -900,6 +1048,73 @@ mod tests {
         assert!(hook.is_grabbed());
     }
 
+    /// Through `handle`, with a `HOOK` of the test's own. No hook is
+    /// installed, and nothing is injected.
+    #[test]
+    fn every_modifier_counts_on_a_labels_key_as_the_hook_reports_it() {
+        use hootkey_core::Modifiers;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CAPITAL, VK_D};
+
+        let press = |vk: VIRTUAL_KEY, scan: u32, extended: bool| {
+            let mut k = KBDLLHOOKSTRUCT {
+                vkCode: u32::from(vk.0),
+                scanCode: scan,
+                ..KBDLLHOOKSTRUCT::default()
+            };
+            if extended {
+                k.flags |= LLKHF_EXTENDED;
+            }
+            k
+        };
+        let held = |ctrl, alt, shift, meta| Modifiers {
+            ctrl,
+            alt,
+            shift,
+            meta,
+        };
+        let ctrl = held(true, false, false, false);
+        let alt = held(false, true, false, false);
+        let shift = held(false, false, true, false);
+        let meta = held(false, false, false, true);
+
+        let _alone = HOOK_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
+        // Each one's scan code, and whether Windows' layouts mark it extended.
+        for (vk, scan, extended, modifiers) in [
+            (VK_LCONTROL, 0x1D, false, ctrl),
+            (VK_RCONTROL, 0x1D, true, ctrl),
+            (VK_LSHIFT, 0x2A, false, shift),
+            (VK_RSHIFT, 0x36, true, shift),
+            (VK_LMENU, 0x38, false, alt),
+            (VK_RMENU, 0x38, true, alt),
+            (VK_LWIN, 0x5B, true, meta),
+            (VK_RWIN, 0x5C, true, meta),
+        ] {
+            // From a keyboard, then injected by virtual key alone.
+            for scan in [scan, 0] {
+                let (events, reported) = channel();
+                *HOOK.lock().unwrap() = Some(HookContext {
+                    state: GrabState::new(Hotkey::CAPS_LOCK, Arc::default()),
+                    events,
+                    waker: None,
+                });
+                for k in [
+                    press(VK_CAPITAL, 0x3A, false),
+                    press(vk, scan, extended),
+                    press(VK_D, 0x20, false),
+                ] {
+                    assert!(handle(&k), "{vk:?}, scan {scan:#x}: {k:?} got through");
+                }
+                clear_hook();
+                let label = reported.try_iter().last();
+                assert!(
+                    matches!(label, Some(HookEvent::Key(k))
+                        if k.key == PhysicalKey::KeyD && k.modifiers == modifiers),
+                    "{vk:?}, scan {scan:#x}: {label:?}"
+                );
+            }
+        }
+    }
+
     /// No hook is installed: the first keyboard is set up as `start` leaves
     /// it, with a thread that has nothing to do, so no key is ever held up.
     #[test]
@@ -908,9 +1123,9 @@ mod tests {
         let (events, _rx) = channel();
         let mut running = WinKeyboard::new();
         running.thread = Some((0, thread::spawn(|| {})));
-        running.grabbed.store(true, Ordering::Release);
+        running.grab.grab(Timestamp::now());
         *HOOK.lock().unwrap() = Some(HookContext {
-            state: GrabState::new(Hotkey::DEFAULT, running.grabbed.clone()),
+            state: GrabState::new(Hotkey::DEFAULT, running.grab.clone()),
             events: events.clone(),
             waker: None,
         });
@@ -929,6 +1144,24 @@ mod tests {
         // Its own stop does clear it, so that another can start.
         running.stop();
         assert!(HOOK.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn swapped_buttons_send_the_other_of_left_and_right() {
+        for (button, swapped, sent) in [
+            (MouseButton::Left, false, Button::Left),
+            (MouseButton::Right, false, Button::Right),
+            (MouseButton::Middle, false, Button::Middle),
+            (MouseButton::Left, true, Button::Right),
+            (MouseButton::Right, true, Button::Left),
+            (MouseButton::Middle, true, Button::Middle),
+        ] {
+            assert_eq!(
+                button_to_send(button, swapped),
+                sent,
+                "{button:?}, swapped: {swapped}"
+            );
+        }
     }
 
     #[test]

@@ -9,7 +9,8 @@
 //!   without any.
 //! - A listener thread holds one `AXObserver` per app and tells the worker
 //!   which app sent what. A notification names an element, not its window,
-//!   so it schedules all of that app's visible windows.
+//!   so it schedules all of that app's visible windows. An app that can't
+//!   be watched yet is tried again ([`crate::watch`]).
 //! - Open menus, the menu bar (the front app's menu titles, and the status
 //!   items, inside the groups MenuBarAgent puts Apple's in) and the Dock
 //!   are walked too.
@@ -44,10 +45,11 @@ use crate::compose::{Composition, MonitorArea, WindowNow, WindowSnapshot, compos
 use crate::geom::ScreenRect;
 use crate::schedule::{Policy, Reason};
 use crate::visibility::visible_pieces;
+use crate::watch::{Try, Watched};
 use crate::{A11yError, A11yEvent, A11ySnapshot, AccessibilityProvider, Unavailable, Under};
 use desk::{Listed, Listing, NORMAL_LAYER, OVERVIEW_LAYER};
 pub use desk::{What, process_cycles, screen_locked, seconds_since_input};
-use observe::{Listener, Notice};
+use observe::{Listener, Notice, Scope};
 pub use walk::{Bar, Limits, STATUS_DEPTH, Visit, Woke};
 
 /// Whether this process may use accessibility.
@@ -144,8 +146,8 @@ pub enum WalkOutcome {
     NotFound,
     /// Its element went while it was walked.
     Gone,
-    /// It moved or changed size while it was being walked; it is listed
-    /// and walked again.
+    /// It moved while it was being walked, or since it was listed; it is
+    /// listed again, and walked once it stands still.
     Moved,
     /// A menu opened, so the walk stopped for it. The window keeps its
     /// snapshot and is walked again.
@@ -319,7 +321,7 @@ pub fn menu_bar_walks(depths: &[usize], rounds: usize) -> Vec<MenuBarWalks> {
             let t = Instant::now();
             let mut bars = Vec::new();
             let front = walk::focused_app(&names).filter(|&pid| Some(pid) != me);
-            if let Some(bar) = front.and_then(|pid| walk::menu_bar(pid, &names).ok()) {
+            if let Some(bar) = front.and_then(|pid| walk::menu_bar(pid, &names).ok()?) {
                 bars.push((None, walk::Bar::Menus.depth(), bar));
             }
             for &pid in &owners {
@@ -388,7 +390,7 @@ pub fn menu_windows() -> Vec<(u32, ScreenRect)> {
 pub fn drill_targets() -> DrillTargets {
     let names = walk::Names::default();
     let titles = walk::focused_app(&names)
-        .and_then(|pid| walk::menu_bar(pid, &names).ok())
+        .and_then(|pid| walk::menu_bar(pid, &names).ok()?)
         .map(|bar| walk::children_frames(&bar, &names))
         .unwrap_or_default();
     let me = i32::try_from(std::process::id()).ok();
@@ -495,6 +497,8 @@ pub(crate) enum Target {
 
 enum Msg {
     Notice(Notice),
+    /// How the listener's try at watching an app went.
+    Watched(Try<Scope>, Watched),
     Invalidate(Option<MonitorId>),
     /// List the windows again.
     Relist,

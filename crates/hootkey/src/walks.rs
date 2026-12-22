@@ -19,11 +19,7 @@ pub enum Walk {
         /// It found something new, moved or gone.
         changed: bool,
     },
-    /// Stopped, to start again.
-    #[cfg_attr(
-        windows,
-        allow(dead_code, reason = "Windows' walks aren't stopped for another")
-    )]
+    /// Stopped for a menu, or its window moved meanwhile: walked again.
     Again,
     /// Timed out, failed, or found no window.
     GaveUp,
