@@ -26,6 +26,17 @@ updates:
   - package-ecosystem: cargo
     directories:
       - /spikes/*
+      # One level deeper, which * doesn't reach.
+      - /spikes/learned-detector/speed
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+    commit-message:
+      prefix: chore
+      include: scope
+
+  - package-ecosystem: uv
+    directory: /spikes/learned-detector
     schedule:
       interval: weekly
     open-pull-requests-limit: 0

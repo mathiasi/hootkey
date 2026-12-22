@@ -115,9 +115,9 @@ pub fn gaps(path: &Path, px: &Bgra, g: &Gaps) -> Result<(), String> {
 }
 
 /// The hints the merge keeps, beside their picture, for a look by eye:
-/// positions, the rule that made each and its window's executable. No
-/// pixels and no text.
-pub fn hints(path: &Path, ds: &Dataset, r: &ImageResult) -> Result<(), String> {
+/// positions, its window's executable and, for the classical detector's, the
+/// rule that made each. No pixels and no text.
+pub fn hints(path: &Path, ds: &Dataset, r: &ImageResult, classical: bool) -> Result<(), String> {
     let list: Vec<serde_json::Value> = r
         .kept
         .iter()
@@ -127,7 +127,7 @@ pub fn hints(path: &Path, ds: &Dataset, r: &ImageResult) -> Result<(), String> {
             serde_json::json!({
                 "box": [b.bounds.x, b.bounds.y, b.bounds.w, b.bounds.h],
                 "click": [b.click_point.x, b.click_point.y],
-                "rule": hootkey_vision::classic::confidence::rule(b.confidence),
+                "rule": classical.then(|| hootkey_vision::classic::confidence::rule(b.confidence)),
                 "exe": window.and_then(|w| ds.windows.get(w)).map_or("?", |w| w.exe.as_str()),
             })
         })

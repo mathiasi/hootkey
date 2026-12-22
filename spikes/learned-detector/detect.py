@@ -97,6 +97,7 @@ if __name__ == "__main__":
     p.add_argument("out"); p.add_argument("dirs", nargs="+"); p.add_argument("--cpu", action="store_true"); p.add_argument("--limit", type=int)
     p.add_argument("--antialias", action="store_true", help="UI-DETR-1: smooth when shrinking, as older RF-DETR releases did")
     a = p.parse_args()
+    os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
     net = UiDetr(a.cpu, a.antialias) if a.net == "ui-detr-1" else Aether(a.cpu)
     images, times = {}, []
     for d in a.dirs:

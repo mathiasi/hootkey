@@ -259,10 +259,12 @@ impl Report {
         for (name, (t, f)) in cats {
             let _ = writeln!(o, "| {name} | {t} | {f} | {} |", pct(f, t));
         }
-        let _ = writeln!(
-            o,
-            "\n### Hints in gaps by rule\n\n| App | Rule | Hints |\n| --- | --- | --- |"
-        );
+        if !self.hint_rules.is_empty() {
+            let _ = writeln!(
+                o,
+                "\n### Hints in gaps by rule\n\n| App | Rule | Hints |\n| --- | --- | --- |"
+            );
+        }
         for r in &self.hint_rules {
             let _ = writeln!(o, "| {} | {} | {} |", r.exe, r.rule, r.hints);
         }

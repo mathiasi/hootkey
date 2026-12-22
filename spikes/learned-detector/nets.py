@@ -2,7 +2,7 @@
 # one tile in, a map of peaks and their width and height out, one cell every
 # 4 px. Each as float, as int8 the way ONNX Runtime likes it (QDQ) and as int8
 # the way RTen does (ConvInteger).
-import sys
+import os, sys
 import numpy as np, onnx, torch
 from onnxruntime.quantization import CalibrationDataReader, QuantFormat, QuantType, quantize_dynamic, quantize_static
 from torch import nn
@@ -74,6 +74,7 @@ def macs(net):
 
 
 out = sys.argv[1]
+os.makedirs(out, exist_ok=True)
 for name, spec in NETS.items():
     net = Student(*spec).eval()
     n = sum(p.numel() for m in net.modules() if isinstance(m, nn.Conv2d) for p in m.parameters())

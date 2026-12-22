@@ -4,15 +4,41 @@ Step 1 of [M5's plan](../../docs/plans/M5.md). The results are in [P-learned-det
 
 ## How to run it
 
-From this folder, with Docker and the GPU:
+From this folder, with Docker, a GPU and a Bash shell. In Git Bash, set `MSYS_NO_PATHCONV=1` first and use `$(cygpath -m "$PWD")` for `$PWD`. `RUN` is the folder of one collected run in the corpus that has blind windows, and `CORPUS` the folder it is in.
 
-1. `docker build -t hootkey-spike-p .`, then `fetch.py` in the container downloads the models and the sample into `logs/data`.
-2. `detect.py ui-detr-1|aether whole|four OUT.json DATASET_DIR...` writes a model's boxes. Give it `--network none` whenever the corpus is mounted.
-3. `hootkey-bench run --corpus DIR --boxes OUT.json --max-extras 813 --labels logs/labels.json` scores them.
-4. `nets.py` writes the untrained networks, and `speed/` times them: `student-speed --ort onnxruntime.dll --nets logs/data/nets --cpu 2`.
+1. Build the container, then download the models and the sample into `logs/data`. This is the only step with a network:
+
+   ```bash
+   docker build -t hootkey-spike-p .
+   docker run --rm -v "$PWD:/work:ro" -v "$PWD/logs/data:/data" hootkey-spike-p python fetch.py
+   ```
+
+2. Make the sample a dataset that the bench reads, and write the untrained networks:
+
+   ```bash
+   offline() { docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges -v "$PWD:/work:ro" -v "$PWD/logs/data:/data" "$@"; }
+   offline hootkey-spike-p python groundcua_coco.py /data/groundcua /data/gc/annotations.json
+   offline hootkey-spike-p python nets.py /data/nets
+   ```
+
+3. Write a model's boxes, with `ui-detr-1` or `aether`, and `whole` or `four`. `--gpus all` is for UI-DETR-1; without a GPU, add `--cpu` at the end:
+
+   ```bash
+   offline --gpus all -v "$CORPUS:/corpus:ro" hootkey-spike-p python detect.py ui-detr-1 whole /data/boxes/c-uidetr-whole.json /corpus/$RUN
+   offline --gpus all hootkey-spike-p python detect.py ui-detr-1 whole /data/boxes/g-uidetr-whole.json /data/gc
+   ```
+
+4. Score them. Name the same runs as in step 3, each with its own `--corpus`, since an image without boxes is an error. The labels need all the runs they were made in:
+
+   ```bash
+   hootkey-bench run --corpus "$CORPUS/$RUN" --boxes logs/data/boxes/c-uidetr-whole.json --max-extras 813 --labels logs/labels.json
+   hootkey-bench run --corpus logs/data/gc --boxes logs/data/boxes/g-uidetr-whole.json --max-extras 9524
+   ```
+
+5. Time the networks: `student-speed --ort onnxruntime.dll --nets logs/data/nets --cpu 2`, from `speed/`.
 
 Don't pass `num_classes=1` to RF-DETR for UI-DETR-1: it grows the head to two copies of its one class, and each box then takes two of the 300 places.
 
 ## Files
 
-`pick.py` and `fetch.py` choose and download the sample, `Dockerfile` builds the container, `detect.py` runs a model, `groundcua_types.py` and `groundcua_coco.py` read GroundCUA, `pictures.py` draws the hints in the blind windows, and `pickle_types.py` lists what a checkpoint would import, without running it. Models run in the container without a network, with the corpus read-only. Everything from the corpus stays in `logs/`, which git ignores, the labels too.
+`pick.py` and `fetch.py` choose and download the sample, `Dockerfile` builds the container, `detect.py` runs a model, `groundcua_types.py` and `groundcua_coco.py` read GroundCUA, `pictures.py` draws the hints in the blind windows, `ideas.py` is the clean-up and the filter tried after the results, and `pickle_types.py` lists what a checkpoint would import, without running it. Models run in the container without a network, with the corpus read-only. Everything from the corpus stays in `logs/`, which git ignores, the hand labels too. They took the most work, and another detector can't be scored on the blind windows without them, so copy `logs/labels.json` out before you remove this folder.

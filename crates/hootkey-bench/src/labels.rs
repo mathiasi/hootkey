@@ -3,7 +3,8 @@
 //! which of the merge's hints there are on a control, for apps whose
 //! accessibility can't say. Boxes only, with no name or text.
 //!
-//! A hint is on the smallest label that holds its click point:
+//! A hint is on the smallest label that holds its click point, of the window
+//! that shows there:
 //! - on a control: **right**, or a **second** hint if the control has one;
 //! - on something the labeller couldn't tell: neither right nor wrong;
 //! - on none: on **nothing**.
@@ -16,6 +17,7 @@ use hootkey_core::merge::{Area, VisionBox};
 use serde::{Deserialize, Serialize};
 
 use crate::masks::Gaps;
+use crate::run::Loaded;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Labels {
@@ -45,9 +47,17 @@ impl Label {
         px >= x && px < x + w && py >= y && py < y + h
     }
 
-    fn middle(&self) -> Point {
+    /// Whether its window shows in a gap anywhere in it, so that a hint could
+    /// be on it.
+    fn reachable(&self, gaps: &Gaps) -> bool {
         let [x, y, w, h] = self.bbox;
-        Point::new((x + w / 2) as i32, (y + h / 2) as i32)
+        let (x1, y1) = (gaps.owner.w as i64, gaps.owner.h as i64);
+        (y.max(0)..(y + h).min(y1)).any(|py| {
+            (x.max(0)..(x + w).min(x1)).any(|px| {
+                let p = Point::new(px as i32, py as i32);
+                gaps.owner.get(p.x, p.y) == Some(self.window) && gaps.contains(p)
+            })
+        })
     }
 
     fn area(&self) -> i64 {
@@ -59,7 +69,7 @@ impl Label {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Blind {
     pub controls: usize,
-    /// Controls whose middle is in a gap. The merge drops a box on any other,
+    /// Controls at least partly in a gap. The merge drops a box on any other,
     /// whatever finds it.
     pub in_gap: usize,
     /// Controls with a hint on them.
@@ -96,6 +106,25 @@ impl Labels {
         serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
     }
 
+    /// An error if a label is for an image or a window that `loaded` doesn't
+    /// have: a misspelt run would otherwise only lower the counts.
+    pub fn check(&self, loaded: &[Loaded]) -> Result<(), String> {
+        for l in &self.labels {
+            let known = loaded.iter().any(|d| {
+                d.label == l.run
+                    && l.window < d.ds.windows.len()
+                    && d.ds.images.iter().any(|i| i.id == l.image_id)
+            });
+            if !known {
+                return Err(format!(
+                    "--labels: a label for window {} on image {} of {}, which isn't in this run",
+                    l.window, l.image_id, l.run
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// The hints `kept` of `boxes` on one image. A hint in a window without
     /// labels isn't counted.
     pub fn score(
@@ -117,20 +146,23 @@ impl Labels {
             let w = per.entry(l.window).or_default();
             if l.sure {
                 w.controls += 1;
-                w.in_gap += usize::from(gaps.contains(l.middle()));
+                w.in_gap += usize::from(l.reachable(gaps));
                 tags.entry((l.window, l.tag.clone())).or_default().0 += 1;
             }
         }
         let mut hinted = BTreeSet::new();
         for &k in kept {
             let p = boxes[k].click_point;
-            let Some(b) = gaps.owner.get(p.x, p.y).and_then(|w| per.get_mut(&w)) else {
+            let Some(shown) = gaps.owner.get(p.x, p.y) else {
+                continue;
+            };
+            let Some(b) = per.get_mut(&shown) else {
                 continue;
             };
             let on = labels
                 .iter()
                 .enumerate()
-                .filter(|(_, l)| l.contains(p))
+                .filter(|(_, l)| l.window == shown && l.contains(p))
                 .min_by_key(|(_, l)| l.area());
             match on {
                 None => b.nothing += 1,
@@ -241,6 +273,31 @@ mod tests {
             (per[&0].controls, per[&0].right, per[&0].nothing),
             (1, 0, 1)
         );
+    }
+
+    #[test]
+    fn a_hint_is_not_on_a_control_of_the_window_behind() {
+        // Window 1's control reaches under window 0, which shows there.
+        let l = Labels {
+            labels: vec![
+                label(0, [10, 60, 20, 20], true),
+                label(1, [60, 60, 80, 20], true),
+            ],
+        };
+        let (per, tags) = l.score("run", 1, &gaps(), &[at(70, 70)], &[0]);
+        assert_eq!((per[&0].right, per[&0].nothing), (0, 1));
+        assert_eq!(per[&1].right, 0);
+        assert_eq!(tags[&(1, "icon".to_string())], (1, 0));
+    }
+
+    #[test]
+    fn a_control_partly_in_a_gap_can_have_a_hint() {
+        // Its middle, at y 25, is known. Its last 5 px aren't.
+        let l = Labels {
+            labels: vec![label(0, [10, 15, 40, 20], true)],
+        };
+        let (per, _) = l.score("run", 1, &gaps(), &[at(20, 32)], &[0]);
+        assert_eq!((per[&0].in_gap, per[&0].right), (1, 1));
     }
 
     #[test]

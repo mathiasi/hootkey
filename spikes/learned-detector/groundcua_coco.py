@@ -8,6 +8,7 @@ from PIL import Image
 
 CONTROLS = {"Button", "Menu", "Input Elements", "Navigation", "Sidebar"}
 root, out = sys.argv[1], sys.argv[2]
+os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
 kinds = ["(none)", "Button", "Menu", "Input Elements", "Navigation", "Sidebar", "Others", "Information Display", "Visual Elements"]
 images, anns, windows = [], [], []
 for i, f in enumerate(sorted(glob.glob(root + "/data/*/*.json"))):
