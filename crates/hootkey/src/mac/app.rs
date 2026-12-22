@@ -1233,7 +1233,6 @@ impl App {
         let accessibility = r.a11y.worker_panicked();
         let vision = r.vision.as_ref().is_some_and(Vision::thread_panicked);
         if !accessibility && !vision {
-            self.restarts.ended(true);
             return;
         }
         // A restart would take them down, and the rest of a label would go to
@@ -1256,7 +1255,6 @@ impl App {
                     "a worker panicked, as exits.jsonl says; restarting the hints"
                 );
                 self.restart();
-                self.restarts.ended(self.running.is_some());
             }
             Next::Show => {
                 if !r.worker_panicked {

@@ -1,12 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! When hints that couldn't start are tried again. The reason may pass by
 //! itself: with Caps Lock as the hotkey, the Mac's hints need a keyboard to
-//! remap (D-072), and one that is connected later tells nobody.
+//! remap (D-072), and one that is connected later tells nobody. On Windows, a
+//! start after a display change once failed for what soon passed, and the
+//! hints were gone for about 5 waking hours (D-059).
 //!
 //! The waits double from [`FIRST_WAIT`] to [`LONGEST_WAIT`]. Most tries start
 //! an accessibility worker, so one isn't made every second. The longest is
 //! still short, as whoever connects a keyboard waits for the hints. A display
-//! change, a reload and the end of a pause have them tried at once.
+//! change, a reload and the end of a pause have them tried at once, and on
+//! Windows an unlock.
+//!
+//! Each app looks once a second whether a try is due. It makes none then while
+//! the hints are paused or the screen is locked, and on the Mac, while the
+//! displays sleep or without Accessibility.
 
 #![forbid(unsafe_code)]
 
@@ -82,6 +89,19 @@ mod tests {
         let (tried, lines) = failing(&mut starts, start, "no keyboard", 300);
         assert_eq!(tried, [5, 15, 35, 75, 135, 195, 255]);
         assert_eq!(lines, 0, "the first had it");
+    }
+
+    /// As at a display change or an unlock.
+    #[test]
+    fn a_start_that_fails_between_two_tries_takes_the_place_of_the_next() {
+        let start = Instant::now();
+        let mut starts = Starts::default();
+        starts.failed(start, "no keyboard");
+        let between = start + Duration::from_secs(3);
+        assert!(!starts.failed(between, "no keyboard"), "no news");
+        // The first one's try, 2 s later, isn't made too.
+        let (tried, _) = failing(&mut starts, between, "no keyboard", 40);
+        assert_eq!(tried, [10, 30]);
     }
 
     #[test]

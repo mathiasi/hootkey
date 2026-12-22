@@ -53,6 +53,7 @@ use crate::exits::{self, RunFile};
 use crate::invokes::{ChoiceRecord, Composing, Ending, Invoke, Lines, MarkerSeen, Target};
 use crate::lifecycle::{Finished, Lifecycle, Pending, drop_waiting};
 use crate::paths::Paths;
+use crate::starts::Starts;
 use crate::vision_tries::VisionTries;
 use crate::workers::{Next, Restarts};
 use crate::{displays, logging, vision};
@@ -227,7 +228,8 @@ struct App {
     session_failures: u32,
     /// The tray's "Pause vision".
     vision_paused: bool,
-    /// Visions being dropped, which takes up to a second each.
+    /// What is being dropped off the main thread: visions, which take up to a
+    /// second each, gaze threads, and the providers of starts that failed.
     stopping: Vec<JoinHandle<()>>,
     problem: Option<String>,
     /// A config value Hootkey couldn't use, which [`config::summary`] puts
@@ -266,6 +268,7 @@ struct App {
     watchdog: Option<Thread>,
     /// Restarts for a worker that panicked.
     restarts: Restarts,
+    starts: Starts,
 }
 
 /// The window an action went to, for its log line.
@@ -466,6 +469,7 @@ impl App {
         match c {
             Command::TogglePause => {
                 self.paused = !self.paused;
+                self.starts.reset();
                 if self.paused {
                     // Before hints stop, so the line marks the click: the
                     // toggle check times the camera's release from it.
@@ -505,6 +509,7 @@ impl App {
                 if camera_changed {
                     self.drop_gaze();
                 }
+                self.starts.reset();
                 if !self.paused {
                     self.start();
                 }
@@ -522,12 +527,19 @@ impl App {
         }
     }
 
+    /// Starts the hints, unless they run already, are paused, or the session
+    /// is locked. If they can't start, [`App::tick`] tries again ([`Starts`]).
     fn start(&mut self) {
         if self.running.is_some() || self.paused || self.locked {
             return;
         }
-        match self.build() {
+        let built = self.provider().and_then(|(monitors, a11y)| {
+            self.build(monitors, a11y.clone())
+                .inspect_err(|_| self.end_aside("hootkey-a11y-stop", a11y))
+        });
+        match built {
             Ok(r) => {
+                self.starts.reset();
                 self.running = Some(r);
                 self.problem = None;
                 self.feed_gaze();
@@ -537,7 +549,11 @@ impl App {
                 self.check_calibration();
             }
             Err(e) => {
-                tracing::error!("couldn't start: {e}");
+                if self.starts.failed(Instant::now(), &e) {
+                    tracing::error!("couldn't start the hints, so they are tried again: {e}");
+                } else {
+                    tracing::debug!("the hints still can't start: {e}");
+                }
                 self.problem = Some(e);
                 // Nothing would read gaze, so it pauses, also after a stop
                 // for new displays or a worker's panic.
@@ -547,14 +563,18 @@ impl App {
         self.show_state();
     }
 
-    fn build(&self) -> Result<Running, String> {
+    /// The monitors, and a new accessibility provider for them.
+    fn provider(&self) -> Result<(Vec<Monitor>, Arc<WinA11y>), String> {
         let monitors = monitors().map_err(|e| format!("monitors: {e}"))?;
         let a11y_config = A11yConfig {
             walks: Some(self.walks_tx.clone()),
             ..A11yConfig::default()
         };
-        let a11y = Arc::new(WinA11y::start(&monitors, a11y_config).map_err(|e| e.to_string())?);
+        let a11y = WinA11y::start(&monitors, a11y_config).map_err(|e| e.to_string())?;
+        Ok((monitors, Arc::new(a11y)))
+    }
 
+    fn build(&self, monitors: Vec<Monitor>, a11y: Arc<WinA11y>) -> Result<Running, String> {
         let layout = WinLayout::foreground();
         let glyphs: Vec<char> = self
             .settings
@@ -585,6 +605,9 @@ impl App {
                 dog.unpark();
             }
         });
+        // Before the overlays: a hotkey pressed while they start is handled once
+        // the hints run, and doesn't switch caps lock on. If they can't start,
+        // what was typed after it is lost.
         keyboard
             .start(self.settings.hotkey, self.hook_tx.clone())
             .map_err(|e| format!("keyboard hook: {e}"))?;
@@ -602,7 +625,7 @@ impl App {
         let mut engine = Engine::new(self.settings.engine.clone(), monitors, parts)
             .map_err(|e| e.to_string())?;
         tracing::info!(monitors = count, "engine started");
-        // After `Engine::new`, which started the hook and the render threads.
+        // After `Engine::new`, which started the render threads.
         self.watched.set(Some(watched::Watching {
             grab: engine.parts().keyboard.grab_release(),
             hints: engine.parts().overlay.hider(),
@@ -665,26 +688,27 @@ impl App {
             // its worker's UI Automation call. A try to start vision holds the
             // provider too, until it is done.
             if vision.is_some() || trying.is_some() {
-                self.stopping.retain(|h| !h.is_finished());
-                let spawned = thread::Builder::new()
-                    .name("hootkey-vision-stop".into())
-                    .spawn(move || {
-                        drop(a11y);
-                        drop(vision);
-                        // Not joined: a GPU driver may keep it for long, and
-                        // quitting waits for this thread. One under way drops
-                        // what it comes to itself.
-                        drop(trying);
-                    });
-                // If it couldn't spawn, they were dropped here instead.
-                if let Ok(h) = spawned {
-                    self.stopping.push(h);
-                }
+                // In this order. The try isn't joined: a GPU driver may keep it
+                // for long, and quitting waits for this thread. One under way
+                // drops what it comes to itself.
+                self.end_aside("hootkey-vision-stop", (a11y, vision, trying));
             }
         }
     }
 
-    /// Waits for the visions being dropped.
+    /// Drops `what` on a thread of its own, named `name`.
+    fn end_aside(&mut self, name: &str, what: impl Send + 'static) {
+        self.stopping.retain(|h| !h.is_finished());
+        let spawned = thread::Builder::new()
+            .name(name.into())
+            .spawn(move || drop(what));
+        // If it couldn't spawn, it was dropped here instead.
+        if let Ok(h) = spawned {
+            self.stopping.push(h);
+        }
+    }
+
+    /// Waits for what is being dropped.
     fn join_stopping(&mut self) {
         for h in self.stopping.drain(..) {
             let _ = h.join();
@@ -945,10 +969,15 @@ impl App {
         }
     }
 
-    /// Every second.
+    /// Every second. Also hints that couldn't start, now and then
+    /// ([`crate::starts`]).
     fn tick(&mut self) {
         self.watch_session();
         self.follow_lock();
+        // Not on a lock screen: `start` keeps them off there.
+        if self.starts.again(Instant::now()) {
+            self.start();
+        }
         self.check_fullscreen();
         self.follow_vision();
         self.apply_power(false);
@@ -1102,21 +1131,15 @@ impl App {
     }
 
     /// Restarts the hints if accessibility's worker or a thread of vision's
-    /// panicked, or has the tray say so, and tries again after such a restart
-    /// failed ([`crate::workers`]).
+    /// panicked, or has the tray say so ([`crate::workers`]). If such a
+    /// restart fails, [`App::tick`] tries again.
     fn check_workers(&mut self) {
         let Some(r) = &mut self.running else {
-            if !self.paused && !self.locked && self.restarts.again(Instant::now()) {
-                tracing::info!("the restart after a worker's panic failed; trying again");
-                self.start();
-                self.restarts.ended(self.running.is_some());
-            }
             return;
         };
         let accessibility = r.a11y.worker_panicked();
         let vision = r.vision.as_ref().is_some_and(Vision::thread_panicked);
         if !accessibility && !vision {
-            self.restarts.ended(true);
             return;
         }
         // A restart would take them down, and the rest of a label would go to
@@ -1135,7 +1158,6 @@ impl App {
                 );
                 self.stop();
                 self.start();
-                self.restarts.ended(self.running.is_some());
             }
             Next::Show => {
                 if !r.worker_panicked {
@@ -1480,6 +1502,7 @@ pub fn run(measure: bool) -> ExitCode {
         watched,
         watchdog,
         restarts: Restarts::default(),
+        starts: Starts::default(),
     };
     // Before the first start, so Hootkey never starts on a locked session.
     app.watch_session();
