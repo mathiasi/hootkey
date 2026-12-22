@@ -3,8 +3,8 @@
 //! the face models on ONNX Runtime, and the monitors' device IDs, under
 //! the platform-free gaze thread ([`crate::Gaze`]).
 //!
-//! No `forbid(unsafe_code)` here: it would bind `camera` and `displays`,
-//! which allow it with their reason. The workspace denies it in this file.
+//! No `forbid(unsafe_code)` here: it would bind `camera`, `displays` and
+//! `mf`, which allow it with their reason. The workspace denies it in this file.
 
 use std::path::Path;
 
@@ -20,11 +20,14 @@ use crate::source::{Gaze, GazeConfig, ModelError, Platform, Timing, check_file};
 
 mod camera;
 mod displays;
+mod mf;
 mod models;
 
+pub use crate::camera::NO_MEDIA_FOUNDATION;
 pub use displays::monitor_device;
 
 use camera::{Com, MfCamera};
+use mf::MediaFoundation;
 use models::OrtModels;
 
 /// Why gaze can't start.
@@ -32,12 +35,15 @@ use models::OrtModels;
 pub enum StartError {
     #[error(transparent)]
     Models(#[from] NotFound),
+    #[error("{0}")]
+    Camera(CameraError),
     #[error("the gaze thread didn't start: {0}")]
     Thread(#[from] std::io::Error),
 }
 
-/// Finds ONNX Runtime and the face models ([`crate::files`]) and starts
-/// the gaze thread, off: nothing is loaded and the camera isn't opened
+/// Finds ONNX Runtime and the face models ([`crate::files`]), loads Media
+/// Foundation's DLLs, which Windows may not have ([`mf`]), and starts the
+/// gaze thread, off: the models aren't loaded and the camera isn't opened
 /// until [`crate::GazeControl::set_on`].
 pub fn start(config: GazeConfig) -> Result<Gaze, StartError> {
     let exe = std::env::current_exe().ok();
@@ -45,6 +51,7 @@ pub fn start(config: GazeConfig) -> Result<Gaze, StartError> {
     let dirs = search_dirs(exe.as_deref(), local.as_deref());
     let files = ModelFiles::find(&dirs, Path::is_file)?;
     tracing::info!("gaze's models are in {}", files.dir.display());
+    MediaFoundation::get().map_err(StartError::Camera)?;
     Ok(Gaze::spawn(
         move || WinPlatform::new(files),
         config,

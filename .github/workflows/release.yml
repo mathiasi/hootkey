@@ -92,6 +92,22 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: "14.0"
         run: cargo build --release --locked -p hootkey
 
+      - name: Check that hootkey.exe starts without Media Foundation
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # Windows N editions don't have it, so only "Camera" may load it (D-s5rax).
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products * -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -Last 1
+          if (-not $dumpbin) { throw "No dumpbin.exe in Visual Studio here" }
+          $dlls = & $dumpbin /nologo /dependents target/release/hootkey.exe | ForEach-Object Trim | Where-Object { $_ -match '^\S+\.dll$' }
+          if ($LASTEXITCODE -ne 0) { throw "dumpbin failed ($LASTEXITCODE)" }
+          $dlls
+          # Every program imports kernel32, so without it the list is wrong.
+          if ($dlls -notcontains 'kernel32.dll') { throw "dumpbin's list of imports isn't one" }
+          $media = @($dlls -match '^mf')
+          if ($media) { throw "hootkey.exe imports $($media -join ', '). For an older release, run the workflow from its tag." }
+
       - name: Zip for Windows
         if: runner.os == 'Windows'
         shell: pwsh

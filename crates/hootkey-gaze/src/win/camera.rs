@@ -24,17 +24,14 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use windows::Win32::Media::MediaFoundation::{
-    IMFActivate, IMFAttributes, IMFMediaEvent, IMFMediaSource, IMFMediaType, IMFSample,
-    IMFSourceReader, IMFSourceReaderCallback, IMFSourceReaderCallback_Impl,
-    MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
-    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+    IMFActivate, IMFMediaEvent, IMFMediaSource, IMFMediaType, IMFSample, IMFSourceReader,
+    IMFSourceReaderCallback, IMFSourceReaderCallback_Impl, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
+    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_E_HW_MFT_FAILED_START_STREAMING,
     MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_SUBTYPE,
     MF_READWRITE_DISABLE_CONVERTERS, MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ASYNC_CALLBACK,
     MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
-    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_VERSION, MFCreateAttributes,
-    MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources, MFSTARTUP_NOSOCKET, MFStartup,
-    MFVideoFormat_NV12, MFVideoFormat_YUY2,
+    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MFVideoFormat_NV12, MFVideoFormat_YUY2,
 };
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -42,12 +39,13 @@ use windows::Win32::System::Com::{
 use windows::core::{GUID, HRESULT, PWSTR};
 use windows_core::{Ref, implement};
 
+use super::mf::MediaFoundation;
 use crate::camera::{Camera, CameraError, CameraInfo, Format, Mailbox, Waited, Wake, pick_format};
 use crate::frame::{Frame, PixelFormat};
 
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 
-fn failed(step: &'static str) -> impl Fn(windows::core::Error) -> CameraError {
+pub fn failed(step: &'static str) -> impl Fn(windows::core::Error) -> CameraError {
     move |e| CameraError::Failed {
         step,
         code: e.code().0 as u32,
@@ -143,25 +141,11 @@ impl Drop for Com {
 
 /// Starts Media Foundation once per process; later calls get the first
 /// call's result. MFShutdown is left to the process's end.
-fn startup() -> Result<(), CameraError> {
+fn startup() -> Result<&'static MediaFoundation, CameraError> {
     static RESULT: OnceLock<Result<(), CameraError>> = OnceLock::new();
-    RESULT
-        .get_or_init(|| {
-            // SAFETY: a plain call, made once.
-            unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }.map_err(failed("MFStartup"))
-        })
-        .clone()
-}
-
-fn attributes(step: &'static str) -> Result<IMFAttributes, CameraError> {
-    let mut attrs: Option<IMFAttributes> = None;
-    // SAFETY: an out-pointer to an Option.
-    unsafe { MFCreateAttributes(&mut attrs, 1) }.map_err(failed(step))?;
-    attrs.ok_or(CameraError::Failed {
-        step,
-        code: 0,
-        message: "no attribute store".into(),
-    })
+    let mf = MediaFoundation::get()?;
+    RESULT.get_or_init(|| mf.startup()).clone()?;
+    Ok(mf)
 }
 
 fn string(a: &IMFActivate, key: &GUID) -> Option<String> {
@@ -179,8 +163,8 @@ fn string(a: &IMFActivate, key: &GUID) -> Option<String> {
 
 /// Every video camera: its activation object, ID and name.
 fn devices() -> Result<Vec<(IMFActivate, CameraInfo)>, CameraError> {
-    startup()?;
-    let attrs = attributes("list")?;
+    let mf = startup()?;
+    let attrs = mf.attributes(1).map_err(failed("list"))?;
     // SAFETY: a plain call on our own attribute store.
     unsafe {
         attrs.SetGUID(
@@ -193,7 +177,7 @@ fn devices() -> Result<Vec<(IMFActivate, CameraInfo)>, CameraError> {
     let mut n = 0u32;
     // SAFETY: Media Foundation allocates the array of `n`; each element is
     // taken below, then the array freed.
-    unsafe { MFEnumDeviceSources(&attrs, &mut list, &mut n) }.map_err(failed("list"))?;
+    unsafe { mf.enum_device_sources(&attrs, &mut list, &mut n) }.map_err(failed("list"))?;
     let mut out = Vec::new();
     if !list.is_null() {
         for i in 0..n as usize {
@@ -323,7 +307,8 @@ impl MfCamera {
         source: &IMFMediaSource,
         mailbox: &Arc<Mailbox<Delivery>>,
     ) -> Result<(IMFSourceReader, Format, usize, bool), CameraError> {
-        let attrs = attributes("reader")?;
+        let mf = startup()?;
+        let attrs = mf.attributes(1).map_err(failed("reader"))?;
         // SAFETY: plain COM calls on our own objects, through to the end.
         unsafe { attrs.SetUINT32(&MF_READWRITE_DISABLE_CONVERTERS, 1) }
             .map_err(failed("reader"))?;
@@ -332,9 +317,7 @@ impl MfCamera {
         // SAFETY: as above.
         unsafe { attrs.SetUnknown(&MF_SOURCE_READER_ASYNC_CALLBACK, &callback) }
             .map_err(failed("reader"))?;
-        // SAFETY: as above.
-        let reader = unsafe { MFCreateSourceReaderFromMediaSource(source, &attrs) }
-            .map_err(failed("reader"))?;
+        let reader = mf.source_reader(source, &attrs).map_err(failed("reader"))?;
         let types = formats(&reader);
         let list: Vec<Format> = types.iter().map(|(_, f)| *f).collect();
         let i = pick_format(&list).ok_or(CameraError::NoFormat)?;
