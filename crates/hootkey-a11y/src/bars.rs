@@ -3,10 +3,12 @@
 //! each app's status items. One walk reads them all, each from the app that
 //! owns it, and any of those can hang or not be ready yet.
 //!
-//! [`Bars`] keeps what each part last held, so that one that can't be read
-//! keeps its items, and says when to ask for it again.
+//! - [`Bars`] keeps what each part last held, so that one that can't be read
+//!   keeps its items, and says when to ask for it again.
+//! - [`Asking`] says which apps to ask whether they have status items at
+//!   all, and when again.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::time::Duration;
 
@@ -114,6 +116,73 @@ impl<K: Copy + Eq + Hash> Bars<K> {
             .iter()
             .filter_map(|k| self.parts.get(k)?.again_at)
             .min()
+    }
+}
+
+/// An app that has no status items, or doesn't say, is asked again this long
+/// after the time before. One can make its icon a while after it starts, or
+/// be too busy to answer until then. Then it is left alone: an ask is one
+/// message, but there are helper processes by the dozen that never have any.
+pub const ASK_AGAIN: [Duration; 4] = [
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+    Duration::from_secs(120),
+    Duration::from_secs(600),
+];
+
+/// Which processes to ask whether they have status items, one at a time.
+#[derive(Clone, Debug)]
+pub struct Asking<K> {
+    pending: Vec<K>,
+    /// Every process seen, with how often it was asked again, and when it
+    /// is next.
+    seen: HashMap<K, (usize, Option<Timestamp>)>,
+}
+
+impl<K> Default for Asking<K> {
+    fn default() -> Self {
+        Self {
+            pending: Vec::new(),
+            seen: HashMap::new(),
+        }
+    }
+}
+
+impl<K: Copy + Eq + Hash> Asking<K> {
+    /// These processes run now. Those not seen before are to be asked if
+    /// `is_app` says so, and the rest once their next ask is due.
+    pub fn scan(&mut self, alive: &HashSet<K>, now: Timestamp, is_app: impl Fn(K) -> bool) {
+        self.seen.retain(|k, _| alive.contains(k));
+        self.pending.retain(|k| alive.contains(k));
+        for &k in alive {
+            let (times, due) = match self.seen.get(&k) {
+                None => (0, is_app(k)),
+                Some(&(times, at)) => (times, at.is_some_and(|t| t <= now)),
+            };
+            if due {
+                self.pending.push(k);
+                let next = ASK_AGAIN.get(times).map(|&d| now.saturating_add(d));
+                self.seen.insert(k, (times + 1, next));
+            } else {
+                self.seen.entry(k).or_insert((0, None));
+            }
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// The next process to ask.
+    pub fn pop(&mut self) -> Option<K> {
+        self.pending.pop()
+    }
+
+    /// `k` has status items, so it isn't asked again.
+    pub fn has_some(&mut self, k: K) {
+        if let Some((_, next)) = self.seen.get_mut(&k) {
+            *next = None;
+        }
     }
 }
 
@@ -232,5 +301,58 @@ mod tests {
         assert_eq!(b.again_at(), Some(t(5)));
         b.retain(|&k| k != HUNG);
         assert_eq!(b.show(vec![HUNG], t(2)), [HUNG]);
+    }
+
+    /// When each scan, 10 s apart, has process 7 asked.
+    fn asked_at(a: &mut Asking<u32>, secs: std::ops::Range<u64>) -> Vec<u64> {
+        let alive = HashSet::from([7]);
+        let mut at = Vec::new();
+        for s in secs.step_by(10) {
+            a.scan(&alive, t(s), |_| true);
+            while let Some(k) = a.pop() {
+                assert_eq!(k, 7);
+                at.push(s);
+            }
+        }
+        at
+    }
+
+    #[test]
+    fn an_app_without_status_items_is_asked_a_few_more_times() {
+        let mut a = Asking::default();
+        assert_eq!(asked_at(&mut a, 0..5000), [0, 10, 40, 160, 760]);
+    }
+
+    #[test]
+    fn an_app_that_has_some_isnt_asked_again() {
+        let mut a = Asking::default();
+        assert_eq!(asked_at(&mut a, 0..10), [0]);
+        a.has_some(7);
+        assert_eq!(asked_at(&mut a, 10..5000), [0; 0]);
+    }
+
+    #[test]
+    fn only_apps_are_asked_and_one_that_ended_is_forgotten() {
+        let mut a = Asking::default();
+        let mut looked = 0;
+        let alive = HashSet::from([7, 8]);
+        for s in [0, 10] {
+            let count = std::cell::Cell::new(0);
+            a.scan(&alive, t(s), |k| {
+                count.set(count.get() + 1);
+                k == 7
+            });
+            looked += count.get();
+        }
+        assert_eq!(looked, 2, "each is looked up once");
+        assert_eq!((a.pop(), a.pop()), (Some(7), Some(7)));
+        assert!(a.is_empty());
+
+        // Ended with an ask waiting. Another process gets its number.
+        a.scan(&alive, t(40), |_| true);
+        assert!(!a.is_empty());
+        a.scan(&HashSet::from([8]), t(50), |_| true);
+        assert!(a.is_empty());
+        assert_eq!(asked_at(&mut a, 60..70), [60]);
     }
 }

@@ -19,7 +19,7 @@ use super::{
     lock, windows_now,
 };
 use crate::A11yEvent;
-use crate::bars::Bars;
+use crate::bars::{Asking, Bars};
 use crate::clickable::{Item, RawElement, clickable};
 use crate::compose::WindowSnapshot;
 use crate::geom::ScreenRect;
@@ -151,11 +151,10 @@ struct App {
 }
 
 /// Finding the apps with status items: every app process, one per pass of
-/// the loop at first, then only new ones.
+/// the loop at first, then only new ones, and those that had none again.
 #[derive(Default)]
 struct Extras {
-    pending: Vec<i32>,
-    asked: HashSet<i32>,
+    asking: Asking<i32>,
     owners: BTreeSet<i32>,
     last_scan: Option<Timestamp>,
     found: bool,
@@ -314,7 +313,7 @@ impl Worker {
             let periodic = self
                 .last_list
                 .map_or(now, |t| t.saturating_add(self.relist_every(now)));
-            let extras = (!self.extras.pending.is_empty()).then_some(now);
+            let extras = (!self.extras.asking.is_empty()).then_some(now);
             let rewalk = self.rewalks.iter().map(|r| r.0).min();
             // Held walks wait for the menu, listed every
             // `MENU_EXPECTED_EVERY` meanwhile, or for the hold to end.
@@ -381,7 +380,7 @@ impl Worker {
                 self.activity.walk_time += took;
                 self.activity.messages += ax::messages() - messages;
                 timed += took;
-            } else if !self.extras.pending.is_empty() {
+            } else if !self.extras.asking.is_empty() {
                 let t = Instant::now();
                 self.extras_step();
                 let took = t.elapsed();
@@ -811,28 +810,26 @@ impl Worker {
             return;
         }
         let me = i32::try_from(std::process::id()).unwrap_or(-1);
-        self.extras.asked.retain(|p| alive.contains(p));
-        self.extras.pending.retain(|p| alive.contains(p));
+        self.extras
+            .asking
+            .scan(&alive, now, |p| p != me && desk::is_app(p));
         self.bars.retain(|(_, p)| alive.contains(p));
         let before = self.extras.owners.len();
         self.extras.owners.retain(|p| alive.contains(p));
         if self.extras.owners.len() != before {
             self.sched.request(Target::MenuBar, now);
         }
-        for pid in alive {
-            if pid != me && self.extras.asked.insert(pid) && desk::is_app(pid) {
-                self.extras.pending.push(pid);
-            }
-        }
     }
 
     /// Asks one app whether it has status items, or shows their menus.
     fn extras_step(&mut self) {
-        let Some(pid) = self.extras.pending.pop() else {
+        let Some(pid) = self.extras.asking.pop() else {
             return;
         };
+        // One that has none, or gives an error, is asked again later.
         let owns = matches!(walk::extras_menu_bar(pid, &self.names), Ok(Some(_)));
         if owns {
+            self.extras.asking.has_some(pid);
             self.extras.owners.insert(pid);
             self.extras.found = true;
         }
@@ -847,7 +844,7 @@ impl Worker {
                 app.watched = Some(Scope::Menus);
             }
         }
-        if self.extras.pending.is_empty() && std::mem::take(&mut self.extras.found) {
+        if self.extras.asking.is_empty() && std::mem::take(&mut self.extras.found) {
             tracing::debug!(owners = self.extras.owners.len(), "status items found");
             self.sched.request(Target::MenuBar, Timestamp::now());
         }
