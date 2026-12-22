@@ -5,8 +5,9 @@
 //! It does what a real one did on Windows 11 when it was turned by 180° and by
 //! 90°, and back: each turn ended its duplication, the next one said how the
 //! monitor was rotated by then, though its output was listed before, and the
-//! image came unrotated. The rects of what changed are in that image too, as
-//! Microsoft's sample takes them. As in Spike G, a duplication's first frame
+//! image came unrotated. The dirty rects are in that image too, as they were
+//! there, and so are the moves, which no real one sent: Microsoft's sample
+//! takes them so. As in Spike G, a duplication's first frame
 //! has no image, only black. Its second is stamped with when it opened, the
 //! earliest that can be. Unlike a real one, it then has a new image at every
 //! wait, and says that it changed only where a test told it to.

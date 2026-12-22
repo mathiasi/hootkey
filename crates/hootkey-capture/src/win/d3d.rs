@@ -498,9 +498,10 @@ fn rect(r: &RECT) -> Rect<Unturned> {
 }
 
 impl Metadata {
-    /// The held frame's move and dirty rects, as reported: in its image, as
-    /// Microsoft's sample takes them on a turned monitor
-    /// (`DXGIDesktopDuplication`). False if they couldn't be read.
+    /// The held frame's move and dirty rects, as reported: in its image, on a
+    /// turned monitor too. Dirty rects were so on a real one; no move came
+    /// there, and Microsoft's sample (`DXGIDesktopDuplication`) takes both so.
+    /// False if they couldn't be read.
     pub fn read(
         &mut self,
         held: &Held<'_>,
