@@ -24,6 +24,9 @@ struct Part {
     raw: Vec<RawElement>,
     /// That walk reached the end.
     whole: bool,
+    /// It couldn't be read since, so `raw` may be out of date.
+    failed: bool,
+    /// How often in a row, for the backoff.
     failures: u32,
     /// After a failure, when to ask for it again.
     again_at: Option<Timestamp>,
@@ -86,6 +89,7 @@ impl<K: Copy + Eq + Hash> Bars<K> {
             .backoff
             .saturating_mul(1 << doublings)
             .min(self.max_backoff);
+        part.failed = true;
         part.failures = part.failures.saturating_add(1);
         part.again_at = Some(now.saturating_add(wait));
     }
@@ -116,7 +120,7 @@ impl<K: Copy + Eq + Hash> Bars<K> {
         let parts = || self.shown.iter().filter_map(|k| self.parts.get(k));
         let clicks = |e: &&RawElement| e.has_action || e.kind.role().is_some();
         let read: Vec<&RawElement> = parts()
-            .filter(|p| p.failures == 0)
+            .filter(|p| !p.failed)
             .flat_map(|p| p.raw.iter().filter(clicks))
             .collect();
         let taken = |e: &RawElement| {
@@ -124,18 +128,16 @@ impl<K: Copy + Eq + Hash> Bars<K> {
             clicks(&e) && read.iter().any(|r| r.bounds.contains(x, y))
         };
         parts()
-            .flat_map(|p| p.raw.iter().filter(|e| p.failures == 0 || !taken(e)))
+            .flat_map(|p| p.raw.iter().filter(|e| !p.failed || !taken(e)))
             .copied()
             .collect()
     }
 
     /// Every part was read to its end the last time it was asked for.
     pub fn complete(&self) -> bool {
-        self.shown.iter().all(|k| {
-            self.parts
-                .get(k)
-                .is_some_and(|p| p.whole && p.failures == 0)
-        })
+        self.shown
+            .iter()
+            .all(|k| self.parts.get(k).is_some_and(|p| p.whole && !p.failed))
     }
 
     /// When a part that failed can first be asked for again.
@@ -365,9 +367,11 @@ mod tests {
         b.answers(MENUS);
         assert_eq!(b.again_at(), None);
         // The next time it hangs is another.
+        assert!(b.complete());
         b.failed(MENUS, t(100));
         b.answers(MENUS);
         assert!(b.again_at() <= Some(t(100)));
+        assert!(!b.complete(), "not before it is read");
     }
 
     #[test]
