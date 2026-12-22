@@ -81,15 +81,18 @@ STD_OWN = {
     "test",
     "unwind",
 }
-# Crates in it that its notices leave out: the text kept for them, and where
-# that is from.
+# Its notices only name the licences of those. The toolchain has the texts.
+STD_LICENCES = ("Apache-2.0", "MIT", "Unicode-3.0")
+# Crates in it that its notices leave out: the texts kept for them, and where
+# those are from.
+BUILTINS = "https://github.com/rust-lang/rust/blob/1.99.1/library/compiler-builtins"
 STD_KEPT = {
-    "addr2line": ("addr2line.txt", "https://crates.io/crates/addr2line/0.27.1"),
-    "compiler_builtins": (
-        "compiler_builtins.txt",
-        "https://github.com/rust-lang/rust/blob/1.99.1/library/compiler-builtins/LICENSE.txt",
-    ),
-    "object": ("object.txt", "https://crates.io/crates/object/0.39.1"),
+    "addr2line": [("addr2line.txt", "https://crates.io/crates/addr2line/0.27.1")],
+    "compiler_builtins": [
+        ("compiler_builtins.txt", f"{BUILTINS}/LICENSE.txt"),
+        ("libm.txt", f"{BUILTINS}/libm/LICENSE.txt"),
+    ],
+    "object": [("object.txt", "https://crates.io/crates/object/0.39.1")],
 }
 
 LICENCE_FILE = re.compile(r"licen[cs]e|copying|copyright|notice", re.I)
@@ -109,9 +112,14 @@ KNOWN_BY = {
     "Unicode-3.0": "unicode license v3",
     "BSL-1.0": "boost software license - version 1.0",
 }
-# A run of comment lines, or a block comment, but not an item's documentation.
-COMMENT = re.compile(r"(?:^[ \t]*//(?!/)[^\n]*\n?)+|/\*(?!\*).*?\*/", re.M | re.S)
+# A run of comment lines, or a block comment.
+COMMENT = re.compile(
+    r"(?:^[ \t]*//(?!/)[^\n]*\n?)+|(?:^[ \t]*///[^\n]*\n?)+|/\*.*?\*/", re.M | re.S
+)
 COPYRIGHT = re.compile(r"\bcopyright\b|©", re.I)
+# An item's documentation can be about a copyright, so there it takes more.
+DOCUMENTATION = re.compile(r"\s*(?:///|/\*\*(?!\*))")
+COPYRIGHT_LINE = re.compile(r"(?:\bcopyright|©)\s*(?:\(c\)|©|\d{4})", re.I)
 
 
 def run(*args):
@@ -177,11 +185,20 @@ def covered(expression, texts, allowed):
     return found and not tokens
 
 
+@functools.cache
+def host():
+    return re.search(r"^host: (.+)$", run("rustc", "-vV"), re.M).group(1)
+
+
 def crates(target):
     """The crates `hootkey` is built from for the target, Hootkey's own left
-    out: normal dependencies, with the macros that write some of its code."""
+    out: normal dependencies, with the macros that write some of its code.
+    Those run on this computer, so its own crates are looked up too."""
     metadata = json.loads(
-        run("cargo", "metadata", "--locked", "--format-version=1", "--filter-platform", target)
+        run(
+            *("cargo", "metadata", "--locked", "--format-version=1"),
+            *("--filter-platform", target, "--filter-platform", host()),
+        )
     )
     own = set(metadata["workspace_members"])
     packages = {(p["name"], p["version"]): p for p in metadata["packages"]}
@@ -215,11 +232,18 @@ def shipped(manifest):
             if b"copyright" not in data.lower() and "©".encode() not in data:
                 continue
             for comment in COMMENT.findall(text_of(data)):
-                if COPYRIGHT.search(comment):
+                about = COPYRIGHT_LINE if DOCUMENTATION.match(comment) else COPYRIGHT
+                if about.search(comment):
                     comments.append((where, comment))
         elif LICENCE_FILE.search(where):
             files.append((where, read(path)))
     return files, comments
+
+
+def its_own(files):
+    """The texts that are the crate's own licence: not those of code copied
+    into it, in a folder further down or in a file for third parties."""
+    return [t for where, t in files if "/" not in where and "third" not in where.lower()]
 
 
 def crate_notices(target, allowed, errors, used):
@@ -231,31 +255,31 @@ def crate_notices(target, allowed, errors, used):
         own, comments = shipped(p["manifest_path"])
         files = list(own)
         kept = KEPT.get(p["name"])
-        if covered(licence, [t for _, t in files], allowed):
-            if kept:
-                errors.add(f"{name} has its own licence file now: take it out of KEPT")
+        if covered(licence, its_own(files), allowed):
+            pass
         elif kept and kept[0] == licence:
+            used.add(p["name"])
             text = read(TEXTS / kept[1])
             if covered(licence, [text], allowed):
                 files.append((kept[2], text))
             else:
                 errors.add(f"{name}: {kept[1]} isn't a text of its licence, {licence}")
         elif kept:
+            used.add(p["name"])
             errors.add(f"{name} is under '{licence}', but KEPT says '{kept[0]}'")
         else:
             errors.add(
-                f"{name} has no text for its licence, '{licence}', that deny.toml "
-                "allows: add one to assets/crate-licenses/ and to KEPT"
+                f"{name} has no text for its licence, '{licence}', counting only those "
+                "in deny.toml's `allow` (its `exceptions` aren't read here): if it's "
+                "allowed, add the text to assets/crate-licenses/ and to KEPT"
             )
-        if kept:
-            used.add(p["name"])
         found.append((p, name, licence, files + comments))
     return found
 
 
 def std_notices(target, notices, allowed, errors, used):
-    """The Rust project's notices for the standard library, and the texts of
-    the crates in it for the target that they leave out."""
+    """The Rust project's notices for the standard library, and the texts they
+    leave out: the licences they name, and those of some crates in it."""
     sysroot = Path(run("rustc", "--print", "sysroot").strip())
     path = sysroot / "share" / "doc" / "rust" / "COPYRIGHT-library.html"
     if not path.is_file():
@@ -269,6 +293,14 @@ def std_notices(target, notices, allowed, errors, used):
     if "std" not in inside:
         errors.add(f"no standard library here: run `rustup target add {target}`")
     texts = []
+    for licence in STD_LICENCES:
+        where = f"licenses/{licence}.txt"
+        file = path.parent / where
+        text = read(file) if file.is_file() else ""
+        if covered(licence, [text], allowed):
+            texts.append(("as the Rust project has it", where, text))
+        else:
+            errors.add(f"the Rust toolchain has no text of {licence} in {file}")
     for name in sorted(inside - STD_OWN - named):
         if name not in STD_KEPT:
             errors.add(
@@ -276,11 +308,11 @@ def std_notices(target, notices, allowed, errors, used):
                 "notices: add its text to assets/crate-licenses/ and to STD_KEPT"
             )
             continue
-        file, source = STD_KEPT[name]
-        text = read(TEXTS / file)
-        if not covered("MIT", [text], allowed):
-            errors.add(f"{name}: {file} isn't an MIT text")
-        texts.append((name, source, text))
+        for file, source in STD_KEPT[name]:
+            text = read(TEXTS / file)
+            if not covered("MIT", [text], allowed):
+                errors.add(f"{name}: {file} isn't an MIT text")
+            texts.append((name, source, text))
         used.add(name)
     return html, texts
 
@@ -292,13 +324,14 @@ def document(target, notices, std_texts):
         "",
         "Hootkey itself is licensed under GPL-3.0-or-later (see LICENSE). It is",
         "built from the crates below, by other people and under their own",
-        "licences. Each one's licence files follow, as the crate ships them, with",
-        "the copyright comments in its source. A text that several share is given",
-        "once. Where a crate offers a choice of licences, each of them is here.",
+        "licences. Every licence file a crate ships follows, with the copyright",
+        "comments in its source. For a crate that ships none, there is a text from",
+        "its project instead, for one of the licences it offers. A text that",
+        "several crates share is given once.",
         "",
         "It also has Rust's standard library in it: see",
-        "RUST_STANDARD_LIBRARY.html, and the end of this file for the crates in it",
-        "that the Rust project's notices leave out.",
+        "RUST_STANDARD_LIBRARY.html. The licences that file only names, and those",
+        "of crates it leaves out, are at the end of this one.",
         "",
         f"Built for {target}. Made by scripts/crate-notices.py.",
         "",
@@ -349,7 +382,7 @@ def cmd_write(args):
     if len(args) == 2:
         target = args[1]
     else:
-        target = re.search(r"^host: (.+)$", run("rustc", "-vV"), re.M).group(1)
+        target = host()
     if target not in TARGETS:
         sys.exit(f"error: Hootkey isn't released for {target}")
     errors = set()
@@ -375,7 +408,7 @@ def cmd_check(args):
     stop_on(errors)
     for name in sorted((KEPT.keys() | STD_KEPT.keys()) - used):
         errors.add(f"{name} isn't built in, or needs no kept text, any more: take it out")
-    files = {v[1] for v in KEPT.values()} | {v[0] for v in STD_KEPT.values()}
+    files = {v[1] for v in KEPT.values()} | {f for v in STD_KEPT.values() for f, _ in v}
     for path in sorted(TEXTS.iterdir()):
         if path.name not in files:
             errors.add(f"{path.name} in assets/crate-licenses/ isn't used")
