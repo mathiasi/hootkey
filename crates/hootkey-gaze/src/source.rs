@@ -1624,10 +1624,11 @@ impl<P: Platform> Worker<P> {
                 // is that activation's, as a failure is (D-071).
                 self.activation = asked_activation;
                 self.shared.slot.clear();
-                return Ended::Lost(format!(
+                let why = format!(
                     "the camera gave no usable frame for {} s",
                     stall.as_secs_f32()
-                ));
+                );
+                return Ended::Lost(if first { info.cant(why) } else { why });
             }
             if let Some(o) = outcome {
                 // The models ran on the frame, face or not, without an

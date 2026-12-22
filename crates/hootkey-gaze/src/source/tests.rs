@@ -1284,6 +1284,15 @@ fn a_calibration_hears_why_there_is_no_camera() {
     world.unplugged.store(true, Ordering::SeqCst);
     // The old calibration's camera isn't waited for.
     assert_eq!(lost(), CalibrationEvent::Lost("no webcam found".into()));
+    // Picked, but it doesn't open: which one it was.
+    world.unplugged.store(false, Ordering::SeqCst);
+    world.open_fails_once.store(true, Ordering::SeqCst);
+    assert_eq!(
+        lost(),
+        CalibrationEvent::Lost(
+            "HD Pro Webcam C920: open failed with 0x80070005: access denied".into()
+        )
+    );
 }
 
 #[test]
