@@ -24,8 +24,8 @@
 //!   release would leave ⌘ stuck.
 //! - Text that another program types comes with some key's code, A's or
 //!   Space's in those looked at, and macOS doesn't mark it. The callback
-//!   compares its text with the key's own ([`is_text`]) and passes it on
-//!   (D-qars4). An "a" sent alone with A's code can't be told from the key,
+//!   compares its text with the key's own, which the main thread reads with
+//!   the layout ([`MacLayout`]), and passes it on (D-qars4). An "a" sent alone with A's code can't be told from the key,
 //!   and text sent with a modifier down isn't looked at: both are read as
 //!   keys. It compares only what the grab could take, so before the hotkey
 //!   nothing, unless the hotkey's own key is A or Space.
@@ -102,7 +102,7 @@ use objc2_core_graphics::{
 
 use crate::grab::{Decision, GrabState, RawKey};
 use crate::machid::{self, CapsRemap};
-use crate::mackeys::{self, KeyboardKind, KindTable};
+use crate::mackeys::{self, KeyboardKind, KindTable, OwnText};
 use crate::macremap::{self, CapsPress, F18};
 use crate::scancode::ModifierKey;
 use crate::{
@@ -363,6 +363,9 @@ struct Status {
     /// When the tap got its newest key event ([`Timestamp`]), or 0 before
     /// the first.
     last_key: AtomicU64,
+    /// What each of [`mackeys::TEXT_CODES`] gives by itself, an [`OwnText`]
+    /// each: unknown until a [`MacLayout`] has read it.
+    own_texts: [AtomicU64; mackeys::TEXT_CODES.len()],
     counts: Counts,
 }
 
@@ -374,8 +377,26 @@ impl Status {
             reenabled_unix_ms: AtomicU64::new(0),
             keyboard_type: AtomicI64::new(-1),
             last_key: AtomicU64::new(0),
+            own_texts: Default::default(),
             counts: Counts::default(),
         }
+    }
+
+    /// Notes what the keys that text comes with give by themselves.
+    fn set_own_texts(&self, own: impl Fn(u16) -> OwnText) {
+        for (code, text) in mackeys::TEXT_CODES.into_iter().zip(&self.own_texts) {
+            text.store(own(code).0, Ordering::Relaxed);
+        }
+    }
+
+    /// What the key with this code gives by itself, if that is known.
+    fn own_text(&self, code: u16) -> OwnText {
+        mackeys::TEXT_CODES
+            .iter()
+            .position(|&c| c == code)
+            .map_or_else(OwnText::default, |i| {
+                OwnText(self.own_texts[i].load(Ordering::Relaxed))
+            })
     }
 
     /// The tap got a key event.
@@ -1323,7 +1344,10 @@ impl TapContext {
         }
         let flags = CGEvent::flags(Some(e)).0;
         let code = key_code(e);
-        if mackeys::may_be_text(code, flags) && self.may_take(code) && is_text(kind, e, code) {
+        if mackeys::may_be_text(code, flags)
+            && self.may_take(code)
+            && is_text(kind, e, self.status.own_text(code))
+        {
             // Not a key, so it goes on to the app, also while hints are up.
             // Swallowing it would lose it, which is why D-064 lets clicks
             // through too.
@@ -1442,27 +1466,24 @@ fn key_code(e: &CGEvent) -> u16 {
 /// An event from no process is a keyboard's, as far as is known, and its text
 /// is never looked at. So a dead key or an unusual layout can't make one of
 /// those text.
-fn is_text(kind: CGEventType, e: &CGEvent, code: u16) -> bool {
+///
+/// `own` is what its key gives by itself. The tap's thread can't ask for that:
+/// an event made off the main thread may have no text at all.
+fn is_text(kind: CGEventType, e: &CGEvent, own: OwnText) -> bool {
     let is_key = kind == CGEventType::KeyDown || kind == CGEventType::KeyUp;
     let process = CGEventField::EventSourceUnixProcessID;
     if !is_key || CGEvent::integer_value_field(Some(e), process) == 0 {
         return false;
     }
-    // An event that nobody gave a text has its key's own.
-    let down = kind == CGEventType::KeyDown;
-    let Some(plain) = CGEvent::new_keyboard_event(None, code, down) else {
-        return false;
-    };
-    CGEvent::set_flags(Some(&plain), CGEvent::flags(Some(e)));
-    let (mut typed, mut own) = ([0; MAX_TEXT], [0; MAX_TEXT]);
-    mackeys::is_text(text_of(e, &mut typed), text_of(&plain, &mut own))
+    mackeys::is_text(text_of(e, &mut [0; MAX_TEXT]), own)
 }
 
-/// Room for the text of one event, in UTF-16 units. Programs send up to 200,
-/// and macOS is said to keep 20. Of a longer one, the start is enough.
-const MAX_TEXT: usize = 256;
+/// Room for as much of an event's text as [`mackeys::is_text`] needs, in
+/// UTF-16 units. macOS gives the start of a longer one.
+const MAX_TEXT: usize = OwnText::MAX + 1;
 
-/// The text a key event carries. It is only compared, never kept or logged.
+/// The text a key event carries, or its start. A program's is only compared,
+/// never kept or logged.
 fn text_of<'a>(e: &CGEvent, text: &'a mut [u16; MAX_TEXT]) -> &'a [u16] {
     let mut length = 0;
     // SAFETY: both pointers are valid for the call, and the buffer has the
@@ -1508,6 +1529,9 @@ pub struct MacLayout {
     keyboard_type: u8,
     kind: KeyboardKind,
     last: LastKeyboard,
+    /// For events of its own: private, so that the modifiers of the hotkey
+    /// just pressed can't be in them.
+    events: Option<CFRetained<CGEventSource>>,
 }
 
 impl std::fmt::Debug for MacLayout {
@@ -1535,6 +1559,7 @@ impl MacLayout {
             keyboard_type: 0,
             kind: KeyboardKind::Ansi,
             last,
+            events: CGEventSource::new(CGEventSourceStateID::Private),
         };
         layout.read();
         if layout.data.is_null() {
@@ -1560,6 +1585,34 @@ impl MacLayout {
         let newest = self.last.status.keyboard_type.load(Ordering::Relaxed);
         self.keyboard_type = u8::try_from(newest).unwrap_or_else(|_| last_keyboard_type());
         self.kind = self.last.kinds.get(i64::from(self.keyboard_type));
+        self.last.status.set_own_texts(|code| self.own_text(code));
+    }
+
+    /// What a key gives by itself: the text macOS gives a new event with its
+    /// code, as it does for a program that posts one (D-qars4). Callers are on
+    /// the main thread: before it has made one, an event made elsewhere had no
+    /// text on macOS 26.
+    fn own_text(&self, code: u16) -> OwnText {
+        let Some(events) = &self.events else {
+            return OwnText::default();
+        };
+        CGEvent::new_keyboard_event(Some(events), code, true)
+            .map(|e| OwnText::new(text_of(&e, &mut [0; MAX_TEXT])))
+            .unwrap_or_default()
+    }
+
+    /// Whether the tap knows what A and Space give by themselves, and it is
+    /// what the layout shows. For the test on the main thread.
+    #[doc(hidden)]
+    pub fn own_texts_match_the_labels(&self) -> bool {
+        mackeys::TEXT_CODES.into_iter().all(|code| {
+            let own = self.last.status.own_text(code);
+            let label = self.label(mackeys::to_physical(code, self.kind));
+            label.is_some_and(|c| {
+                let shown = c.encode_utf16(&mut [0; 2]).to_vec();
+                own != OwnText::default() && !mackeys::is_text(&shown, own)
+            })
+        })
     }
 
     fn release(&mut self) {
@@ -2202,18 +2255,19 @@ mod tests {
     }
 
     /// A key event as a program posts it: from a process, unlike a
-    /// keyboard's, with no modifier down, and with `text` if it types some.
-    fn posted(code: u16, down: bool, text: Option<&str>) -> CFRetained<CGEvent> {
+    /// keyboard's, with no modifier down, and with `text`. An ordinary key's
+    /// is what the key gives, or nothing.
+    fn posted(code: u16, down: bool, text: &str) -> CFRetained<CGEvent> {
         let e = CGEvent::new_keyboard_event(None, code, down).unwrap();
         CGEvent::set_flags(Some(&e), CGEventFlags(0));
         from_process(&e, 4242);
-        if let Some(text) = text {
-            let units: Vec<u16> = text.encode_utf16().collect();
-            // SAFETY: the string is valid for the call, with that length.
-            unsafe {
-                CGEvent::keyboard_set_unicode_string(Some(&e), units.len() as _, units.as_ptr());
-            }
+        let units: Vec<u16> = text.encode_utf16().collect();
+        // SAFETY: the string is valid for the call, with that length.
+        unsafe {
+            CGEvent::keyboard_set_unicode_string(Some(&e), units.len() as _, units.as_ptr());
         }
+        let mut has = [0; MAX_TEXT];
+        assert_eq!(text_of(&e, &mut has), &units[..units.len().min(MAX_TEXT)]);
         e
     }
 
@@ -2235,6 +2289,12 @@ mod tests {
 
     const A: u16 = 0x00;
 
+    /// What a [`MacLayout`] would have read on a US layout. Tests don't run on
+    /// the main thread, where it can.
+    fn us_texts(code: u16) -> OwnText {
+        OwnText::new(if code == A { &[0x61] } else { &[0x20] })
+    }
+
     /// Text as programs send it: whole, or a character at a time, with A's
     /// code or Space's.
     const TEXTS: [(u16, &str); 6] = [
@@ -2246,14 +2306,26 @@ mod tests {
         (mackeys::SPACE, ":"),
     ];
 
+    /// A and Space as programs post them, such as a remote control: with the
+    /// key's own text, with caps lock on, or with none, as from a program
+    /// whose main thread has made no event.
+    const KEYS: [(u16, &str, PhysicalKey); 5] = [
+        (A, "a", PhysicalKey::KeyA),
+        (A, "A", PhysicalKey::KeyA),
+        (A, "", PhysicalKey::KeyA),
+        (mackeys::SPACE, " ", PhysicalKey::Space),
+        (mackeys::SPACE, "", PhysicalKey::Space),
+    ];
+
     #[test]
     fn another_programs_text_reaches_the_app_while_hints_are_up() {
         let (ctx, reported, _switches) = caps_tap();
+        ctx.status.set_own_texts(us_texts);
         let send = |e: &CGEvent, down| ctx.swallow(kind(down), e);
         let all_pass = |when: &str| {
             for (code, text) in TEXTS {
                 for down in [true, false] {
-                    let e = posted(code, down, Some(text));
+                    let e = posted(code, down, text);
                     assert!(!send(&e, down), "{text:?}, down: {down}, {when}");
                 }
             }
@@ -2265,18 +2337,16 @@ mod tests {
         assert!(matches!(reported.try_recv(), Ok(HookEvent::Hotkey { .. })));
         all_pass("with hints up");
 
-        // A and Space that a program posts as keys, such as a remote
-        // control's, are still label keys.
-        for (code, is) in [(A, PhysicalKey::KeyA), (mackeys::SPACE, PhysicalKey::Space)] {
-            assert!(send(&posted(code, true, None), true), "{is:?}");
+        for (code, text, is) in KEYS {
+            assert!(send(&posted(code, true, text), true), "{is:?}, {text:?}");
             let label = reported.try_recv();
             assert!(
                 matches!(label, Ok(HookEvent::Key(k)) if k.key == is),
-                "{label:?}"
+                "{text:?}: {label:?}"
             );
             // Text between its key-down and its key-up is neither's.
             all_pass("with a label key held");
-            assert!(send(&posted(code, false, None), false), "{is:?}'s key-up");
+            assert!(send(&posted(code, false, text), false), "{is:?}'s key-up");
         }
     }
 
@@ -2284,43 +2354,31 @@ mod tests {
     fn a_keyboards_key_is_never_text() {
         for (code, text) in TEXTS {
             for down in [true, false] {
-                let e = posted(code, down, Some(text));
-                assert!(is_text(kind(down), &e, code), "{text:?} from a program");
+                let e = posted(code, down, text);
+                let own = us_texts(code);
+                assert!(is_text(kind(down), &e, own), "{text:?} from a program");
                 // As a dead key before it might make it.
                 from_process(&e, 0);
-                assert!(!is_text(kind(down), &e, code), "{text:?} from a keyboard");
+                assert!(!is_text(kind(down), &e, own), "{text:?} from a keyboard");
             }
         }
     }
 
-    /// On this thread, which isn't the main one, as the tap's isn't.
     #[test]
-    fn a_key_posted_without_text_is_never_text() {
-        const CAPS_LOCK_ON: u64 = 0x0001_0000;
-        let sources = [
-            None,
-            Some(CGEventSourceStateID::Private),
-            Some(CGEventSourceStateID::CombinedSessionState),
-            Some(CGEventSourceStateID::HIDSystemState),
-        ];
-        for state in sources {
-            let source = state.and_then(CGEventSource::new);
-            assert_eq!(source.is_some(), state.is_some());
-            for code in [A, mackeys::SPACE] {
-                for flags in [0, 0x100, CAPS_LOCK_ON] {
-                    assert!(mackeys::may_be_text(code, flags));
-                    for down in [true, false] {
-                        let e = CGEvent::new_keyboard_event(source.as_deref(), code, down).unwrap();
-                        CGEvent::set_flags(Some(&e), CGEventFlags(flags));
-                        from_process(&e, 4242);
-                        assert!(
-                            !is_text(kind(down), &e, code),
-                            "{code:#x} from {state:?} with {flags:#x}, down: {down}"
-                        );
-                    }
-                }
-            }
-        }
+    fn text_is_a_key_until_the_layout_has_been_read() {
+        let (ctx, reported, _switches) = caps_tap();
+        assert!(key(
+            &ctx,
+            CGEventType::KeyDown,
+            macremap::KVK_F18,
+            false,
+            false
+        ));
+        assert!(matches!(reported.try_recv(), Ok(HookEvent::Hotkey { .. })));
+        let text = posted(A, true, "é");
+        assert!(ctx.swallow(CGEventType::KeyDown, &text));
+        ctx.status.set_own_texts(us_texts);
+        assert!(!ctx.swallow(CGEventType::KeyDown, &text));
     }
 
     /// The callback's time by kind of event, before the hotkey and with
@@ -2331,18 +2389,19 @@ mod tests {
     #[ignore = "a measurement"]
     fn text_check_cost() {
         let (ctx, _reported, _switches) = caps_tap();
-        let keyboards = |code| {
-            let e = posted(code, true, None);
+        ctx.status.set_own_texts(us_texts);
+        let keyboards = |code, text| {
+            let e = posted(code, true, text);
             from_process(&e, 0);
             e
         };
         let d = mackeys::code_of(PhysicalKey::KeyD, KeyboardKind::Ansi).unwrap();
         let events = [
-            ("a keyboard's D", keyboards(d)),
-            ("a keyboard's A", keyboards(A)),
-            ("a program's D", posted(d, true, None)),
-            ("a program's A", posted(A, true, None)),
-            ("a program's text", posted(A, true, Some("hello there"))),
+            ("a keyboard's D", keyboards(d, "d")),
+            ("a keyboard's A", keyboards(A, "a")),
+            ("a program's D", posted(d, true, "d")),
+            ("a program's A", posted(A, true, "a")),
+            ("a program's text", posted(A, true, "hello there")),
         ];
         let measure = |when: &str| {
             for (what, e) in &events {

@@ -248,7 +248,7 @@ pub fn down_in(flags: u64, key: ModifierKey) -> bool {
 /// The key codes that text comes with. A program that types text has to give
 /// its event some key code, and those looked at for D-qars4 give A's, which
 /// is 0, or Space's.
-const TEXT_CODES: [u16; 2] = [0x00, SPACE];
+pub const TEXT_CODES: [u16; 2] = [0x00, SPACE];
 
 /// Whether an event that a program posted, with this key code and these
 /// flags, may be text rather than a key: [`is_text`] then says. With ⇧, ⌃, ⌥
@@ -258,21 +258,49 @@ pub fn may_be_text(code: u16, flags: u64) -> bool {
     TEXT_CODES.contains(&code) && flags & (SHIFT | CONTROL | OPTION | COMMAND) == 0
 }
 
+/// What a key gives by itself, in at most [`OwnText::MAX`] UTF-16 units, for
+/// the main thread to hand to the tap in an atomic. Without a text, or with a
+/// longer one, it is unknown, which is 0.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OwnText(pub u64);
+
+impl OwnText {
+    pub const MAX: usize = 4;
+
+    pub fn new(text: &[u16]) -> Self {
+        if text.len() > Self::MAX || text.contains(&0) {
+            return Self::default();
+        }
+        let packed = text
+            .iter()
+            .rev()
+            .fold(0, |bits, &unit| bits << 16 | u64::from(unit));
+        Self(packed)
+    }
+
+    fn units(self) -> impl Iterator<Item = u16> {
+        (0..Self::MAX)
+            .map(move |i| (self.0 >> (16 * i) & 0xFFFF) as u16)
+            .take_while(|&unit| unit != 0)
+    }
+}
+
 /// Whether `typed`, the text of an event that [`may_be_text`], was put there
-/// by the program: it isn't `own`, what the event's key gives by itself.
-/// Case is ignored: for caps lock, and because a key posted just as ⇧ goes up
-/// might have the capital. Without either text there is nothing to go by, and
-/// it is a key.
+/// by the program: it isn't `own`, what the event's key gives by itself. Of
+/// `typed`, one unit more than [`OwnText::MAX`] is enough. Case is ignored:
+/// for caps lock, and because a key posted just as ⇧ goes up might have the
+/// capital. Without either text there is nothing to go by, and it is a key.
 ///
-/// Text that is just the key's own letter is the same event as the key, so
-/// an "a" sent as text with A's code is taken as a key (D-qars4).
-pub fn is_text(typed: &[u16], own: &[u16]) -> bool {
-    fn lower(text: &[u16]) -> impl Iterator<Item = char> {
-        char::decode_utf16(text.iter().copied())
+/// Text that is just the key's own letter can't be told from the key by its
+/// text, so an "a" sent with A's code is taken as a key (D-qars4).
+pub fn is_text(typed: &[u16], own: OwnText) -> bool {
+    fn lower(text: impl Iterator<Item = u16>) -> impl Iterator<Item = char> {
+        char::decode_utf16(text)
             .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
             .flat_map(char::to_lowercase)
     }
-    !typed.is_empty() && !own.is_empty() && !lower(typed).eq(lower(own))
+    let unknown = typed.is_empty() || own == OwnText::default();
+    !unknown && !lower(typed.iter().copied()).eq(lower(own.units()))
 }
 
 /// The scan code [`crate::grab`] gets for Mac code `code` from a keyboard
@@ -352,6 +380,21 @@ mod tests {
         text.encode_utf16().collect()
     }
 
+    fn own(text: &str) -> OwnText {
+        OwnText::new(&utf16(text))
+    }
+
+    #[test]
+    fn a_keys_own_text_survives_the_atomic_or_is_unknown() {
+        for text in ["a", " ", "ф", "لا", "😀", "abcd"] {
+            let units: Vec<u16> = own(text).units().collect();
+            assert_eq!(units, utf16(text), "{text:?}");
+        }
+        for text in ["", "\0", "a\0b", "abcde"] {
+            assert_eq!(own(text), OwnText::default(), "{text:?}");
+        }
+    }
+
     #[test]
     fn text_that_the_key_does_not_give_is_text() {
         let long = "a".repeat(200);
@@ -367,29 +410,31 @@ mod tests {
             "\u{200B}\r",
             &long,
         ] {
-            assert!(is_text(&utf16(text), &utf16("a")), "{text:?} with A's code");
+            assert!(is_text(&utf16(text), own("a")), "{text:?} with A's code");
         }
         for text in ["a", ":", "\u{A0}", "  "] {
-            assert!(is_text(&utf16(text), &utf16(" ")), "{text:?} with Space's");
+            assert!(is_text(&utf16(text), own(" ")), "{text:?} with Space's");
         }
         // Half of a character that a program cut in two.
-        assert!(is_text(&utf16("😀")[..1], &utf16("a")));
+        assert!(is_text(&utf16("😀")[..1], own("a")));
         // A's own letter on other layouts.
-        assert!(is_text(&utf16("a"), &utf16("q")), "French");
-        assert!(is_text(&utf16("a"), &utf16("ф")), "Russian");
+        assert!(is_text(&utf16("a"), own("q")), "French");
+        assert!(is_text(&utf16("a"), own("ф")), "Russian");
+        // A key that gives as much as fits, and a text that goes on after it.
+        assert!(is_text(&utf16("abcde"), own("abcd")));
     }
 
     #[test]
     fn what_the_key_gives_is_the_key() {
-        for own in ["a", "q", "ф", " "] {
-            assert!(!is_text(&utf16(own), &utf16(own)), "{own:?}");
+        for text in ["a", "q", "ф", " ", "لا"] {
+            assert!(!is_text(&utf16(text), own(text)), "{text:?}");
         }
-        assert!(!is_text(&utf16("A"), &utf16("a")), "with caps lock");
-        assert!(!is_text(&utf16("Ф"), &utf16("ф")), "with caps lock");
+        assert!(!is_text(&utf16("A"), own("a")), "with caps lock");
+        assert!(!is_text(&utf16("Ф"), own("ф")), "with caps lock");
         // Nothing to compare: a key, as before.
-        assert!(!is_text(&[], &utf16("a")));
-        assert!(!is_text(&utf16("b"), &[]));
-        assert!(!is_text(&[], &[]));
+        assert!(!is_text(&[], own("a")));
+        assert!(!is_text(&utf16("b"), OwnText::default()));
+        assert!(!is_text(&[], OwnText::default()));
     }
 
     #[test]
