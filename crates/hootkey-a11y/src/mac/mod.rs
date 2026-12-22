@@ -9,7 +9,8 @@
 //!   without any.
 //! - A listener thread holds one `AXObserver` per app and tells the worker
 //!   which app sent what. A notification names an element, not its window,
-//!   so it schedules all of that app's visible windows.
+//!   so it schedules all of that app's visible windows. An app that can't
+//!   be watched yet is tried again ([`crate::watch`]).
 //! - Open menus, the menu bar (the front app's menu titles, and the status
 //!   items, inside the groups MenuBarAgent puts Apple's in) and the Dock
 //!   are walked too.
@@ -44,10 +45,11 @@ use crate::compose::{Composition, MonitorArea, WindowNow, WindowSnapshot, compos
 use crate::geom::ScreenRect;
 use crate::schedule::{Policy, Reason};
 use crate::visibility::visible_pieces;
+use crate::watch::{Try, Watched};
 use crate::{A11yError, A11yEvent, A11ySnapshot, AccessibilityProvider, Unavailable, Under};
 use desk::{Listed, Listing, NORMAL_LAYER, OVERVIEW_LAYER};
 pub use desk::{What, process_cycles, screen_locked, seconds_since_input};
-use observe::{Listener, Notice};
+use observe::{Listener, Notice, Scope};
 pub use walk::{Bar, Limits, STATUS_DEPTH, Visit, Woke};
 
 /// Whether this process may use accessibility.
@@ -495,6 +497,8 @@ pub(crate) enum Target {
 
 enum Msg {
     Notice(Notice),
+    /// How the listener's try at watching an app went.
+    Watched(Try<Scope>, Watched),
     Invalidate(Option<MonitorId>),
     /// List the windows again.
     Relist,
