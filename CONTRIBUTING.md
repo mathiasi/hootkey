@@ -131,7 +131,7 @@ python3 scripts/crate-notices.py check
 
 [scripts/test.sh](scripts/test.sh) runs the same tests as `cargo test --workspace --all-features --locked`, but every test program at once, with the doc tests beside them. cargo runs them one after another, and most of them wait on timers. On an i7-12700H that is about 4 s instead of 10 s, after the build.
 
-- **`crate-notices.py`** needs Python 3.11 or later, and both released targets' standard libraries: `rustup target add aarch64-apple-darwin x86_64-pc-windows-msvc`.
+- **`crate-notices.py`** needs Python 3.11 or later, which may be `python` on Windows, and both released targets' standard libraries: `rustup target add aarch64-apple-darwin x86_64-pc-windows-msvc`.
 - **For one crate or one test,** use `cargo test -p <crate> [name]`.
 - **A test must be able to run beside every other one,** also those of other crates. Put the process id in the name of a temporary folder, and don't count on a wait ending on time: a busy computer wakes threads late.
 

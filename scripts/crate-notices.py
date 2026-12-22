@@ -82,7 +82,7 @@ STD_OWN = {
     "unwind",
 }
 # Its notices only name the licences of those. The toolchain has the texts.
-STD_LICENCES = ("Apache-2.0", "MIT", "Unicode-3.0")
+STD_LICENCES = ("Apache-2.0", "BSD-2-Clause", "MIT", "Unicode-3.0")
 # Crates in it that its notices leave out: the texts kept for them, and where
 # those are from.
 BUILTINS = "https://github.com/rust-lang/rust/blob/1.99.1/library/compiler-builtins"
@@ -114,7 +114,7 @@ KNOWN_BY = {
 }
 # A run of comment lines, or a block comment.
 COMMENT = re.compile(
-    r"(?:^[ \t]*//(?!/)[^\n]*\n?)+|(?:^[ \t]*///[^\n]*\n?)+|/\*.*?\*/", re.M | re.S
+    r"(?:^[ \t]*//(?!/)[^\n]*\n?)+|(?:^[ \t]*///[^\n]*\n?)+|^[ \t]*/\*.*?\*/", re.M | re.S
 )
 COPYRIGHT = re.compile(r"\bcopyright\b|©", re.I)
 # An item's documentation can be about a copyright, so there it takes more.
@@ -243,7 +243,8 @@ def shipped(manifest):
 def its_own(files):
     """The texts that are the crate's own licence: not those of code copied
     into it, in a folder further down or in a file for third parties."""
-    return [t for where, t in files if "/" not in where and "third" not in where.lower()]
+    others = re.compile(r"/|third|3rd", re.I)
+    return [t for where, t in files if not others.search(where)]
 
 
 def crate_notices(target, allowed, errors, used):
@@ -260,7 +261,7 @@ def crate_notices(target, allowed, errors, used):
         elif kept and kept[0] == licence:
             used.add(p["name"])
             text = read(TEXTS / kept[1])
-            if covered(licence, [text], allowed):
+            if covered(licence, [*its_own(files), text], allowed):
                 files.append((kept[2], text))
             else:
                 errors.add(f"{name}: {kept[1]} isn't a text of its licence, {licence}")
@@ -270,11 +271,27 @@ def crate_notices(target, allowed, errors, used):
         else:
             errors.add(
                 f"{name} has no text for its licence, '{licence}', counting only those "
-                "in deny.toml's `allow` (its `exceptions` aren't read here): if it's "
-                "allowed, add the text to assets/crate-licenses/ and to KEPT"
+                "in deny.toml's `allow` (its `exceptions` aren't read here). If `allow` has "
+                "it, add the text to assets/crate-licenses/ and to KEPT"
             )
         found.append((p, name, licence, files + comments))
     return found
+
+
+def std_named(html, errors):
+    """The crates in the standard library that Rust's notices have a text for.
+    Notes an error if its own code is under a licence not in STD_LICENCES."""
+    own = re.search(r">In-tree files</h2>(.*?)<h2", html, re.S)
+    licences = set()
+    for expression in re.findall(r"<b>License:</b>([^<]+)<", own.group(1) if own else ""):
+        licences |= set(re.findall(r"[^\s()]+(?: WITH [^\s()]+)?", expression))
+    licences -= {"AND", "OR"}
+    if not licences:
+        errors.add("can't find the standard library's own licences in Rust's notices")
+    for licence in sorted(licences - set(STD_LICENCES)):
+        errors.add(f"Rust's standard library has code under {licence}: add it to STD_LICENCES")
+    crates_in_it = re.findall(r"<h3>\W*([\w-]+?)-\d[^<]*</h3>(.*?)(?=<h3>|$)", html, re.S)
+    return {name.replace("-", "_") for name, body in crates_in_it if "<pre" in body}
 
 
 def std_notices(target, notices, allowed, errors, used):
@@ -286,7 +303,7 @@ def std_notices(target, notices, allowed, errors, used):
         errors.add(f"the Rust toolchain has no {path}")
         return "", []
     html = read(path)
-    named = {n.replace("-", "_") for n in re.findall(r"<h3>\W*([\w-]+?)-\d", html)}
+    named = std_named(html, errors)
     named |= {p["name"].replace("-", "_") for p, *_ in notices}
     libraries = sysroot / "lib" / "rustlib" / target / "lib"
     inside = {f.name[3:].rsplit("-", 1)[0] for f in libraries.glob("lib*.rlib")}
@@ -297,7 +314,9 @@ def std_notices(target, notices, allowed, errors, used):
         where = f"licenses/{licence}.txt"
         file = path.parent / where
         text = read(file) if file.is_file() else ""
-        if covered(licence, [text], allowed):
+        if licence not in allowed:
+            errors.add(f"Rust's standard library is under {licence}, not in deny.toml's `allow`")
+        elif covered(licence, [text], allowed):
             texts.append(("as the Rust project has it", where, text))
         else:
             errors.add(f"the Rust toolchain has no text of {licence} in {file}")
