@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Finds clickable elements and word boxes in one screen tile.
 //!
-//! Model plan: a classical baseline (M2, [`classic`]), UI-DETR-1 as
-//! teacher, then a small student model through `ort` (M5).
+//! With a classical detector (M2, [`classic`]). A learned one was measured
+//! and not built (D-xm3kv).
 
 #![forbid(unsafe_code)]
 

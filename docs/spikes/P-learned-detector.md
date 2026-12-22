@@ -2,6 +2,8 @@
 
 Status, 2026-12-22: measured, and checked by an independent reviewer (a second Claude agent), who recomputed the main numbers and got the same. This is M5's step 1 in [M5.md](../plans/M5.md). Nothing was trained.
 
+The decision is [D-xm3kv](../decisions/2026-12-22-D-xm3kv.md): M5 stops, and the classical detector stays.
+
 - **By the plan's rule, M5 stops here.** Two of its three rows miss, and all three have to pass:
 
   | | Needed | Best model | |
