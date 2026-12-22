@@ -558,7 +558,8 @@ impl App {
                 .map_err(|e| format!("accessibility: {e}")),
         };
         let built = a11y.and_then(|a11y| {
-            self.build(monitors, a11y.clone())
+            self.watched
+                .during(|| self.build(monitors, a11y.clone()))
                 .inspect_err(|_| self.retire(a11y))
         });
         match built {
@@ -621,6 +622,11 @@ impl App {
         ))
     }
 
+    /// The engine and vision. The watchdog has what to release from when the
+    /// tap runs; run this in [`Slot::during`], which takes it away if this
+    /// fails.
+    ///
+    /// [`Slot::during`]: crate::watchdog::Slot::during
     fn build(&self, monitors: Vec<Monitor>, a11y: Arc<MacA11y>) -> Result<Running, String> {
         let dog = self.watchdog.clone();
         let waker = move || {
@@ -639,6 +645,10 @@ impl App {
                 ),
                 e => format!("keyboard tap: {e}"),
             })?;
+        // Before anything that may hang, as the window server may while the
+        // panels are made.
+        let grab = keyboard.grab_release();
+        self.watch(&grab, None);
         let layout = MacLayout::new(keyboard.last_keyboard())
             .map_err(|e| format!("keyboard layout: {e}"))?;
         let glyphs: Vec<char> = self
@@ -661,12 +671,8 @@ impl App {
         overlay.set_warm_up(label_texts(&glyphs, LABEL_LEN_WARMED));
         overlay.set_marker(self.measure);
         let injector = MacInjector::new().map_err(|e| format!("mouse input: {e}"))?;
-        let grab = keyboard.grab_release();
         let mouse = keyboard.mouse_report();
-        let watching = Watching {
-            grab: grab.clone(),
-            shown: overlay.shown(),
-        };
+        let shown = overlay.shown();
 
         let parts = Parts {
             a11y: a11y.clone(),
@@ -689,7 +695,7 @@ impl App {
                 "display"
             );
         }
-        self.watched.set(Some(watching));
+        self.watch(&grab, Some(shown));
         let measure = self
             .measure
             .then(|| Measure::start(engine.monitors(), self.seen_tx.clone()));
@@ -726,6 +732,15 @@ impl App {
         })
     }
 
+    /// Gives the watchdog the grab to release, and whether hints are up.
+    fn watch(&self, grab: &GrabRelease, shown: Option<Arc<AtomicBool>>) {
+        let watching = Watching {
+            grab: grab.clone(),
+            shown,
+        };
+        self.watched.fill(watching, self.watchdog.as_ref());
+    }
+
     /// Stops the hints, ending an invoke that is up, and gives back the
     /// provider to keep or end.
     fn stop(&mut self) -> Option<Arc<MacA11y>> {
@@ -740,13 +755,19 @@ impl App {
             self.log_invoke(f, None);
         }
         self.settle_clicks(true);
-        self.watched.set(None);
+        if let Some(r) = &mut self.running {
+            // Before the panels, which AppKit and the window server take down:
+            // they may hang, and with the tap gone the hotkey can't grab the
+            // keyboard meanwhile.
+            self.watched
+                .stop_keyboard(&mut r.engine.parts_mut().keyboard);
+        }
         // The next vision knows nothing of a stop that only this one's
         // streams tell.
         self.follow_indicator();
         let r = self.running.take()?;
         self.show_camera();
-        // The panels and the tap go with the engine.
+        // The panels go with the engine.
         drop(r.engine);
         drop_waiting(&self.hook_rx);
         drop(r.measure);

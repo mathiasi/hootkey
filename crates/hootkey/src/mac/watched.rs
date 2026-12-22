@@ -9,6 +9,9 @@
 //! - **The keyboard and the overlay** change with each start of the engine
 //!   (a reload, a display change, Accessibility switched on), so the app
 //!   puts the newest ones in a [`Slot`] and the watchdog reads them there.
+//!   The keyboard goes in as soon as its tap runs, before the panels are
+//!   made: AppKit and the window server may hang, and the hotkey grabs the
+//!   keyboard meanwhile. The tap goes before the panels too.
 //! - **A released grab** ends the invoke once the main thread answers again:
 //!   the app is told through the main queue, behind the stalled work.
 //! - **The end** is `_exit`, which runs nothing else: no `atexit` handlers,
@@ -21,8 +24,8 @@
 )]
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::Thread;
 
 use dispatch2::DispatchQueue;
@@ -37,33 +40,20 @@ static BEAT: AtomicU64 = AtomicU64::new(0);
 /// The exit code after the watchdog ended a hung Hootkey.
 const ENDED: i32 = 3;
 
-/// What the watchdog checks: the running engine's keyboard and overlay.
+/// What the watchdog checks: the keyboard and the overlay of the engine that
+/// runs or starts.
 #[derive(Clone, Debug)]
 pub struct Watching {
     pub grab: GrabRelease,
     /// Whether hints, or calibration's dot or note, are up
-    /// ([`hootkey_overlay::mac::MacOverlay::shown`]).
-    pub shown: Arc<AtomicBool>,
+    /// ([`hootkey_overlay::mac::MacOverlay::shown`]). None while the panels
+    /// are made, when nothing is up yet.
+    pub shown: Option<Arc<AtomicBool>>,
 }
 
-/// Where the app puts what the watchdog checks; empty while the engine
-/// isn't running.
-#[derive(Clone, Debug, Default)]
-pub struct Slot(Arc<Mutex<Option<Watching>>>);
-
-impl Slot {
-    pub fn set(&self, watching: Option<Watching>) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = watching;
-    }
-
-    fn with<T>(&self, f: impl FnOnce(&Watching) -> T) -> Option<T> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .map(f)
-    }
-}
+/// Emptied once a running engine's tap has gone, before its panels do. A
+/// start that fails empties it right after both went.
+pub type Slot = watchdog::Slot<Watching>;
 
 struct App {
     exits: PathBuf,
@@ -93,7 +83,7 @@ impl Watched for App {
 
     fn shown(&self) -> bool {
         self.slot
-            .with(|w| w.shown.load(Ordering::Acquire))
+            .with(|w| w.shown.as_ref().is_some_and(|s| s.load(Ordering::Acquire)))
             .unwrap_or(false)
     }
 

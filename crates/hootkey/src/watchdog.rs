@@ -25,10 +25,16 @@
 //! The times are a first guess (M3.md, Risks). A grab that starts during a
 //! stall is released at the next check, since the main thread has missed
 //! enough checks already.
+//!
+//! Hints that start or stop are watched too, from when their hook or tap can
+//! grab the keyboard until it has gone ([`Slot`]).
 
 use std::io;
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
+
+use hootkey_input::KeyboardGrab;
 
 use crate::exits::ExitLine;
 
@@ -186,6 +192,61 @@ impl Watchdog {
     }
 }
 
+/// Where the app puts what the watchdog checks, for the watchdog's thread to
+/// read. Empty while no hints run or start.
+#[derive(Clone, Debug)]
+pub struct Slot<T>(Arc<Mutex<Option<T>>>);
+
+impl<T> Default for Slot<T> {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(None)))
+    }
+}
+
+impl<T> Slot<T> {
+    /// Puts `watched` here in place of what was, and wakes the watchdog. A
+    /// grab may have come before this: its wake-up found nothing to check
+    /// here, so the watchdog sleeps its idle pace again.
+    pub fn fill(&self, watched: T, watchdog: Option<&Thread>) {
+        self.put(Some(watched));
+        if let Some(watchdog) = watchdog {
+            watchdog.unpark();
+        }
+    }
+
+    fn empty(&self) {
+        self.put(None);
+    }
+
+    fn put(&self, watched: Option<T>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = watched;
+    }
+
+    pub fn with<R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(f)
+    }
+
+    /// Runs `start`, which puts here what can be released as soon as it has
+    /// it, since the rest of the start may hang. If it fails, this is
+    /// emptied, but only once it has returned: dropping what it had started
+    /// may hang too.
+    pub fn during<R, E>(&self, start: impl FnOnce() -> Result<R, E>) -> Result<R, E> {
+        start().inspect_err(|_| self.empty())
+    }
+
+    /// Stops `keyboard`, and only then empties this: until its hook or tap has
+    /// gone, the hotkey can grab the keyboard. For before the rest of the hints
+    /// is dropped, which may hang.
+    pub fn stop_keyboard(&self, keyboard: &mut impl KeyboardGrab) {
+        keyboard.stop();
+        self.empty();
+    }
+}
+
 /// What the watchdog thread watches and does: the app's to give.
 pub trait Watched: Send + 'static {
     /// What it does with hints up. Asked once, as the thread starts.
@@ -280,7 +341,10 @@ fn watch(w: &impl Watched, pace: Pace) {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex, mpsc};
+    use std::sync::mpsc;
+
+    use hootkey_core::Timestamp;
+    use hootkey_input::{HookEvent, Hotkey, InputError};
 
     use super::*;
 
@@ -454,6 +518,8 @@ mod tests {
         beat: Arc<AtomicU64>,
         hung: Arc<AtomicBool>,
         grabbed: Arc<AtomicBool>,
+        /// Has `grabbed`, unless a test empties it.
+        slot: Slot<Arc<AtomicBool>>,
         shown: Arc<AtomicBool>,
         lines: Arc<Mutex<Vec<String>>>,
         asks: mpsc::Sender<()>,
@@ -475,13 +541,15 @@ mod tests {
             self.beat.load(Ordering::Acquire)
         }
         fn grabbed(&self) -> bool {
-            self.grabbed.load(Ordering::Acquire)
+            self.slot
+                .with(|g| g.load(Ordering::Acquire))
+                .unwrap_or(false)
         }
         fn shown(&self) -> bool {
             self.shown.load(Ordering::Acquire)
         }
         fn release(&self) {
-            self.grabbed.store(false, Ordering::Release);
+            self.slot.with(|g| g.store(false, Ordering::Release));
         }
         fn log(&self, line: &ExitLine) {
             self.lines.lock().unwrap().push(line.kind.clone());
@@ -506,11 +574,13 @@ mod tests {
             beat: Arc::default(),
             hung: Arc::default(),
             grabbed: Arc::default(),
+            slot: Slot::default(),
             shown: Arc::default(),
             lines: Arc::default(),
             asks,
             ended,
         };
+        fake.slot.fill(fake.grabbed.clone(), None);
         let (beat, hung) = (fake.beat.clone(), fake.hung.clone());
         // Ends when the watchdog thread does, which drops the sender.
         thread::spawn(move || {
@@ -586,6 +656,94 @@ mod tests {
         wait_for_lines(&fake, 3);
         assert_eq!(lines(&fake), ["stuck", "released", "unstuck"]);
         assert!(end.try_recv().is_err(), "never ended");
+    }
+
+    #[test]
+    fn a_grab_while_a_start_hangs_is_released() {
+        let (fake, _end) = fake(Hints::Hide);
+        fake.slot.empty();
+        fake.hung.store(true, Ordering::Release);
+        let pace = Pace {
+            idle: Duration::from_secs(60),
+            busy: Duration::from_millis(10),
+        };
+        let watchdog = spawn(fake.clone(), pace).unwrap();
+        let started: Result<(), ()> = fake.slot.during(|| {
+            // The hotkey comes as soon as the hook runs, so its wake-up finds
+            // the slot empty.
+            fake.grabbed.store(true, Ordering::Release);
+            watchdog.thread().unpark();
+            thread::sleep(Duration::from_millis(50));
+            fake.slot
+                .fill(fake.grabbed.clone(), Some(watchdog.thread()));
+            // It gets no further until the watchdog has released the grab.
+            wait_for_lines(&fake, 2);
+            Ok(())
+        });
+        assert_eq!(started, Ok(()));
+        assert_eq!(lines(&fake), ["stuck", "released"]);
+        assert!(!fake.grabbed.load(Ordering::Acquire));
+        assert!(fake.slot.with(|_| ()).is_some(), "it runs, so it's watched");
+        fake.hung.store(false, Ordering::Release);
+    }
+
+    /// What a start had started, which notes what is watched as it goes.
+    struct Part<'a> {
+        slot: &'a Slot<u8>,
+        watched: &'a Mutex<Option<u8>>,
+    }
+
+    impl Drop for Part<'_> {
+        fn drop(&mut self) {
+            *self.watched.lock().unwrap() = self.slot.with(|n| *n);
+        }
+    }
+
+    #[test]
+    fn a_start_that_fails_is_watched_until_its_parts_have_gone_and_leaves_nothing() {
+        let slot = Slot::default();
+        let watched = Mutex::new(None);
+        let failed: Result<(), &str> = slot.during(|| {
+            let _part = Part {
+                slot: &slot,
+                watched: &watched,
+            };
+            slot.fill(1, None);
+            Err("no GPU")
+        });
+        assert_eq!(failed, Err("no GPU"));
+        assert_eq!(*watched.lock().unwrap(), Some(1), "as its part went");
+        assert_eq!(slot.with(|n| *n), None);
+    }
+
+    /// A keyboard that notes what is watched as its hook goes.
+    struct Keys<'a> {
+        slot: &'a Slot<u8>,
+        watched: Option<u8>,
+    }
+
+    impl KeyboardGrab for Keys<'_> {
+        fn start(&mut self, _: Hotkey, _: mpsc::Sender<HookEvent>) -> Result<(), InputError> {
+            Ok(())
+        }
+        fn set_grabbed(&self, _: bool) {}
+        fn end_grab(&self, _: Timestamp) {}
+        fn stop(&mut self) {
+            self.watched = self.slot.with(|n| *n);
+        }
+    }
+
+    #[test]
+    fn a_keyboard_that_stops_is_watched_until_its_hook_has_gone() {
+        let slot = Slot::default();
+        slot.fill(1, None);
+        let mut keys = Keys {
+            slot: &slot,
+            watched: None,
+        };
+        slot.stop_keyboard(&mut keys);
+        assert_eq!(keys.watched, Some(1), "as its hook went");
+        assert_eq!(slot.with(|n| *n), None);
     }
 
     #[test]
