@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.6.0](https://github.com/mathiasi/hootkey/compare/v0.5.0...v0.6.0) (2026-12-22)
+
+
+### Features
+
+* the release zips have the licences of the Rust code built in (D-ckqae) ([#159](https://github.com/mathiasi/hootkey/issues/159)) ([bf0cb1e](https://github.com/mathiasi/hootkey/commit/bf0cb1e2bbbec208e365abc6a63a0d898d9f05c4))
+* **win:** "auto" picks the webcam, and keeps to the calibration's (D-rfmhg) ([#160](https://github.com/mathiasi/hootkey/issues/160)) ([a0fc7ec](https://github.com/mathiasi/hootkey/commit/a0fc7ec35ed6a5794b423bd70955ce6f1869ebe2))
+* **win:** the Windows zip has what "Camera" needs (D-gvex5) ([#158](https://github.com/mathiasi/hootkey/issues/158)) ([1972eb2](https://github.com/mathiasi/hootkey/commit/1972eb2441af727b5250eee4f13ebb66dc0f880e))
+* **win:** vision works on a rotated monitor ([#168](https://github.com/mathiasi/hootkey/issues/168)) ([39b66dd](https://github.com/mathiasi/hootkey/commit/39b66dd6ec99108f957f5af45b3ba42e8dea01e9))
+
+
+### Bug Fixes
+
+* a gaze thread that panicked is started again (D-dpway) ([#175](https://github.com/mathiasi/hootkey/issues/175)) ([ace0496](https://github.com/mathiasi/hootkey/commit/ace04968a03b4488bc8b4ee73eb26e4638d19ed2))
+* a hotkey pressed as calibration ends keeps the keyboard (D-xwap3) ([#181](https://github.com/mathiasi/hootkey/issues/181)) ([c8952bb](https://github.com/mathiasi/hootkey/commit/c8952bb8b9d6030444fee37c80ac6d56ce73f417))
+* a hotkey pressed as the last hints end keeps the keyboard (D-r8dft) ([#180](https://github.com/mathiasi/hootkey/issues/180)) ([fb9b56a](https://github.com/mathiasi/hootkey/commit/fb9b56a716385795a5e88b7aef25ca9dfbbfeb87))
+* a short alphabet labels the nearest elements instead of none ([#163](https://github.com/mathiasi/hootkey/issues/163)) ([c91b7f4](https://github.com/mathiasi/hootkey/commit/c91b7f481d50ddcfea1f09d7b3ddaa2787184d37))
+* hints recover from moved windows, hung apps, lost capture and failed starts ([#166](https://github.com/mathiasi/hootkey/issues/166)) ([2cafe0b](https://github.com/mathiasi/hootkey/commit/2cafe0bdf43e17a22f16bb9a896e81975f29453f))
+* **mac:** an app that can't be watched at first is tried again ([#161](https://github.com/mathiasi/hootkey/issues/161)) ([eab6960](https://github.com/mathiasi/hootkey/commit/eab6960f61411ae17ff3897085ceb50f8bf97970))
+* **mac:** most text another program types is no longer read as label keys (D-qars4) ([#177](https://github.com/mathiasi/hootkey/issues/177)) ([8d2669c](https://github.com/mathiasi/hootkey/commit/8d2669c74732054bc60dab9eb6529ddb11c3df7a))
+* the watchdog can give the keyboard back while the hints start and stop (D-073) ([#179](https://github.com/mathiasi/hootkey/issues/179)) ([0e5fe2b](https://github.com/mathiasi/hootkey/commit/0e5fe2b39603e26dc4048839c7f1afea2fed57af))
+* **win:** a panic in a keyboard or mouse hook no longer ends Hootkey (D-r3p9b) ([#173](https://github.com/mathiasi/hootkey/issues/173)) ([27003c1](https://github.com/mathiasi/hootkey/commit/27003c11bb52f41daf27664347866aa57d023ec4))
+* **win:** hint clicks follow swapped mouse buttons ([#165](https://github.com/mathiasi/hootkey/issues/165)) ([2ebfe5b](https://github.com/mathiasi/hootkey/commit/2ebfe5b90dd285d44b2e786f6b699632eb61458e))
+* **win:** hints that couldn't start are tried again (D-059) ([#178](https://github.com/mathiasi/hootkey/issues/178)) ([306e889](https://github.com/mathiasi/hootkey/commit/306e8895bf988bf66b93320b1490ef0422a7c691))
+* **win:** hootkey.exe starts without Media Foundation (D-s5rax) ([#169](https://github.com/mathiasi/hootkey/issues/169)) ([c76e64f](https://github.com/mathiasi/hootkey/commit/c76e64ff91acab7913a6a989915f8ddf0c5df733))
+* **win:** hootkey.exe starts without the Visual C++ runtime (D-x6e8d) ([#170](https://github.com/mathiasi/hootkey/issues/170)) ([2d571ca](https://github.com/mathiasi/hootkey/commit/2d571caeb11d32831af560124597089940ea46c7))
+* **win:** no vision hints on a rotated monitor, where they landed wrong ([#167](https://github.com/mathiasi/hootkey/issues/167)) ([216a2e4](https://github.com/mathiasi/hootkey/commit/216a2e4250fbe2188f74868d54f31a5b27289077))
+* **win:** right Shift counts as Shift ([#162](https://github.com/mathiasi/hootkey/issues/162)) ([25f88a2](https://github.com/mathiasi/hootkey/commit/25f88a23198cf8c346627d4c9e3d9d1006f6a366))
+* **win:** text another program types as Unicode is no longer read as keys ([#164](https://github.com/mathiasi/hootkey/issues/164)) ([c014b3a](https://github.com/mathiasi/hootkey/commit/c014b3aede401d44897d8d2aa18d0ea56e6dd939))
+
 ## [0.5.0](https://github.com/mathiasi/hootkey/compare/v0.4.2...v0.5.0) (2026-12-21)
 
 
