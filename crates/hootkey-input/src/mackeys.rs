@@ -175,7 +175,8 @@ pub struct MacModifier {
     pub generic_flag: u64,
 }
 
-/// `kCGEventFlagMaskShift`, `Control`, `Alternate` and `Command`.
+/// `kCGEventFlagMaskAlphaShift`, `Shift`, `Control`, `Alternate` and
+/// `Command`.
 const CAPS_LOCK: u64 = 0x0001_0000;
 const SHIFT: u64 = 0x0002_0000;
 const CONTROL: u64 = 0x0004_0000;
@@ -268,7 +269,19 @@ pub struct OwnText(pub u64);
 impl OwnText {
     pub const MAX: usize = 4;
 
-    pub fn new(text: &[u16]) -> Self {
+    /// What a key gives, from the text macOS gave for it and from what its
+    /// label shows. If they differ, macOS may have given the text of a layout
+    /// that is no longer in use, and neither can be trusted to tell text from
+    /// the key.
+    pub fn of_key(text: &[u16], label: Option<char>) -> Self {
+        let own = Self::pack(text);
+        match label {
+            Some(c) if !is_text(c.encode_utf16(&mut [0; 2]), own) => own,
+            _ => Self::default(),
+        }
+    }
+
+    fn pack(text: &[u16]) -> Self {
         if text.len() > Self::MAX || text.contains(&0) {
             return Self::default();
         }
@@ -277,16 +290,6 @@ impl OwnText {
             .rev()
             .fold(0, |bits, &unit| bits << 16 | u64::from(unit));
         Self(packed)
-    }
-
-    /// This text, if it is also what the key's label shows. If not, macOS
-    /// may have given the text of a layout that is no longer in use, and
-    /// neither can be trusted to tell text from the key.
-    pub fn if_shown(self, label: Option<char>) -> Self {
-        match label {
-            Some(c) if !is_text(c.encode_utf16(&mut [0; 2]), self) => self,
-            _ => Self::default(),
-        }
     }
 
     fn units(self) -> impl Iterator<Item = u16> {
@@ -392,7 +395,7 @@ mod tests {
     }
 
     fn own(text: &str) -> OwnText {
-        OwnText::new(&utf16(text))
+        OwnText::pack(&utf16(text))
     }
 
     #[test]
@@ -410,7 +413,7 @@ mod tests {
     fn a_keys_own_text_is_unknown_unless_its_label_shows_it() {
         for text in ["a", "q", "ф", " ", "😀"] {
             let label = text.chars().next();
-            assert_eq!(own(text).if_shown(label), own(text), "{text:?}");
+            assert_eq!(OwnText::of_key(&utf16(text), label), own(text), "{text:?}");
         }
         // Another layout's, no label, a label of half the text, no text.
         for (text, label) in [
@@ -419,7 +422,7 @@ mod tests {
             ("لا", Some('ل')),
             ("", Some('a')),
         ] {
-            let shown = own(text).if_shown(label);
+            let shown = OwnText::of_key(&utf16(text), label);
             assert_eq!(shown, OwnText::default(), "{text:?} and {label:?}");
         }
     }
