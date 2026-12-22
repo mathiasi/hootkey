@@ -5,7 +5,8 @@
 //! near the cursor. The engine passes the monitors in the order they get
 //! labels: gaze's, likeliest first, when it is sure (M4's step 7), else the
 //! cursor's monitor alone. Other monitors still get labels, just longer
-//! ones: a wrong guess costs a keystroke, never a missing hint.
+//! ones: a wrong guess costs a keystroke, and a missing hint only when a
+//! short alphabet has too few labels for them all (`labels::capacity`).
 
 use crate::element::{Element, Source};
 use crate::geometry::{GlobalPoint, Monitor, MonitorId};

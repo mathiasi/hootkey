@@ -336,6 +336,10 @@ mod live {
     fn record(apps: &mut BTreeMap<String, PerApp>, r: &WalkReport) {
         let a = apps.entry(format!("{} ({})", r.exe, r.class)).or_default();
         a.events += r.events;
+        // Its window moved meanwhile: walked again once it stands still.
+        if r.outcome == WalkOutcome::Moved {
+            return;
+        }
         if r.outcome != WalkOutcome::Ok {
             a.gave_up += 1;
             println!(
@@ -1615,7 +1619,8 @@ mod live {
         a.notices += r.notices.iter().map(|(_, n)| n).sum::<u32>();
         let poll = r.reason == hootkey_a11y::schedule::Reason::Poll;
         a.polls += u32::from(poll);
-        if r.outcome == WalkOutcome::Interrupted {
+        // Either is walked again soon.
+        if matches!(r.outcome, WalkOutcome::Interrupted | WalkOutcome::Moved) {
             return;
         }
         if r.outcome != WalkOutcome::Ok {

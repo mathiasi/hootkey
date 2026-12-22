@@ -331,6 +331,8 @@ pub(crate) struct HeldStream<S: Source> {
     source: S,
     inbox: Arc<Inbox<S::Image>>,
     switch: Switch,
+    /// The switch's, when this last looked.
+    openings: Openings,
     stage: Stage,
     run: Run,
     /// Whether the stream ended by itself, for the log line when it's back.
@@ -350,6 +352,7 @@ impl<S: Source> HeldStream<S> {
             source,
             inbox,
             switch,
+            openings: Openings::default(),
             stage: Stage::Off(None),
             run: Run::default(),
             lost: false,
@@ -473,7 +476,7 @@ impl<S: Source> MonitorStream for HeldStream<S> {
             if self.switch.is_stopped() {
                 return Ok(None);
             }
-            let capture = self.switch.get();
+            let (capture, let_go) = self.switch.look(&mut self.openings);
             if capture != Capture::Open {
                 self.close();
                 if !self.switch.wait_change(capture, left) {
@@ -486,6 +489,10 @@ impl<S: Source> MonitorStream for HeldStream<S> {
                     if !self.switch.wait_reopened(told, left) {
                         return Ok(None);
                     }
+                    self.close();
+                    continue;
+                }
+                Stage::Off(Some(_)) if let_go => {
                     self.close();
                     continue;
                 }
@@ -505,7 +512,18 @@ impl<S: Source> MonitorStream for HeldStream<S> {
             // The switch doesn't end this wait, so it is never longer than
             // `WAIT`, though the thread may have asked for longer while
             // capture was closed.
-            match self.inbox.wait(left.min(WAIT)) {
+            let news = if let_go {
+                self.inbox.wait(Duration::ZERO)
+            } else {
+                self.inbox.wait(left.min(WAIT))
+            };
+            match news {
+                // Closed and opened again before this looked. An end counts
+                // all the same: the user may have stopped it since.
+                News::Frame(..) | News::Nothing if let_go => {
+                    self.close();
+                    continue;
+                }
                 News::Frame(shown, change) => {
                     self.opened();
                     let (size, at) = (shown.image.size(), shown.at);
@@ -908,6 +926,43 @@ mod tests {
             assert_eq!(s.next(NOW), None);
             assert_eq!(s.source.starts(), 2);
         }
+    }
+
+    /// The app may close it and open it again while the stream's thread waits
+    /// for a frame.
+    #[test]
+    fn a_stream_starts_again_though_it_never_saw_its_switch_closed() {
+        let mut s = Setup::running();
+        let spot = Some(vec![Rect::at(1, 1, 1, 1)]);
+        for (closed, waiting) in [(Capture::Closed, false), (Capture::Parked, true)] {
+            if waiting {
+                s.send(0, 2, spot.clone());
+            }
+            let starts = s.source.starts();
+            s.stream.switch().set(closed);
+            s.stream.switch().set_open(true);
+            assert_eq!(s.next(NOW), None);
+            assert_eq!(s.source.calls()[2 * starts - 1..], {
+                let next = starts as u64 + 1;
+                [Call::Stop, Call::Start(next)]
+            });
+            s.send(0, 9, spot.clone());
+            assert_eq!(s.next(SOON), Some((9, whole())));
+            assert_eq!(s.next(NOW), None);
+            assert_eq!(s.source.starts(), starts + 1, "once");
+        }
+        assert_eq!(s.stream.switch().take_lost(), None);
+    }
+
+    #[test]
+    fn opening_again_forgets_the_wait_after_a_failure() {
+        let mut s = Setup::new();
+        s.source.fail([End::Failed("no".into())]);
+        assert_eq!(s.next(NOW), None);
+        s.stream.switch().set_open(false);
+        s.stream.switch().set_open(true);
+        assert_eq!(s.next(NOW), None);
+        assert_eq!(s.source.starts(), 2);
     }
 
     /// The app may pause vision and switch it on again before the stream's

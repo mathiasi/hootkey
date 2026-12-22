@@ -32,13 +32,13 @@ Download the zip for your system from [Releases](https://github.com/mathiasi/hoo
 2. Type a label to click it. Hold **Shift** on its last key for a right click, **Ctrl** for a double click, or **Alt** (**Option** on macOS) to only move the cursor there.
 3. **Esc** cancels. So does clicking or scrolling, or another app, Space or desktop coming to the front. Just after the hints show, Hootkey notes the window under each label. If that window has since moved or gone, or another is over it, typing the label clicks nothing.
 
-Hootkey writes its settings to `config.toml` on first start: `%APPDATA%\Hootkey\config.toml` on Windows, `~/Library/Application Support/Hootkey/config.toml` on macOS. Change the hotkey, the label keys or the labels' look there, then choose "Reload config" in Hootkey's tray or menu-bar menu. If Hootkey can't use a value, such as a key it doesn't know or a number written as text, it uses that value's default instead and puts a dot on the owl. A setting it doesn't know is ignored, with the dot too. The log says which.
+Hootkey writes its settings to `config.toml` on first start: `%APPDATA%\Hootkey\config.toml` on Windows, `~/Library/Application Support/Hootkey/config.toml` on macOS. Change the hotkey, the label keys or the labels' look there, then choose "Reload config" in Hootkey's tray or menu-bar menu. If Hootkey can't use a value, such as a key it doesn't know or a number written as text, it uses that value's default instead and puts a dot on the owl. A setting it doesn't know is ignored, with the dot too. Two actions with the same modifier bring the dot as well, and only one of them works: a right click before a double click, and either before a move. The log says which.
 
 **Which webcam?** On Windows, "Calibrate camera" in the tray picks an external webcam if one is plugged in, else the computer's own, and shows its name. Hootkey then reads only that one until you calibrate again. To use another, set `camera` in the config to a part of its name, choose "Reload config" and calibrate again.
 
 **Hints in odd places?** On macOS, tick "Save hints at each hotkey" in Hootkey's menu and use Hootkey as usual. Each hotkey that shows hints then saves `hints-<time>.json` in the log folder ("Open log folder" in the menu), and the newest 20 are kept: each hint's label and place, and the front window's elements with their roles and frames, never titles or text. A hotkey that hides the hints saves nothing, and neither does one pressed while the last save is still being written, which can take half a second on a big page; the log says "hints not saved" then. When hints land oddly, attach the file from that moment to an issue, with a screenshot of the hints if you can. Untick it when you're done.
 
-**What Hootkey writes down.** Each time you use the hotkey, Hootkey adds a line to `invokes.jsonl` in its log folder: `%LOCALAPPDATA%\Hootkey\logs` on Windows, `~/Library/Logs/Hootkey` on macOS. None of it leaves your computer.
+**What Hootkey writes down.** Each time the hotkey shows hints, or finds nothing to hint, Hootkey adds a line to `invokes.jsonl` in its log folder: `%LOCALAPPDATA%\Hootkey\logs` on Windows, `~/Library/Logs/Hootkey` on macOS. If the hotkey fails, only the daily log says why. None of it leaves your computer.
 
 - **In a line:** when it was, the executable names of the app in front and of the one you clicked in, the monitor, how many hints there were, how it ended and how long each step took. Both say what chose the monitor and, with the camera on, which way your head was turned. Windows adds the kind of window you clicked in, and macOS where you clicked and on what kind of element. Never window titles, text or pixels. `hootkey report` sums the lines up.
 - **How much is kept:** at 5 MB, which is several thousand lines, the file is renamed to `invokes.1.jsonl`, replacing the one before, and a new one starts. So at most 10 MB is kept, with no limit on how old a line can be.
@@ -47,7 +47,7 @@ Hootkey writes its settings to `config.toml` on first start: `%APPDATA%\Hootkey\
 
 ## Status
 
-Hootkey is early. Windows comes first, macOS is close behind, and Linux comes later. Releases start at 0.1.0; until the first one is out, build Hootkey from source. Each release's notes, and `CHANGELOG.md`, list what it changed. One milestone is under way: choosing the monitor by where your head turns, with a webcam, first on Windows and then on macOS ([docs/plans/M4.md](docs/plans/M4.md)). The last one done is vision on macOS ([docs/plans/M3.md](docs/plans/M3.md)).
+Hootkey is early. Windows comes first, macOS is close behind, and Linux comes later. Each release's notes, and `CHANGELOG.md`, list what it changed. One milestone is under way: choosing the monitor by where your head turns, with a webcam, first on Windows and then on macOS ([docs/plans/M4.md](docs/plans/M4.md)). The last one done is vision on macOS ([docs/plans/M3.md](docs/plans/M3.md)).
 
 ## The owl
 

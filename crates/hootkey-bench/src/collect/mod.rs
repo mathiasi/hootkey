@@ -173,23 +173,34 @@ pub fn dataset(
             .iter()
             .zip(&visible)
             .enumerate()
-            .map(|(z, (w, &v))| Window {
-                z,
-                exe: w.exe.clone(),
-                class: w.class.clone(),
-                rect: [w.rect.left, w.rect.top, w.rect.right, w.rect.bottom],
-                outcome: w.outcome.clone(),
-                visible_px: v,
-                known_px: BTreeMap::new(),
-                blind: false,
-            })
+            .map(|(z, (w, &v))| window(z, w, v))
             .collect(),
     };
-    // Known pixels per window and rule, from the masks.
+    count_known(&mut ds);
+    ds
+}
+
+/// A walked window as the annotations have it, before its known pixels are
+/// counted.
+fn window(z: usize, w: &Walked, visible_px: u64) -> Window {
+    Window {
+        z,
+        exe: w.exe.clone(),
+        class: w.class.clone(),
+        rect: [w.rect.left, w.rect.top, w.rect.right, w.rect.bottom],
+        outcome: w.outcome.clone(),
+        visible_px,
+        known_px: BTreeMap::new(),
+        blind: false,
+    }
+}
+
+/// Known pixels per window and rule, from the masks.
+fn count_known(ds: &mut Dataset) {
     for rule in RULES {
-        let mut known = vec![0u64; windows.len()];
+        let mut known = vec![0u64; ds.windows.len()];
         for img in &ds.images {
-            let g = Gaps::new(&ds, img, rule.key());
+            let g = Gaps::new(ds, img, rule.key());
             for (p, &o) in g.owner.at.iter().enumerate() {
                 if o != crate::masks::NOBODY && g.known[p] == 1 {
                     known[usize::from(o)] += 1;
@@ -200,7 +211,6 @@ pub fn dataset(
             w.known_px.insert(rule.key().to_string(), k);
         }
     }
-    ds
 }
 
 /// The corpus folder ignores everything in it, itself included, so its

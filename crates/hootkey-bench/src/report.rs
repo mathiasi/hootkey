@@ -145,6 +145,16 @@ fn pct(n: usize, of: usize) -> String {
 impl Report {
     pub fn markdown(&self) -> String {
         let mut o = String::new();
+        self.write_stages(&mut o);
+        self.write_images(&mut o);
+        self.write_apps(&mut o);
+        self.write_kinds(&mut o);
+        self.write_rules(&mut o);
+        self.write_sweep(&mut o);
+        o
+    }
+
+    fn write_stages(&self, o: &mut String) {
         let _ = writeln!(
             o,
             "### Stages, {} round(s), detector `{}`\n\n| Stage | Per | p50 | p95 | n |\n| --- | --- | --- | --- | --- |",
@@ -161,6 +171,9 @@ impl Report {
                 s.n
             );
         }
+    }
+
+    fn write_images(&self, o: &mut String) {
         let _ = writeln!(
             o,
             "\n### Per image, threshold {:.2}\n\n| Image | Size | Scale | Tiles | All tiles, one core | Gap | Targets | Found | Recall | Detections | Extras | Hints in gaps | Their extras | Hints on targets | Lost at seams |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
@@ -191,6 +204,9 @@ impl Report {
                 r.whole
             );
         }
+    }
+
+    fn write_apps(&self, o: &mut String) {
         let _ = writeln!(
             o,
             "\n### Per app\n\n| App | Windows | Targets | Found | Recall | Detections | Extras | Hints in gaps | Their extras |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- |"
@@ -223,6 +239,10 @@ impl Report {
             t.hints,
             t.hint_extras
         );
+    }
+
+    /// Targets by kind, over all apps.
+    fn write_kinds(&self, o: &mut String) {
         let mut cats: std::collections::BTreeMap<&str, (usize, usize)> = Default::default();
         for c in &self.categories {
             let e = cats.entry(&c.category).or_default();
@@ -238,6 +258,10 @@ impl Report {
         for (name, (t, f)) in cats {
             let _ = writeln!(o, "| {name} | {t} | {f} | {} |", pct(f, t));
         }
+    }
+
+    /// Hints in gaps by the rule that made them.
+    fn write_rules(&self, o: &mut String) {
         let _ = writeln!(
             o,
             "\n### Hints in gaps by rule\n\n| App | Rule | Hints |\n| --- | --- | --- |"
@@ -245,6 +269,10 @@ impl Report {
         for r in &self.hint_rules {
             let _ = writeln!(o, "| {} | {} | {} |", r.exe, r.rule, r.hints);
         }
+    }
+
+    /// The score by threshold, over all images.
+    fn write_sweep(&self, o: &mut String) {
         let _ = writeln!(
             o,
             "\n### By threshold, all images\n\n| Threshold | Recall | Detections | Extras | Hints in gaps | Their extras |\n| --- | --- | --- | --- | --- | --- |"
@@ -264,7 +292,6 @@ impl Report {
                 s.hint_extras
             );
         }
-        o
     }
 }
 

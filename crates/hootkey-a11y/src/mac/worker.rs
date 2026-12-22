@@ -19,6 +19,7 @@ use super::{
     lock, windows_now,
 };
 use crate::A11yEvent;
+use crate::bars::{Asking, Bars};
 use crate::clickable::{Item, RawElement, clickable};
 use crate::compose::WindowSnapshot;
 use crate::geom::ScreenRect;
@@ -72,7 +73,10 @@ const MENU_RETRIES: u8 = 10;
 /// pace (`Policy::min_gap`), before each miss counts as a failure, which
 /// waits 5 s and more. A sheet slides in for 250 ms, and until it has, the
 /// window list and accessibility disagree on where it is: its first lookup
-/// missed, and it had no hints for its first 5 s (2026-12-15).
+/// missed, and it had no hints for its first 5 s (2026-12-15). One that was
+/// found before has most likely moved since it was listed, so its misses
+/// count anew each time a listing sees it move, and it is looked for once it
+/// stands still.
 const WINDOW_RETRIES: u8 = 3;
 /// While a menu shows, the windows are listed this often: sliding along the
 /// menu bar resizes and moves a menu's window, often without a
@@ -124,8 +128,11 @@ struct Window {
     /// For a menu: how its element was found and its frame then.
     found: Option<MenuFound>,
     frame: Option<ScreenRect>,
-    /// The walks in a row that didn't find its element.
+    /// The walks in a row that didn't find its element, since it last moved
+    /// if it was `found_before`.
     misses: u8,
+    /// A walk has found its element, even if the window moved meanwhile.
+    found_before: bool,
     /// Its last walk stopped for a menu, so this one won't, which keeps an
     /// app that keeps opening menus from starving it.
     stopped: bool,
@@ -150,11 +157,10 @@ struct App {
 }
 
 /// Finding the apps with status items: every app process, one per pass of
-/// the loop at first, then only new ones.
+/// the loop at first, then only new ones, and those that had none again.
 #[derive(Default)]
 struct Extras {
-    pending: Vec<i32>,
-    asked: HashSet<i32>,
+    asking: Asking<i32>,
     owners: BTreeSet<i32>,
     last_scan: Option<Timestamp>,
     found: bool,
@@ -253,6 +259,8 @@ struct Worker {
     /// on.
     rewalks: Vec<(Timestamp, i32)>,
     extras: Extras,
+    /// What the menu bar is made of, by app.
+    bars: Bars<(Bar, i32)>,
     /// Notifications since each target's walk started, by kind.
     notices: HashMap<Target, HashMap<u32, u32>>,
     relist_due: Option<Timestamp>,
@@ -275,6 +283,7 @@ impl Worker {
     fn new(shared: Arc<Shared>, config: Config, watcher: Watcher) -> Self {
         Self {
             sched: Scheduler::new(config.policy),
+            bars: Bars::new(&config.policy),
             poll: Poll {
                 target: None,
                 gap: config.poll_every,
@@ -310,7 +319,7 @@ impl Worker {
             let periodic = self
                 .last_list
                 .map_or(now, |t| t.saturating_add(self.relist_every(now)));
-            let extras = (!self.extras.pending.is_empty()).then_some(now);
+            let extras = (!self.extras.asking.is_empty()).then_some(now);
             let rewalk = self.rewalks.iter().map(|r| r.0).min();
             // Held walks wait for the menu, listed every
             // `MENU_EXPECTED_EVERY` meanwhile, or for the hold to end.
@@ -324,6 +333,7 @@ impl Worker {
                 self.poll.due.filter(|_| !self.idle),
                 rewalk,
                 extras,
+                self.bars_again_at(),
             ]
             .into_iter()
             .flatten()
@@ -353,18 +363,23 @@ impl Worker {
                 .last_list
                 .is_none_or(|t| now >= t.saturating_add(self.relist_every(now)));
             if periodic_due || self.relist_due.is_some_and(|t| now >= t) {
-                let t = Instant::now();
-                let cpu = desk::thread_cpu();
-                self.relist(now);
-                self.activity.relist_cpu += desk::thread_cpu().saturating_sub(cpu);
-                let took = t.elapsed();
-                self.activity.relists += 1;
-                self.activity.relist_time += took;
-                timed += took;
+                timed += self.relist_timed(now);
             }
             self.rewalks_due(now);
             self.poll_due(now);
-            if let Some(k) = self.next_walk(Timestamp::now()) {
+            if self.bars_again_at().is_some_and(|t| now >= t) {
+                self.sched.request(Target::MenuBar, now);
+            }
+            let mut next = self.next_walk(Timestamp::now());
+            // An app may say that its window moved only once that is over, so
+            // look where it is now. If it still moves, the walk waits again.
+            if let Some(k) = next
+                && (self.sched.is_moving(k) || self.missed(k))
+            {
+                timed += self.relist_timed(Timestamp::now());
+                next = self.next_walk(Timestamp::now());
+            }
+            if let Some(k) = next {
                 let t = Instant::now();
                 let messages = ax::messages();
                 self.walk(k);
@@ -373,7 +388,7 @@ impl Worker {
                 self.activity.walk_time += took;
                 self.activity.messages += ax::messages() - messages;
                 timed += took;
-            } else if !self.extras.pending.is_empty() {
+            } else if !self.extras.asking.is_empty() {
                 let t = Instant::now();
                 self.extras_step();
                 let took = t.elapsed();
@@ -391,6 +406,26 @@ impl Worker {
                 self.activity_since = Instant::now();
             }
         }
+    }
+
+    /// Whether `k` is a window whose last walk didn't find its element.
+    fn missed(&self, k: Target) -> bool {
+        matches!(k, Target::Window(id) if self
+            .windows
+            .get(&id)
+            .is_some_and(|w| w.what == What::Window && w.misses > 0))
+    }
+
+    /// Lists the windows, for the log's numbers too. Gives how long it took.
+    fn relist_timed(&mut self, now: Timestamp) -> Duration {
+        let t = Instant::now();
+        let cpu = desk::thread_cpu();
+        self.relist(now);
+        self.activity.relist_cpu += desk::thread_cpu().saturating_sub(cpu);
+        let took = t.elapsed();
+        self.activity.relists += 1;
+        self.activity.relist_time += took;
+        took
     }
 
     /// False when the worker should stop.
@@ -653,6 +688,12 @@ impl Worker {
                     w.nth = nth;
                     w.root = None;
                 }
+                if w.rect != l.rect {
+                    self.sched.moved(target, now);
+                    if w.found_before {
+                        w.misses = 0;
+                    }
+                }
                 w.rect = l.rect;
                 w.listed = true;
             } else {
@@ -669,6 +710,7 @@ impl Worker {
                     found: None,
                     frame: None,
                     misses: 0,
+                    found_before: false,
                     stopped: false,
                 };
                 self.windows.insert(l.id, window);
@@ -803,27 +845,26 @@ impl Worker {
             return;
         }
         let me = i32::try_from(std::process::id()).unwrap_or(-1);
-        self.extras.asked.retain(|p| alive.contains(p));
-        self.extras.pending.retain(|p| alive.contains(p));
+        self.extras
+            .asking
+            .scan(&alive, now, |p| p != me && desk::is_app(p));
+        self.bars.retain(|(_, p)| alive.contains(p));
         let before = self.extras.owners.len();
         self.extras.owners.retain(|p| alive.contains(p));
         if self.extras.owners.len() != before {
             self.sched.request(Target::MenuBar, now);
         }
-        for pid in alive {
-            if pid != me && self.extras.asked.insert(pid) && desk::is_app(pid) {
-                self.extras.pending.push(pid);
-            }
-        }
     }
 
     /// Asks one app whether it has status items, or shows their menus.
     fn extras_step(&mut self) {
-        let Some(pid) = self.extras.pending.pop() else {
+        let Some(pid) = self.extras.asking.pop(Timestamp::now()) else {
             return;
         };
+        // One that has none, or gives an error, is asked again later.
         let owns = matches!(walk::extras_menu_bar(pid, &self.names), Ok(Some(_)));
         if owns {
+            self.extras.asking.has_some(pid);
             self.extras.owners.insert(pid);
             self.extras.found = true;
         }
@@ -838,10 +879,18 @@ impl Worker {
                 app.watched = Some(Scope::Menus);
             }
         }
-        if self.extras.pending.is_empty() && std::mem::take(&mut self.extras.found) {
+        if self.extras.asking.is_empty() && std::mem::take(&mut self.extras.found) {
             tracing::debug!(owners = self.extras.owners.len(), "status items found");
             self.sched.request(Target::MenuBar, Timestamp::now());
         }
+    }
+
+    /// When the menu bar is walked again for a part that failed. `None`
+    /// also while it doesn't show, or waits for a walk already.
+    fn bars_again_at(&self) -> Option<Timestamp> {
+        let t = Target::MenuBar;
+        let free = self.sched.is_visible(t) && !self.sched.is_pending(t);
+        self.bars.again_at().filter(|_| free)
     }
 
     fn rewalks_due(&mut self, now: Timestamp) {
@@ -930,9 +979,6 @@ impl Worker {
         }
     }
 
-    /// The walk to start now: an open menu that is due, before anything
-    /// else, since it is on top and takes a few milliseconds; otherwise
-    /// the scheduler's pick, which puts the front window first.
     /// Until when windows aren't walked: a menu opened and its window
     /// hasn't shown yet ([`MENU_OPENING_HOLD`]).
     fn held_until(&self, now: Timestamp) -> Option<Timestamp> {
@@ -941,6 +987,10 @@ impl Worker {
             .filter(|&end| now < end)
     }
 
+    /// The walk to start now: an open menu that is due, before anything
+    /// else, since it is on top and takes a few milliseconds; otherwise
+    /// the scheduler's pick, which puts the front window first. While
+    /// walks are held ([`Self::held_until`]), only a menu.
     fn next_walk(&self, now: Timestamp) -> Option<Target> {
         let menu = self
             .windows
@@ -1041,6 +1091,8 @@ impl Worker {
         lock(&self.shared.state).walking = Some(target);
 
         let mut result = Err(WalkOutcome::NotFound);
+        // The remembered element answered from somewhere else.
+        let mut elsewhere = false;
         for _ in 0..2 {
             let (root, remembered) = match self.root(id) {
                 Ok(r) => r,
@@ -1049,6 +1101,7 @@ impl Worker {
                         WalkError::Timeout => WalkOutcome::Timeout,
                         WalkError::Failed(_) => WalkOutcome::Failed,
                         WalkError::Gone | WalkError::Elsewhere => WalkOutcome::NotFound,
+                        WalkError::Moved => WalkOutcome::Moved,
                         WalkError::Interrupted => WalkOutcome::Interrupted,
                     });
                     break;
@@ -1069,6 +1122,7 @@ impl Worker {
             // A window's walk stops for a menu that opens: the menu is on
             // top, and is walked first (`next_walk`).
             let shared = self.shared.clone();
+            let mut listed_right = true;
             let stoppable = what != What::Menu && self.windows.get(&id).is_some_and(|w| !w.stopped);
             let stop = stoppable.then_some(&*shared.menu_opened);
             let found = walk::walk(
@@ -1079,17 +1133,28 @@ impl Worker {
                 self.config.limits,
                 stop,
                 &self.names,
-            );
+            )
+            .and_then(|found| {
+                // A menu whose window changed is walked again after the
+                // next listing, and its first hints can't wait for that.
+                if what == What::Window {
+                    listed_right = walk::still_at(&root, &rect, &self.names)?;
+                }
+                Ok(found)
+            });
+            if !listed_right {
+                self.relist_soon(Timestamp::now());
+            }
+            let lost = matches!(found, Err(WalkError::Gone | WalkError::Elsewhere));
+            elsewhere |= matches!(found, Err(WalkError::Elsewhere));
             result = found.map_err(|e| match e {
                 WalkError::Timeout => WalkOutcome::Timeout,
                 WalkError::Gone => WalkOutcome::Gone,
-                WalkError::Elsewhere => WalkOutcome::Moved,
+                WalkError::Elsewhere | WalkError::Moved => WalkOutcome::Moved,
                 WalkError::Interrupted => WalkOutcome::Interrupted,
                 WalkError::Failed(_) => WalkOutcome::Failed,
             });
-            if matches!(result, Err(WalkOutcome::Gone | WalkOutcome::Moved))
-                && let Some(w) = self.windows.get_mut(&id)
-            {
+            if lost && let Some(w) = self.windows.get_mut(&id) {
                 // Found again by bounds and order, once.
                 w.root = None;
                 if remembered {
@@ -1185,9 +1250,13 @@ impl Worker {
                 if let Some(w) = self.windows.get_mut(&id) {
                     w.subrole.clone_from(&subrole);
                     w.misses = 0;
+                    w.found_before = true;
                 }
                 if what == What::Window {
                     report.woke = self.maybe_wake(pid, found.web_area);
+                    // It answers: so may its part of the menu bar now.
+                    self.bars.answers((Bar::Menus, pid));
+                    self.bars.answers((Bar::Status, pid));
                 }
                 report.subrole = subrole;
                 report.elements = found.elements;
@@ -1205,14 +1274,17 @@ impl Worker {
                 report.outcome = WalkOutcome::Interrupted;
             }
             (Err(WalkOutcome::Moved), _) => {
-                // Listed again, then walked where it is now.
-                self.sched.finished(target, Walked::Changed);
-                let now = Timestamp::now();
-                self.relist_soon(now);
-                self.sched.request(target, now);
+                // Listed again, then walked where it is once it stands still.
+                self.sched.finished(target, Walked::Moved);
+                self.relist_soon(Timestamp::now());
+                if let Some(w) = self.windows.get_mut(&id) {
+                    w.misses = 0;
+                    w.found_before = true;
+                }
                 report.outcome = WalkOutcome::Moved;
             }
             (Err(outcome), _) => {
+                report.outcome = outcome;
                 let retries = match what {
                     What::Menu => MENU_RETRIES,
                     What::Window => WINDOW_RETRIES,
@@ -1231,13 +1303,20 @@ impl Worker {
                     // Perhaps its window moved: listed again first.
                     let now = Timestamp::now();
                     self.relist_soon(now);
-                    self.sched.finished(target, Walked::Same);
-                    self.sched.request(target, now);
+                    let before = self.windows.get(&id).is_some_and(|w| w.found_before);
+                    if what == What::Window && before {
+                        self.sched.finished(target, Walked::Moved);
+                        if elsewhere {
+                            report.outcome = WalkOutcome::Moved;
+                        }
+                    } else {
+                        self.sched.finished(target, Walked::Same);
+                        self.sched.request(target, now);
+                    }
                 } else {
                     self.sched.finished(target, Walked::Failed);
                 }
                 self.after_front_walk(id, why.reason, None);
-                report.outcome = outcome;
             }
             (Ok(_), None) => {}
         }
@@ -1299,7 +1378,9 @@ impl Worker {
     /// The front app's menus and every app's status items as one walk,
     /// split by the display strip each item is on. The menus are walked to
     /// their titles, the status items into the groups MenuBarAgent puts
-    /// Apple's in ([`Bar::depth`], D-076).
+    /// Apple's in ([`Bar::depth`], D-076). An app that doesn't answer keeps
+    /// the items it had, and is asked again after a while ([`Bars`]): the
+    /// others' walks don't wait for that.
     fn walk_menu_bar(&mut self) {
         let target = Target::MenuBar;
         let started = Timestamp::now();
@@ -1312,38 +1393,37 @@ impl Worker {
         let clip = self.everywhere();
         let limits = self.config.limits;
 
-        let mut bars = Vec::new();
-        let mut timeouts = 0usize;
         let app = walk::focused_app(&self.names).or(self.front_pid);
-        if let Some(pid) = app {
-            match walk::menu_bar(pid, &self.names) {
-                Ok(bar) => bars.push((Bar::Menus, bar)),
-                Err(WalkError::Timeout) => timeouts += 1,
-                Err(_) => {}
-            }
-        }
-        for &pid in &self.extras.owners {
-            match walk::extras_menu_bar(pid, &self.names) {
-                Ok(Some(bar)) => bars.push((Bar::Status, bar)),
-                Ok(None) => {}
-                Err(_) => timeouts += 1,
-            }
-        }
-        let mut raw: Vec<RawElement> = Vec::new();
-        let (mut elements, mut truncated) = (0, false);
-        for (kind, bar) in &bars {
-            match walk::walk(bar, clip, None, kind.depth(), limits, None, &self.names) {
+        let menus = app.map(|pid| (Bar::Menus, pid));
+        let status = self.extras.owners.iter().map(|&pid| (Bar::Status, pid));
+        let shown = menus.into_iter().chain(status).collect();
+        let (mut elements, mut read, mut failed) = (0, 0usize, 0usize);
+        for part in self.bars.show(shown, started) {
+            let (kind, pid) = part;
+            let bar = match kind {
+                Bar::Menus => walk::menu_bar(pid, &self.names),
+                Bar::Status => walk::extras_menu_bar(pid, &self.names),
+            };
+            let found = bar.and_then(|bar| match bar {
+                Some(bar) => walk::walk(&bar, clip, None, kind.depth(), limits, None, &self.names),
+                None => Ok(walk::Walked::default()),
+            });
+            match found {
                 Ok(found) => {
+                    read += 1;
                     elements += found.elements;
-                    truncated |= found.truncated;
-                    raw.extend(found.raw);
+                    self.bars.read(part, found.raw, !found.truncated);
                 }
-                Err(WalkError::Timeout) => timeouts += 1,
-                Err(_) => {}
+                // It ended, and its items went with it.
+                Err(_) if desk::path_of(pid).is_none() => self.bars.read(part, Vec::new(), true),
+                Err(_) => {
+                    failed += 1;
+                    self.bars.failed(part, Timestamp::now());
+                }
             }
         }
-
-        let complete = !truncated && timeouts == 0;
+        let raw = self.bars.raw();
+        let complete = self.bars.complete();
         let (mut n, mut changed) = (0, 0);
         let mut state = lock(&self.shared.state);
         for &(id, strip) in &self.strips {
@@ -1372,9 +1452,8 @@ impl Worker {
         drop(state);
         self.shared.walked.notify_all();
 
-        let how = if bars.is_empty() && timeouts > 0 {
-            Walked::Failed
-        } else if changed > 0 {
+        // Never `Failed`: the backoff is each app's own.
+        let how = if changed > 0 {
             Walked::Changed
         } else {
             Walked::Same
@@ -1393,7 +1472,7 @@ impl Worker {
             notices,
             started,
             duration: t.elapsed(),
-            outcome: if how == Walked::Failed {
+            outcome: if read == 0 && failed > 0 {
                 WalkOutcome::Timeout
             } else {
                 WalkOutcome::Ok
@@ -1448,7 +1527,6 @@ fn mark_incomplete(state: &mut State, id: u32) {
     }
 }
 
-/// How many items appeared, moved or went.
 /// The hints and the known area of one display's strip of the menu bar,
 /// from the elements of every bar the menu bar's walk read: those whose
 /// centre is on the strip.
@@ -1464,6 +1542,8 @@ pub(super) fn on_strip(raw: &[RawElement], strip: ScreenRect) -> (Vec<Item>, Vec
     (clickable(&on, strip), known(&on, strip))
 }
 
+/// How many items appeared or went; one that changed, as by moving, counts
+/// as both.
 pub(super) fn changed_count(old: &[Item], new: &[Item]) -> usize {
     let old: HashSet<&Item> = old.iter().collect();
     let new: HashSet<&Item> = new.iter().collect();
@@ -1510,6 +1590,7 @@ mod tests {
             found: None,
             frame: None,
             misses: 0,
+            found_before: false,
             stopped: false,
         }
     }

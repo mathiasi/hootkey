@@ -47,6 +47,8 @@ struct World {
     own_too: AtomicBool,
     /// The cameras opened, by ID.
     opened: Mutex<Vec<String>>,
+    /// The camera's ID, if it isn't [`CAMERA`]: it is on another USB port.
+    moved_to: Mutex<Option<String>>,
     /// Times the cameras were listed.
     lists: AtomicU32,
     /// Reads fail from the next one on.
@@ -71,6 +73,8 @@ struct World {
     empty: AtomicBool,
     /// The models fail on every frame.
     models_fail: AtomicBool,
+    /// The models panic on the next frame.
+    models_panic: AtomicBool,
     /// Loading the models waits while it is set.
     load_gate: AtomicBool,
     /// Each open (true) and close (false), and when.
@@ -94,7 +98,12 @@ struct World {
 }
 
 impl World {
+    /// The face in a frame, for either model: following a face, only the
+    /// landmarks' runs.
     fn face(&self) -> Option<(Landmarks, FaceBox)> {
+        if self.models_panic.load(Ordering::SeqCst) {
+            panic!("the test's panic");
+        }
         let yaw = (*lock(&self.yaw))?;
         Some(landmarks(&Pose::new(
             Angles {
@@ -144,7 +153,9 @@ impl Platform for FakePlatform {
             listed.push((Place::BuiltIn, camera(OWN, "Integrated Camera")));
         }
         if !self.0.unplugged.load(Ordering::SeqCst) {
-            listed.push((Place::External, camera(CAMERA, "HD Pro Webcam C920")));
+            let moved_to = lock(&self.0.moved_to).clone();
+            let id = moved_to.as_deref().unwrap_or(CAMERA);
+            listed.push((Place::External, camera(id, "HD Pro Webcam C920")));
         }
         pick_camera(&listed, choice, calibrated)
             .cloned()
@@ -392,6 +403,7 @@ const TIMING: Timing = Timing {
     idle: Duration::from_secs(300),
     retry_first: Duration::from_millis(20),
     retry_max: Duration::from_millis(80),
+    look_again: Duration::from_millis(20),
     stall: Duration::from_millis(300),
     log_every: Duration::from_secs(60),
     frame_gap: Duration::ZERO,
@@ -406,17 +418,21 @@ fn start(name: &str) -> (Gaze, GazeControl, Arc<World>, File) {
 
 /// [`start`], with other timing.
 fn start_timed(name: &str, timing: Timing) -> (Gaze, GazeControl, Arc<World>, File) {
+    start_with(name, timing, GazeConfig::DEFAULT_CAMERA)
+}
+
+/// [`start_timed`], with another `camera` in the config.
+fn start_with(name: &str, timing: Timing, camera: &str) -> (Gaze, GazeControl, Arc<World>, File) {
     let file = File::new(name);
     file.write(&calibration(CAMERA));
     let world = Arc::new(World::default());
     *lock(&world.yaw) = Some(0.0);
     let w = Arc::clone(&world);
-    let gaze = Gaze::spawn(
-        move || FakePlatform(w),
-        GazeConfig::new(file.0.clone()),
-        timing,
-    )
-    .unwrap();
+    let config = GazeConfig {
+        camera: camera.into(),
+        ..GazeConfig::new(file.0.clone())
+    };
+    let gaze = Gaze::spawn(move || FakePlatform(w), config, timing).unwrap();
     let control = gaze.control();
     control.set_monitors(monitors());
     (gaze, control, world, file)
@@ -825,6 +841,32 @@ fn input_short_of_the_idle_time_keeps_it_running() {
     }
     assert_eq!(gaze.shared.generation(), generation, "no wake-up");
     assert_eq!(world.opens.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_camera_back_on_its_usb_port_is_tracked_again() {
+    // By its name: under "auto" it is lost, and looked for as any lost one.
+    let (gaze, control, world, file) = start_with("moved", TIMING, "webcam");
+    *lock(&world.moved_to) = Some(format!("{CAMERA}-other-port"));
+    control.set_on(true);
+    until("uncalibrated", || gaze.status() == GazeStatus::Uncalibrated);
+    let lists = || world.lists.load(Ordering::SeqCst);
+    let before = lists();
+    until("looked again", || lists() > before + 1);
+    assert_eq!(gaze.status(), GazeStatus::Uncalibrated);
+    assert_eq!(world.opens.load(Ordering::SeqCst), 0, "its light stays off");
+
+    // Nobody tells the thread.
+    *lock(&world.moved_to) = None;
+    until("tracking", || tracking(&gaze));
+
+    // Without a calibration there is no camera to wait for.
+    std::fs::remove_file(&file.0).unwrap();
+    control.reload_calibration();
+    until("uncalibrated", || gaze.status() == GazeStatus::Uncalibrated);
+    let before = lists();
+    sleep(TIMING.look_again * 4);
+    assert_eq!(lists(), before);
 }
 
 #[test]
@@ -1948,6 +1990,7 @@ fn shared() -> Shared {
         activated_at: AtomicU64::new(Timestamp::now().0),
         status: AtomicU64::new(u64::from(status_code(GazeStatus::Tracking))),
         progress: AtomicU64::new(Timestamp::now().0),
+        panicked: AtomicBool::new(false),
         slot: Slot::default(),
         min_confidence: Tuning::START.min_confidence,
         idle_after: TIMING.idle,
@@ -1994,6 +2037,123 @@ fn dropping_the_source_closes_the_camera() {
     assert_eq!(world.closes.load(Ordering::SeqCst), 1);
     // The control outlives it, harmlessly.
     control.set_paused(true);
+}
+
+/// Has the models panic on the next frame, and waits until the camera is
+/// closing, which it does for as long as `close_gate` is set.
+fn panic_now<'a>(gaze: &Gaze, world: &'a World) -> Gate<'a> {
+    assert!(!gaze.panicked());
+    world.close_gate.store(true, Ordering::SeqCst);
+    let gate = Gate(&world.close_gate);
+    world.models_panic.store(true, Ordering::SeqCst);
+    until("closing", || world.closing.load(Ordering::SeqCst));
+    // Its camera is still open, so no other thread should open it yet.
+    assert!(!gaze.panicked());
+    gate
+}
+
+#[test]
+fn a_panic_is_told_at_once_and_leaves_nothing_to_wait_for() {
+    // No stall during the test: nothing but the panic says Lost.
+    let (gaze, control, world, _file) = start_timed("panic", NO_STALL);
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    let reader = gaze.reader();
+    let closing = panic_now(&gaze, &world);
+    assert_eq!(reader.status(), GazeStatus::Lost);
+    assert_eq!(reader.read().newest, crate::Newest::None);
+    // Nor does it look as if it starts, once a pause has ended.
+    control.set_paused(true);
+    assert_eq!(reader.status(), GazeStatus::Paused);
+    control.set_paused(false);
+    assert_eq!(reader.status(), GazeStatus::Lost);
+    drop(closing);
+    until("the thread's end", || gaze.panicked());
+    // Its camera closed, so another thread can open it.
+    assert!(!world.open_now.load(Ordering::SeqCst));
+    assert_eq!(world.closes.load(Ordering::SeqCst), 1);
+    // The join's limit is 5 s.
+    let t = Instant::now();
+    drop(gaze);
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    assert_eq!(reader.status(), GazeStatus::Off);
+}
+
+/// The app starts another thread with the same settings (D-dpway).
+#[test]
+fn the_thread_after_a_panic_keeps_to_the_calibrations_camera() {
+    let (gaze, control, world, file) = start("panic-again");
+    // "auto" would take the external one for a new calibration.
+    world.own_too.store(true, Ordering::SeqCst);
+    file.write(&calibration(OWN));
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    drop(panic_now(&gaze, &world));
+    until("the thread's end", || gaze.panicked());
+    world.models_panic.store(false, Ordering::SeqCst);
+    let again = || {
+        let platform = FakePlatform(Arc::clone(&world));
+        let gaze = Gaze::spawn(move || platform, GazeConfig::new(file.0.clone()), TIMING).unwrap();
+        gaze.control().set_monitors(monitors());
+        gaze.control().set_on(true);
+        gaze
+    };
+    let gaze = again();
+    until("tracking", || tracking(&gaze));
+    assert_eq!(*lock(&world.opened), [OWN, OWN]);
+    drop(gaze);
+    // Unplugged meanwhile: it is waited for, and the other one isn't read.
+    world.own_too.store(false, Ordering::SeqCst);
+    let gaze = again();
+    until("lost", || gaze.status() == GazeStatus::Lost);
+    world.own_too.store(true, Ordering::SeqCst);
+    until("tracking", || tracking(&gaze));
+    assert_eq!(*lock(&world.opened), [OWN, OWN, OWN]);
+}
+
+#[test]
+fn a_panic_before_the_camera_is_looked_for_is_told_too() {
+    let make = || -> FakePlatform { panic!("the test's panic") };
+    let config = GazeConfig::new(PathBuf::from("none.json"));
+    let gaze = Gaze::spawn(make, config, TIMING).unwrap();
+    until("the thread's end", || gaze.panicked());
+    gaze.control().set_on(true);
+    assert_eq!(gaze.status(), GazeStatus::Lost);
+    let t = Instant::now();
+    drop(gaze);
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+}
+
+#[test]
+fn only_a_panic_ends_the_thread_before_its_source_is_dropped() {
+    let (gaze, control, world, _file) = start("no-panic");
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    control.set_paused(true);
+    until("closed", || world.closes.load(Ordering::SeqCst) == 1);
+    control.set_paused(false);
+    world.unplugged.store(true, Ordering::SeqCst);
+    until("lost", || gaze.status() == GazeStatus::Lost);
+    control.set_on(false);
+    sleep(Duration::from_millis(50));
+    assert!(!gaze.panicked());
+}
+
+#[test]
+fn a_calibration_hears_of_a_panic_before_the_camera_closes() {
+    let (gaze, control, world, _file) = start("calibrate-panic");
+    let (tx, rx) = channel();
+    control.calibrate(tx);
+    events(&rx, 1);
+    let closing = panic_now(&gaze, &world);
+    let lost = CalibrationEvent::Lost("part of Hootkey stopped working".to_owned());
+    assert_eq!(rx.try_iter().last(), Some(lost.clone()));
+    // One started during the close hears of it too.
+    let (tx, rx) = channel();
+    control.calibrate(tx);
+    drop(closing);
+    until("the thread's end", || gaze.panicked());
+    assert_eq!(rx.try_iter().last(), Some(lost));
 }
 
 /// Clears a gate of the fake camera's when dropped. Made after the
