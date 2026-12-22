@@ -16,9 +16,10 @@
 
 #![allow(unsafe_code, reason = "AVFoundation's and Foundation's calls")]
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
 
 use block2::RcBlock;
+use hootkey_core::lock;
 use objc2::rc::autoreleasepool;
 use objc2::runtime::Bool;
 use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice};
@@ -81,10 +82,7 @@ pub fn ask_for_camera(answered: impl FnOnce(bool) + Send + 'static) -> Result<()
     let video = video().map_err(|e| e.to_string())?;
     let answered = Mutex::new(Some(answered));
     let block = RcBlock::new(move |granted: Bool| {
-        let once = answered
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        let once = lock(&answered).take();
         if let Some(answered) = once {
             answered(granted.as_bool());
         }

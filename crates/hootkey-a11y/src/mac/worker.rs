@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use hootkey_core::{MonitorId, Timestamp};
+use hootkey_core::{MonitorId, Timestamp, lock};
 
 use super::ax::{self, Element};
 use super::desk::{self, What};
@@ -16,7 +16,7 @@ use super::observe::{self, Notice, Scope, Watcher, kind};
 use super::walk::{self, Bar, MenuFound, Names, WalkError, Woke};
 use super::{
     Config, Msg, Shared, State, Target, WalkOutcome, WalkReport, dock_shows, front, fullscreen,
-    lock, windows_now,
+    windows_now,
 };
 use crate::A11yEvent;
 use crate::bars::{Asking, Bars};

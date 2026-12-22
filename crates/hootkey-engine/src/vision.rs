@@ -48,7 +48,7 @@
 //! ([`Vision::add`]), and the others go on without it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -59,7 +59,9 @@ use hootkey_capture::{
     ScreenCapture, Switch, WAIT,
 };
 use hootkey_core::space::{Image, Logical, Tile};
-use hootkey_core::{Monitor, MonitorId, Point, Rect, Scale, Timestamp, WindowStack};
+use hootkey_core::{
+    Monitor, MonitorId, Point, Rect, Scale, Timestamp, WindowStack, lock, unpoisoned,
+};
 use hootkey_tilecache::{Lookup, Read, TileCache, TileError, TileId, pixels};
 use hootkey_vision::{
     Detection, DetectionKind, Detector, Refresh, TileImage, VisionProvider, VisionSnapshot,
@@ -476,10 +478,6 @@ struct Shared {
     changed: Condvar,
     demand: Mutex<Demand>,
     stats: Mutex<Stats>,
-}
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Shared {
@@ -1184,20 +1182,9 @@ impl Worker {
                         Some(at) if at <= now => break,
                         Some(at) => {
                             let left = at.duration_since(now);
-                            w = self
-                                .shared
-                                .changed
-                                .wait_timeout(w, left)
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .0;
+                            (w, _) = unpoisoned(self.shared.changed.wait_timeout(w, left));
                         }
-                        None => {
-                            w = self
-                                .shared
-                                .changed
-                                .wait(w)
-                                .unwrap_or_else(PoisonError::into_inner);
-                        }
+                        None => w = unpoisoned(self.shared.changed.wait(w)),
                     }
                 }
                 w.at = None;

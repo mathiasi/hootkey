@@ -46,12 +46,12 @@ mod d3d;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use hootkey_core::space::Image;
-use hootkey_core::{Monitor, MonitorId, Rect, Timestamp};
+use hootkey_core::{Monitor, MonitorId, Rect, Timestamp, lock};
 use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Direct2D::ID2D1Multithread;
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
@@ -76,10 +76,6 @@ const MAP_WAIT: Duration = Duration::from_secs(1);
 
 fn os(what: &'static str) -> impl Fn(windows::core::Error) -> CaptureError {
     move |e| CaptureError::Os(format!("{what}: {e}"))
-}
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn hex(code: HRESULT) -> String {
@@ -249,7 +245,7 @@ impl WinCapture {
             return Ok(d.clone());
         }
         let t = self.target(monitor)?;
-        let mut own = self.own.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut own = lock(&self.own);
         if let Some(d) = own.get(&t.output.adapter_index) {
             return Ok(d.clone());
         }

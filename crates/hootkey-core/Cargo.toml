@@ -1,6 +1,6 @@
 [package]
 name = "hootkey-core"
-description = "Shared types for Hootkey (monitor geometry, elements, keys, labels and timestamps), and writing a file whole."
+description = "Shared types for Hootkey (monitor geometry, elements, keys, labels and timestamps), writing a file whole, and taking a lock."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

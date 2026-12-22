@@ -25,10 +25,10 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use hootkey_core::{MonitorId, Rect, Timestamp, space};
+use hootkey_core::{MonitorId, Rect, Timestamp, lock, space, unpoisoned};
 
 use crate::rects::{around, clip};
 use crate::{
@@ -222,7 +222,7 @@ impl<I> Default for Inbox<I> {
 
 impl<I: Image> Inbox<I> {
     fn mail(&self) -> MutexGuard<'_, Mail<I>> {
-        self.mail.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.mail)
     }
 
     /// A frame of `run`, put on screen at `at`, that changed `dirty`; `None`
@@ -295,10 +295,7 @@ impl<I: Image> Inbox<I> {
     /// Waits up to `timeout` for a change or an end, and takes it.
     fn wait(&self, timeout: Duration) -> News<I> {
         let quiet = |m: &mut Mail<I>| m.change == Change::Nothing && m.ended.is_none();
-        let (mut mail, _) = self
-            .news
-            .wait_timeout_while(self.mail(), timeout, quiet)
-            .unwrap_or_else(PoisonError::into_inner);
+        let (mut mail, _) = unpoisoned(self.news.wait_timeout_while(self.mail(), timeout, quiet));
         if let Some(end) = mail.ended.take() {
             return News::Ended(end);
         }

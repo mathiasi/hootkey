@@ -18,9 +18,10 @@ use std::fs;
 use std::io::{self, Write};
 use std::panic::PanicHookInfo;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use hootkey_core::lock;
 use hootkey_core::whole_file::{self, Flush};
 use serde::{Deserialize, Serialize};
 
@@ -184,7 +185,7 @@ impl ExitLine {
         let line = serde_json::to_string(self).map_err(io::Error::other)?;
         let line = jsonl::whole(&line);
         {
-            let _held = ROTATING.lock().unwrap_or_else(PoisonError::into_inner);
+            let _held = lock(&ROTATING);
             // Without it, the line goes in the full file.
             let _ = jsonl::rotate(path, line.len(), max);
         }

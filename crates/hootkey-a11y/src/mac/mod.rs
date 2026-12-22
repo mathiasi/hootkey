@@ -34,11 +34,13 @@ mod worker;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError, channel, sync_channel};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use hootkey_core::{GlobalPoint, Monitor, MonitorId, Rect, Role, Timestamp, WindowStack};
+use hootkey_core::{
+    GlobalPoint, Monitor, MonitorId, Rect, Role, Timestamp, WindowStack, lock, unpoisoned,
+};
 
 use crate::clickable::Item;
 use crate::compose::{Composition, MonitorArea, WindowNow, WindowSnapshot, compose};
@@ -549,10 +551,6 @@ struct Shared {
     /// Set by the listener when an app says a menu opened; a walk of a
     /// window stops for it.
     menu_opened: Arc<AtomicBool>,
-}
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Shared {
@@ -1127,12 +1125,8 @@ impl MacA11y {
             if now >= deadline {
                 break;
             }
-            state = self
-                .shared
-                .walked
-                .wait_timeout(state, deadline.duration_since(now))
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+            let left = deadline.duration_since(now);
+            (state, _) = unpoisoned(self.shared.walked.wait_timeout(state, left));
         }
     }
 }

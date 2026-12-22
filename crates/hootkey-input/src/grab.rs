@@ -98,6 +98,7 @@ impl Grab {
     }
 
     /// [`KeyboardGrab::set_grabbed`](crate::KeyboardGrab::set_grabbed).
+    #[cfg(any(windows, target_os = "macos", test, feature = "mock"))]
     pub(crate) fn set(&self, grabbed: bool) {
         if grabbed {
             // Only if it isn't grabbed yet: in place of a waiting hotkey's

@@ -21,9 +21,10 @@
 use std::ffi::c_void;
 use std::fmt;
 use std::ptr::{self, NonNull, null_mut};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use hootkey_core::lock;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2_av_foundation::{
     AVCaptureDevice, AVCaptureDeviceDiscoverySession, AVCaptureDevicePosition,
@@ -241,11 +242,7 @@ struct Stream {
 
 impl Stream {
     fn set_running(&self, to: Option<Running>) {
-        *self
-            .incoming
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = to;
+        *lock(&self.incoming.0) = to;
     }
 }
 

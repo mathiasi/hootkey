@@ -4,10 +4,10 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use hootkey_core::Timestamp;
+use hootkey_core::{Timestamp, lock, unpoisoned};
 
 /// What a stream should do, as its [`Switch`] says.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -72,7 +72,7 @@ impl Switch {
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
-        self.0.state.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.0.state)
     }
 
     pub fn set(&self, capture: Capture) {
@@ -157,11 +157,11 @@ impl Switch {
     /// Waits up to `timeout` for the switch to be open. True if it is.
     pub fn wait_open(&self, timeout: Duration) -> bool {
         let s = self.state();
-        let (s, _) = self
-            .0
-            .changed
-            .wait_timeout_while(s, timeout, |s| s.capture != Capture::Open && !s.stopped)
-            .unwrap_or_else(PoisonError::into_inner);
+        let (s, _) = unpoisoned(
+            self.0
+                .changed
+                .wait_timeout_while(s, timeout, |s| s.capture != Capture::Open && !s.stopped),
+        );
         s.capture == Capture::Open && !s.stopped
     }
 
@@ -169,11 +169,11 @@ impl Switch {
     /// stop. True if it changed.
     pub fn wait_change(&self, from: Capture, timeout: Duration) -> bool {
         let s = self.state();
-        let (s, _) = self
-            .0
-            .changed
-            .wait_timeout_while(s, timeout, |s| s.capture == from && !s.stopped)
-            .unwrap_or_else(PoisonError::into_inner);
+        let (s, _) = unpoisoned(
+            self.0
+                .changed
+                .wait_timeout_while(s, timeout, |s| s.capture == from && !s.stopped),
+        );
         s.capture != from || s.stopped
     }
 
@@ -184,11 +184,11 @@ impl Switch {
     pub fn wait_reopened(&self, told: Openings, timeout: Duration) -> bool {
         let reopened = |s: &State| s.capture == Capture::Open && s.openings != told.0;
         let s = self.state();
-        let (s, _) = self
-            .0
-            .changed
-            .wait_timeout_while(s, timeout, |s| !reopened(s) && !s.stopped)
-            .unwrap_or_else(PoisonError::into_inner);
+        let (s, _) = unpoisoned(
+            self.0
+                .changed
+                .wait_timeout_while(s, timeout, |s| !reopened(s) && !s.stopped),
+        );
         reopened(&s) && !s.stopped
     }
 
@@ -201,12 +201,7 @@ impl Switch {
             if left.is_zero() {
                 break;
             }
-            s = self
-                .0
-                .changed
-                .wait_timeout(s, left)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+            (s, _) = unpoisoned(self.0.changed.wait_timeout(s, left));
         }
     }
 }

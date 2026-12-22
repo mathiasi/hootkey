@@ -4,9 +4,9 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 
-use hootkey_core::{Element, GlobalPoint, MonitorId, Rect, Timestamp, WindowStack};
+use hootkey_core::{Element, GlobalPoint, MonitorId, Rect, Timestamp, WindowStack, lock};
 
 use crate::{A11yEvent, A11ySnapshot, AccessibilityProvider, Unavailable, Under};
 
@@ -24,11 +24,6 @@ pub struct MockA11y {
     under: Mutex<Option<Under>>,
     windows: Mutex<HashMap<MonitorId, Arc<WindowStack>>>,
     window_asks: AtomicUsize,
-}
-
-// A panicking test thread must not hide the mock's state from other asserts.
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl MockA11y {

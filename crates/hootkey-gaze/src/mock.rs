@@ -3,9 +3,9 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
 
-use hootkey_core::Timestamp;
+use hootkey_core::{Timestamp, lock};
 
 use crate::{GazeEstimate, GazeRead, GazeSource, GazeStatus, Newest};
 
@@ -31,7 +31,7 @@ impl MockGaze {
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, (Newest, GazeStatus)> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.state)
     }
 
     /// Sets the estimate, to use, and the status as [`MockGaze::new`] does.

@@ -57,11 +57,11 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use hootkey_core::{Monitor, MonitorId, Timestamp};
+use hootkey_core::{Monitor, MonitorId, Timestamp, lock, unpoisoned};
 use thiserror::Error;
 
 use crate::calibration::{
@@ -581,10 +581,6 @@ struct Shared {
     ended_changed: Condvar,
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 /// The control's state, as the thread reads it.
 struct Snapshot {
     generation: u64,
@@ -1016,11 +1012,8 @@ impl Drop for Gaze {
             true
         });
         let ended = lock(&self.shared.ended);
-        let (ended, _) = self
-            .shared
-            .ended_changed
-            .wait_timeout_while(ended, self.join, |e| !*e)
-            .unwrap_or_else(PoisonError::into_inner);
+        let changed = &self.shared.ended_changed;
+        let (ended, _) = unpoisoned(changed.wait_timeout_while(ended, self.join, |e| !*e));
         if *ended {
             if let Some(t) = self.thread.take() {
                 let _ = t.join();

@@ -7,9 +7,10 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use hootkey_core::lock;
 use objc2_core_foundation::{
     CFArray, CFBoolean, CFBundle, CFDictionary, CFNumber, CFRetained, CFString, CFType, CFURL,
     CFURLPathStyle,
@@ -117,10 +118,6 @@ impl Keys {
             edges: ["X", "Y", "Width", "Height"].map(CFString::from_static_str),
         }
     }
-}
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Executable names by process, so a listing at the hotkey asks the
