@@ -372,6 +372,7 @@ fn handle(k: &KBDLLHOOKSTRUCT) -> bool {
     } else if k.flags.contains(LLKHF_EXTENDED) {
         scan |= EXTENDED;
     }
+    let scan = scancode::from_hook(scan);
     let down = !k.flags.contains(LLKHF_UP);
 
     let mut hook = HOOK.lock().unwrap_or_else(PoisonError::into_inner);
@@ -654,11 +655,81 @@ mod tests {
         assert_eq!(slowest_repeat(&keys), Duration::from_secs(8));
     }
 
-    /// The only test that touches `HOOK`, which the whole process shares.
+    /// Held by each test that touches `HOOK`, which the whole process shares.
+    static HOOK_TESTS: Mutex<()> = Mutex::new(());
+
+    /// Through `handle`, with a `HOOK` of the test's own. No hook is
+    /// installed, and nothing is injected.
+    #[test]
+    fn every_modifier_counts_on_a_labels_key_as_the_hook_reports_it() {
+        use hootkey_core::Modifiers;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CAPITAL, VK_D};
+
+        let press = |vk: VIRTUAL_KEY, scan: u32, extended: bool| {
+            let mut k = KBDLLHOOKSTRUCT {
+                vkCode: u32::from(vk.0),
+                scanCode: scan,
+                ..KBDLLHOOKSTRUCT::default()
+            };
+            if extended {
+                k.flags |= LLKHF_EXTENDED;
+            }
+            k
+        };
+        let held = |ctrl, alt, shift, meta| Modifiers {
+            ctrl,
+            alt,
+            shift,
+            meta,
+        };
+        let ctrl = held(true, false, false, false);
+        let alt = held(false, true, false, false);
+        let shift = held(false, false, true, false);
+        let meta = held(false, false, false, true);
+
+        let _alone = HOOK_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
+        // Each one's scan code, and whether Windows' layouts mark it extended.
+        for (vk, scan, extended, modifiers) in [
+            (VK_LCONTROL, 0x1D, false, ctrl),
+            (VK_RCONTROL, 0x1D, true, ctrl),
+            (VK_LSHIFT, 0x2A, false, shift),
+            (VK_RSHIFT, 0x36, true, shift),
+            (VK_LMENU, 0x38, false, alt),
+            (VK_RMENU, 0x38, true, alt),
+            (VK_LWIN, 0x5B, true, meta),
+            (VK_RWIN, 0x5C, true, meta),
+        ] {
+            // From a keyboard, then injected by virtual key alone.
+            for scan in [scan, 0] {
+                let (events, reported) = channel();
+                *HOOK.lock().unwrap() = Some(HookContext {
+                    state: GrabState::new(Hotkey::CAPS_LOCK, Arc::default()),
+                    events,
+                    waker: None,
+                });
+                for k in [
+                    press(VK_CAPITAL, 0x3A, false),
+                    press(vk, scan, extended),
+                    press(VK_D, 0x20, false),
+                ] {
+                    assert!(handle(&k), "{vk:?}, scan {scan:#x}: {k:?} got through");
+                }
+                clear_hook();
+                let label = reported.try_iter().last();
+                assert!(
+                    matches!(label, Some(HookEvent::Key(k))
+                        if k.key == PhysicalKey::KeyD && k.modifiers == modifiers),
+                    "{vk:?}, scan {scan:#x}: {label:?}"
+                );
+            }
+        }
+    }
+
     /// No hook is installed: the first keyboard is set up as `start` leaves
     /// it, with a thread that has nothing to do, so no key is ever held up.
     #[test]
     fn a_refused_second_keyboard_leaves_the_running_hook_alone() {
+        let _alone = HOOK_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
         let (events, _rx) = channel();
         let mut running = WinKeyboard::new();
         running.thread = Some((0, thread::spawn(|| {})));

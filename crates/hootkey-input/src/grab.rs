@@ -698,6 +698,70 @@ mod tests {
         assert!(!s.is_grabbed());
     }
 
+    /// Right Shift as Windows' hook has it: marked extended, then converted.
+    fn right_shift() -> u32 {
+        scancode::from_hook(scancode::EXTENDED | 0x36)
+    }
+
+    #[test]
+    fn right_shift_caps_lock_toggles_caps_lock_too() {
+        let mut s = caps_state();
+        assert_eq!(down(&mut s, right_shift()), Decision::Pass);
+        assert_eq!(down(&mut s, CAPS), Decision::Pass);
+        assert_eq!(up(&mut s, CAPS), Decision::Pass);
+        assert_eq!(up(&mut s, right_shift()), Decision::Pass);
+        assert!(!s.is_grabbed());
+        // Released, it no longer keeps Caps Lock from being the hotkey.
+        assert!(is_hotkey(down(&mut s, CAPS)));
+    }
+
+    #[test]
+    fn right_shift_rides_along_on_a_labels_key() {
+        let mut s = caps_state();
+        down(&mut s, CAPS);
+        up(&mut s, CAPS);
+        assert_eq!(down(&mut s, right_shift()), Decision::Swallow(None));
+        let shifted = Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        };
+        assert_eq!(
+            reported_key(down(&mut s, A)),
+            Some((PhysicalKey::KeyA, shifted))
+        );
+        assert_eq!(up(&mut s, right_shift()), Decision::Swallow(None));
+        assert_eq!(
+            reported_key(down(&mut s, S)),
+            Some((PhysicalKey::KeyS, Modifiers::NONE))
+        );
+    }
+
+    #[test]
+    fn releasing_one_of_two_held_shifts_leaves_shift_down() {
+        for (first, second) in [(SHIFT, right_shift()), (right_shift(), SHIFT)] {
+            // Before the grab: it takes both to let Caps Lock be the hotkey.
+            let mut s = caps_state();
+            down(&mut s, SHIFT);
+            down(&mut s, right_shift());
+            up(&mut s, first);
+            assert_eq!(down(&mut s, CAPS), Decision::Pass, "{first:#x} up");
+            up(&mut s, CAPS);
+            up(&mut s, second);
+            assert!(is_hotkey(down(&mut s, CAPS)), "{second:#x} up too");
+            up(&mut s, CAPS);
+
+            // And during it.
+            down(&mut s, SHIFT);
+            down(&mut s, right_shift());
+            up(&mut s, first);
+            let one = reported_key(down(&mut s, A)).map(|(_, m)| m.shift);
+            assert_eq!(one, Some(true), "{first:#x} up");
+            up(&mut s, second);
+            let none = reported_key(down(&mut s, S)).map(|(_, m)| m.shift);
+            assert_eq!(none, Some(false), "{second:#x} up too");
+        }
+    }
+
     #[test]
     fn caps_lock_again_while_grabbed_is_the_hotkey() {
         let mut s = GrabState::new(Hotkey::CAPS_LOCK, Arc::new(AtomicBool::new(false)));

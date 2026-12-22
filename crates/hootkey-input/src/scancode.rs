@@ -129,6 +129,20 @@ pub enum ModifierKey {
     RightMeta,
 }
 
+/// The scan code used here for one from Windows' keyboard hook, where
+/// [`EXTENDED`] stands for the hook's extended flag.
+///
+/// The flag means an E0 prefix, except on right Shift: its scan code is a
+/// plain 0x36, but Windows' layouts mark it extended all the same (216 of
+/// Windows 11's 217, checked 2026-12-22). None of them has a key at E0 36.
+pub fn from_hook(scan: u32) -> u32 {
+    const MARKED_RIGHT_SHIFT: u32 = EXTENDED | 0x36;
+    match scan {
+        MARKED_RIGHT_SHIFT => 0x36,
+        _ => scan,
+    }
+}
+
 pub fn modifier(scan: u32) -> Option<ModifierKey> {
     use ModifierKey::*;
     Some(match scan {
@@ -146,6 +160,7 @@ pub fn modifier(scan: u32) -> Option<ModifierKey> {
 
 #[cfg(test)]
 mod tests {
+    use super::ModifierKey::RightShift;
     use super::*;
     use hootkey_core::{DEFAULT_ALPHABET, PhysicalKey};
 
@@ -193,5 +208,16 @@ mod tests {
         assert_eq!(modifier(EXTENDED | 0x1D), Some(ModifierKey::RightCtrl));
         assert_eq!(modifier(EXTENDED | 0x38), Some(ModifierKey::RightAlt));
         assert_eq!(modifier(0x1E), None);
+    }
+
+    #[test]
+    fn only_right_shift_loses_the_hooks_extended_flag() {
+        assert_eq!(from_hook(EXTENDED | 0x36), 0x36);
+        assert_eq!(modifier(from_hook(EXTENDED | 0x36)), Some(RightShift));
+        for scan in (0..=0xFF).chain(EXTENDED..=EXTENDED | 0xFF) {
+            if scan != EXTENDED | 0x36 {
+                assert_eq!(from_hook(scan), scan, "{scan:#x}");
+            }
+        }
     }
 }
