@@ -356,10 +356,10 @@ impl App {
         }
     }
 
-    /// The watchdog released the grab, or hid the hints, while the main
-    /// thread didn't answer (D-073). Keys reach the apps again, so hints or
-    /// a calibration still going end, unless the hotkey has grabbed again
-    /// since.
+    /// Hints or a calibration are up, but the keyboard isn't grabbed: the
+    /// watchdog released it while the main thread didn't answer (D-073), or
+    /// a hook's callback panicked (D-r3p9b). Keys reach the apps again, so
+    /// they end, unless the hotkey has grabbed again since.
     fn released(&mut self) {
         let Some(r) = &self.running else {
             return;
@@ -368,7 +368,7 @@ impl App {
             return;
         }
         if self.calibrate.is_some() {
-            self.cancel_calibration("the main thread stopped answering");
+            self.cancel_calibration("the keyboard was let go");
         }
         if self.take_down(Ending::Released) {
             tracing::warn!("the keyboard was released with hints up; they're taken down");
@@ -866,6 +866,8 @@ impl App {
 
     /// Every second.
     fn tick(&mut self) {
+        // A hook whose callback panicked tells nobody that it let go.
+        self.released();
         self.watch_session();
         self.follow_lock();
         self.check_fullscreen();
