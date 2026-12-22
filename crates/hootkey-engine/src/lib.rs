@@ -52,7 +52,7 @@ pub struct Config {
     /// How long the hotkey path waits for an in-flight accessibility refresh.
     pub snapshot_budget: Duration,
     /// From the hotkey, how long vision may read, hash and search the
-    /// cursor's monitor before its boxes are taken.
+    /// target monitor before its boxes are taken.
     pub vision_budget: Duration,
     /// Which vision boxes become hints.
     pub merge: MergeRules,
@@ -800,7 +800,6 @@ where
         Ok(Outcome::Narrowed { remaining })
     }
 
-    /// Where a click on `e` goes, in global coordinates.
     /// All of `monitor`, in its own physical pixels (D-001).
     fn whole(&self, monitor: MonitorId) -> Result<Rect, EngineError> {
         self.monitors
@@ -810,6 +809,7 @@ where
             .ok_or(EngineError::UnknownMonitor(monitor))
     }
 
+    /// Where a click on `e` goes, in global coordinates.
     fn click_at(&self, e: &Element) -> Result<GlobalPoint, EngineError> {
         self.monitors
             .iter()

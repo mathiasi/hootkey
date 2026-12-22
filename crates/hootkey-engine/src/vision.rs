@@ -19,7 +19,7 @@
 //!   frames still go to the caches, so they know what is dirty at the
 //!   hotkey, but nothing is read in the background.
 //! - **At the hotkey** ([`VisionProvider::refresh`]), the worker drops
-//!   what it is doing and reads the tiles of the cursor's monitor that are
+//!   what it is doing and reads the tiles of the target monitor that are
 //!   in a gap and not clean, nearest the cursor first. A read can't be
 //!   stopped, so it reads them in chunks, each only as many as fit before
 //!   the deadline with their hashing and search, by what reads and tiles
