@@ -494,8 +494,29 @@ fn in_range(v: f32, lo: f32, hi: f32) -> Result<f32, String> {
     }
 }
 
+/// Turns off each action whose modifier an action before it has, as
+/// [`Actions::pick`] would never do it, and notes which.
+fn one_action_each(notes: &mut Vec<String>, actions: &mut Actions) {
+    let mut taken: Vec<(ActionModifier, &str)> = Vec::new();
+    for (name, modifier) in [
+        ("actions.right_click", &mut actions.right_click),
+        ("actions.double_click", &mut actions.double_click),
+        ("actions.move_only", &mut actions.move_only),
+    ] {
+        let Some(m) = *modifier else {
+            continue;
+        };
+        if let Some((_, first)) = taken.iter().find(|(t, _)| *t == m) {
+            notes.push(format!("{name}: {first} has the same key, so this is off"));
+            *modifier = None;
+        } else {
+            taken.push((m, name));
+        }
+    }
+}
+
 /// The settings for `file`, and a note for every value that was bad and
-/// replaced by its default.
+/// replaced by its default, or turned off.
 pub fn resolve(file: &File) -> (Settings, Vec<String>) {
     let d = File::default();
     let mut notes = Vec::new();
@@ -517,7 +538,7 @@ pub fn resolve(file: &File) -> (Settings, Vec<String>) {
 
     let ad = Actions::default();
     let a = &file.actions;
-    let actions = Actions {
+    let mut actions = Actions {
         right_click: or_default(
             n,
             "actions.right_click",
@@ -538,6 +559,7 @@ pub fn resolve(file: &File) -> (Settings, Vec<String>) {
         ),
         restore_cursor: a.restore_cursor,
     };
+    one_action_each(n, &mut actions);
 
     let (f, ds) = (&file.style, &d.style);
     let colour = |n: &mut Vec<String>, what: &str, s: &str, default: &str| {
@@ -1843,6 +1865,41 @@ shadow = "#00000066"
             assert_eq!(problems.len(), 1, "{problems:?}");
         }
         assert_eq!(parse("").0.engine.alphabet, DEFAULT_ALPHABET.to_vec());
+    }
+
+    #[test]
+    fn an_action_with_a_key_that_another_has_is_off_and_noted() {
+        use ActionModifier::{Alt, Shift};
+        let off = |name: &str, first: &str| {
+            format!("actions.{name}: actions.{first} has the same key, so this is off")
+        };
+        for (text, actions, noted) in [
+            // Right click has Shift by default.
+            (
+                "double_click = \"Shift\"",
+                (Some(Shift), None, Some(Alt)),
+                vec![off("double_click", "right_click")],
+            ),
+            (
+                "right_click = \"Alt\"\ndouble_click = \"option\"",
+                (Some(Alt), None, None),
+                vec![
+                    off("double_click", "right_click"),
+                    off("move_only", "right_click"),
+                ],
+            ),
+            // Actions that are off share nothing.
+            (
+                "right_click = \"\"\ndouble_click = \"\"",
+                (None, None, Some(Alt)),
+                vec![],
+            ),
+        ] {
+            let (settings, notes) = parse(&format!("[actions]\n{text}\n"));
+            let a = settings.engine.actions;
+            assert_eq!((a.right_click, a.double_click, a.move_only), actions);
+            assert_eq!(notes, noted, "{text}");
+        }
     }
 
     #[test]
