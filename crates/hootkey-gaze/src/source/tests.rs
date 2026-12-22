@@ -1822,6 +1822,7 @@ fn shared() -> Shared {
         activated_at: AtomicU64::new(Timestamp::now().0),
         status: AtomicU64::new(u64::from(status_code(GazeStatus::Tracking))),
         progress: AtomicU64::new(Timestamp::now().0),
+        panicked: AtomicBool::new(false),
         slot: Slot::default(),
         min_confidence: Tuning::START.min_confidence,
         idle_after: TIMING.idle,
@@ -1870,12 +1871,17 @@ fn dropping_the_source_closes_the_camera() {
     control.set_paused(true);
 }
 
-/// Has the models panic on the next frame, and waits for the thread's end.
-fn panic_now(gaze: &Gaze, world: &World) {
+/// Has the models panic on the next frame, and waits until the camera is
+/// closing, which it does for as long as `close_gate` is set.
+fn panic_now<'a>(gaze: &Gaze, world: &'a World) -> Gate<'a> {
     assert!(!gaze.panicked());
+    world.close_gate.store(true, Ordering::SeqCst);
+    let gate = Gate(&world.close_gate);
     world.models_panic.store(true, Ordering::SeqCst);
-    until("the thread's end", || gaze.panicked());
-    world.models_panic.store(false, Ordering::SeqCst);
+    until("closing", || world.closing.load(Ordering::SeqCst));
+    // Its camera is still open, so no other thread should open it yet.
+    assert!(!gaze.panicked());
+    gate
 }
 
 #[test]
@@ -1885,9 +1891,16 @@ fn a_panic_is_told_at_once_and_leaves_nothing_to_wait_for() {
     control.set_on(true);
     until("tracking", || tracking(&gaze));
     let reader = gaze.reader();
-    panic_now(&gaze, &world);
+    let closing = panic_now(&gaze, &world);
     assert_eq!(reader.status(), GazeStatus::Lost);
     assert_eq!(reader.read().newest, crate::Newest::None);
+    // Nor does it look as if it starts, once a pause has ended.
+    control.set_paused(true);
+    assert_eq!(reader.status(), GazeStatus::Paused);
+    control.set_paused(false);
+    assert_eq!(reader.status(), GazeStatus::Lost);
+    drop(closing);
+    until("the thread's end", || gaze.panicked());
     // Its camera closed, so another thread can open it.
     assert!(!world.open_now.load(Ordering::SeqCst));
     assert_eq!(world.closes.load(Ordering::SeqCst), 1);
@@ -1905,6 +1918,7 @@ fn a_panic_before_the_camera_is_looked_for_is_told_too() {
     let gaze = Gaze::spawn(make, config, TIMING).unwrap();
     until("the thread's end", || gaze.panicked());
     gaze.control().set_on(true);
+    assert_eq!(gaze.status(), GazeStatus::Lost);
     let t = Instant::now();
     drop(gaze);
     assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
@@ -1926,15 +1940,20 @@ fn only_a_panic_ends_the_thread_before_its_source_is_dropped() {
 }
 
 #[test]
-fn a_calibration_hears_of_a_panic() {
+fn a_calibration_hears_of_a_panic_before_the_camera_closes() {
     let (gaze, control, world, _file) = start("calibrate-panic");
     let (tx, rx) = channel();
     control.calibrate(tx);
     events(&rx, 1);
-    panic_now(&gaze, &world);
-    let last = rx.try_iter().last();
-    let why = "part of Hootkey stopped working".to_owned();
-    assert_eq!(last, Some(CalibrationEvent::Lost(why)));
+    let closing = panic_now(&gaze, &world);
+    let lost = CalibrationEvent::Lost("part of Hootkey stopped working".to_owned());
+    assert_eq!(rx.try_iter().last(), Some(lost.clone()));
+    // One started during the close hears of it too.
+    let (tx, rx) = channel();
+    control.calibrate(tx);
+    drop(closing);
+    until("the thread's end", || gaze.panicked());
+    assert_eq!(rx.try_iter().last(), Some(lost));
 }
 
 /// Clears a gate of the fake camera's when dropped. Made after the
