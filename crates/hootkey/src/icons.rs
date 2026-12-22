@@ -28,10 +28,10 @@ pub enum Look {
 
 /// The Mac's menu bar image: 22 points at 2×, with the owl's box 18
 /// points across.
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(windows, allow(dead_code, reason = "only the Mac has a menu bar"))]
 pub const MENU_BAR_SIDE: u32 = 44;
 
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(windows, allow(dead_code, reason = "only the Mac has a menu bar"))]
 fn menu_bar_png(look: Look) -> &'static [u8] {
     match look {
         Look::On => include_bytes!("../icons/menubar-on.png"),
@@ -43,7 +43,10 @@ fn menu_bar_png(look: Look) -> &'static [u8] {
 
 /// The sizes Windows asks for in the tray, from 100% to 300% scaling. 16
 /// is drawn pixel by pixel; the rest are the curves.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(
+    target_os = "macos",
+    allow(dead_code, reason = "only Windows has a tray")
+)]
 pub const TRAY_SIDES: [u32; 7] = [16, 20, 24, 28, 32, 40, 48];
 
 macro_rules! tray_pngs {
@@ -62,7 +65,10 @@ macro_rules! tray_pngs {
 
 /// The tray has no image for hints that are up: Windows doesn't show that
 /// state yet (D-055), so it is drawn as on.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(
+    target_os = "macos",
+    allow(dead_code, reason = "only Windows has a tray")
+)]
 fn tray_png(look: Look, index: usize) -> &'static [u8] {
     let pngs: [&'static [u8]; 7] = match look {
         Look::On | Look::Hints => tray_pngs!("on"),
@@ -74,7 +80,7 @@ fn tray_png(look: Look, index: usize) -> &'static [u8] {
 
 /// The menu bar's image, black with alpha, as RGBA rows of
 /// [`MENU_BAR_SIDE`].
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(windows, allow(dead_code, reason = "only the Mac has a menu bar"))]
 pub fn menu_bar(look: Look) -> Result<Vec<u8>, String> {
     let (alpha, side) = coverage(menu_bar_png(look))?;
     if side != MENU_BAR_SIDE {
@@ -88,7 +94,10 @@ pub fn menu_bar(look: Look) -> Result<Vec<u8>, String> {
 /// The tray's image for a taskbar that shows `side` px icons, in `ink`, as
 /// RGBA and its side: the smallest drawn size that is at least `side`, or
 /// the largest.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(
+    target_os = "macos",
+    allow(dead_code, reason = "only Windows has a tray")
+)]
 pub fn tray(look: Look, side: u32, ink: [u8; 3]) -> Result<(Vec<u8>, u32), String> {
     let index = TRAY_SIDES
         .iter()
