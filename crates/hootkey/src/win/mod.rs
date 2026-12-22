@@ -53,6 +53,7 @@ use crate::exits::{self, RunFile};
 use crate::invokes::{ChoiceRecord, Composing, Ending, Invoke, Lines, MarkerSeen, Target};
 use crate::lifecycle::{Finished, Lifecycle, Pending, drop_waiting};
 use crate::paths::Paths;
+use crate::starts::Starts;
 use crate::vision_tries::VisionTries;
 use crate::workers::{Next, Restarts};
 use crate::{displays, logging, vision};
@@ -266,6 +267,7 @@ struct App {
     watchdog: Option<Thread>,
     /// Restarts for a worker that panicked.
     restarts: Restarts,
+    starts: Starts,
 }
 
 /// The window an action went to, for its log line.
@@ -464,6 +466,7 @@ impl App {
         match c {
             Command::TogglePause => {
                 self.paused = !self.paused;
+                self.starts.reset();
                 if self.paused {
                     // Before hints stop, so the line marks the click: the
                     // toggle check times the camera's release from it.
@@ -503,6 +506,7 @@ impl App {
                 if camera_changed {
                     self.drop_gaze();
                 }
+                self.starts.reset();
                 if !self.paused {
                     self.start();
                 }
@@ -520,12 +524,15 @@ impl App {
         }
     }
 
+    /// Starts the hints, unless they run already, are paused, or the session
+    /// is locked. If they can't start, [`App::tick`] tries again ([`Starts`]).
     fn start(&mut self) {
         if self.running.is_some() || self.paused || self.locked {
             return;
         }
         match self.build() {
             Ok(r) => {
+                self.starts.reset();
                 self.running = Some(r);
                 self.problem = None;
                 self.feed_gaze();
@@ -535,7 +542,11 @@ impl App {
                 self.check_calibration();
             }
             Err(e) => {
-                tracing::error!("couldn't start: {e}");
+                if self.starts.failed(Instant::now(), &e) {
+                    tracing::error!("couldn't start the hints, so they are tried again: {e}");
+                } else {
+                    tracing::debug!("the hints still can't start: {e}");
+                }
                 self.problem = Some(e);
                 // Nothing would read gaze, so it pauses, also after a stop
                 // for new displays or a worker's panic.
@@ -943,10 +954,15 @@ impl App {
         }
     }
 
-    /// Every second.
+    /// Every second. Also hints that couldn't start, now and then
+    /// ([`crate::starts`]).
     fn tick(&mut self) {
         self.watch_session();
         self.follow_lock();
+        // Not on a lock screen: `start` keeps them off there.
+        if self.starts.again(Instant::now()) {
+            self.start();
+        }
         self.check_fullscreen();
         self.follow_vision();
         self.apply_power(false);
@@ -1100,21 +1116,15 @@ impl App {
     }
 
     /// Restarts the hints if accessibility's worker or a thread of vision's
-    /// panicked, or has the tray say so, and tries again after such a restart
-    /// failed ([`crate::workers`]).
+    /// panicked, or has the tray say so ([`crate::workers`]). If such a
+    /// restart fails, [`App::tick`] tries again.
     fn check_workers(&mut self) {
         let Some(r) = &mut self.running else {
-            if !self.paused && !self.locked && self.restarts.again(Instant::now()) {
-                tracing::info!("the restart after a worker's panic failed; trying again");
-                self.start();
-                self.restarts.ended(self.running.is_some());
-            }
             return;
         };
         let accessibility = r.a11y.worker_panicked();
         let vision = r.vision.as_ref().is_some_and(Vision::thread_panicked);
         if !accessibility && !vision {
-            self.restarts.ended(true);
             return;
         }
         // A restart would take them down, and the rest of a label would go to
@@ -1133,7 +1143,6 @@ impl App {
                 );
                 self.stop();
                 self.start();
-                self.restarts.ended(self.running.is_some());
             }
             Next::Show => {
                 if !r.worker_panicked {
@@ -1478,6 +1487,7 @@ pub fn run(measure: bool) -> ExitCode {
         watched,
         watchdog,
         restarts: Restarts::default(),
+        starts: Starts::default(),
     };
     // Before the first start, so Hootkey never starts on a locked session.
     app.watch_session();

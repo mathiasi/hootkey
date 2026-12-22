@@ -57,9 +57,8 @@ mod logging;
 mod mac;
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 mod paths;
-// Only the Mac uses it, and it is platform-free so that it is tested
-// everywhere.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+// Platform-free, so that it is tested everywhere.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 mod starts;
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 mod vision;
