@@ -137,8 +137,9 @@ pub struct GrabState {
     held: HashMap<u32, Timestamp>,
     /// How long after a key's last key-down the next can be its repeat.
     repeats_within: Duration,
-    /// Modifier keys that were down when the hotkey last fired, until they go
-    /// up. They are the hotkey's own, also when it fired during a grab.
+    /// Modifier keys that were down when the hotkey last fired, until they are
+    /// pressed again. They are the hotkey's own, also when it fired during a
+    /// grab.
     own: HashSet<ModifierKey>,
     /// Alt and Windows keys that were down when the hotkey fired, whose
     /// release still needs disguising.
@@ -230,7 +231,6 @@ impl GrabState {
                 self.modifiers_down.insert(m);
             } else {
                 self.modifiers_down.remove(&m);
-                self.own.remove(&m);
             }
         }
 
@@ -284,7 +284,8 @@ impl GrabState {
         }
         self.held.insert(k.scan, k.at);
         if let Some(m) = modifier {
-            // Not a repeat, so if it was the hotkey's, its key-up was lost.
+            // A new press is the label's, also if the key-up of the hotkey's
+            // own was lost.
             self.own.remove(&m);
             return Decision::Swallow(None);
         }
@@ -665,6 +666,24 @@ mod tests {
         let d = key_at(&mut s, S, true, MINUTE);
         assert_eq!(reported_key(d), Some((PhysicalKey::KeyS, Modifiers::NONE)));
         assert_eq!(key_at(&mut s, S, false, MINUTE), Decision::Swallow(None));
+    }
+
+    #[test]
+    fn a_lost_key_up_of_the_hotkeys_modifier_does_not_hide_its_next_press() {
+        let mut s = state();
+        hotkey(&mut s);
+        down(&mut s, CTRL);
+        down(&mut s, ALT);
+        assert!(is_hotkey(down(&mut s, SPACE)));
+        // Ctrl went up out of the hook's sight. Pressed again, it is the
+        // label's. Alt is still the hotkey's.
+        key_at(&mut s, CTRL, true, MINUTE);
+        let label = key_at(&mut s, A, true, MINUTE);
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        assert_eq!(reported_key(label), Some((PhysicalKey::KeyA, ctrl)));
     }
 
     #[test]
