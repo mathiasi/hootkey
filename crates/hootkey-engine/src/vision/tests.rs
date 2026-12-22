@@ -358,7 +358,18 @@ impl Rig {
         missing: &[u32],
         monitors: Vec<Monitor>,
         a11y: MockA11y,
+        options: Options,
+    ) -> Result<Self, VisionError> {
+        Self::start_with(missing, monitors, a11y, options, &mut capture_thread)
+    }
+
+    /// As [`Rig::start_without`], with `spawn` to start capture threads.
+    fn start_with(
+        missing: &[u32],
+        monitors: Vec<Monitor>,
+        a11y: MockA11y,
         mut options: Options,
+        spawn: Spawn<'_>,
     ) -> Result<Self, VisionError> {
         let (mut feeds, mut rxs, mut images) = (HashMap::new(), HashMap::new(), HashMap::new());
         for m in &monitors {
@@ -381,13 +392,14 @@ impl Rig {
         let detector = Counting::default();
         options.raise_worker = Some(detector.raises.hook());
         let a11y = Arc::new(a11y);
-        let vision = Vision::start(
+        let vision = Vision::start_with(
             &capture,
             &monitors,
             a11y.clone(),
             Box::new(detector.clone()),
             options,
             |_| None,
+            spawn,
         )?;
         let screens = monitors
             .iter()
@@ -405,10 +417,12 @@ impl Rig {
         })
     }
 
-    /// Monitor `id` can be captured from now on.
+    /// Monitor `id` can be captured from now on. The next stream of it has an
+    /// image of its own.
     fn can_capture(&mut self, id: u32) {
         let (tx, rx) = channel();
         self.feeds.insert(MonitorId(id), tx);
+        self.capture.images.insert(MonitorId(id), Image::default());
         lock(&self.capture.feeds).insert(MonitorId(id), rx);
     }
 
@@ -1890,4 +1904,69 @@ fn a_monitor_that_cannot_be_captured_leaves_the_others_their_vision() {
         Rig::start_without(&[1, 2], monitors(), MockA11y::default(), options()),
         Err(VisionError::Capture(CaptureError::UnknownMonitor(_)))
     ));
+}
+
+#[test]
+fn a_capture_thread_that_cannot_start_leaves_the_others_their_vision() {
+    let options = || Options {
+        params: params(),
+        ..Options::default()
+    };
+    let monitors = || vec![monitor(1), monitor(2)];
+    let no_thread = || std::io::Error::other("no thread");
+    let mut but_1 = |stream: Box<dyn MonitorStream>, sink: Sink| match stream.monitor() {
+        MonitorId(1) => Err(no_thread()),
+        _ => capture_thread(stream, sink),
+    };
+    let (a11y, spawn) = (MockA11y::default(), &mut but_1);
+    let mut rig = Rig::start_with(&[], monitors(), a11y, options(), spawn).unwrap();
+    assert_eq!(rig.vision.missing(), [MonitorId(1)]);
+    rig.first_image(2);
+    assert!(rig.all_found(2));
+    let refresh = rig.hotkey().refresh.unwrap();
+    assert!(refresh.wanted > 0);
+    assert_eq!(refresh.why.blind, refresh.wanted, "not a slow background");
+
+    rig.can_capture(1);
+    let opened = Opened::open(&rig.capture, MonitorId(1), |_| None).unwrap();
+    rig.vision.add(opened, Capture::Open).unwrap();
+    assert!(rig.vision.missing().is_empty());
+    rig.first_image(1);
+    assert!(rig.all_found(1));
+
+    let (a11y, mut none) = (MockA11y::default(), |_, _: Sink| Err(no_thread()));
+    assert!(Rig::start_with(&[], monitors(), a11y, options(), &mut none).is_err());
+}
+
+#[test]
+fn a_reader_whose_capture_thread_cannot_start_is_swapped_for_the_next() {
+    let options = Options {
+        params: params(),
+        ..Options::default()
+    };
+    let monitors = vec![monitor(1), monitor(2)];
+    let mut rig = Rig::start_without(&[1], monitors, MockA11y::default(), options).unwrap();
+    rig.can_capture(1);
+    let opened = Opened::open(&rig.capture, MonitorId(1), |_| None).unwrap();
+    // A hotkey just then has the worker take it before the thread fails.
+    let shared = rig.vision.shared.clone();
+    let mut hotkey_then_fail = |_, _: Sink| {
+        let at = Timestamp::now();
+        let deadline = at.saturating_add(Duration::from_secs(30));
+        shared.refresh(MonitorId(1), Some(Point::new(0, 0)), at, deadline);
+        shared.snapshot(MonitorId(1), None);
+        assert!(lock(&shared.monitors[0].reader).is_none(), "taken");
+        Err(std::io::Error::other("no thread"))
+    };
+    let added = rig
+        .vision
+        .add_with(opened, Capture::Open, &mut hotkey_then_fail);
+    assert!(added.is_err());
+    assert_eq!(rig.vision.missing(), [MonitorId(1)]);
+
+    rig.can_capture(1);
+    let opened = Opened::open(&rig.capture, MonitorId(1), |_| None).unwrap();
+    rig.vision.add(opened, Capture::Open).unwrap();
+    rig.first_image(1);
+    assert!(rig.all_found(1));
 }
