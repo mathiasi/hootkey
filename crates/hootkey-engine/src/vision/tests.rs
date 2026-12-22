@@ -554,18 +554,29 @@ fn nothing_is_read_while_hints_may_be_on_screen() {
     // No frame after the hide: the loop goes on after the timeout.
     handle.hints_hidden(Timestamp::now());
     assert!(until(|| rig.searches() == 25));
+}
 
-    // A frame after the hide ends the wait at once.
+#[test]
+fn a_frame_after_the_hide_ends_the_wait() {
+    // A long timeout, so that only the frame can end the wait in time,
+    // however slow the machine.
+    let params = Params {
+        hide_timeout: Duration::from_secs(60),
+        ..params()
+    };
+    let mut rig = Rig::with(&[1], true, MockA11y::new(), params);
+    rig.first_image(1);
+    assert!(until(|| rig.searches() == 24));
+
+    let handle = rig.vision.handle();
     handle.hints_shown();
     rig.change(1, FAR, 0);
     calm();
-    assert_eq!(rig.searches(), 25);
-    let start = Instant::now();
+    assert_eq!(rig.searches(), 24);
     handle.hints_hidden(Timestamp::now());
-    thread::sleep(Duration::from_millis(15));
+    thread::sleep(params.hide_margin * 2);
     rig.change(1, FAR, 50);
-    assert!(until(|| rig.searches() == 26));
-    assert!(start.elapsed() < params().hide_timeout + Duration::from_millis(200));
+    assert!(until(|| rig.searches() == 25));
 }
 
 #[test]

@@ -13,9 +13,14 @@
 #[test]
 fn hootkey_starts_without_media_foundation() {
     let exe = std::fs::read(env!("CARGO_BIN_EXE_hootkey")).expect("hootkey.exe");
-    let text = String::from_utf8_lossy(&exe).to_ascii_lowercase();
-    // An import names its DLL in ASCII. The names gaze loads are UTF-16.
-    let imports = |dll: &str| text.contains(&format!("{dll}\0"));
+    // An import names its DLL in ASCII, with a null after it. The names gaze
+    // loads are UTF-16. One pass, as other tests wait on timers beside this.
+    let exe = exe.to_ascii_lowercase();
+    let names: Vec<&[u8]> = exe
+        .split(|&b| b == 0)
+        .filter(|s| s.ends_with(b".dll"))
+        .collect();
+    let imports = |dll: &str| names.iter().any(|n| n.ends_with(dll.as_bytes()));
     assert!(imports("kernel32.dll"), "every program imports it");
     for dll in ["mfplat.dll", "mf.dll", "mfreadwrite.dll"] {
         assert!(!imports(dll), "hootkey.exe imports {dll}");
