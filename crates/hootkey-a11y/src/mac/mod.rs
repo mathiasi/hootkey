@@ -144,8 +144,8 @@ pub enum WalkOutcome {
     NotFound,
     /// Its element went while it was walked.
     Gone,
-    /// It moved while it was being walked; it is listed, and walked again
-    /// once it stands still.
+    /// It moved while it was being walked, or since it was listed; it is
+    /// listed again, and walked once it stands still.
     Moved,
     /// A menu opened, so the walk stopped for it. The window keeps its
     /// snapshot and is walked again.

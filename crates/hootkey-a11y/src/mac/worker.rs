@@ -74,8 +74,9 @@ const MENU_RETRIES: u8 = 10;
 /// waits 5 s and more. A sheet slides in for 250 ms, and until it has, the
 /// window list and accessibility disagree on where it is: its first lookup
 /// missed, and it had no hints for its first 5 s (2026-12-15). One that was
-/// walked before has moved since it was listed, so its misses count anew each
-/// time a listing sees it move, and it is looked for once it stands still.
+/// found before has most likely moved since it was listed, so its misses
+/// count anew each time a listing sees it move, and it is looked for once it
+/// stands still.
 const WINDOW_RETRIES: u8 = 3;
 /// While a menu shows, the windows are listed this often: sliding along the
 /// menu bar resizes and moves a menu's window, often without a
@@ -128,10 +129,10 @@ struct Window {
     found: Option<MenuFound>,
     frame: Option<ScreenRect>,
     /// The walks in a row that didn't find its element, since it last moved
-    /// if it was `walked`.
+    /// if it was `found_before`.
     misses: u8,
-    /// A walk has found its element and read it.
-    walked: bool,
+    /// A walk has found its element, even if the window moved meanwhile.
+    found_before: bool,
     /// Its last walk stopped for a menu, so this one won't, which keeps an
     /// app that keeps opening menus from starving it.
     stopped: bool,
@@ -371,9 +372,9 @@ impl Worker {
             }
             let mut next = self.next_walk(Timestamp::now());
             // An app may say that its window moved only once that is over, so
-            // look whether it still moves. If so, the walk waits again.
+            // look where it is now. If it still moves, the walk waits again.
             if let Some(k) = next
-                && self.sched.is_moving(k)
+                && (self.sched.is_moving(k) || self.missed(k))
             {
                 timed += self.relist_timed(Timestamp::now());
                 next = self.next_walk(Timestamp::now());
@@ -405,6 +406,14 @@ impl Worker {
                 self.activity_since = Instant::now();
             }
         }
+    }
+
+    /// Whether `k` is a window whose last walk didn't find its element.
+    fn missed(&self, k: Target) -> bool {
+        matches!(k, Target::Window(id) if self
+            .windows
+            .get(&id)
+            .is_some_and(|w| w.what == What::Window && w.misses > 0))
     }
 
     /// Lists the windows, for the log's numbers too. Gives how long it took.
@@ -681,7 +690,7 @@ impl Worker {
                 }
                 if w.rect != l.rect {
                     self.sched.moved(target, now);
-                    if w.walked {
+                    if w.found_before {
                         w.misses = 0;
                     }
                 }
@@ -701,7 +710,7 @@ impl Worker {
                     found: None,
                     frame: None,
                     misses: 0,
-                    walked: false,
+                    found_before: false,
                     stopped: false,
                 };
                 self.windows.insert(l.id, window);
@@ -1081,6 +1090,8 @@ impl Worker {
         lock(&self.shared.state).walking = Some(target);
 
         let mut result = Err(WalkOutcome::NotFound);
+        // The remembered element answered from somewhere else.
+        let mut elsewhere = false;
         for _ in 0..2 {
             let (root, remembered) = match self.root(id) {
                 Ok(r) => r,
@@ -1134,6 +1145,7 @@ impl Worker {
                 self.relist_soon(Timestamp::now());
             }
             let lost = matches!(found, Err(WalkError::Gone | WalkError::Elsewhere));
+            elsewhere |= matches!(found, Err(WalkError::Elsewhere));
             result = found.map_err(|e| match e {
                 WalkError::Timeout => WalkOutcome::Timeout,
                 WalkError::Gone => WalkOutcome::Gone,
@@ -1237,7 +1249,7 @@ impl Worker {
                 if let Some(w) = self.windows.get_mut(&id) {
                     w.subrole.clone_from(&subrole);
                     w.misses = 0;
-                    w.walked = true;
+                    w.found_before = true;
                 }
                 if what == What::Window {
                     report.woke = self.maybe_wake(pid, found.web_area);
@@ -1266,6 +1278,7 @@ impl Worker {
                 self.relist_soon(Timestamp::now());
                 if let Some(w) = self.windows.get_mut(&id) {
                     w.misses = 0;
+                    w.found_before = true;
                 }
                 report.outcome = WalkOutcome::Moved;
             }
@@ -1289,10 +1302,12 @@ impl Worker {
                     // Perhaps its window moved: listed again first.
                     let now = Timestamp::now();
                     self.relist_soon(now);
-                    let walked = self.windows.get(&id).is_some_and(|w| w.walked);
-                    if what == What::Window && walked {
+                    let before = self.windows.get(&id).is_some_and(|w| w.found_before);
+                    if what == What::Window && before {
                         self.sched.finished(target, Walked::Moved);
-                        report.outcome = WalkOutcome::Moved;
+                        if elsewhere {
+                            report.outcome = WalkOutcome::Moved;
+                        }
                     } else {
                         self.sched.finished(target, Walked::Same);
                         self.sched.request(target, now);
@@ -1573,7 +1588,7 @@ mod tests {
             found: None,
             frame: None,
             misses: 0,
-            walked: false,
+            found_before: false,
             stopped: false,
         }
     }
