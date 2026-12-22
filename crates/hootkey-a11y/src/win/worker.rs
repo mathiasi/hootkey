@@ -563,7 +563,6 @@ fn log(r: &WalkReport, why: &Started) {
     }
 }
 
-/// The window keeps its older elements, marked as not current.
 /// Whether an event about a top-level window can change which windows are
 /// seen, so that the list is read again. A reported move only can if
 /// `move_matters`: a launcher's layered window reported moves 30 times a
@@ -580,6 +579,7 @@ fn changes_listing(e: &RawEvent, move_matters: impl FnOnce() -> bool) -> bool {
     }
 }
 
+/// The window keeps its older elements, marked as not current.
 fn mark_incomplete(state: &mut State, k: Key) {
     if let Some(s) = state.snapshots.get_mut(&k)
         && s.complete
@@ -590,7 +590,8 @@ fn mark_incomplete(state: &mut State, k: Key) {
     }
 }
 
-/// How many items appeared, moved or went.
+/// How many items appeared or went; one that changed, as by moving, counts
+/// as both.
 fn changed_count(old: &[Item], new: &[Item]) -> usize {
     let old: HashSet<&Item> = old.iter().collect();
     let new: HashSet<&Item> = new.iter().collect();
