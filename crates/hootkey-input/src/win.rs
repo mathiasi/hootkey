@@ -33,11 +33,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, FKF_FILTERKEYSON, GetForegroundWindow, GetMessageW,
-    GetWindowThreadProcessId, HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP, MSG,
-    MSLLHOOKSTRUCT, PostThreadMessageW, SPI_GETFILTERKEYS, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SetWindowsHookExW, SystemParametersInfoW, TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL,
-    WINDOWS_HOOK_ID, WM_APP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
-    WM_QUIT, WM_RBUTTONDOWN, WM_XBUTTONDOWN,
+    GetSystemMetrics, GetWindowThreadProcessId, HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP,
+    MSG, MSLLHOOKSTRUCT, PostThreadMessageW, SM_SWAPBUTTON, SPI_GETFILTERKEYS,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetWindowsHookExW, SystemParametersInfoW,
+    TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOWS_HOOK_ID, WM_APP, WM_LBUTTONDOWN,
+    WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_XBUTTONDOWN,
 };
 use windows::core::{Owned, PCWSTR};
 
@@ -584,6 +584,23 @@ fn input_error<E: std::fmt::Display>(e: E) -> InputError {
     InputError::Os(e.to_string())
 }
 
+/// Whether the left and right buttons are swapped in Windows' settings now.
+fn buttons_swapped() -> bool {
+    // SAFETY: plain query.
+    unsafe { GetSystemMetrics(SM_SWAPBUTTON) != 0 }
+}
+
+/// The button to send for `button`. Windows takes an injected left or right
+/// button for the one on the mouse, and swaps it if the two are `swapped`, so
+/// the other one is sent then.
+fn button_to_send(button: MouseButton, swapped: bool) -> Button {
+    match (button, swapped) {
+        (MouseButton::Left, false) | (MouseButton::Right, true) => Button::Left,
+        (MouseButton::Right, false) | (MouseButton::Left, true) => Button::Right,
+        (MouseButton::Middle, _) => Button::Middle,
+    }
+}
+
 impl WinInjector {
     pub fn new() -> Result<Self, InputError> {
         let settings = Settings {
@@ -609,11 +626,8 @@ impl InputInjector for WinInjector {
     }
 
     fn click(&mut self, button: MouseButton, count: u8) -> Result<(), InputError> {
-        let button = match button {
-            MouseButton::Left => Button::Left,
-            MouseButton::Right => Button::Right,
-            MouseButton::Middle => Button::Middle,
-        };
+        // Asked at each click: the setting can change while Hootkey runs.
+        let button = button_to_send(button, buttons_swapped());
         for _ in 0..count {
             self.enigo
                 .button(button, Direction::Click)
@@ -861,6 +875,24 @@ mod tests {
         // Its own stop does clear it, so that another can start.
         running.stop();
         assert!(HOOK.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn swapped_buttons_send_the_other_of_left_and_right() {
+        for (button, swapped, sent) in [
+            (MouseButton::Left, false, Button::Left),
+            (MouseButton::Right, false, Button::Right),
+            (MouseButton::Middle, false, Button::Middle),
+            (MouseButton::Left, true, Button::Right),
+            (MouseButton::Right, true, Button::Left),
+            (MouseButton::Middle, true, Button::Middle),
+        ] {
+            assert_eq!(
+                button_to_send(button, swapped),
+                sent,
+                "{button:?}, swapped: {swapped}"
+            );
+        }
     }
 
     #[test]
