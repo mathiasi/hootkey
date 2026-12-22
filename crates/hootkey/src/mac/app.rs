@@ -732,6 +732,12 @@ impl App {
         // The panels and the tap go with the engine.
         drop(r.engine);
         drop(r.measure);
+        // The tap is gone. What it sent and wasn't handled yet belongs to the
+        // engine just stopped, not to the next start's, as on Windows.
+        let dropped = self.hook_rx.try_iter().count();
+        if dropped > 0 {
+            tracing::debug!(dropped, "key presses from the stopped tap");
+        }
         // Its capture threads take up to a second to end. Its loop holds the
         // provider until then, so one being ended lasts that long too.
         if let Some(v) = r.vision {

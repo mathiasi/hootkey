@@ -98,6 +98,8 @@ pub struct MockKeyboard {
 #[derive(Debug, Default)]
 struct KeyboardState {
     grab: Grab,
+    /// When the last key or mouse event came.
+    last: Mutex<Timestamp>,
     started: Mutex<Option<(Hotkey, Sender<HookEvent>)>>,
 }
 
@@ -110,6 +112,15 @@ impl MockKeyboard {
         self.shared.grab.is_on()
     }
 
+    /// The time now, but later than the last event's. Two events here can come
+    /// within one step of the clock, which no real ones do.
+    fn next_time(&self) -> Timestamp {
+        let last = &self.shared.last;
+        let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
+        *last = Timestamp::now().max(Timestamp(last.0 + 1));
+        *last
+    }
+
     /// Simulates a key press. Returns true if the hook swallowed it.
     pub fn press(&self, key: PhysicalKey, modifiers: Modifiers) -> bool {
         let started = self
@@ -120,7 +131,7 @@ impl MockKeyboard {
         let Some((hotkey, tx)) = started.as_ref() else {
             return false;
         };
-        let at = Timestamp::now();
+        let at = self.next_time();
         if key == hotkey.key && modifiers == hotkey.modifiers {
             self.shared.grab.grab(at);
             // A closed channel means the engine is gone; the press is still ours.
@@ -154,7 +165,7 @@ impl MockKeyboard {
             return false;
         }
         let _ = tx.send(HookEvent::Mouse {
-            at: Timestamp::now(),
+            at: self.next_time(),
         });
         true
     }

@@ -13,7 +13,7 @@
 //!   ([`GrabState::let_go`]).
 //! - A key that went down *before* the grab (typically the hotkey's own
 //!   modifiers) has its key-up let through, so the app doesn't see it stuck.
-//! - Reported modifiers are only those pressed during the grab. The hotkey's
+//! - Reported modifiers are only those pressed since the hotkey. The hotkey's
 //!   own Ctrl and Alt, still held while the first label key is typed, don't
 //!   turn a click into a double click or a move.
 //! - When the hotkey's own Alt or Windows key is released, the release is
@@ -137,6 +137,9 @@ pub struct GrabState {
     held: HashMap<u32, Timestamp>,
     /// How long after a key's last key-down the next can be its repeat.
     repeats_within: Duration,
+    /// Modifier keys that were down when the hotkey last fired, until they go
+    /// up. They are the hotkey's own, also when it fired during a grab.
+    own: HashSet<ModifierKey>,
     /// Alt and Windows keys that were down when the hotkey fired, whose
     /// release still needs disguising.
     disguise: HashSet<ModifierKey>,
@@ -150,6 +153,7 @@ impl GrabState {
             modifiers_down: HashSet::new(),
             held: HashMap::new(),
             repeats_within: REPEATS_WITHIN,
+            own: HashSet::new(),
             disguise: HashSet::new(),
         }
     }
@@ -188,9 +192,10 @@ impl GrabState {
         self.modifiers_where(|_| true)
     }
 
-    /// Modifiers that are down and were pressed during the grab.
+    /// Modifiers that are down and were pressed during the grab, but for the
+    /// hotkey's own.
     fn grab_modifiers(&self) -> Modifiers {
-        self.modifiers_where(|m| self.held.contains_key(&scancode_of(m)))
+        self.modifiers_where(|m| self.held.contains_key(&scancode_of(m)) && !self.own.contains(&m))
     }
 
     fn modifiers_where(&self, keep: impl Fn(ModifierKey) -> bool) -> Modifiers {
@@ -225,6 +230,7 @@ impl GrabState {
                 self.modifiers_down.insert(m);
             } else {
                 self.modifiers_down.remove(&m);
+                self.own.remove(&m);
             }
         }
 
@@ -257,6 +263,7 @@ impl GrabState {
         if hotkey_key && self.all_modifiers() == self.hotkey.modifiers {
             self.grab.grab(k.at);
             self.held.insert(k.scan, k.at);
+            self.own.clone_from(&self.modifiers_down);
             // Only keys whose key-down reached the app need their release disguised.
             let disguise: Vec<ModifierKey> = self
                 .modifiers_down
@@ -276,7 +283,9 @@ impl GrabState {
             return Decision::Pass;
         }
         self.held.insert(k.scan, k.at);
-        if modifier.is_some() {
+        if let Some(m) = modifier {
+            // Not a repeat, so if it was the hotkey's, its key-up was lost.
+            self.own.remove(&m);
             return Decision::Swallow(None);
         }
         Decision::Swallow(Some(HookEvent::Key(KeyEvent {
@@ -500,6 +509,34 @@ mod tests {
         down(&mut s, SPACE);
         assert_eq!(up(&mut s, ALT), Decision::Swallow(None));
         assert_eq!(up(&mut s, CTRL), Decision::Swallow(None));
+    }
+
+    #[test]
+    fn the_hotkey_agains_own_modifiers_dont_change_a_label() {
+        // Pressed during the grab before, so they were swallowed. The hints
+        // of the second hotkey see their label's key as after the first.
+        let mut s = state();
+        hotkey(&mut s);
+        down(&mut s, ESC);
+        up(&mut s, ESC);
+        down(&mut s, CTRL);
+        down(&mut s, ALT);
+        assert!(is_hotkey(down(&mut s, SPACE)));
+        let label = down(&mut s, A);
+        assert_eq!(
+            reported_key(label),
+            Some((PhysicalKey::KeyA, Modifiers::NONE))
+        );
+        // Let go of and pressed again, Ctrl is the label's.
+        up(&mut s, A);
+        up(&mut s, CTRL);
+        down(&mut s, CTRL);
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        let label = down(&mut s, A);
+        assert_eq!(reported_key(label), Some((PhysicalKey::KeyA, ctrl)));
     }
 
     #[test]
