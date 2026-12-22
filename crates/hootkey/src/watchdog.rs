@@ -26,8 +26,8 @@
 //! stall is released at the next check, since the main thread has missed
 //! enough checks already.
 //!
-//! On Windows, hints that start or stop are watched too, from when their hook
-//! can grab the keyboard until it has gone ([`Slot`]).
+//! Hints that start or stop are watched too, from when their hook or tap can
+//! grab the keyboard until it has gone ([`Slot`]).
 
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -187,9 +187,7 @@ impl Watchdog {
 }
 
 /// Where the app puts what the watchdog checks, for the watchdog's thread to
-/// read. Empty while no hints run or start. Windows' only: the Mac's app has
-/// one of its own.
-#[cfg_attr(not(windows), allow(dead_code))]
+/// read. Empty while no hints run or start.
 #[derive(Clone, Debug)]
 pub struct Slot<T>(Arc<Mutex<Option<T>>>);
 
@@ -199,7 +197,6 @@ impl<T> Default for Slot<T> {
     }
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
 impl<T> Slot<T> {
     /// Puts `watched` here in place of what was, and wakes the watchdog. A
     /// grab may have come before this: its wake-up found nothing to check
@@ -235,9 +232,9 @@ impl<T> Slot<T> {
         start().inspect_err(|_| self.empty())
     }
 
-    /// Stops `keyboard`, and only then empties this: until its hook has gone,
-    /// the hotkey can grab the keyboard. For before the rest of the hints is
-    /// dropped, which may hang.
+    /// Stops `keyboard`, and only then empties this: until its hook or tap has
+    /// gone, the hotkey can grab the keyboard. For before the rest of the hints
+    /// is dropped, which may hang.
     pub fn stop_keyboard(&self, keyboard: &mut impl KeyboardGrab) {
         keyboard.stop();
         self.empty();
