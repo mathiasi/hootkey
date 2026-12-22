@@ -1654,6 +1654,7 @@ mod tests {
             shown: after(15),
             marked: after(21),
             hints: 12,
+            left_out: 0,
             vision_hints: 4,
             vision_boxes: 9,
             vision_dropped: 3,
