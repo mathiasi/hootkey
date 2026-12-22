@@ -37,8 +37,9 @@ pub enum Refusal {
     Stopped,
 }
 
-/// How often a [`Switch`] had been opened when a refusal was told.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How often a [`Switch`] had been opened when a refusal was told, or when
+/// its stream last looked. None yet, by default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Openings(u64);
 
 /// Whether a stream should capture, shared between its capture thread and
@@ -86,6 +87,17 @@ impl Switch {
 
     pub fn get(&self) -> Capture {
         self.state().capture
+    }
+
+    /// What to do now, and whether to let go what is open first: the switch
+    /// isn't open, or it was closed and opened again since the stream `seen`
+    /// it last. Only a stream that starts again gives a whole image, and
+    /// until one comes, whoever closed it takes what it had for old.
+    pub fn look(&self, seen: &mut Openings) -> (Capture, bool) {
+        let s = *self.state();
+        let now = Openings(s.openings);
+        let reopened = std::mem::replace(seen, now) != now;
+        (s.capture, s.capture != Capture::Open || reopened)
     }
 
     /// Open, or closed with the device kept.
@@ -312,6 +324,27 @@ mod tests {
         assert!(s.wait_reopened(told, Duration::from_secs(5)));
         assert!(start.elapsed() < Duration::from_secs(5));
         t.join().unwrap();
+    }
+
+    #[test]
+    fn a_stream_lets_go_what_was_closed_even_if_it_is_open_again() {
+        let s = Switch::new();
+        let mut seen = Openings::default();
+        assert_eq!(s.look(&mut seen), (Capture::Open, false));
+        s.set_open(true);
+        assert_eq!(s.look(&mut seen), (Capture::Open, false), "it was open");
+        for closed in [Capture::Closed, Capture::Parked] {
+            s.set(closed);
+            assert_eq!(s.look(&mut seen), (closed, true));
+            s.set_open(true);
+            s.look(&mut seen);
+            assert_eq!(s.look(&mut seen), (Capture::Open, false));
+
+            s.set(closed);
+            s.set_open(true);
+            assert_eq!(s.look(&mut seen), (Capture::Open, true));
+            assert_eq!(s.look(&mut seen), (Capture::Open, false), "once");
+        }
     }
 
     #[test]

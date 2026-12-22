@@ -31,7 +31,8 @@
 //! - **Closed** with the stream's [`crate::Switch`]: the duplication goes and
 //!   the device stays. **Parked**, the device and the shadow go too, with
 //!   what its readers had open, and they have nothing to read until it opens
-//!   again with a new device.
+//!   again with a new device. Opened again before the stream looked, only the
+//!   duplication goes ([`Switch::look`]).
 //!
 //! Not handled: rotated monitors, whose image comes unrotated.
 
@@ -54,8 +55,8 @@ use windows::core::HRESULT;
 use crate::rects::{Move, changed, clip, whole_image_pays};
 use crate::reopen::{self, Needs};
 use crate::{
-    Capture, CaptureError, Frame, MonitorStream, PixelBuffer, PixelReader, Retry, ScreenCapture,
-    Switch,
+    Capture, CaptureError, Frame, MonitorStream, Openings, PixelBuffer, PixelReader, Retry,
+    ScreenCapture, Switch,
 };
 use d3d::{DeviceLock, Gpu, Held, Metadata, SharedTexture};
 
@@ -449,6 +450,8 @@ pub struct WinStream {
     /// The next image is copied whole and reported all dirty.
     whole: bool,
     switch: Switch,
+    /// The switch's, when this last looked.
+    openings: Openings,
     read_on: ReadDevice,
     clock: Clock,
     metadata: Metadata,
@@ -501,6 +504,7 @@ impl WinStream {
             made: 0,
             whole: true,
             switch,
+            openings: Openings::default(),
             read_on,
             clock: Clock::new(),
             metadata: Metadata::default(),
@@ -625,6 +629,27 @@ impl WinStream {
         self.publish();
     }
 
+    /// What the switch says now, with what it closed let go and past
+    /// failures forgotten.
+    fn follow(&mut self) -> Capture {
+        let (capture, let_go) = self.switch.look(&mut self.openings);
+        if let_go {
+            if self.dup.take().is_some() {
+                tracing::debug!(monitor = self.monitor.0, "capture closed");
+            }
+            if capture == Capture::Parked && self.dev.take().is_some() {
+                // With what its readers have open, so that the device
+                // goes with the last reference.
+                self.publish();
+                tracing::debug!(monitor = self.monitor.0, "capture let its device go");
+            }
+            self.retry = None;
+            self.lost = false;
+            self.made = 0;
+        }
+        capture
+    }
+
     /// Access is gone: drop the duplication and open it again.
     fn lose(&mut self, e: &windows::core::Error, now: Instant) {
         self.dup = None;
@@ -728,20 +753,8 @@ impl MonitorStream for WinStream {
             if self.switch.is_stopped() {
                 return Ok(None);
             }
-            let capture = self.switch.get();
+            let capture = self.follow();
             if capture != Capture::Open {
-                if self.dup.take().is_some() {
-                    tracing::debug!(monitor = self.monitor.0, "capture closed");
-                }
-                if capture == Capture::Parked && self.dev.take().is_some() {
-                    // With what its readers have open, so that the device
-                    // goes with the last reference.
-                    self.publish();
-                    tracing::debug!(monitor = self.monitor.0, "capture let its device go");
-                }
-                self.retry = None;
-                self.lost = false;
-                self.made = 0;
                 if !self.switch.wait_change(capture, left) {
                     return Ok(None);
                 }
@@ -1125,6 +1138,29 @@ mod tests {
             s.dev = None;
             assert!(!s.reopen(Instant::now()));
             assert!(s.switch.take_lost().is_some());
+        }
+    }
+
+    /// The app may close and open it again while its thread waits for a
+    /// frame.
+    #[test]
+    fn a_stream_opens_again_though_it_never_saw_its_switch_closed() {
+        for mut s in streams().filter(|s| s.dup.is_some()) {
+            assert_eq!(s.follow(), Capture::Open);
+            assert!(s.dup.is_some());
+            for closed in [Capture::Closed, Capture::Parked] {
+                s.whole = false;
+                s.switch.set(closed);
+                s.switch.set_open(true);
+                assert_eq!(s.follow(), Capture::Open);
+                assert!(s.dup.is_none() && s.dev.is_some());
+                // Another program may keep it from opening at once.
+                if s.reopen(Instant::now()) {
+                    assert!(s.whole, "the next image is all dirty");
+                }
+                assert_eq!(s.follow(), Capture::Open);
+                assert_eq!(s.dup.is_some(), s.whole, "once");
+            }
         }
     }
 
