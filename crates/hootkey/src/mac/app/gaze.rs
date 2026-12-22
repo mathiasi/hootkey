@@ -42,8 +42,8 @@ use super::calibrate::{Calibrate, with_app_or_later};
 use super::{App, input_idle};
 use crate::config;
 use crate::gaze::{
-    STOPPED, asks_again, calibrate_words, calibration_ask, camera_state, can_calibrate,
-    check_again, hints_pause, log_check, one_monitor,
+    asks_again, calibrate_words, calibration_ask, camera_state, can_calibrate, check_again,
+    hints_pause, log_check, one_monitor, stopped_ask,
 };
 use crate::mac::menu::CameraView;
 use crate::workers::Next;
@@ -204,6 +204,7 @@ impl App {
         }
         self.gaze = Some(gaze);
         self.gaze_problem = None;
+        self.gaze_waits = false;
         self.feed_gaze();
         Ok(())
     }
@@ -232,13 +233,13 @@ impl App {
                 tracing::error!("the gaze thread panicked, as exits.jsonl says; starting another");
                 self.start_gaze();
             }
-            // Why the last start failed, if it did, says more.
-            Some(Next::Show) if self.gaze_problem.is_some() => {}
             Some(Next::Show) => {
-                tracing::error!(
-                    "the gaze thread panicked again soon after a restart, so the next one waits"
-                );
-                self.gaze_problem = Some(STOPPED.into());
+                if !self.gaze_waits {
+                    tracing::error!(
+                        "the gaze thread panicked, and the last start for that was only minutes ago, so the next one waits"
+                    );
+                }
+                self.gaze_waits = true;
             }
         }
     }
@@ -546,6 +547,7 @@ impl App {
                 .gaze_unsaved
                 .clone()
                 .or_else(|| self.gaze_problem.clone())
+                .or_else(|| stopped_ask(on, self.gaze_waits, monitors).map(Into::into))
                 .or_else(|| calibration_ask(on, monitors, check)),
             refused: self.refusal == Some(Refusal::Refused),
         };

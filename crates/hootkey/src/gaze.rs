@@ -17,7 +17,8 @@
 //!
 //! A gaze thread that panicked is started again by the app
 //! ([`crate::workers`]). Until then the camera's item says that it stopped,
-//! and in the gap after a restart the owl's dot does too ([`STOPPED`]).
+//! and while it waits for its next start the owl's dot does too
+//! ([`stopped_ask`]).
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -109,6 +110,12 @@ pub fn calibration_ask(on: bool, monitors: &[Monitor], check: Option<&Check>) ->
         Check::Missing => Some(CALIBRATE_FIRST.into()),
         c => ask_again(c),
     }
+}
+
+/// The ask while a gaze thread that panicked again `waits` for its next
+/// start: only while gaze is on, with more than one monitor.
+pub fn stopped_ask(on: bool, waits: bool, monitors: &[Monitor]) -> Option<&'static str> {
+    (on && waits && !one_monitor(monitors)).then_some(STOPPED)
 }
 
 /// The calibration item says "again": gaze is on, with more than one
@@ -298,6 +305,17 @@ mod tests {
             let needs = format!("needs two {MONITOR}s");
             assert_eq!(state(true, false, &desk[..1]), needs);
         }
+    }
+
+    #[test]
+    fn the_dot_says_so_only_while_a_gaze_thread_that_is_wanted_waits() {
+        let desk = desk();
+        assert_eq!(stopped_ask(true, true, &desk), Some(STOPPED));
+        assert_eq!(stopped_ask(true, false, &desk), None);
+        assert_eq!(stopped_ask(false, true, &desk), None);
+        assert_eq!(stopped_ask(true, true, &desk[..1]), None);
+        // None known, as with hints paused, isn't one.
+        assert_eq!(stopped_ask(true, true, &[]), Some(STOPPED));
     }
 
     #[test]

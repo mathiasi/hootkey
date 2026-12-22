@@ -31,7 +31,7 @@ use hootkey_gaze::{Gaze, GazeConfig, GazeSource};
 use super::calibrate::Calibrate;
 use super::{ASLEEP, App, sys};
 use crate::config;
-use crate::gaze::{STOPPED, camera_state, hints_pause};
+use crate::gaze::{camera_state, hints_pause};
 use crate::workers::Next;
 
 impl App {
@@ -58,6 +58,7 @@ impl App {
         }
         self.gaze = Some(gaze);
         self.gaze_problem = None;
+        self.gaze_waits = false;
         self.feed_gaze();
         Ok(())
     }
@@ -77,13 +78,13 @@ impl App {
                 tracing::error!("the gaze thread panicked, as exits.jsonl says; starting another");
                 self.apply_gaze();
             }
-            // Why the last start failed, if it did, says more.
-            Some(Next::Show) if self.gaze_problem.is_some() => {}
             Some(Next::Show) => {
-                tracing::error!(
-                    "the gaze thread panicked again soon after a restart, so the next one waits"
-                );
-                self.gaze_problem = Some(STOPPED.into());
+                if !self.gaze_waits {
+                    tracing::error!(
+                        "the gaze thread panicked, and the last start for that was only minutes ago, so the next one waits"
+                    );
+                }
+                self.gaze_waits = true;
             }
         }
     }

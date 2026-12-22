@@ -227,7 +227,9 @@ struct App {
     gaze: Option<Gaze>,
     /// Restarts of a gaze thread that panicked.
     gaze_restarts: Restarts,
-    /// Why gaze is on and its thread couldn't start, or stopped, for the tray.
+    /// The last of them was too recent, so the next waits.
+    gaze_waits: bool,
+    /// Why gaze is on and its thread couldn't start, for the tray.
     gaze_problem: Option<String>,
     /// Why the tray's last camera switch wasn't written to the config.
     gaze_unsaved: Option<String>,
@@ -389,6 +391,7 @@ impl App {
             .or(self.config_problem.as_deref())
             .or(self.gaze_unsaved.as_deref())
             .or(self.gaze_problem.as_deref())
+            .or(crate::gaze::stopped_ask(on, self.gaze_waits, monitors))
             .or(ask.as_deref());
         let camera = self.camera_words();
         self.tray
@@ -1390,6 +1393,7 @@ pub fn run(measure: bool) -> ExitCode {
         quit_why: "",
         gaze: None,
         gaze_restarts: Restarts::default(),
+        gaze_waits: false,
         gaze_problem: None,
         gaze_unsaved: None,
         calibrate: None,

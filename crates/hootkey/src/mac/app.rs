@@ -285,6 +285,8 @@ struct App {
     gaze: Option<Gaze>,
     /// Restarts of a gaze thread that panicked.
     gaze_restarts: Restarts,
+    /// The last of them was too recent, so the next waits.
+    gaze_waits: bool,
     /// What macOS is asking the user for the camera for.
     asking: Option<Asked>,
     /// Why macOS keeps the camera, once found this run: the menu says so.
@@ -294,7 +296,7 @@ struct App {
     gaze_check: Option<Check>,
     /// Checks of `gaze.json` started, so only the newest one's answer counts.
     gaze_checks: u64,
-    /// Why gaze is on and couldn't start, or stopped, for the owl's dot.
+    /// Why gaze is on and couldn't start, for the owl's dot.
     gaze_problem: Option<String>,
     /// Why the menu's last camera switch wasn't written to the config.
     gaze_unsaved: Option<String>,
@@ -1617,6 +1619,7 @@ pub fn run(measure: bool) -> ExitCode {
         calibration_n: 0,
         gaze: None,
         gaze_restarts: Restarts::default(),
+        gaze_waits: false,
         asking: None,
         refusal: None,
         gaze_check: None,
