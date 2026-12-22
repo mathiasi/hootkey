@@ -8,7 +8,7 @@
 //! one worker, switched as the power policy says ([`App::apply_power`]). Also
 //! one Hootkey at a time, its config, logs, invoke lines and run record,
 //! `--measure`, the watchdog, and a normal quit from the menu, `hootkey
-//! quit` or Ctrl+C.
+//! quit`, Ctrl+C, or macOS, as when the user logs out ([`end`]).
 //!
 //! Everything here runs on the main thread. Key events, menu commands,
 //! signals, the watchdog's questions and the once-a-second check reach the
@@ -73,17 +73,19 @@ use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventModifierFlags, NSEventType,
 };
 use objc2_foundation::NSPoint;
+use tracing_appender::non_blocking::WorkerGuard;
 
 use self::calibrate::Calibrate;
 use self::gaze::Asked;
 use super::access::{AccessWindow, Answer};
 use super::clicks::{self, Checks};
-use super::displays::{SETTLE, Settle, Watch};
+use super::displays::{SETTLE, Settle};
 use super::front::{self, Front};
 use super::guard::{self, Guard};
 use super::hint_dump;
 use super::measure::Measure;
 use super::menu::{Command, MenuBar, State};
+use super::notified::Watch;
 use super::power::{self, Change, Power};
 use super::recording::{self, Asks, Recording};
 use super::walks::{WalkStats, what_name};
@@ -235,6 +237,8 @@ struct App {
     used: Option<Timestamp>,
     ticks: u64,
     run_file: Option<RunFile>,
+    /// Writes what is left of the log when it is dropped, at the end.
+    log: Option<WorkerGuard>,
     /// Why the app is quitting, for the log and the run file.
     quit_why: &'static str,
     /// `hootkey --measure`: log when hints are on screen (t2), and for the
@@ -1503,7 +1507,7 @@ pub fn run(measure: bool) -> ExitCode {
     };
     let _ = std::fs::create_dir_all(&paths.logs);
     let (settings, notes) = config::load(&paths.config);
-    let (log_guard, log_note) = logging::init(&paths.logs, &settings.log);
+    let (log, log_note) = logging::init(&paths.logs, &settings.log);
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "Hootkey starting");
     let notes: Vec<String> = notes.into_iter().chain(log_note).collect();
     config::log_notes(&notes);
@@ -1578,7 +1582,7 @@ pub fn run(measure: bool) -> ExitCode {
         asks: Asks::default(),
         allowed: access,
         settle: Settle::default(),
-        _displays: Watch::new(mtm, on_screens_changed),
+        _displays: Watch::screens(mtm, on_screens_changed),
         _front: front::Watch::new(mtm, on_front_changed),
         _power: power_watch,
         power,
@@ -1588,6 +1592,7 @@ pub fn run(measure: bool) -> ExitCode {
         used: None,
         ticks: 0,
         run_file,
+        log,
         quit_why: "",
         measure,
         hook_tx,
@@ -1645,30 +1650,46 @@ pub fn run(measure: bool) -> ExitCode {
         with_app(App::tick);
     });
 
+    // Logging out, shutting down and System Settings' "Quit & Reopen" don't
+    // end the run loop: nothing after `run` happens then.
+    let _termination = Watch::termination(mtm, || end("macOS or another app asked it to quit"));
+
     ns_app.run();
 
-    let mut why = "the run loop ended";
-    if let Some(mut app) = APP.with(|a| a.borrow_mut().take()) {
-        if !app.quit_why.is_empty() {
-            why = app.quit_why;
-        }
-        // The tap and the panels go, then the item in the menu bar.
-        app.shut();
-        app.drop_gaze();
-        app.join_stopping();
-        if let Some(guard) = app.caps_guard.take() {
-            guard.end();
-        }
-        app.log_walks();
-        drop(app.menu.take());
-        app.access.hide();
-        if let Some(mut run) = app.run_file.take() {
-            let _ = run.end(why, exits::unix_ms());
-        }
-    }
-    tracing::info!(why, "Hootkey stopped");
-    drop(log_guard);
+    end("the run loop ended");
     ExitCode::SUCCESS
+}
+
+/// The app's end, once however it comes: a second call finds no app. `why`
+/// is for the log and the run record if nothing asked the app to quit.
+fn end(why: &'static str) {
+    // AppKit terminates the app from its run loop, not while the app is busy.
+    let app = APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.take()));
+    let Some(mut app) = app else {
+        return;
+    };
+    let why = if app.quit_why.is_empty() {
+        why
+    } else {
+        app.quit_why
+    };
+    // The tap and the panels go, then the item in the menu bar.
+    app.shut();
+    app.drop_gaze();
+    app.join_stopping();
+    if let Some(guard) = app.caps_guard.take() {
+        guard.end();
+    }
+    app.log_walks();
+    drop(app.menu.take());
+    app.access.hide();
+    if let Some(mut run) = app.run_file.take() {
+        let _ = run.end(why, exits::unix_ms());
+    }
+    let log = app.log.take();
+    drop(app);
+    tracing::info!(why, "Hootkey stopped");
+    drop(log);
 }
 
 #[cfg(test)]
