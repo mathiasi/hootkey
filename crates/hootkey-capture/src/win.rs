@@ -1184,8 +1184,9 @@ mod tests {
                 if s.reopen(Instant::now()) {
                     assert!(s.whole, "the next image is all dirty");
                 }
+                let opened = (s.dup.is_some(), s.whole);
                 assert_eq!(s.follow(), Capture::Open);
-                assert_eq!(s.dup.is_some(), s.whole, "once");
+                assert_eq!((s.dup.is_some(), s.whole), opened, "once");
             }
         }
     }
