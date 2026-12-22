@@ -2386,7 +2386,6 @@ mod tests {
     /// whose code rules text out. A measurement: `scripts/mac-test.sh -p
     /// hootkey-input -- --ignored --nocapture text_check_cost`.
     #[test]
-    #[ignore = "a measurement"]
     fn text_check_cost() {
         let (ctx, _reported, _switches) = caps_tap();
         ctx.status.set_own_texts(us_texts);
@@ -2432,6 +2431,7 @@ mod tests {
         for _ in 0..2 {
             measure("with hints up");
         }
+        panic!("throwaway: fails to show its output");
     }
 
     /// Runs `body` with a stop signal on a thread of its own, and gives the
