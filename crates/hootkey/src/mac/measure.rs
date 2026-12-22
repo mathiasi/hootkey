@@ -25,6 +25,7 @@ use std::time::Duration;
 
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained};
+use hootkey_capture::mac::{SentContent, handler_channel};
 use hootkey_core::{Monitor, MonitorId, Timestamp};
 use hootkey_overlay::mac::{MARKER, marker_rgb};
 use objc2::rc::Retained;
@@ -207,17 +208,11 @@ fn read(sample: &CMSampleBuffer) -> Option<(i64, [u8; 3])> {
     Some((ticks, pixel?))
 }
 
-/// Lets a framework object cross a channel from its completion handler.
-struct Sent<T>(T);
-
-// SAFETY: the content is only used by the thread that waits for it.
-unsafe impl<T> Send for Sent<T> {}
-
 /// How long a completion handler may take.
 const ANSWER: Duration = Duration::from_secs(10);
 
 fn shareable() -> Result<Retained<SCShareableContent>, String> {
-    let (sender, receiver) = mpsc::channel();
+    let (sender, receiver) = handler_channel();
     let handler = RcBlock::new(
         move |content: *mut SCShareableContent, error: *mut NSError| {
             // SAFETY: both are null or valid for the length of the call.
@@ -228,7 +223,7 @@ fn shareable() -> Result<Retained<SCShareableContent>, String> {
                     })
                 })
             };
-            let _ = sender.send(Sent(result));
+            let _ = sender.send(result.map(SentContent));
         },
     );
     // SAFETY: the handler only uses what it is passed.
@@ -237,10 +232,10 @@ fn shareable() -> Result<Retained<SCShareableContent>, String> {
             false, true, &handler,
         );
     }
-    let Sent(result) = receiver
+    let SentContent(content) = receiver
         .recv_timeout(ANSWER)
-        .map_err(|_| "no answer about what can be captured")?;
-    result
+        .map_err(|_| "no answer about what can be captured")??;
+    Ok(content)
 }
 
 fn wait(

@@ -222,11 +222,44 @@ fn size_in_points(m: &Monitor) -> (u32, u32) {
     (points(m.size_px.0), points(m.size_px.1))
 }
 
-/// Lets a framework object cross a channel from its completion handler.
-struct Sent<T>(T);
+/// What can be captured, on its way from the framework's thread that answers
+/// to the one that asked. The bindings don't mark `SCShareableContent` as
+/// `Send`, so this does, for that class alone.
+#[derive(Debug)]
+pub struct SentContent(pub Retained<SCShareableContent>);
 
-// SAFETY: the content is only used by the thread that waits for it.
-unsafe impl<T> Send for Sent<T> {}
+// SAFETY: Apple doesn't mark the class Sendable, so this rests on what its
+// header and documentation show:
+// - Using it on another thread: it's made for the one answer, by a framework
+//   that picks the thread it answers on, so it isn't tied to a thread. The
+//   `async` form of the same call returns it to whichever thread awaits it.
+// - Using it on two threads at once, as a clone of the `Retained` allows: it
+//   can only be read. Its properties are read-only and atomic, and so are
+//   those of the displays, windows and apps it lists.
+// - Dropping it on another thread: retain and release are thread-safe for
+//   every NSObject, and so is freeing one that isn't tied to a thread.
+unsafe impl Send for SentContent {}
+
+/// A channel for what a completion handler is told. The handler runs on one
+/// of the framework's threads, and `RcBlock` doesn't check that what it holds
+/// may be there, so this checks what is sent:
+///
+/// ```
+/// use hootkey_capture::mac::{SentContent, handler_channel};
+///
+/// let (sender, receiver) = handler_channel::<SentContent>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// use hootkey_capture::mac::handler_channel;
+/// use objc2::rc::Retained;
+/// use objc2_screen_capture_kit::SCShareableContent;
+///
+/// let (sender, receiver) = handler_channel::<Retained<SCShareableContent>>();
+/// ```
+pub fn handler_channel<T: Send>() -> (mpsc::Sender<T>, mpsc::Receiver<T>) {
+    mpsc::channel()
+}
 
 /// What an error of ScreenCaptureKit's means for the stream.
 fn end_of(e: &NSError) -> End {
@@ -284,14 +317,14 @@ fn ask_for_content(answered: impl Fn(Result<Retained<SCShareableContent>, End>) 
 /// What can be captured now. An app that macOS doesn't list under Screen
 /// Recording makes it ask the user, so this is only called when [`allowed`].
 fn content(switch: &Switch) -> Result<Retained<SCShareableContent>, End> {
-    let (sender, receiver) = mpsc::channel();
+    let (sender, receiver) = handler_channel();
     ask_for_content(move |result| {
-        let _ = sender.send(Sent(result));
+        let _ = sender.send(result.map(SentContent));
     });
     let asked = Instant::now();
     loop {
         match receiver.recv_timeout(SLICE) {
-            Ok(Sent(result)) => return result,
+            Ok(result) => return result.map(|SentContent(content)| content),
             Err(RecvTimeoutError::Timeout) if !switch.is_stopped() && asked.elapsed() < ANSWER => {}
             Err(_) => return Err(End::Failed("no answer about what can be captured".into())),
         }
