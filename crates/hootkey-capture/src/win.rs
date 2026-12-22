@@ -33,8 +33,13 @@
 //!   what its readers had open, and they have nothing to read until it opens
 //!   again with a new device. Opened again before the stream looked, only the
 //!   duplication goes ([`Switch::look`]).
-//!
-//! Not handled: rotated monitors, whose image comes unrotated.
+//! - **On a rotated monitor** the image still comes unrotated, with the desktop
+//!   sideways or upside down in it, and nothing here turns it. So the stream
+//!   gives no frames there, its readers have nothing to read, and its switch
+//!   says that it ended ([`Switch::report_lost`]). Turning the monitor ends
+//!   the duplication, and the next one says how it is rotated now. So it is
+//!   kept open to hear of the next turn, and looked at once a wait. Upright
+//!   again, the monitor starts over with a whole image.
 
 mod d3d;
 
@@ -307,9 +312,10 @@ impl ShadowState {
         *lock(&self.now) = Some(p);
     }
 
-    /// No shadow to read: the stream let its device go. What the readers have
-    /// open goes too, as nobody may read until capture opens again, and a
-    /// device of their own would keep the driver's thread awake (D-037).
+    /// No shadow to read: the stream let its device go, or its monitor is
+    /// rotated. What the readers have open goes too, as nobody may read until
+    /// there is one again, and a device of their own would keep the driver's
+    /// thread awake (D-037).
     fn clear(&self) {
         *lock(&self.now) = None;
         // Only now, so a read that still found the shadow is waited for, and
@@ -454,6 +460,9 @@ pub struct WinStream {
     made: u32,
     /// The next image is copied whole and reported all dirty.
     whole: bool,
+    /// How far the monitor is turned, in degrees, as its newest duplication
+    /// said. Unless it is 0, there are no frames and nothing to read.
+    rotation: u32,
     switch: Switch,
     /// The switch's, when this last looked.
     openings: Openings,
@@ -508,6 +517,7 @@ impl WinStream {
             lost: false,
             made: 0,
             whole: true,
+            rotation: 0,
             switch,
             openings: Openings::default(),
             read_on,
@@ -518,14 +528,16 @@ impl WinStream {
             dirty: Vec::new(),
         };
         s.publish();
+        s.follow_rotation();
         Ok(s)
     }
 
-    /// Hands a new shadow to the readers.
+    /// Hands a new shadow to the readers, or none while there is no device or
+    /// the monitor is rotated.
     fn publish(&mut self) {
         self.generation += 1;
         self.image_at = Arc::default();
-        let Some(dev) = &self.dev else {
+        let Some(dev) = self.dev.as_ref().filter(|_| self.rotation == 0) else {
             self.published.clear();
             return;
         };
@@ -537,6 +549,33 @@ impl WinStream {
             luid: self.place.luid,
             image_at: self.image_at.clone(),
         });
+    }
+
+    /// Takes over how the monitor is rotated from the duplication that just
+    /// opened. If that ends or begins what can be read, the readers hear of
+    /// it, and so does whoever has the switch when it ends.
+    fn follow_rotation(&mut self) {
+        let Some(dup) = &self.dup else {
+            return;
+        };
+        let was = std::mem::replace(&mut self.rotation, d3d::rotation(dup));
+        if (was == 0) == (self.rotation == 0) {
+            return;
+        }
+        self.publish();
+        if self.rotation == 0 {
+            tracing::info!(
+                monitor = self.monitor.0,
+                "the monitor is upright again, so vision reads it again"
+            );
+            return;
+        }
+        self.switch.report_lost(Timestamp::now());
+        tracing::info!(
+            monitor = self.monitor.0,
+            degrees = self.rotation,
+            "the monitor is rotated, which vision can't read: no vision hints there"
+        );
     }
 
     /// A reader on `device` rather than the stream's own choice: for
@@ -570,6 +609,7 @@ impl WinStream {
                 self.dup = Some(d);
                 self.retry = Some(retry);
                 self.whole = true;
+                self.follow_rotation();
                 true
             }
             Err(e) => {
@@ -794,6 +834,14 @@ impl MonitorStream for WinStream {
             let Some(held) = held else {
                 return Ok(None);
             };
+            if self.rotation != 0 {
+                // Of no use, and the next one won't be either: a turn is heard
+                // at the next wait, however many frames came until then.
+                drop(held);
+                let left = deadline.saturating_duration_since(Instant::now());
+                self.switch.wait_change(capture, left.min(crate::WAIT));
+                return Ok(None);
+            }
             let taken = self.take(&held);
             // Released at once: the shadow has what it needs.
             drop(held);
@@ -885,7 +933,8 @@ impl WinReader {
         if self.device.follow()? {
             open.shadow = None;
         }
-        // `None` if the stream let its device go, and what was open with it.
+        // `None` if the stream let its device go, and what was open with it,
+        // or if the monitor is rotated.
         let p = self.published.get().ok_or(CaptureError::NoImage)?;
         if open.shadow.as_ref().map(|o| o.generation) == Some(p.generation) {
             return Ok(());
@@ -1010,10 +1059,16 @@ impl WinReader {
 #[cfg(test)]
 mod tests {
     use windows::Win32::Foundation::{E_ACCESSDENIED, E_INVALIDARG};
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_IDENTITY as IDENTITY,
+        DXGI_MODE_ROTATION_ROTATE90 as ROTATE90, DXGI_MODE_ROTATION_ROTATE180 as ROTATE180,
+        DXGI_MODE_ROTATION_ROTATE270 as ROTATE270, DXGI_MODE_ROTATION_UNSPECIFIED as UNSPECIFIED,
+    };
     use windows::Win32::Graphics::Dxgi::{
         DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_UNSUPPORTED,
     };
 
+    use super::d3d::fake::{self, Turning};
     use super::*;
     use crate::reopen::Source;
 
@@ -1330,6 +1385,152 @@ mod tests {
 
         *rig.overlay.lock().unwrap() = d3d::drawn_device(&d3d::software());
         assert!(rig.read(40) == (true, rig.overlays()), "the new one serves");
+    }
+
+    /// A stream of a monitor that a test turns, on the software adapter, and a
+    /// reader of it.
+    struct Turned {
+        monitor: Turning,
+        stream: WinStream,
+        reader: WinReader,
+    }
+
+    impl Turned {
+        fn new(rotation: DXGI_MODE_ROTATION) -> Self {
+            let (w, h) = fake::IMAGE;
+            let on_its_side = [ROTATE90, ROTATE270].contains(&rotation);
+            let m = Monitor {
+                // As the overlay reports it.
+                size_px: if on_its_side { (h, w) } else { (w, h) },
+                ..monitor("turned", 0.0)
+            };
+            let turning = Turning::new(d3d::Spot::of(&m), rotation);
+            let device = ReadDevice::own(&d3d::software()).unwrap();
+            let stream = WinStream::new(&m, turning.listed(), device.clone()).unwrap();
+            Self {
+                monitor: turning,
+                reader: stream.reader_on(device),
+                stream,
+            }
+        }
+
+        fn read(&mut self) -> (Result<Timestamp, CaptureError>, PixelBuffer) {
+            let mut out = PixelBuffer::default();
+            // Inside the image, and inside the monitor on its side too.
+            let read = self.reader.read(&[Rect::at(1, 1, 4, 4)], &mut out);
+            (read, out)
+        }
+
+        /// Runs the stream until it took a frame of the monitor as it is
+        /// turned now. When what it gave was on screen, if it gave it on, all
+        /// dirty and to read. Otherwise there is nothing to read.
+        fn sees(&mut self) -> Option<Timestamp> {
+            let (before, start) = (self.monitor.frames(), Instant::now());
+            let mut got = None;
+            while self.monitor.frames() == before {
+                assert!(start.elapsed() < Duration::from_secs(10), "no frame");
+                let frame = self.stream.next_frame(Duration::from_millis(5));
+                got = frame.unwrap().map(|f| {
+                    let (w, h) = fake::IMAGE;
+                    assert_eq!((f.size_px, f.dirty), ((w, h), &[Rect::at(0, 0, w, h)][..]));
+                    f.presented_at
+                });
+            }
+            let (read, out) = self.read();
+            if let Some(at) = got {
+                assert_eq!(read.unwrap(), at);
+                assert!(out.get(0).unwrap().bgra.iter().all(|&b| b == fake::BYTE));
+            } else {
+                assert!(matches!(read, Err(CaptureError::NoImage)), "{read:?}");
+                assert!(out.is_empty());
+                assert!(self.stream.published.get().is_none());
+            }
+            got
+        }
+
+        fn set(&mut self, capture: Capture) {
+            self.stream.switch().set(capture);
+            if capture != Capture::Open {
+                assert!(self.stream.next_frame(Duration::ZERO).unwrap().is_none());
+            }
+        }
+    }
+
+    const ROTATED: [DXGI_MODE_ROTATION; 3] = [ROTATE90, ROTATE180, ROTATE270];
+
+    #[test]
+    fn a_monitor_gives_frames_only_if_it_starts_upright() {
+        for upright in [UNSPECIFIED, IDENTITY] {
+            let mut m = Turned::new(upright);
+            assert!(m.sees().is_some(), "{upright:?}");
+            assert_eq!(m.stream.switch().take_lost(), None);
+        }
+        for rotated in ROTATED {
+            let mut m = Turned::new(rotated);
+            // Before its first frame, so nothing is tried meanwhile.
+            assert!(m.stream.switch().take_lost().is_some(), "{rotated:?}");
+            assert_eq!(m.sees(), None, "{rotated:?}");
+            assert_eq!(m.sees(), None, "{rotated:?}");
+            assert_eq!(m.stream.switch().take_lost(), None, "told once");
+            m.monitor.turn(IDENTITY);
+            assert!(m.sees().is_some(), "{rotated:?}");
+        }
+    }
+
+    #[test]
+    fn a_monitor_turned_while_it_runs_gives_nothing_until_it_is_turned_back() {
+        let mut m = Turned::new(IDENTITY);
+        assert!(m.sees().is_some());
+        for (i, rotated) in ROTATED.into_iter().enumerate() {
+            m.monitor.turn(rotated);
+            assert_eq!(m.sees(), None, "{rotated:?}");
+            let lost = m.stream.switch().take_lost();
+            assert!(lost.is_some(), "{rotated:?}");
+            m.monitor.turn(ROTATED[(i + 1) % 3]);
+            assert_eq!(m.sees(), None, "after {rotated:?}");
+
+            m.monitor.turn(IDENTITY);
+            // Newer than any loss told, or it would count as from before it.
+            let seen = m.sees();
+            assert!(seen > lost.max(m.stream.switch().take_lost()), "{seen:?}");
+        }
+    }
+
+    #[test]
+    fn a_monitor_turned_while_capture_is_off_is_found_so_when_it_opens() {
+        // Parked, it opens with a new device and shadow.
+        for off in [Capture::Closed, Capture::Parked] {
+            let mut m = Turned::new(IDENTITY);
+            assert!(m.sees().is_some());
+            m.set(off);
+            m.monitor.turn(ROTATE180);
+            m.set(Capture::Open);
+            assert_eq!(m.sees(), None, "{off:?}");
+            assert!(m.stream.switch().take_lost().is_some(), "{off:?}");
+
+            // As it was, it is no news.
+            m.set(off);
+            m.set(Capture::Open);
+            assert_eq!(m.sees(), None, "{off:?}");
+            assert_eq!(m.stream.switch().take_lost(), None, "{off:?}");
+
+            m.set(off);
+            m.monitor.turn(IDENTITY);
+            m.set(Capture::Open);
+            assert!(m.sees().is_some(), "{off:?}");
+        }
+    }
+
+    /// The fake has a new image at every wait, as a video does.
+    #[test]
+    fn a_busy_rotated_monitor_is_looked_at_once_a_wait() {
+        let mut m = Turned::new(ROTATE90);
+        for n in 1..=2 {
+            let (wait, start) = (Duration::from_millis(30), Instant::now());
+            assert!(m.stream.next_frame(wait).unwrap().is_none());
+            assert!(start.elapsed() >= wait);
+            assert_eq!(m.monitor.frames(), n);
+        }
     }
 
     #[test]

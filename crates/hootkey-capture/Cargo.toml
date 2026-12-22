@@ -77,6 +77,8 @@ windows = { workspace = true, features = [
 [target.'cfg(windows)'.dev-dependencies]
 hootkey-overlay.workspace = true
 windows = { workspace = true, features = ["Win32_System_Power"] }
+# The tests' monitor that can be turned, through `#[implement]`.
+windows-core.workspace = true
 
 [lints]
 workspace = true

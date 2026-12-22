@@ -979,6 +979,31 @@ fn a_monitor_whose_stream_ended_is_left_alone_until_its_next_image() {
     }));
 }
 
+/// As on a monitor that was rotated when Hootkey started, on Windows.
+#[test]
+fn a_monitor_whose_stream_never_had_an_image_is_left_alone_until_its_first() {
+    let rig = Rig::new(&[1], false, MockA11y::new());
+    rig.end(1);
+    assert!(until(|| rig.vision.shared.monitors[0].state().ended));
+    // As the app does once vision has started. Every tile is dirty.
+    rig.vision.apply(&PowerPlan {
+        background: true,
+        hotkey: true,
+        capture: Vec::new(),
+    });
+    assert!(until(|| rig.vision.shared.stats().wakes > 0));
+    calm();
+    let s = rig.vision.take_stats();
+    assert_eq!((s.wakes, s.reads, s.read_errors), (1, 0, 0), "{s:?}");
+    // The hotkey gets its answer, with nothing in it.
+    let got = rig.hotkey();
+    assert!(got.boxes.is_empty());
+    assert_eq!(got.refresh.unwrap().read, 0);
+
+    rig.first_image(1);
+    assert!(rig.all_found(1));
+}
+
 #[test]
 fn the_hotkey_waits_for_a_frame_after_the_hints_went() {
     // A long timeout, so that no machine is slow enough to reach it.

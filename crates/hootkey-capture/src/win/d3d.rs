@@ -19,7 +19,10 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice,
     ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180,
+    DXGI_MODE_ROTATION_ROTATE270, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
     DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_ERROR_WAS_STILL_DRAWING,
@@ -34,6 +37,9 @@ use hootkey_core::space::Image;
 use hootkey_core::{Monitor, Point, Rect};
 
 use crate::rects::Move;
+
+#[cfg(test)]
+pub mod fake;
 
 /// Which monitor an output is: its device name, and where its top-left corner
 /// is on the desktop. The corner alone isn't enough, as mirrored monitors
@@ -118,6 +124,8 @@ pub fn outputs() -> Result<Vec<Output>> {
         }
         a += 1;
     }
+    #[cfg(test)]
+    found.extend(fake::listed());
     Ok(found)
 }
 
@@ -257,6 +265,19 @@ pub fn duplicate(output: &IDXGIOutput, device: &ID3D11Device) -> Result<IDXGIOut
     let output: IDXGIOutput1 = output.cast()?;
     // SAFETY: as above.
     unsafe { output.DuplicateOutput(device) }
+}
+
+/// How far the monitor is turned, in degrees, as `dup` says it. Its images
+/// are always those of the monitor at 0, with the desktop turned in them. One
+/// that doesn't say counts as 0.
+pub fn rotation(dup: &IDXGIOutputDuplication) -> u32 {
+    // SAFETY: plain query on a live duplication.
+    match unsafe { dup.GetDesc() }.Rotation {
+        DXGI_MODE_ROTATION_ROTATE90 => 90,
+        DXGI_MODE_ROTATION_ROTATE180 => 180,
+        DXGI_MODE_ROTATION_ROTATE270 => 270,
+        _ => 0,
+    }
 }
 
 /// Errors after which opening a duplication is tried again later: another
