@@ -62,6 +62,8 @@ struct World {
     empty: AtomicBool,
     /// The models fail on every frame.
     models_fail: AtomicBool,
+    /// The models panic on the next frame.
+    models_panic: AtomicBool,
     /// Loading the models waits while it is set.
     load_gate: AtomicBool,
     /// Each open (true) and close (false), and when.
@@ -85,7 +87,12 @@ struct World {
 }
 
 impl World {
+    /// The face in a frame, for either model: following a face, only the
+    /// landmarks' runs.
     fn face(&self) -> Option<(Landmarks, FaceBox)> {
+        if self.models_panic.load(Ordering::SeqCst) {
+            panic!("the test's panic");
+        }
         let yaw = (*lock(&self.yaw))?;
         Some(landmarks(&Pose::new(
             Angles {
@@ -1861,6 +1868,73 @@ fn dropping_the_source_closes_the_camera() {
     assert_eq!(world.closes.load(Ordering::SeqCst), 1);
     // The control outlives it, harmlessly.
     control.set_paused(true);
+}
+
+/// Has the models panic on the next frame, and waits for the thread's end.
+fn panic_now(gaze: &Gaze, world: &World) {
+    assert!(!gaze.panicked());
+    world.models_panic.store(true, Ordering::SeqCst);
+    until("the thread's end", || gaze.panicked());
+    world.models_panic.store(false, Ordering::SeqCst);
+}
+
+#[test]
+fn a_panic_is_told_at_once_and_leaves_nothing_to_wait_for() {
+    // No stall during the test: nothing but the panic says Lost.
+    let (gaze, control, world, _file) = start_timed("panic", NO_STALL);
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    let reader = gaze.reader();
+    panic_now(&gaze, &world);
+    assert_eq!(reader.status(), GazeStatus::Lost);
+    assert_eq!(reader.read().newest, crate::Newest::None);
+    // Its camera closed, so another thread can open it.
+    assert!(!world.open_now.load(Ordering::SeqCst));
+    assert_eq!(world.closes.load(Ordering::SeqCst), 1);
+    // The join's limit is 5 s.
+    let t = Instant::now();
+    drop(gaze);
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    assert_eq!(reader.status(), GazeStatus::Off);
+}
+
+#[test]
+fn a_panic_before_the_camera_is_looked_for_is_told_too() {
+    let make = || -> FakePlatform { panic!("the test's panic") };
+    let config = GazeConfig::new(PathBuf::from("none.json"));
+    let gaze = Gaze::spawn(make, config, TIMING).unwrap();
+    until("the thread's end", || gaze.panicked());
+    gaze.control().set_on(true);
+    let t = Instant::now();
+    drop(gaze);
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+}
+
+#[test]
+fn only_a_panic_ends_the_thread_before_its_source_is_dropped() {
+    let (gaze, control, world, _file) = start("no-panic");
+    control.set_on(true);
+    until("tracking", || tracking(&gaze));
+    control.set_paused(true);
+    until("closed", || world.closes.load(Ordering::SeqCst) == 1);
+    control.set_paused(false);
+    world.unplugged.store(true, Ordering::SeqCst);
+    until("lost", || gaze.status() == GazeStatus::Lost);
+    control.set_on(false);
+    sleep(Duration::from_millis(50));
+    assert!(!gaze.panicked());
+}
+
+#[test]
+fn a_calibration_hears_of_a_panic() {
+    let (gaze, control, world, _file) = start("calibrate-panic");
+    let (tx, rx) = channel();
+    control.calibrate(tx);
+    events(&rx, 1);
+    panic_now(&gaze, &world);
+    let last = rx.try_iter().last();
+    let why = "part of Hootkey stopped working".to_owned();
+    assert_eq!(last, Some(CalibrationEvent::Lost(why)));
 }
 
 /// Clears a gate of the fake camera's when dropped. Made after the
