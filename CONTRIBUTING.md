@@ -126,10 +126,12 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 bash scripts/test.sh
 cargo deny check
 bash scripts/check-spdx.sh
+python3 scripts/crate-notices.py check
 ```
 
 [scripts/test.sh](scripts/test.sh) runs the same tests as `cargo test --workspace --all-features --locked`, but every test program at once, with the doc tests beside them. cargo runs them one after another, and most of them wait on timers. On an i7-12700H that is about 4 s instead of 10 s, after the build.
 
+- **`crate-notices.py`** needs Python 3.11 or later, which may be `python` on Windows, and both released targets' standard libraries: `rustup target add aarch64-apple-darwin x86_64-pc-windows-msvc`.
 - **For one crate or one test,** use `cargo test -p <crate> [name]`.
 - **A test must be able to run beside every other one,** also those of other crates. Put the process id in the name of a temporary folder, and don't count on a wait ending on time: a busy computer wakes threads late.
 
@@ -141,6 +143,7 @@ bash scripts/check-spdx.sh
 - **Every `unsafe` block** gets a `// SAFETY:` comment saying why it is sound.
 - **Clippy warnings fail CI.** The lints are set in the workspace `Cargo.toml`.
 - **Dependencies must be permissively licensed** (MIT, Apache-2.0, BSD and similar; see [deny.toml](deny.toml)). That keeps relicensing possible. A dependency that needs anything else needs a decision in `docs/decisions/` first.
+- **A crate that ships no licence file** needs its text in `assets/crate-licenses/`, and an entry in [scripts/crate-notices.py](scripts/crate-notices.py) saying where it is from. CI fails without it.
 - **Models and datasets** follow the same rule. Each model is recorded in [docs/MODELS.md](docs/MODELS.md) with its source, licence, training data and SHA-256.
 - **Hot-path changes need numbers.** Anything that could change hotkey-to-hints latency comes with a measurement.
 
@@ -167,8 +170,8 @@ Releases are made by [release-please](https://github.com/googleapis/release-plea
    - `hootkey-<version>-macos-arm64.zip`: `Hootkey.app`, signed with the release certificate.
    - `SHA256SUMS.txt`, and a build-provenance attestation: `gh attestation verify <zip> --repo mathiasi/hootkey`.
 
-Each zip also has `LICENSE` and `THIRD_PARTY_NOTICES.md`.
+Each zip also has `LICENSE`, `THIRD_PARTY_NOTICES.md`, and two files that [scripts/crate-notices.py](scripts/crate-notices.py) makes during the build: `THIRD_PARTY_CRATES.txt`, with the licences of the crates built into that platform's Hootkey, and `RUST_STANDARD_LIBRARY.html`, the Rust project's notices for its standard library.
 
 - **The release certificate** is a self-signed one, in the `MACOS_SIGNING_PEM` secret as a PEM file with its key. Its designated requirement stays the same from release to release, so macOS keeps the permissions given to the last one. A new certificate means every user grants them again. Without the secret, the app is signed ad hoc, with a warning.
-- **A failed build** can be run again for an existing release: Actions → Release → Run workflow, with the tag. It replaces the release's assets. For a release from before the Windows zip had `models`, also pick its tag under "Use workflow from", since its notices don't cover them; the build fails otherwise.
+- **A failed build** can be run again for an existing release: Actions → Release → Run workflow, with the tag. It replaces the release's assets. For an older release, whose tag lacks files the workflow now uses, also pick its tag under "Use workflow from"; the build fails otherwise.
 - **A PR that changes the release files** runs the builds and zips as a dry run, with nothing published. The zips are on the run's page.
