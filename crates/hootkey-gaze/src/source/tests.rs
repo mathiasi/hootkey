@@ -2131,8 +2131,10 @@ fn only_a_panic_ends_the_thread_before_its_source_is_dropped() {
     until("tracking", || tracking(&gaze));
     control.set_paused(true);
     until("closed", || world.closes.load(Ordering::SeqCst) == 1);
-    control.set_paused(false);
+    // Before the pause ends: the other way round, the gaze thread may run in
+    // between, find the camera and open it, and then it is never lost.
     world.unplugged.store(true, Ordering::SeqCst);
+    control.set_paused(false);
     until("lost", || gaze.status() == GazeStatus::Lost);
     control.set_on(false);
     sleep(Duration::from_millis(50));
