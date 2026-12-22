@@ -11,11 +11,15 @@ use hootkey_core::space::Logical;
 use hootkey_vision::classic::confidence;
 use hootkey_vision::{ClassicDetector, Detection, DetectionKind, Detector};
 
+use crate::boxes::Boxes;
 use crate::coco::{self, Dataset, Image};
 use crate::image::{self, Bgra};
+use crate::labels::{Blind, Labels};
 use crate::masks::Gaps;
 use crate::pipeline::{self, Config, Times};
-use crate::report::{self, AppRow, CategoryRow, ImageRow, Report, RuleRow, SweepRow};
+use crate::report::{
+    self, AppRow, BlindRow, CategoryRow, ImageRow, Report, RuleRow, SweepRow, TagRow,
+};
 use crate::rules::CHOSEN;
 use crate::score::{self, Score};
 
@@ -38,6 +42,13 @@ pub struct Options {
     /// The known rule the gaps are made with, by key: Hootkey's unless
     /// another is asked for, to compare.
     pub rule: &'static str,
+    /// Boxes to score in the detector's place. Nothing is searched or timed.
+    pub boxes: Option<Boxes>,
+    /// Hand labels for blind windows.
+    pub labels: Option<Labels>,
+    /// Sets the threshold: the lowest with at most this many extras over
+    /// all images, so that two detectors are compared at the same number.
+    pub max_extras: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -116,8 +127,8 @@ pub struct ImageResult {
     pub kept: Vec<usize>,
     pub gaps: Gaps,
     pub tiles: usize,
-    pub whole: usize,
-    pub lost_at_seams: usize,
+    /// What the whole image searched at once has.
+    pub whole: Vec<Detection<Logical>>,
 }
 
 /// Elements of the whole image searched at once that the tiles, joined at
@@ -137,6 +148,43 @@ fn seam_loss(
         .filter(|w| !tiled.iter().any(|t| t.bounds.iou(&w.bounds) >= 0.5))
         .count();
     (whole.len(), lost)
+}
+
+/// The lowest of the boxes' confidences with at most `most` extras over all
+/// images. A box more is one extra more or none, so fewer boxes never have
+/// more extras. Above all of them if even the best has too many.
+fn threshold_for(
+    loaded: &[Loaded],
+    results: &[Vec<ImageResult>],
+    most: usize,
+) -> Result<f32, String> {
+    let mut all: Vec<f32> = results
+        .iter()
+        .flatten()
+        .flat_map(|r| r.boxes.iter().map(|b| b.confidence))
+        .collect();
+    all.sort_by(f32::total_cmp);
+    all.dedup();
+    let extras = |th: f32| -> usize {
+        loaded
+            .iter()
+            .zip(results)
+            .flat_map(|(l, rs)| l.ds.images.iter().zip(rs).map(move |(i, r)| (l, i, r)))
+            .map(|(l, i, r)| {
+                score::image(&l.ds, i, &r.gaps.owner, &r.boxes, &[], 0, th)
+                    .0
+                    .extras
+            })
+            .sum()
+    };
+    let at = all.partition_point(|&th| extras(th) > most);
+    match all.get(at) {
+        Some(&th) => Ok(th),
+        None => all
+            .last()
+            .map(|t| t.next_up())
+            .ok_or_else(|| "--max-extras: no boxes to set a threshold by".into()),
+    }
 }
 
 /// What the rounds gave.
@@ -177,9 +225,7 @@ fn measure(
                     let gaps = Gaps::new(&l.ds, img, opts.rule);
                     let kept =
                         pipeline::merge(&boxes, &gaps, &gaps.known_rects, &cfg.rules, &mut t);
-                    let whole_dets = pipeline::detect_whole(det, px, scale)?;
-                    let (whole, lost_at_seams) =
-                        seam_loss(&whole_dets, &dets, cfg.rules.min_confidence);
+                    let whole = pipeline::detect_whole(det, px, scale)?;
                     results[li].push(ImageResult {
                         detections: dets,
                         boxes,
@@ -187,7 +233,6 @@ fn measure(
                         gaps,
                         tiles,
                         whole,
-                        lost_at_seams,
                     });
                 } else {
                     let r = &results[li][k];
@@ -204,6 +249,41 @@ fn measure(
     })
 }
 
+/// The images with the boxes of `given` in the detector's place: the merge is
+/// all that is timed, once.
+fn take(given: &Boxes, loaded: &[Loaded], opts: &Options) -> Result<Measured, String> {
+    let mut times = Times::default();
+    let mut results = Vec::new();
+    for l in loaded {
+        let mut of = Vec::new();
+        for img in &l.ds.images {
+            let mut t = Times::default();
+            let boxes = given.of(&l.label, &img.file_name)?;
+            let gaps = Gaps::new(&l.ds, img, opts.rule);
+            let rules = &opts.config.rules;
+            let kept = pipeline::merge(&boxes, &gaps, &gaps.known_rects, rules, &mut t);
+            of.push(ImageResult {
+                detections: Vec::new(),
+                boxes,
+                kept,
+                gaps,
+                tiles: 0,
+                whole: Vec::new(),
+            });
+            times.extend(&t);
+        }
+        results.push(of);
+    }
+    Ok(Measured {
+        times,
+        results,
+        monitor: loaded
+            .iter()
+            .map(|l| vec![Vec::new(); l.ds.images.len()])
+            .collect(),
+    })
+}
+
 /// What the images add up to.
 #[derive(Default)]
 struct Tally {
@@ -215,6 +295,10 @@ struct Tally {
     categories: BTreeMap<(String, String), (usize, usize)>,
     /// Per executable and rule, the hints it made.
     hint_rules: BTreeMap<(String, &'static str), usize>,
+    /// Per executable, the hints in its windows labelled by hand.
+    blind: BTreeMap<String, Blind>,
+    /// Per executable and the label's tag, the controls and those with a hint.
+    tags: BTreeMap<(String, String), (usize, usize)>,
 }
 
 impl Tally {
@@ -266,6 +350,25 @@ impl Tally {
         s
     }
 
+    /// Adds the hints on an image of `l` that has windows labelled by hand.
+    fn add_labelled(&mut self, labels: &Labels, l: &Loaded, img: &Image, r: &ImageResult) {
+        let exe = |w: usize| {
+            l.ds.windows
+                .get(w)
+                .map_or("?", |w| w.exe.as_str())
+                .to_string()
+        };
+        let (per, by_tag) = labels.score(&l.label, img.id, &r.gaps, &r.boxes, &r.kept);
+        for (w, b) in per {
+            self.blind.entry(exe(w)).or_default().add(&b);
+        }
+        for ((w, tag), (controls, hinted)) in by_tag {
+            let e = self.tags.entry((exe(w), tag)).or_default();
+            e.0 += controls;
+            e.1 += hinted;
+        }
+    }
+
     /// The app with the most targets first.
     fn app_rows(&self) -> Vec<AppRow> {
         let mut apps: Vec<AppRow> = self
@@ -308,6 +411,28 @@ impl Tally {
             })
             .collect()
     }
+
+    fn blind_rows(&self) -> Vec<BlindRow> {
+        self.blind
+            .iter()
+            .map(|(exe, &score)| BlindRow {
+                exe: exe.clone(),
+                score,
+            })
+            .collect()
+    }
+
+    fn tag_rows(&self) -> Vec<TagRow> {
+        self.tags
+            .iter()
+            .map(|((exe, tag), &(controls, hinted))| TagRow {
+                exe: exe.clone(),
+                tag: tag.clone(),
+                controls,
+                hinted,
+            })
+            .collect()
+    }
 }
 
 /// All images' score at each threshold of [`SWEEP`], with the merge's other
@@ -336,8 +461,16 @@ fn sweep(loaded: &[Loaded], results: &[Vec<ImageResult>], rules: &MergeRules) ->
 }
 
 /// A picture of image `k`'s detections and hints, and a JSON list of the
-/// hints, in a folder of `dir` named after its dataset.
-fn draw(dir: &Path, l: &Loaded, k: usize, r: &ImageResult, threshold: f32) -> Result<(), String> {
+/// hints, in a folder of `dir` named after its dataset. `classical` if the
+/// classical detector found them.
+fn draw(
+    dir: &Path,
+    l: &Loaded,
+    k: usize,
+    r: &ImageResult,
+    threshold: f32,
+    classical: bool,
+) -> Result<(), String> {
     let img = &l.ds.images[k];
     let out = dir.join(&l.label);
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
@@ -353,6 +486,7 @@ fn draw(dir: &Path, l: &Loaded, k: usize, r: &ImageResult, threshold: f32) -> Re
         &out.join(img.file_name.replace(".png", "-hints.json")),
         &l.ds,
         r,
+        classical,
     )
 }
 
@@ -363,10 +497,23 @@ pub fn run(opts: &Options) -> Result<Report, String> {
             loaded.push(load(&dir)?);
         }
     }
-    let cfg = &opts.config;
-    let threshold = cfg.rules.min_confidence;
-    let mut det = ClassicDetector::new(cfg.params);
-    let measured = measure(&mut det, &loaded, opts)?;
+    if let Some(labels) = &opts.labels {
+        labels.check(&loaded)?;
+    }
+    let mut rules = opts.config.rules;
+    let mut det = ClassicDetector::new(opts.config.params);
+    let mut measured = match &opts.boxes {
+        Some(given) => take(given, &loaded, opts)?,
+        None => measure(&mut det, &loaded, opts)?,
+    };
+    if let Some(most) = opts.max_extras {
+        rules.min_confidence = threshold_for(&loaded, &measured.results, most)?;
+        for r in measured.results.iter_mut().flatten() {
+            r.kept = keep_vision(&r.boxes, &r.gaps, &r.gaps.known_rects, &rules);
+        }
+    }
+    let threshold = rules.min_confidence;
+    let classical = opts.boxes.is_none();
 
     let mut images = Vec::new();
     let mut tally = Tally::default();
@@ -374,6 +521,10 @@ pub fn run(opts: &Options) -> Result<Report, String> {
         for (k, img) in l.ds.images.iter().enumerate() {
             let r = &measured.results[li][k];
             let score = tally.add(li, &l.ds, img, r, threshold);
+            if let Some(labels) = &opts.labels {
+                tally.add_labelled(labels, l, img, r);
+            }
+            let (whole, lost_at_seams) = seam_loss(&r.whole, &r.detections, threshold);
             let px = (img.width as usize * img.height as usize).max(1);
             images.push(ImageRow {
                 dataset: l.label.clone(),
@@ -384,27 +535,37 @@ pub fn run(opts: &Options) -> Result<Report, String> {
                 tiles: r.tiles,
                 gap_share: r.gaps.gap_px() as f64 / px as f64,
                 score,
-                whole: r.whole,
-                lost_at_seams: r.lost_at_seams,
+                whole,
+                lost_at_seams,
                 monitor_p50_us: report::percentile(&measured.monitor[li][k], 0.5),
             });
             if let Some(dir) = &opts.draw {
-                draw(dir, l, k, r, threshold)?;
+                draw(dir, l, k, r, threshold, classical)?;
             }
         }
     }
     Ok(Report {
         version: report::VERSION,
-        detector: det.name().into(),
+        detector: opts
+            .boxes
+            .as_ref()
+            .map_or_else(|| det.name().into(), |b| b.name.clone()),
         threshold,
-        rounds: opts.rounds.max(1),
+        rounds: if classical { opts.rounds.max(1) } else { 1 },
         stages: report::stages(&measured.times),
         images,
         apps: tally.app_rows(),
         total: tally.total,
-        sweep: sweep(&loaded, &measured.results, &cfg.rules),
+        sweep: sweep(&loaded, &measured.results, &rules),
         categories: tally.category_rows(),
-        hint_rules: tally.rule_rows(),
+        // The rule is read from the classical detector's own confidences.
+        hint_rules: if classical {
+            tally.rule_rows()
+        } else {
+            Vec::new()
+        },
+        blind: tally.blind_rows(),
+        blind_tags: tally.tag_rows(),
     })
 }
 
@@ -464,6 +625,7 @@ mod tests {
     use hootkey_core::{Point, Rect};
 
     use super::*;
+    use crate::labels::Label;
 
     fn el(x: i32, w: u32, c: f32) -> Detection<Logical> {
         let bounds = Rect::at(x, 0, w, 10);
@@ -480,5 +642,158 @@ mod tests {
         let whole = [el(0, 20, 0.8), el(100, 20, 0.8), el(200, 20, 0.2)];
         let tiled = [el(1, 20, 0.8)];
         assert_eq!(seam_loss(&whole, &tiled, 0.5), (2, 1));
+    }
+
+    /// One image, `400 × 100`, of a window with one button at 10–50.
+    fn one_button(boxes: Vec<VisionBox>) -> (Loaded, ImageResult) {
+        let ds = Dataset {
+            images: vec![coco::Image {
+                id: 1,
+                width: 400,
+                height: 100,
+                monitor_rect: [0, 0, 400, 100],
+                dpi: 96,
+                ..Default::default()
+            }],
+            annotations: vec![coco::Annotation {
+                image_id: 1,
+                bbox: [10, 10, 40, 20],
+                area: 800,
+                clickable: true,
+                shown: 1.0,
+                ..Default::default()
+            }],
+            windows: vec![coco::Window {
+                rect: [0, 0, 400, 100],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let gaps = Gaps::new(&ds, &ds.images[0], CHOSEN.key());
+        let l = Loaded {
+            label: "run".into(),
+            dir: PathBuf::new(),
+            ds,
+            images: Vec::new(),
+        };
+        let r = ImageResult {
+            detections: Vec::new(),
+            boxes,
+            kept: Vec::new(),
+            gaps,
+            tiles: 0,
+            whole: Vec::new(),
+        };
+        (l, r)
+    }
+
+    #[test]
+    fn the_threshold_is_the_lowest_with_no_more_extras_than_asked() {
+        let at = |x: i32, confidence: f32| VisionBox {
+            bounds: Rect::new(x - 2, 18, 4, 4),
+            click_point: Point::new(x, 20),
+            confidence,
+        };
+        // On nothing, on the button, on nothing, on nothing.
+        let (l, r) = one_button(vec![at(300, 0.9), at(20, 0.6), at(200, 0.5), at(100, 0.2)]);
+        let (l, r) = ([l], [vec![r]]);
+        assert_eq!(threshold_for(&l, &r, 1), Ok(0.6));
+        assert_eq!(threshold_for(&l, &r, 2), Ok(0.5));
+        assert_eq!(threshold_for(&l, &r, 9), Ok(0.2));
+        // Even the best is an extra, so nothing is left.
+        assert!(threshold_for(&l, &r, 0).unwrap() > 0.9);
+    }
+
+    #[test]
+    fn a_threshold_set_by_extras_also_decides_what_is_lost_at_the_seams() {
+        let from = fixtures_dir();
+        let mut ds = coco::load(&from.join(ANNOTATIONS)).unwrap();
+        ds.images.truncate(1);
+        let file = ds.images[0].file_name.clone();
+        let dir = std::env::temp_dir().join(format!("hootkey-seams-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(from.join(&file), dir.join(&file)).unwrap();
+        std::fs::write(dir.join(ANNOTATIONS), serde_json::to_string(&ds).unwrap()).unwrap();
+        let mut opts = Options {
+            datasets: vec![dir.clone()],
+            rounds: 1,
+            config: Config::default(),
+            draw: None,
+            rule: CHOSEN.key(),
+            boxes: None,
+            labels: None,
+            max_extras: None,
+        };
+        let usual = run(&opts);
+        opts.max_extras = Some(0);
+        let set = run(&opts);
+        opts.max_extras = None;
+        opts.config.rules.min_confidence = set.as_ref().map_or(0.0, |r| r.threshold);
+        let same = run(&opts);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let seams = |r: Result<Report, String>| {
+            let i = &r.unwrap().images[0];
+            (i.whole, i.lost_at_seams)
+        };
+        let set = seams(set);
+        assert_eq!(set, seams(same));
+        assert_ne!(set, seams(usual));
+    }
+
+    #[test]
+    fn a_threshold_set_by_extras_also_decides_the_hints_in_blind_windows() {
+        let (l, _) = one_button(Vec::new());
+        let mut ds = l.ds;
+        ds.images[0].file_name = "m0.png".into();
+        let dir = std::env::temp_dir().join(format!("hootkey-run-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        image::save_rgb(&dir.join("m0.png"), 400, 100, &[0; 400 * 100 * 3]).unwrap();
+        std::fs::write(dir.join(ANNOTATIONS), serde_json::to_string(&ds).unwrap()).unwrap();
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let label = Label {
+            run: name.clone(),
+            image_id: 1,
+            bbox: [90, 10, 40, 20],
+            sure: true,
+            ..Default::default()
+        };
+        // On the labelled control, which accessibility doesn't know, and on
+        // nothing. Both are extras, and both are over the usual threshold.
+        let list = vec![
+            [100.0, 15.0, 20.0, 10.0, 0.9],
+            [200.0, 15.0, 20.0, 10.0, 0.7],
+        ];
+        let mut opts = Options {
+            datasets: vec![dir.clone()],
+            rounds: 1,
+            config: Config::default(),
+            draw: None,
+            rule: CHOSEN.key(),
+            boxes: Some(Boxes {
+                name: "net".into(),
+                images: BTreeMap::from([(format!("{name}/m0.png"), list)]),
+            }),
+            labels: Some(Labels {
+                labels: vec![label.clone()],
+            }),
+            max_extras: None,
+        };
+        let all = run(&opts);
+        opts.max_extras = Some(1);
+        let one = run(&opts);
+        opts.labels = Some(Labels {
+            labels: vec![Label {
+                run: "misspelt".into(),
+                ..label
+            }],
+        });
+        let misspelt = run(&opts);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let (all, one) = (all.unwrap(), one.unwrap());
+        let hints = |r: &Report| (r.blind[0].score.right, r.blind[0].score.nothing);
+        assert_eq!(hints(&all), (1, 1));
+        assert_eq!((one.threshold, hints(&one)), (0.9, (1, 0)));
+        assert_eq!((one.detector.as_str(), one.hint_rules.len()), ("net", 0));
+        assert!(misspelt.unwrap_err().contains("misspelt"));
     }
 }

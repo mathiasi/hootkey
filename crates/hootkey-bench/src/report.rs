@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
+use crate::labels::Blind;
 use crate::pipeline::Times;
 use crate::score::Score;
 
@@ -36,6 +37,26 @@ pub struct Report {
     /// The hints vision adds in gaps, per app and the rule that made them.
     #[serde(default)]
     pub hint_rules: Vec<RuleRow>,
+    /// The hints in blind windows labelled by hand, per app.
+    #[serde(default)]
+    pub blind: Vec<BlindRow>,
+    /// Those windows' controls by the label's tag, and how many have a hint.
+    #[serde(default)]
+    pub blind_tags: Vec<TagRow>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BlindRow {
+    pub exe: String,
+    pub score: Blind,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TagRow {
+    pub exe: String,
+    pub tag: String,
+    pub controls: usize,
+    pub hinted: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -150,6 +171,7 @@ impl Report {
         self.write_apps(&mut o);
         self.write_kinds(&mut o);
         self.write_rules(&mut o);
+        self.write_blind(&mut o);
         self.write_sweep(&mut o);
         o
     }
@@ -260,14 +282,58 @@ impl Report {
         }
     }
 
-    /// Hints in gaps by the rule that made them.
+    /// Hints in gaps by the rule that made them, if any did.
     fn write_rules(&self, o: &mut String) {
+        if self.hint_rules.is_empty() {
+            return;
+        }
         let _ = writeln!(
             o,
             "\n### Hints in gaps by rule\n\n| App | Rule | Hints |\n| --- | --- | --- |"
         );
         for r in &self.hint_rules {
             let _ = writeln!(o, "| {} | {} | {} |", r.exe, r.rule, r.hints);
+        }
+    }
+
+    /// The hints in blind windows labelled by hand, if there are labels.
+    fn write_blind(&self, o: &mut String) {
+        if self.blind.is_empty() {
+            return;
+        }
+        let _ = writeln!(
+            o,
+            "\n### Blind windows labelled by hand\n\n| App | Controls | In a gap | With a hint | Second hints | Hints on nothing | Can't tell |\n| --- | --- | --- | --- | --- | --- | --- |"
+        );
+        let row = |o: &mut String, name: &str, b: &Blind| {
+            let _ = writeln!(
+                o,
+                "| {name} | {} | {} | {} ({}) | {} | {} | {} |",
+                b.controls,
+                b.in_gap,
+                b.right,
+                pct(b.right, b.in_gap),
+                b.second,
+                b.nothing,
+                b.unclear
+            );
+        };
+        let mut all = Blind::default();
+        for b in &self.blind {
+            all.add(&b.score);
+            row(o, &b.exe, &b.score);
+        }
+        row(o, "all", &all);
+        let _ = writeln!(
+            o,
+            "\n| App | Kind | Controls | With a hint |\n| --- | --- | --- | --- |"
+        );
+        for t in &self.blind_tags {
+            let _ = writeln!(
+                o,
+                "| {} | {} | {} | {} |",
+                t.exe, t.tag, t.controls, t.hinted
+            );
         }
     }
 
