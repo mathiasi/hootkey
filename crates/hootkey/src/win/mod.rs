@@ -358,8 +358,10 @@ impl App {
 
     /// Hints or a calibration are up, but the keyboard isn't grabbed: the
     /// watchdog released it while the main thread didn't answer (D-073), or
-    /// a hook's callback panicked (D-r3p9b). Keys reach the apps again, so
-    /// they end, unless the hotkey has grabbed again since.
+    /// a hook's callback panicked (D-r3p9b). Or a key or click that ended the
+    /// last hints was handled only after the hotkey for these had grabbed,
+    /// and let go of that grab. Keys reach the apps again, so they end,
+    /// unless the hotkey has grabbed again since.
     fn released(&mut self) {
         let Some(r) = &self.running else {
             return;
