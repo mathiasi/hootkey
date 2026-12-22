@@ -166,6 +166,17 @@ fn pct(n: usize, of: usize) -> String {
 impl Report {
     pub fn markdown(&self) -> String {
         let mut o = String::new();
+        self.write_stages(&mut o);
+        self.write_images(&mut o);
+        self.write_apps(&mut o);
+        self.write_kinds(&mut o);
+        self.write_rules(&mut o);
+        self.write_blind(&mut o);
+        self.write_sweep(&mut o);
+        o
+    }
+
+    fn write_stages(&self, o: &mut String) {
         let _ = writeln!(
             o,
             "### Stages, {} round(s), detector `{}`\n\n| Stage | Per | p50 | p95 | n |\n| --- | --- | --- | --- | --- |",
@@ -182,6 +193,9 @@ impl Report {
                 s.n
             );
         }
+    }
+
+    fn write_images(&self, o: &mut String) {
         let _ = writeln!(
             o,
             "\n### Per image, threshold {:.2}\n\n| Image | Size | Scale | Tiles | All tiles, one core | Gap | Targets | Found | Recall | Detections | Extras | Hints in gaps | Their extras | Hints on targets | Lost at seams |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
@@ -212,6 +226,9 @@ impl Report {
                 r.whole
             );
         }
+    }
+
+    fn write_apps(&self, o: &mut String) {
         let _ = writeln!(
             o,
             "\n### Per app\n\n| App | Windows | Targets | Found | Recall | Detections | Extras | Hints in gaps | Their extras |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- |"
@@ -244,6 +261,10 @@ impl Report {
             t.hints,
             t.hint_extras
         );
+    }
+
+    /// Targets by kind, over all apps.
+    fn write_kinds(&self, o: &mut String) {
         let mut cats: std::collections::BTreeMap<&str, (usize, usize)> = Default::default();
         for c in &self.categories {
             let e = cats.entry(&c.category).or_default();
@@ -259,51 +280,65 @@ impl Report {
         for (name, (t, f)) in cats {
             let _ = writeln!(o, "| {name} | {t} | {f} | {} |", pct(f, t));
         }
-        if !self.hint_rules.is_empty() {
-            let _ = writeln!(
-                o,
-                "\n### Hints in gaps by rule\n\n| App | Rule | Hints |\n| --- | --- | --- |"
-            );
+    }
+
+    /// Hints in gaps by the rule that made them, if any did.
+    fn write_rules(&self, o: &mut String) {
+        if self.hint_rules.is_empty() {
+            return;
         }
+        let _ = writeln!(
+            o,
+            "\n### Hints in gaps by rule\n\n| App | Rule | Hints |\n| --- | --- | --- |"
+        );
         for r in &self.hint_rules {
             let _ = writeln!(o, "| {} | {} | {} |", r.exe, r.rule, r.hints);
         }
-        if !self.blind.is_empty() {
-            let _ = writeln!(
-                o,
-                "\n### Blind windows labelled by hand\n\n| App | Controls | In a gap | With a hint | Second hints | Hints on nothing | Can't tell |\n| --- | --- | --- | --- | --- | --- | --- |"
-            );
-            let mut all = Blind::default();
-            let row = |o: &mut String, name: &str, b: &Blind| {
-                let _ = writeln!(
-                    o,
-                    "| {name} | {} | {} | {} ({}) | {} | {} | {} |",
-                    b.controls,
-                    b.in_gap,
-                    b.right,
-                    pct(b.right, b.in_gap),
-                    b.second,
-                    b.nothing,
-                    b.unclear
-                );
-            };
-            for b in &self.blind {
-                all.add(&b.score);
-                row(&mut o, &b.exe, &b.score);
-            }
-            row(&mut o, "all", &all);
-            let _ = writeln!(
-                o,
-                "\n| App | Kind | Controls | With a hint |\n| --- | --- | --- | --- |"
-            );
-            for t in &self.blind_tags {
-                let _ = writeln!(
-                    o,
-                    "| {} | {} | {} | {} |",
-                    t.exe, t.tag, t.controls, t.hinted
-                );
-            }
+    }
+
+    /// The hints in blind windows labelled by hand, if there are labels.
+    fn write_blind(&self, o: &mut String) {
+        if self.blind.is_empty() {
+            return;
         }
+        let _ = writeln!(
+            o,
+            "\n### Blind windows labelled by hand\n\n| App | Controls | In a gap | With a hint | Second hints | Hints on nothing | Can't tell |\n| --- | --- | --- | --- | --- | --- | --- |"
+        );
+        let row = |o: &mut String, name: &str, b: &Blind| {
+            let _ = writeln!(
+                o,
+                "| {name} | {} | {} | {} ({}) | {} | {} | {} |",
+                b.controls,
+                b.in_gap,
+                b.right,
+                pct(b.right, b.in_gap),
+                b.second,
+                b.nothing,
+                b.unclear
+            );
+        };
+        let mut all = Blind::default();
+        for b in &self.blind {
+            all.add(&b.score);
+            row(o, &b.exe, &b.score);
+        }
+        row(o, "all", &all);
+        let _ = writeln!(
+            o,
+            "\n| App | Kind | Controls | With a hint |\n| --- | --- | --- | --- |"
+        );
+        for t in &self.blind_tags {
+            let _ = writeln!(
+                o,
+                "| {} | {} | {} | {} |",
+                t.exe, t.tag, t.controls, t.hinted
+            );
+        }
+    }
+
+    /// The score by threshold, over all images.
+    fn write_sweep(&self, o: &mut String) {
         let _ = writeln!(
             o,
             "\n### By threshold, all images\n\n| Threshold | Recall | Detections | Extras | Hints in gaps | Their extras |\n| --- | --- | --- | --- | --- | --- |"
@@ -323,7 +358,6 @@ impl Report {
                 s.hint_extras
             );
         }
-        o
     }
 }
 
