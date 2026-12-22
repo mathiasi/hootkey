@@ -14,6 +14,10 @@
 //! no calibration is asked for, as none can be made. The calibration item
 //! is greyed, and says that it needs two too. Back at the desk, the old one
 //! fits again.
+//!
+//! A gaze thread that panicked is started again by the app
+//! ([`crate::workers`]). Until then the camera's item says that it stopped,
+//! and in the gap after a restart the owl's dot does too ([`STOPPED`]).
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -30,6 +34,10 @@ pub const CALIBRATE_FIRST: &str = "calibrate the camera to use it";
 /// The calibration item's words.
 pub const CALIBRATE: &str = "Calibrate camera";
 
+/// For the owl's dot, while a gaze thread that panicked again waits for its
+/// next start. A reload starts it at once.
+pub const STOPPED: &str = "\"Camera\" stopped working; \"Reload config\" starts it again";
+
 /// Exactly one monitor: gaze has nothing to choose between. None, as while
 /// hints are paused, isn't one: nothing is known.
 pub fn one_monitor(monitors: &[Monitor]) -> bool {
@@ -37,10 +45,11 @@ pub fn one_monitor(monitors: &[Monitor]) -> bool {
 }
 
 /// What gaze is doing, after "Camera: ". `read` is None when the gaze
-/// thread couldn't start.
+/// thread couldn't start, and `panicked` says that it ended by itself.
 pub fn camera_state(
     on: bool,
     calibrating: bool,
+    panicked: bool,
     read: Option<&GazeRead>,
     monitors: &[Monitor],
 ) -> String {
@@ -52,6 +61,9 @@ pub fn camera_state(
     }
     if one_monitor(monitors) {
         return format!("needs two {MONITOR}s");
+    }
+    if panicked {
+        return "stopped, will start again".into();
     }
     let Some(read) = read else {
         return "can't start".into();
@@ -162,7 +174,7 @@ mod tests {
     // from `MONITOR`.
     #[test]
     fn the_mac_says_display_and_windows_monitor() {
-        let words = camera_state(true, false, None, &desk()[..1]);
+        let words = camera_state(true, false, false, None, &desk()[..1]);
         let item = calibrate_words(false, &desk()[..1]);
         if cfg!(target_os = "macos") {
             assert_eq!(words, "needs two displays");
@@ -215,8 +227,9 @@ mod tests {
     #[test]
     fn the_camera_item_says_what_gaze_is_doing() {
         let desk = desk();
-        let state =
-            |on, calibrating, r: Option<GazeRead>| camera_state(on, calibrating, r.as_ref(), &desk);
+        let state = |on, calibrating, r: Option<GazeRead>| {
+            camera_state(on, calibrating, false, r.as_ref(), &desk)
+        };
         let tracking = |m, usable| {
             let newest = if usable {
                 Newest::Usable(estimate(m))
@@ -257,11 +270,34 @@ mod tests {
         let alone = &desk[..1];
         let paused = read(GazeStatus::Paused, Newest::None);
         let needs = format!("needs two {MONITOR}s");
-        assert_eq!(camera_state(true, false, Some(&paused), alone), needs);
-        assert_eq!(camera_state(true, false, None, alone), needs);
-        assert_eq!(camera_state(false, false, Some(&paused), alone), "off");
+        let state = |on, r, monitors| camera_state(on, false, false, r, monitors);
+        assert_eq!(state(true, Some(&paused), alone), needs);
+        assert_eq!(state(true, None, alone), needs);
+        assert_eq!(state(false, Some(&paused), alone), "off");
         // None known, as with hints paused, isn't one.
-        assert_eq!(camera_state(true, false, Some(&paused), &[]), "paused");
+        assert_eq!(state(true, Some(&paused), &[]), "paused");
+    }
+
+    #[test]
+    fn the_camera_item_says_that_the_gaze_thread_stopped() {
+        let desk = desk();
+        // Whatever it was doing: only another thread does anything now.
+        for status in [
+            GazeStatus::Starting,
+            GazeStatus::Paused,
+            GazeStatus::Uncalibrated,
+            GazeStatus::Lost,
+        ] {
+            let read = read(status, Newest::None);
+            let state = |on, calibrating, monitors| {
+                camera_state(on, calibrating, true, Some(&read), monitors)
+            };
+            assert_eq!(state(true, false, &desk), "stopped, will start again");
+            assert_eq!(state(false, false, &desk), "off");
+            assert_eq!(state(true, true, &desk), "calibrating");
+            let needs = format!("needs two {MONITOR}s");
+            assert_eq!(state(true, false, &desk[..1]), needs);
+        }
     }
 
     #[test]

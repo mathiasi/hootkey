@@ -283,6 +283,8 @@ struct App {
     calibration_n: u64,
     /// The gaze thread, from gaze's switch or the first calibration on.
     gaze: Option<Gaze>,
+    /// Restarts of a gaze thread that panicked.
+    gaze_restarts: Restarts,
     /// What macOS is asking the user for the camera for.
     asking: Option<Asked>,
     /// Why macOS keeps the camera, once found this run: the menu says so.
@@ -292,7 +294,7 @@ struct App {
     gaze_check: Option<Check>,
     /// Checks of `gaze.json` started, so only the newest one's answer counts.
     gaze_checks: u64,
-    /// Why gaze is on and couldn't start, for the owl's dot.
+    /// Why gaze is on and couldn't start, or stopped, for the owl's dot.
     gaze_problem: Option<String>,
     /// Why the menu's last camera switch wasn't written to the config.
     gaze_unsaved: Option<String>,
@@ -1256,8 +1258,8 @@ impl App {
     }
 
     /// Once a minute: the walk summary, the tap's and vision's numbers, that
-    /// this run is still alive, whether the workers are, and the power signals
-    /// read again, in case a notification was missed.
+    /// this run is still alive, whether the workers and the gaze thread are,
+    /// and the power signals read again, in case a notification was missed.
     fn minute(&mut self) {
         self.set_power(power::now());
         self.log_walks();
@@ -1274,6 +1276,7 @@ impl App {
             tracing::warn!("can't update run.json: {e}");
         }
         self.check_workers();
+        self.check_gaze();
         self.recheck_calibration();
     }
 
@@ -1613,6 +1616,7 @@ pub fn run(measure: bool) -> ExitCode {
         calibrate: None,
         calibration_n: 0,
         gaze: None,
+        gaze_restarts: Restarts::default(),
         asking: None,
         refusal: None,
         gaze_check: None,

@@ -25,25 +25,28 @@
 //!
 //! **The gaze thread** starts when gaze is switched on, or for the first
 //! calibration, and stays until the camera in the config changes or Hootkey
-//! quits; switched off, it keeps the camera closed.
+//! quits; switched off, it keeps the camera closed. One that panicked is
+//! started again, without the hints ([`App::check_gaze`]).
 
 #![forbid(unsafe_code)]
 
 use std::thread;
+use std::time::Instant;
 
 use dispatch2::DispatchQueue;
 use hootkey_core::Monitor;
 use hootkey_gaze::mac::{CameraAccess, ask_for_camera, camera_access};
-use hootkey_gaze::{Check, GazeConfig, GazeSource};
+use hootkey_gaze::{Check, Gaze, GazeConfig, GazeSource};
 
 use super::calibrate::{Calibrate, with_app_or_later};
 use super::{App, input_idle};
 use crate::config;
 use crate::gaze::{
-    asks_again, calibrate_words, calibration_ask, camera_state, can_calibrate, check_again,
-    hints_pause, log_check, one_monitor,
+    STOPPED, asks_again, calibrate_words, calibration_ask, camera_state, can_calibrate,
+    check_again, hints_pause, log_check, one_monitor,
 };
 use crate::mac::menu::CameraView;
+use crate::workers::Next;
 
 /// What macOS is asked for the camera for, and so what its answer does.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -186,11 +189,12 @@ impl App {
         }
     }
 
-    /// Starts the gaze thread if it isn't running, and hands the engine its
-    /// reads. It is told everything at once, so it opens the camera only if
-    /// it should.
+    /// Starts the gaze thread if it isn't running, or panicked, and hands
+    /// the engine its reads. It is told everything at once, so it opens the
+    /// camera only if it should. One that panicked stays until another has
+    /// started, so that [`App::check_gaze`] tries again if none does.
     pub(super) fn ensure_gaze(&mut self) -> Result<(), String> {
-        if self.gaze.is_some() {
+        if self.gaze.as_ref().is_some_and(|g| !g.panicked()) {
             return Ok(());
         }
         let gaze = hootkey_gaze::mac::start(self.gaze_config()).map_err(|e| e.to_string())?;
@@ -199,8 +203,44 @@ impl App {
             r.engine.parts_mut().gaze = Some(gaze.reader());
         }
         self.gaze = Some(gaze);
+        self.gaze_problem = None;
         self.feed_gaze();
         Ok(())
+    }
+
+    /// As [`App::ensure_gaze`], for gaze itself: a thread that can't start
+    /// puts a dot on the owl.
+    fn start_gaze(&mut self) {
+        if let Err(e) = self.ensure_gaze() {
+            tracing::warn!("gaze: can't start: {e}");
+            self.gaze_problem = Some(format!("the camera can't start: {e}"));
+        }
+    }
+
+    /// Once a minute: starts the gaze thread again if it panicked while gaze
+    /// is on, or has the menu say so ([`crate::workers`]). The hints go on
+    /// meanwhile, also those on screen: the engine reads gaze only at the
+    /// hotkey. The next tick shows what came of it.
+    pub(super) fn check_gaze(&mut self) {
+        if !self.gaze.as_ref().is_some_and(Gaze::panicked) {
+            return;
+        }
+        let on = self.settings.gaze;
+        match self.gaze_restarts.gaze_panicked(on, Instant::now()) {
+            None => {}
+            Some(Next::Restart) => {
+                tracing::error!("the gaze thread panicked, as exits.jsonl says; starting another");
+                self.start_gaze();
+            }
+            // Why the last start failed, if it did, says more.
+            Some(Next::Show) if self.gaze_problem.is_some() => {}
+            Some(Next::Show) => {
+                tracing::error!(
+                    "the gaze thread panicked again soon after a restart, so the next one waits"
+                );
+                self.gaze_problem = Some(STOPPED.into());
+            }
+        }
     }
 
     /// Tells the gaze thread the displays, what pauses it, and the switch:
@@ -300,10 +340,7 @@ impl App {
             tracing::info!(on = true, "gaze: switched from the menu");
             self.save_gaze(true);
         }
-        if let Err(e) = self.ensure_gaze() {
-            tracing::warn!("gaze: can't start: {e}");
-            self.gaze_problem = Some(format!("the camera can't start: {e}"));
-        }
+        self.start_gaze();
         // The calibration was checked as the hints started.
         self.feed_gaze();
     }
@@ -495,7 +532,8 @@ impl App {
         let asking = self.asking.is_some();
         let words = camera_words(on, asking, self.refusal, || {
             let read = self.gaze.as_ref().map(GazeSource::read);
-            camera_state(on, calibrating, read.as_ref(), monitors)
+            let panicked = self.gaze.as_ref().is_some_and(Gaze::panicked);
+            camera_state(on, calibrating, panicked, read.as_ref(), monitors)
         });
         let check = self.gaze_check.as_ref();
         let view = CameraView {

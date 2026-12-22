@@ -11,6 +11,9 @@
 //! With one monitor, gaze pauses itself and the tray asks for nothing
 //! ([`crate::gaze`]).
 //!
+//! A gaze thread that panicked is started again, without the hints
+//! ([`App::check_gaze`]).
+//!
 //! The tray's camera item and tooltip say what gaze is doing. While gaze
 //! is on with more than one monitor, the owl's dot asks for a calibration
 //! when there is none, or when the camera or the monitors changed since;
@@ -20,14 +23,16 @@
 
 use std::sync::atomic::Ordering;
 use std::thread;
+use std::time::Instant;
 
 use hootkey_gaze::win::start as start_gaze;
-use hootkey_gaze::{GazeConfig, GazeSource};
+use hootkey_gaze::{Gaze, GazeConfig, GazeSource};
 
 use super::calibrate::Calibrate;
 use super::{ASLEEP, App, sys};
 use crate::config;
-use crate::gaze::{camera_state, hints_pause};
+use crate::gaze::{STOPPED, camera_state, hints_pause};
+use crate::workers::Next;
 
 impl App {
     /// The gaze thread's settings: the config's camera, and `gaze.json`.
@@ -38,11 +43,12 @@ impl App {
         }
     }
 
-    /// Starts the gaze thread if it isn't running, and hands the engine
-    /// its reads. It is told everything at once, so it opens the camera
-    /// only if it should.
+    /// Starts the gaze thread if it isn't running, or panicked, and hands
+    /// the engine its reads. It is told everything at once, so it opens the
+    /// camera only if it should. One that panicked stays until another has
+    /// started, so that [`App::check_gaze`] tries again if none does.
     pub(super) fn ensure_gaze(&mut self) -> Result<(), String> {
-        if self.gaze.is_some() {
+        if self.gaze.as_ref().is_some_and(|g| !g.panicked()) {
             return Ok(());
         }
         let gaze = start_gaze(self.gaze_config()).map_err(|e| e.to_string())?;
@@ -51,8 +57,35 @@ impl App {
             r.engine.parts_mut().gaze = Some(gaze.reader());
         }
         self.gaze = Some(gaze);
+        self.gaze_problem = None;
         self.feed_gaze();
         Ok(())
+    }
+
+    /// Once a minute: starts the gaze thread again if it panicked while gaze
+    /// is on, or has the tray say so ([`crate::workers`]). The hints go on
+    /// meanwhile, also those on screen: the engine reads gaze only at the
+    /// hotkey.
+    pub(super) fn check_gaze(&mut self) {
+        if !self.gaze.as_ref().is_some_and(Gaze::panicked) {
+            return;
+        }
+        let on = self.settings.gaze;
+        match self.gaze_restarts.gaze_panicked(on, Instant::now()) {
+            None => {}
+            Some(Next::Restart) => {
+                tracing::error!("the gaze thread panicked, as exits.jsonl says; starting another");
+                self.apply_gaze();
+            }
+            // Why the last start failed, if it did, says more.
+            Some(Next::Show) if self.gaze_problem.is_some() => {}
+            Some(Next::Show) => {
+                tracing::error!(
+                    "the gaze thread panicked again soon after a restart, so the next one waits"
+                );
+                self.gaze_problem = Some(STOPPED.into());
+            }
+        }
     }
 
     /// Gaze as the config says: the thread started while it is on, and
@@ -149,6 +182,7 @@ impl App {
         camera_state(
             self.settings.gaze,
             calibrating,
+            self.gaze.as_ref().is_some_and(Gaze::panicked),
             read.as_ref(),
             self.monitors(),
         )
@@ -160,12 +194,13 @@ mod tests {
     use hootkey_gaze::{Change, Check};
 
     use super::super::tray::PROBLEM_MAX;
-    use crate::gaze::{CALIBRATE_FIRST, ask_again};
+    use crate::gaze::{CALIBRATE_FIRST, STOPPED, ask_again};
 
     #[test]
     fn the_asks_fit_the_tooltip() {
         // After "Hootkey: ".
         assert!(CALIBRATE_FIRST.len() <= PROBLEM_MAX);
+        assert!(STOPPED.len() <= PROBLEM_MAX);
         for c in [
             Check::Changed(Change::Monitors),
             Check::Changed(Change::Camera),
