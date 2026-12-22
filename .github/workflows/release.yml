@@ -20,7 +20,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: An existing release's tag, such as v0.1.0, to build and upload its assets again
+        description: An existing release's tag, such as v0.1.0, to build and upload its assets again. Run the workflow from that tag too if it is older than D-s5rax
         required: true
 
 permissions:

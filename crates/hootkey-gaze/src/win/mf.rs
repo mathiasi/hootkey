@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Media Foundation's functions, looked up when gaze starts and not imported
-//! (D-s5rax). Windows' N editions leave Media Foundation out until its Media
+//! Media Foundation's functions, looked up when gaze first needs them and not
+//! imported (D-s5rax). Windows' N editions leave Media Foundation out until its Media
 //! Feature Pack is added, and Windows doesn't start a program that imports a
 //! DLL it can't find. So `hootkey.exe` imports none of its DLLs, and without
 //! them only "Camera" doesn't work.
 //!
 //! Only these four are functions. The rest of what gaze uses is COM, through
 //! the `windows` crate's interfaces, which import nothing. The crate's own
-//! `MF…` functions do: each one called is an import of its DLL, which a test
-//! here and `release.yml` look for.
+//! `MF…` functions do: each one called is an import of its DLL, which
+//! `hootkey`'s `tests/imports.rs` and `release.yml` look for.
 
 #![allow(
     unsafe_code,
@@ -207,20 +207,5 @@ mod tests {
         let startup = |startup| MediaFoundation { startup, ..mf }.startup();
         assert_eq!(startup(not_there), Err(CameraError::NoMediaFoundation));
         assert!(matches!(startup(broken), Err(CameraError::Failed { .. })));
-    }
-
-    /// This program has all of gaze's code in it, as the live tests call it.
-    #[test]
-    fn nothing_imports_media_foundation() {
-        let exe = std::env::current_exe().expect("this program");
-        let file = std::fs::read(exe).expect("its file");
-        let text = String::from_utf8_lossy(&file).to_ascii_lowercase();
-        // An import names its DLL in ASCII, and the names above are UTF-16.
-        // Put together here, so that this test's own aren't in the file.
-        let imports = |name: &str| text.contains(&format!("{name}.dll\0"));
-        assert!(imports("ole32"), "the camera's COM calls import it");
-        for name in ["mfplat", "mf", "mfreadwrite"] {
-            assert!(!imports(name), "{name} is imported");
-        }
     }
 }

@@ -112,7 +112,7 @@ pub fn pick_format(formats: &[Format]) -> Option<usize> {
 /// camera can't start: " in the tray's tooltip, which cuts what is longer.
 #[cfg(any(windows, test))]
 pub const NO_MEDIA_FOUNDATION: &str =
-    "add Windows' Media Feature Pack under Optional features in Settings, then restart Windows";
+    "add the Media Feature Pack under Optional features in Settings, then restart Windows";
 
 /// Why the camera can't be read.
 #[derive(Clone, Debug, PartialEq, Eq)]
