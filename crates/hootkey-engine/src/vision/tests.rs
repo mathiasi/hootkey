@@ -313,6 +313,7 @@ impl Detector for Counting {
 
 struct Rig {
     vision: Vision,
+    capture: FakeCapture,
     feeds: HashMap<MonitorId, Sender<Feed>>,
     screens: HashMap<MonitorId, Vec<u8>>,
     reads: Arc<AtomicUsize>,
@@ -347,13 +348,25 @@ impl Rig {
         Self::start(vec![at_200_percent()], a11y, options)
     }
 
-    /// Every monitor's images are `W` × `H`.
-    fn start(monitors: Vec<Monitor>, a11y: MockA11y, mut options: Options) -> Self {
+    fn start(monitors: Vec<Monitor>, a11y: MockA11y, options: Options) -> Self {
+        Self::start_without(&[], monitors, a11y, options).unwrap()
+    }
+
+    /// Every monitor's images are `W` × `H`. Those in `missing` can't be
+    /// captured until [`Rig::can_capture`].
+    fn start_without(
+        missing: &[u32],
+        monitors: Vec<Monitor>,
+        a11y: MockA11y,
+        mut options: Options,
+    ) -> Result<Self, VisionError> {
         let (mut feeds, mut rxs, mut images) = (HashMap::new(), HashMap::new(), HashMap::new());
         for m in &monitors {
             let (tx, rx) = channel();
             feeds.insert(m.id, tx);
-            rxs.insert(m.id, rx);
+            if !missing.contains(&m.id.0) {
+                rxs.insert(m.id, rx);
+            }
             images.insert(m.id, Image::default());
         }
         let reads = Arc::new(AtomicUsize::new(0));
@@ -375,21 +388,28 @@ impl Rig {
             Box::new(detector.clone()),
             options,
             |_| None,
-        )
-        .unwrap();
+        )?;
         let screens = monitors
             .iter()
             .map(|m| (m.id, vec![200u8; (W * H * 4) as usize]))
             .collect();
-        Self {
+        Ok(Self {
             vision,
+            capture,
             feeds,
             screens,
             reads,
             log,
             detector,
             a11y,
-        }
+        })
+    }
+
+    /// Monitor `id` can be captured from now on.
+    fn can_capture(&mut self, id: u32) {
+        let (tx, rx) = channel();
+        self.feeds.insert(MonitorId(id), tx);
+        lock(&self.capture.feeds).insert(MonitorId(id), rx);
     }
 
     /// The first image, all dirty, as capture sends it when it opens.
@@ -905,7 +925,7 @@ fn a_refusal_is_told_once_for_all_monitors_and_a_stop_counts_most() {
     ] {
         for (w, refusal) in rig.vision.shared.monitors.iter().zip(refusals) {
             if let Some(r) = refusal {
-                w.switch.report_refused(r);
+                w.switch.get().unwrap().report_refused(r);
             }
         }
         assert_eq!(rig.vision.take_refused(), Some(told), "{refusals:?}");
@@ -1819,4 +1839,52 @@ fn a_capture_thread_that_panicked_is_told_and_the_hotkey_still_answers() {
     rig.feeds[&MonitorId(1)].send(Feed::Panic).unwrap();
     assert!(until(|| rig.vision.thread_panicked()));
     assert_eq!(rig.hotkey().boxes, before.boxes);
+}
+
+#[test]
+fn a_monitor_that_cannot_be_captured_leaves_the_others_their_vision() {
+    let options = || Options {
+        params: params(),
+        ..Options::default()
+    };
+    let monitors = || vec![monitor(1), monitor(2)];
+    let mut rig = Rig::start_without(&[1], monitors(), MockA11y::default(), options()).unwrap();
+    let two = MonitorId(2);
+    assert_eq!(rig.vision.monitors().collect::<Vec<_>>(), [two]);
+    assert_eq!(rig.vision.capture(), [(two, Capture::Open)]);
+    assert_eq!(rig.vision.missing(), [MonitorId(1)]);
+    rig.first_image(2);
+    assert!(rig.all_found(2));
+
+    // The hotkey there has nothing to wait for.
+    let shot = rig.hotkey();
+    assert!(shot.boxes.is_empty());
+    assert_eq!(shot.refresh.unwrap().read, 0);
+    assert_eq!(
+        rig.vision.take_stats().read_errors,
+        1,
+        "of the hotkey alone"
+    );
+
+    // It can be captured after all, with everything else going on.
+    let again = |rig: &Rig| Opened::open(&rig.capture, MonitorId(1), |_| None);
+    assert!(again(&rig).is_err());
+    rig.can_capture(1);
+    let opened = again(&rig).unwrap();
+    rig.vision.add(opened, Capture::Closed).unwrap();
+    assert!(rig.vision.missing().is_empty());
+    let capture = |c| [(MonitorId(1), c), (two, Capture::Open)];
+    assert_eq!(rig.vision.capture(), capture(Capture::Closed));
+    rig.vision.apply(&PowerPlan {
+        capture: capture(Capture::Open).to_vec(),
+        background: true,
+        hotkey: true,
+    });
+    rig.first_image(1);
+    assert!(rig.all_found(1) && rig.all_found(2));
+
+    assert!(matches!(
+        Rig::start_without(&[1, 2], monitors(), MockA11y::default(), options()),
+        Err(VisionError::Capture(CaptureError::UnknownMonitor(_)))
+    ));
 }
