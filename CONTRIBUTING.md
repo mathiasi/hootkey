@@ -131,6 +131,7 @@ bash scripts/check-spdx.sh
 [scripts/test.sh](scripts/test.sh) runs the same tests as `cargo test --workspace --all-features --locked`, but every test program at once, with the doc tests beside them. cargo runs them one after another, and most of them wait on timers. On an i7-12700H that is about 4 s instead of 10 s, after the build.
 
 - **For one crate or one test,** use `cargo test -p <crate> [name]`.
+- **Quit a Hootkey that runs from `target\debug` first,** as `cargo run` starts it: on Windows, the tests build `hootkey.exe` there too, and can't replace it while it runs.
 - **A test must be able to run beside every other one,** also those of other crates. Put the process id in the name of a temporary folder, and don't count on a wait ending on time: a busy computer wakes threads late.
 
 ## Code rules
