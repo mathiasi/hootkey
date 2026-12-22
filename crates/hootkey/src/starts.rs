@@ -3,8 +3,8 @@
 //! itself: with Caps Lock as the hotkey, the Mac's hints need a keyboard to
 //! remap (D-072), and one that is connected later tells nobody.
 //!
-//! The waits double from [`FIRST_WAIT`] to [`LONGEST_WAIT`]. Each try starts
-//! an accessibility worker, so it isn't made every second. The longest is
+//! The waits double from [`FIRST_WAIT`] to [`LONGEST_WAIT`]. Most tries start
+//! an accessibility worker, so one isn't made every second. The longest is
 //! still short, as whoever connects a keyboard waits for the hints. A display
 //! change, a reload and the end of a pause have them tried at once.
 

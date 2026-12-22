@@ -1619,7 +1619,8 @@ mod live {
         a.notices += r.notices.iter().map(|(_, n)| n).sum::<u32>();
         let poll = r.reason == hootkey_a11y::schedule::Reason::Poll;
         a.polls += u32::from(poll);
-        if r.outcome == WalkOutcome::Interrupted {
+        // Either is walked again soon.
+        if matches!(r.outcome, WalkOutcome::Interrupted | WalkOutcome::Moved) {
             return;
         }
         if r.outcome != WalkOutcome::Ok {

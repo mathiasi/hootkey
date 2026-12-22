@@ -357,21 +357,23 @@ impl Worker {
                 .last_list
                 .is_none_or(|t| now >= t.saturating_add(self.relist_every(now)));
             if periodic_due || self.relist_due.is_some_and(|t| now >= t) {
-                let t = Instant::now();
-                let cpu = desk::thread_cpu();
-                self.relist(now);
-                self.activity.relist_cpu += desk::thread_cpu().saturating_sub(cpu);
-                let took = t.elapsed();
-                self.activity.relists += 1;
-                self.activity.relist_time += took;
-                timed += took;
+                timed += self.relist_timed(now);
             }
             self.rewalks_due(now);
             self.poll_due(now);
             if self.bars_again_at().is_some_and(|t| now >= t) {
                 self.sched.request(Target::MenuBar, now);
             }
-            if let Some(k) = self.next_walk(Timestamp::now()) {
+            let mut next = self.next_walk(Timestamp::now());
+            // An app may say that its window moved only once that is over, so
+            // look whether it still moves. If so, the walk waits again.
+            if let Some(k) = next
+                && self.sched.is_moving(k)
+            {
+                timed += self.relist_timed(Timestamp::now());
+                next = self.next_walk(Timestamp::now());
+            }
+            if let Some(k) = next {
                 let t = Instant::now();
                 let messages = ax::messages();
                 self.walk(k);
@@ -398,6 +400,18 @@ impl Worker {
                 self.activity_since = Instant::now();
             }
         }
+    }
+
+    /// Lists the windows, for the log's numbers too. Gives how long it took.
+    fn relist_timed(&mut self, now: Timestamp) -> Duration {
+        let t = Instant::now();
+        let cpu = desk::thread_cpu();
+        self.relist(now);
+        self.activity.relist_cpu += desk::thread_cpu().saturating_sub(cpu);
+        let took = t.elapsed();
+        self.activity.relists += 1;
+        self.activity.relist_time += took;
+        took
     }
 
     /// False when the worker should stop.
@@ -662,6 +676,7 @@ impl Worker {
                 }
                 if w.rect != l.rect {
                     self.sched.moved(target, now);
+                    w.misses = 0;
                 }
                 w.rect = l.rect;
                 w.listed = true;
@@ -1087,6 +1102,7 @@ impl Worker {
             // A window's walk stops for a menu that opens: the menu is on
             // top, and is walked first (`next_walk`).
             let shared = self.shared.clone();
+            let mut listed_right = true;
             let stoppable = what != What::Menu && self.windows.get(&id).is_some_and(|w| !w.stopped);
             let stop = stoppable.then_some(&*shared.menu_opened);
             let found = walk::walk(
@@ -1102,10 +1118,13 @@ impl Worker {
                 // A menu whose window changed is walked again after the
                 // next listing, and its first hints can't wait for that.
                 if what == What::Window {
-                    walk::still_at(&root, &rect, &self.names)?;
+                    listed_right = walk::still_at(&root, &rect, &self.names)?;
                 }
                 Ok(found)
             });
+            if !listed_right {
+                self.relist_soon(Timestamp::now());
+            }
             let lost = matches!(found, Err(WalkError::Gone | WalkError::Elsewhere));
             result = found.map_err(|e| match e {
                 WalkError::Timeout => WalkOutcome::Timeout,
@@ -1260,8 +1279,12 @@ impl Worker {
                     // Perhaps its window moved: listed again first.
                     let now = Timestamp::now();
                     self.relist_soon(now);
-                    self.sched.finished(target, Walked::Same);
-                    self.sched.request(target, now);
+                    if what == What::Window {
+                        self.sched.finished(target, Walked::Moved);
+                    } else {
+                        self.sched.finished(target, Walked::Same);
+                        self.sched.request(target, now);
+                    }
                 } else {
                     self.sched.finished(target, Walked::Failed);
                 }

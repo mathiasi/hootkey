@@ -32,7 +32,8 @@ macro_rules! by_platform {
     };
     (modifiers_help) => {
         "# The modifier held on a label's last key: \"Shift\", \"Ctrl\", \"Option\", \"Cmd\",\n\
-         # or \"\" to turn the action off. Of two with the same one, only the first is on."
+         # or \"\" to turn the action off. If two have the same one, only one\n\
+         # works: a right click before a double click, and either before a move."
     };
     (alt) => {
         "Option"
@@ -65,7 +66,8 @@ macro_rules! by_platform {
     };
     (modifiers_help) => {
         "# The modifier held on a label's last key: \"Shift\", \"Ctrl\", \"Alt\", \"Win\",\n\
-         # or \"\" to turn the action off. Of two with the same one, only the first is on."
+         # or \"\" to turn the action off. If two have the same one, only one\n\
+         # works: a right click before a double click, and either before a move."
     };
     (alt) => {
         "Alt"

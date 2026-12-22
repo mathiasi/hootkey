@@ -460,6 +460,26 @@ mod tests {
     }
 
     #[test]
+    fn rows_with_a_pixel_or_two_on_the_screen_get_no_hints() {
+        // Pushed off the panel's right edge, with 5 px of the window left and
+        // 3 of the first row.
+        let windows = [WindowNow {
+            key: 1,
+            rect: r(2555, 100, 3555, 900),
+            desktop: false,
+        }];
+        let items = vec![
+            button(r(2557, 200, 3500, 240)),
+            button(r(2556, 300, 3500, 340)),
+        ];
+        let snapshots = HashMap::from([(1, snap(windows[0].rect, items, 2))]);
+        let c = compose_all(&windows, &snapshots, &[PANEL]);
+        let e = elements(&c, PANEL.id);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].bounds, Rect::new(2556, 300, 4, 40));
+    }
+
+    #[test]
     fn a_covered_element_hanging_off_the_screen_is_clicked_in_its_largest_part_on_it() {
         // Window 1 cuts the row into 40 px left of it and 1,960 px right of
         // it, most of them past the panel's edge: 60 are on it.

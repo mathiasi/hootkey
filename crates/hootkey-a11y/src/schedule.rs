@@ -277,10 +277,17 @@ impl<K: Copy + Eq + Hash + Ord> Scheduler<K> {
         self.want(k, at, Reason::Events, false, RESIZED);
     }
 
+    /// Whether a move spoiled `k`'s last walk, so the next one waits for the
+    /// window to stand still.
+    pub fn is_moving(&self, k: K) -> bool {
+        self.slots.get(&k).is_some_and(|s| s.moving)
+    }
+
     /// The listing has `k`'s window somewhere else than before. If a move
     /// spoiled its last walk, the next one waits for the debounce again: one
     /// that is dragged about is walked once it stands still, not twice a
-    /// second until then.
+    /// second until then. One that never does is still walked now and then,
+    /// `max_calm_gap` apart, as a short walk can fit between two moves.
     pub fn moved(&mut self, k: K, at: Timestamp) {
         if let Some(slot) = self.slots.get_mut(&k)
             && slot.moving
@@ -388,12 +395,17 @@ impl<K: Copy + Eq + Hash + Ord> Scheduler<K> {
         if !slot.visible || slot.walking {
             return None;
         }
-        let wanted = if p.urgent && !slot.moving {
+        let quiet = p
+            .last
+            .saturating_add(self.policy.debounce)
+            .min(p.first.saturating_add(self.policy.max_delay));
+        let wanted = if slot.moving {
+            let start = slot.last_start.unwrap_or_default();
+            quiet.min(start.saturating_add(self.policy.max_calm_gap))
+        } else if p.urgent {
             p.first
         } else {
-            p.last
-                .saturating_add(self.policy.debounce)
-                .min(p.first.saturating_add(self.policy.max_delay))
+            quiet
         };
         let allowed = slot
             .last_start
@@ -711,13 +723,32 @@ mod tests {
             assert_eq!(s.next(t(ms)), None, "{ms}");
         }
         assert_eq!(s.due_at(1), Some(t(43_150)));
+        assert!(s.is_moving(1));
 
         // Once a walk has ended well, moves count for nothing again.
         s.started(1, t(43_150));
         s.finished(1, Walked::Same);
+        assert!(!s.is_moving(1));
         s.request(1, t(44_000));
         s.moved(1, t(44_100));
         assert_eq!(s.due_at(1), Some(t(44_000)));
+    }
+
+    #[test]
+    fn a_window_that_never_stands_still_is_walked_now_and_then() {
+        let mut s = Scheduler::new(Policy::default());
+        s.add(1, t(0), 0);
+        s.set_visible(1, true);
+        let mut walks = Vec::new();
+        for ms in (0..10_000).step_by(50) {
+            s.moved(1, t(ms));
+            if s.next(t(ms)).is_some() {
+                walks.push(ms);
+                s.started(1, t(ms));
+                s.finished(1, Walked::Moved);
+            }
+        }
+        assert_eq!(walks, [0, 3000, 6000, 9000]);
     }
 
     #[test]
