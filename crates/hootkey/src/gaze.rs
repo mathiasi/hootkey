@@ -148,12 +148,14 @@ pub fn log_check(check: &Check) {
     }
 }
 
-/// The check found a file it couldn't use, but gaze reads the camera with
-/// it: the file could only not be read just then, so the ask may be out of
-/// date.
+/// The check asks for a calibration, but gaze reads the camera with the one
+/// there is, so the ask may be out of date: the file could only not be read
+/// just then, or the camera is back on the USB port it had.
 pub fn check_again(check: Option<&Check>, gaze: Option<GazeStatus>) -> bool {
-    matches!(check, Some(Check::Unusable(_)))
-        && matches!(gaze, Some(GazeStatus::NoFace | GazeStatus::Tracking))
+    matches!(
+        check,
+        Some(Check::Missing | Check::Changed(_) | Check::Unusable(_))
+    ) && matches!(gaze, Some(GazeStatus::NoFace | GazeStatus::Tracking))
 }
 
 #[cfg(test)]
@@ -362,12 +364,15 @@ mod tests {
     }
 
     #[test]
-    fn an_unusable_file_is_checked_again_once_gaze_works_with_it() {
+    fn a_file_that_asks_for_a_calibration_is_checked_again_once_gaze_works_with_it() {
         let unusable = Check::Unusable("in use by another process".into());
+        let changed = [Change::Camera, Change::Monitors].map(Check::Changed);
+        let unchecked = Check::Unchecked("no list of cameras".into());
         for status in [GazeStatus::NoFace, GazeStatus::Tracking] {
-            assert!(check_again(Some(&unusable), Some(status)), "{status:?}");
-            let changed = Check::Changed(Change::Monitors);
-            for check in [None, Some(&Check::Fits), Some(&changed)] {
+            for check in [&unusable, &changed[0], &changed[1], &Check::Missing] {
+                assert!(check_again(Some(check), Some(status)), "{check:?}");
+            }
+            for check in [None, Some(&Check::Fits), Some(&unchecked)] {
                 assert!(!check_again(check, Some(status)), "{check:?}");
             }
         }

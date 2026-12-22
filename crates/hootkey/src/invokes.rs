@@ -310,7 +310,7 @@ pub struct ClickSeenRecord {
     pub counts: Vec<i64>,
 }
 
-/// Vision's refresh of the cursor's monitor at the hotkey: tiles, and
+/// Vision's refresh of the target monitor at the hotkey: tiles, and
 /// times in ms. Each `None` without one.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]

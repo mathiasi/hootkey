@@ -24,7 +24,9 @@
 //! - **Uncalibrated:** no `gaze.json` for this camera and these monitors,
 //!   or one made on the other system's points of the face. The camera isn't
 //!   opened, so its light stays off, until a calibration
-//!   is there ([`GazeControl::reload_calibration`]).
+//!   is there ([`GazeControl::reload_calibration`]). One made with another
+//!   camera is compared again every [`Timing::look_again`]: a webcam's ID can
+//!   change with its USB port, and change back.
 //! - **Calibrating** (M4's step 6): the camera is read without a
 //!   calibration, whether gaze is on or not, and each frame's pose goes to
 //!   the calibration's channel ([`GazeControl::calibrate`]). No estimate is
@@ -39,6 +41,7 @@
 //!   camera is opened, and on shows Lost after the stall (D-071).
 //! - While off, paused or uncalibrated the thread waits on a condition
 //!   variable with no timeout: it uses no cycles until something changes.
+//!   Only for another camera's calibration it wakes to look again.
 //! - **Once a minute,** while it is awake, a line in `hootkey.log`: frames
 //!   read, faces found, ms per frame at p50 and p95, and the state; and
 //!   one more when it goes to sleep. Counts and times only, never pixels.
@@ -189,6 +192,9 @@ pub struct Timing {
     /// doubles it, up to `retry_max`.
     pub retry_first: Duration,
     pub retry_max: Duration,
+    /// How often the cameras are listed again while the calibration is another
+    /// camera's. None is opened for it.
+    pub look_again: Duration,
     /// A camera that gives no usable frame this long is lost: the read is
     /// ended, and the camera closed and tried again.
     pub stall: Duration,
@@ -206,6 +212,7 @@ impl Timing {
         idle: Duration::from_secs(5 * 60),
         retry_first: Duration::from_secs(2),
         retry_max: Duration::from_secs(60),
+        look_again: Duration::from_secs(60),
         stall: Duration::from_secs(3),
         log_every: Duration::from_secs(60),
         frame_gap: Duration::from_millis(200),
@@ -999,8 +1006,8 @@ enum Ended {
     /// The control changed: look again.
     Changed,
     /// No calibration fits; sleep until the control changes from this
-    /// generation.
-    Uncalibrated(u64),
+    /// generation, or for this long.
+    Uncalibrated(u64, Option<Duration>),
     Lost(String),
     /// The models failed on every frame for [`Timing::stall`]: lost, and
     /// they are loaded again on the next try.
@@ -1011,6 +1018,9 @@ enum Ended {
 enum NoTracker {
     /// No calibration fits, until something changes.
     Uncalibrated(String),
+    /// The calibration was made with another camera, which may come back
+    /// without a word.
+    OtherCamera(String),
     /// The file couldn't be read this time. The next try may read it.
     Unread(String),
 }
@@ -1131,8 +1141,8 @@ impl<P: Platform> Worker<P> {
                     let calibrating = snap.calibrating.filter(|_| snap.want == Want::Calibrate);
                     match self.attempt(snap.generation, &snap.monitors, calibrating) {
                         Ended::Changed => {}
-                        Ended::Uncalibrated(generation) => {
-                            self.sleep(GazeStatus::Uncalibrated, generation, None);
+                        Ended::Uncalibrated(generation, wait) => {
+                            self.sleep(GazeStatus::Uncalibrated, generation, wait);
                         }
                         Ended::Lost(why) | Ended::ModelsFailed(why) => {
                             self.retry_in_this_activation();
@@ -1185,18 +1195,19 @@ impl<P: Platform> Worker<P> {
     }
 
     /// Waits for the control to change from `generation`, or `timeout`.
-    /// Without a timeout, the minute so far is logged first, as no line
-    /// comes while asleep.
+    /// Between two tries of a lost camera, the minute goes on. Otherwise what
+    /// there is of it is logged first, as no line comes while asleep.
     fn sleep(&mut self, status: GazeStatus, generation: u64, timeout: Option<Duration>) {
+        let trying = status == GazeStatus::Lost;
         self.set_status(status);
         self.shared.slot.clear();
-        if timeout.is_some() {
+        if trying {
             self.maybe_log(status);
         } else {
             self.flush(status);
         }
         self.shared.wait(generation, timeout);
-        if timeout.is_none() {
+        if !trying {
             self.every.restart(Instant::now());
         }
     }
@@ -1267,19 +1278,25 @@ impl<P: Platform> Worker<P> {
             };
             now.push((m.id, calibrated_monitor(device, m)));
         }
-        tracker_for(&calibration, &camera.id, &now, &self.config.tuning)
-            .map_err(|why| NoTracker::Uncalibrated(format!("the calibration doesn't fit: {why}")))
+        tracker_for(&calibration, &camera.id, &now, &self.config.tuning).map_err(|why| {
+            let why = format!("the calibration doesn't fit: {why}");
+            if calibration.camera == camera.id {
+                NoTracker::Uncalibrated(why)
+            } else {
+                NoTracker::OtherCamera(why)
+            }
+        })
     }
 
     /// How a try ends without a tracker, for the control at `generation`.
     fn without_tracker(&mut self, why: NoTracker, generation: u64) -> Ended {
-        match why {
-            NoTracker::Uncalibrated(why) => {
-                self.say(GazeStatus::Uncalibrated, why);
-                Ended::Uncalibrated(generation)
-            }
-            NoTracker::Unread(why) => Ended::Lost(why),
-        }
+        let (why, wait) = match why {
+            NoTracker::Uncalibrated(why) => (why, None),
+            NoTracker::OtherCamera(why) => (why, Some(self.timing.look_again)),
+            NoTracker::Unread(why) => return Ended::Lost(why),
+        };
+        self.say(GazeStatus::Uncalibrated, why);
+        Ended::Uncalibrated(generation, wait)
     }
 
     /// The camera is lost before it was read: the calibration, if any, is
@@ -1368,7 +1385,7 @@ impl<P: Platform> Worker<P> {
                             self.shared.tell(n, CalibrationEvent::Lost(why.clone()));
                         }
                     }
-                    Ended::Uncalibrated(g) if *g == self.shared.generation() => {
+                    Ended::Uncalibrated(g, _) if *g == self.shared.generation() => {
                         self.set_status(GazeStatus::Uncalibrated);
                     }
                     _ => {}

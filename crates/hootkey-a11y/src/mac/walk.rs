@@ -101,6 +101,8 @@ pub enum WalkError {
     Gone,
     /// The root isn't where the window is: another window of the app.
     Elsewhere,
+    /// The window moved while it was walked.
+    Moved,
     /// Stopped for something more urgent: a menu opened.
     Interrupted,
     Failed(i32),
@@ -213,6 +215,25 @@ pub(crate) fn same_rect(a: &ScreenRect, b: &ScreenRect) -> bool {
         && (a.top - b.top).abs() <= SAME_EDGE
         && (a.right - b.right).abs() <= SAME_EDGE
         && (a.bottom - b.bottom).abs() <= SAME_EDGE
+}
+
+/// Whether a window walked at `rect` is still as it was. An error if it
+/// moved: some of what was found can already be where the window is now, and
+/// compose would move that along with it a second time. It moves nothing in a
+/// window whose size changed, which gives false, and the next listing asks for
+/// another walk of it.
+pub fn still_at(root: &Element, rect: &ScreenRect, names: &Names) -> Result<bool, WalkError> {
+    match frame(root, names)? {
+        Some(now) if same_rect(&now, rect) => Ok(true),
+        Some(now) if !same_extent(&now, rect) => Ok(false),
+        _ => Err(WalkError::Moved),
+    }
+}
+
+/// Sizes that differ by no more than frames of the same place can.
+fn same_extent(a: &ScreenRect, b: &ScreenRect) -> bool {
+    (a.width() - b.width()).abs() <= i64::from(2 * SAME_EDGE)
+        && (a.height() - b.height()).abs() <= i64::from(2 * SAME_EDGE)
 }
 
 fn union(a: Option<ScreenRect>, b: ScreenRect) -> ScreenRect {
@@ -828,10 +849,19 @@ pub fn focused_app(names: &Names) -> Option<i32> {
     ax::pid(&*ax::as_element(app)?)
 }
 
-/// The front app's menu bar.
-pub fn menu_bar(pid: i32, names: &Names) -> Result<Element, WalkError> {
-    let bar = ax::attribute(&ax::application(pid), &names.menu_bar)?;
-    ax::as_element(bar).ok_or(WalkError::Gone)
+/// The front app's menu bar, if it has one.
+pub fn menu_bar(pid: i32, names: &Names) -> Result<Option<Element>, WalkError> {
+    bar(pid, &names.menu_bar)
+}
+
+/// One of an app's bars, or `None` if the app says it has none. Any other
+/// error doesn't tell.
+fn bar(pid: i32, attribute: &CFString) -> Result<Option<Element>, WalkError> {
+    match ax::attribute(&ax::application(pid), attribute) {
+        Ok(bar) => Ok(ax::as_element(bar)),
+        Err(AXError::NoValue | AXError::AttributeUnsupported | AXError::NotImplemented) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// The status items the `live` example's drill knows, by what their
@@ -870,7 +900,7 @@ const STATUS_TEXTS: [&str; 6] = [
 pub const STATUS_DEPTH: usize = 3;
 
 /// One of the bars the menu bar's walk reads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Bar {
     /// The front app's menus: their titles only, since below a title is a
     /// menu that isn't open.
@@ -985,11 +1015,7 @@ fn items(
 
 /// An app's status items, if it has any.
 pub fn extras_menu_bar(pid: i32, names: &Names) -> Result<Option<Element>, WalkError> {
-    match ax::attribute(&ax::application(pid), &names.extras_menu_bar) {
-        Ok(bar) => Ok(ax::as_element(bar)),
-        Err(AXError::CannotComplete) => Err(WalkError::Timeout),
-        Err(_) => Ok(None),
-    }
+    bar(pid, &names.extras_menu_bar)
 }
 
 /// What switching an app's tree on did.

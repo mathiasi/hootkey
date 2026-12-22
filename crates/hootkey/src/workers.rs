@@ -10,8 +10,9 @@
 //! instead, and the next restart waits for the gap to pass.
 //!
 //! A restart can fail, and then there are no hints at all, where old ones
-//! still worked before it. Nobody asked for it, so it is tried again, as
-//! often as a worker that panics each time. A display change tries any start
+//! still worked before it. Nobody asked for it, so it is tried again: on
+//! Windows as often as a worker that panics each time, and on the Mac as any
+//! start that failed ([`crate::starts`]). A display change tries any start
 //! that failed again, at once and whatever the cause ([`crate::displays`]).
 
 #![forbid(unsafe_code)]
@@ -58,6 +59,10 @@ impl Restarts {
     /// The hints are off at `now`, though nothing keeps them off: whether to
     /// start them again, as the restart for a panic failed and the gap since
     /// has passed.
+    #[cfg_attr(
+        target_os = "macos",
+        allow(dead_code, reason = "the Mac tries any start again")
+    )]
     pub fn again(&mut self, now: Instant) -> bool {
         self.failed && self.panicked(now) == Next::Restart
     }
