@@ -355,6 +355,9 @@ impl Worker {
                 if !known.rect.same_size(&w.rect) {
                     self.sched.resized(w.key, now);
                 }
+                if known.rect != w.rect {
+                    self.sched.moved(w.key, now);
+                }
                 known.rect = w.rect;
                 known.listed = true;
             } else {
@@ -455,8 +458,10 @@ impl Worker {
         let gone = matches!(result, Err(WalkError::Failed(_))) && !desk::exists(k);
         // Then some of what was found can already be where the window is
         // now, and compose would move that along with it a second time. The
-        // older snapshot's elements were all read in one place.
-        let moved = result.is_ok() && desk::window_rect(k).is_some_and(|now| now != rect);
+        // older snapshot's elements were all read in one place. Compose moves
+        // nothing in a window whose size changed, and the listing asks for
+        // another walk of it.
+        let moved = result.is_ok() && desk::window_rect(k).is_some_and(|now| rect.moved_to(&now));
 
         let mut state = lock(&self.shared.state);
         state.walking = None;

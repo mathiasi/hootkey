@@ -46,6 +46,11 @@ impl ScreenRect {
         self.width() == other.width() && self.height() == other.height()
     }
 
+    /// `now` has the same size somewhere else.
+    pub fn moved_to(&self, now: &ScreenRect) -> bool {
+        self.same_size(now) && self != now
+    }
+
     pub fn contains(&self, x: i32, y: i32) -> bool {
         x >= self.left && x < self.right && y >= self.top && y < self.bottom
     }

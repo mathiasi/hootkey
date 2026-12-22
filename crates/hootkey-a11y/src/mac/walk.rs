@@ -219,12 +219,19 @@ pub(crate) fn same_rect(a: &ScreenRect, b: &ScreenRect) -> bool {
 
 /// Whether a window walked at `rect` is still there. If not, some of what
 /// was found can already be where the window is now, and compose would move
-/// that along with it a second time.
+/// that along with it a second time. It moves nothing in a window whose size
+/// changed, and the listing asks for another walk of it.
 pub fn still_at(root: &Element, rect: &ScreenRect, names: &Names) -> Result<(), WalkError> {
     match frame(root, names)? {
-        Some(now) if same_rect(&now, rect) => Ok(()),
+        Some(now) if same_rect(&now, rect) || !same_extent(&now, rect) => Ok(()),
         _ => Err(WalkError::Moved),
     }
+}
+
+/// Sizes that differ by no more than frames of the same place can.
+fn same_extent(a: &ScreenRect, b: &ScreenRect) -> bool {
+    (a.width() - b.width()).abs() <= i64::from(2 * SAME_EDGE)
+        && (a.height() - b.height()).abs() <= i64::from(2 * SAME_EDGE)
 }
 
 fn union(a: Option<ScreenRect>, b: ScreenRect) -> ScreenRect {

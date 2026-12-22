@@ -140,6 +140,9 @@ struct Slot {
     pending: Option<Pending>,
     last_start: Option<Timestamp>,
     failures: u32,
+    /// Its window moved during its last walk, so a walk now can be spoiled
+    /// too: the next waits until it stands still ([`Scheduler::moved`]).
+    moving: bool,
     /// A walk has succeeded.
     walked: bool,
     /// How many more times a new window may still be walked without an
@@ -163,9 +166,8 @@ pub enum Walked {
     Changed,
     /// It found the same as the walk before.
     Same,
-    /// The window moved or changed size meanwhile, so what it found counts
-    /// for nothing: some of it can be from before the move and some from
-    /// after.
+    /// The window moved meanwhile, so what it found counts for nothing: some
+    /// of it can be from before the move and some from after.
     Moved,
     /// It failed: a timeout, a hung app.
     Failed,
@@ -275,6 +277,20 @@ impl<K: Copy + Eq + Hash + Ord> Scheduler<K> {
         self.want(k, at, Reason::Events, false, RESIZED);
     }
 
+    /// The listing has `k`'s window somewhere else than before. If a move
+    /// spoiled its last walk, the next one waits for the debounce again: one
+    /// that is dragged about is walked once it stands still, not twice a
+    /// second until then.
+    pub fn moved(&mut self, k: K, at: Timestamp) {
+        if let Some(slot) = self.slots.get_mut(&k)
+            && slot.moving
+            && let Some(p) = &mut slot.pending
+        {
+            p.first = p.first.max(at);
+            p.last = p.last.max(at);
+        }
+    }
+
     /// Walk `k` as soon as its gap allows.
     pub fn request(&mut self, k: K, now: Timestamp) {
         self.want(k, now, Reason::Requested, true, 0);
@@ -345,7 +361,7 @@ impl<K: Copy + Eq + Hash + Ord> Scheduler<K> {
                 .saturating_mul(1 << doublings)
                 .min(self.policy.max_backoff);
         }
-        if p.urgent || slot.calm < self.policy.calm_after || slot.unusual(p) {
+        if p.urgent || slot.moving || slot.calm < self.policy.calm_after || slot.unusual(p) {
             return self.policy.min_gap;
         }
         let doublings = (slot.calm - self.policy.calm_after + 1).min(16);
@@ -372,7 +388,7 @@ impl<K: Copy + Eq + Hash + Ord> Scheduler<K> {
         if !slot.visible || slot.walking {
             return None;
         }
-        let wanted = if p.urgent {
+        let wanted = if p.urgent && !slot.moving {
             p.first
         } else {
             p.last
@@ -424,14 +440,16 @@ impl<K: Copy + Eq + Hash + Ord> Scheduler<K> {
     }
 
     /// The walk of `k` ended. A failed walk is retried after the backoff,
-    /// and one whose window moved as soon as the gap allows; a new window's
-    /// is repeated until the window stands still.
+    /// and one whose window moved once that stands still, or for a menu as
+    /// soon as its gap allows; a new window's is repeated until the window
+    /// stands still.
     pub fn finished(&mut self, k: K, how: Walked) {
         let idle = self.idle;
         let Some(slot) = self.slots.get_mut(&k) else {
             return;
         };
         slot.walking = false;
+        slot.moving = how == Walked::Moved && slot.gap.is_none();
         let start = slot.last_start.unwrap_or_default();
         match how {
             Walked::Failed => {
@@ -661,6 +679,57 @@ mod tests {
             after_a_timeout[1..3],
             [(5000, Reason::Retry), (5500, Reason::Retry)]
         );
+    }
+
+    #[test]
+    fn a_window_dragged_about_is_walked_again_once_it_stands_still() {
+        let mut s = sched();
+        walked(&mut s, 1);
+        // Calm, so that its events alone would wait longer than this.
+        for ms in [2000, 4000, 6000, 12000, 22000] {
+            s.event(1, REORDER, t(ms));
+            let due = s.due_at(1).unwrap();
+            s.started(1, due);
+            s.finished(1, Walked::Same);
+        }
+        // Moves alone bring no walk.
+        s.moved(1, t(40_000));
+        assert_eq!(s.due_at(1), None);
+
+        // The drag's start is an event of its own, and its walk is spoiled.
+        s.event(1, FOCUS, t(40_000));
+        assert_eq!(s.due_at(1), Some(t(40_150)));
+        s.started(1, t(40_150));
+        s.finished(1, Walked::Moved);
+        assert_eq!(s.due_at(1), Some(t(40_650)), "if it moves no further");
+        for ms in (40_200..=43_000).step_by(50) {
+            s.moved(1, t(ms));
+            assert_eq!(s.next(t(ms)), None, "{ms}");
+            // The hotkey asks for walks, and the page changes.
+            s.request(1, t(ms));
+            s.event(1, REORDER, t(ms));
+            assert_eq!(s.next(t(ms)), None, "{ms}");
+        }
+        assert_eq!(s.due_at(1), Some(t(43_150)));
+
+        // Once a walk has ended well, moves count for nothing again.
+        s.started(1, t(43_150));
+        s.finished(1, Walked::Same);
+        s.request(1, t(44_000));
+        s.moved(1, t(44_100));
+        assert_eq!(s.due_at(1), Some(t(44_000)));
+    }
+
+    #[test]
+    fn a_menu_that_moved_is_walked_again_after_its_own_gap() {
+        let mut s = sched();
+        s.add(1, t(0), 0);
+        s.set_visible(1, true);
+        s.set_gap(1, Duration::from_millis(50));
+        s.started(1, t(0));
+        s.finished(1, Walked::Moved);
+        s.moved(1, t(40));
+        assert_eq!(s.due_at(1), Some(t(50)));
     }
 
     #[test]

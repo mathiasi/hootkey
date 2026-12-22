@@ -336,6 +336,10 @@ mod live {
     fn record(apps: &mut BTreeMap<String, PerApp>, r: &WalkReport) {
         let a = apps.entry(format!("{} ({})", r.exe, r.class)).or_default();
         a.events += r.events;
+        // Its window moved meanwhile: walked again once it stands still.
+        if r.outcome == WalkOutcome::Moved {
+            return;
+        }
         if r.outcome != WalkOutcome::Ok {
             a.gave_up += 1;
             println!(

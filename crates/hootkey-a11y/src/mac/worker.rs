@@ -660,6 +660,9 @@ impl Worker {
                     w.nth = nth;
                     w.root = None;
                 }
+                if w.rect != l.rect {
+                    self.sched.moved(target, now);
+                }
                 w.rect = l.rect;
                 w.listed = true;
             } else {
@@ -1227,9 +1230,12 @@ impl Worker {
                 report.outcome = WalkOutcome::Interrupted;
             }
             (Err(WalkOutcome::Moved), _) => {
-                // Listed again, then walked where it is now.
+                // Listed again, then walked where it is once it stands still.
                 self.sched.finished(target, Walked::Moved);
                 self.relist_soon(Timestamp::now());
+                if let Some(w) = self.windows.get_mut(&id) {
+                    w.misses = 0;
+                }
                 report.outcome = WalkOutcome::Moved;
             }
             (Err(outcome), _) => {
