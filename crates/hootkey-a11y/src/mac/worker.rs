@@ -73,7 +73,9 @@ const MENU_RETRIES: u8 = 10;
 /// pace (`Policy::min_gap`), before each miss counts as a failure, which
 /// waits 5 s and more. A sheet slides in for 250 ms, and until it has, the
 /// window list and accessibility disagree on where it is: its first lookup
-/// missed, and it had no hints for its first 5 s (2026-12-15).
+/// missed, and it had no hints for its first 5 s (2026-12-15). One that was
+/// walked before has moved since it was listed, so its misses count anew each
+/// time a listing sees it move, and it is looked for once it stands still.
 const WINDOW_RETRIES: u8 = 3;
 /// While a menu shows, the windows are listed this often: sliding along the
 /// menu bar resizes and moves a menu's window, often without a
@@ -125,8 +127,11 @@ struct Window {
     /// For a menu: how its element was found and its frame then.
     found: Option<MenuFound>,
     frame: Option<ScreenRect>,
-    /// The walks in a row that didn't find its element.
+    /// The walks in a row that didn't find its element, since it last moved
+    /// if it was `walked`.
     misses: u8,
+    /// A walk has found its element and read it.
+    walked: bool,
     /// Its last walk stopped for a menu, so this one won't, which keeps an
     /// app that keeps opening menus from starving it.
     stopped: bool,
@@ -676,7 +681,9 @@ impl Worker {
                 }
                 if w.rect != l.rect {
                     self.sched.moved(target, now);
-                    w.misses = 0;
+                    if w.walked {
+                        w.misses = 0;
+                    }
                 }
                 w.rect = l.rect;
                 w.listed = true;
@@ -694,6 +701,7 @@ impl Worker {
                     found: None,
                     frame: None,
                     misses: 0,
+                    walked: false,
                     stopped: false,
                 };
                 self.windows.insert(l.id, window);
@@ -1229,6 +1237,7 @@ impl Worker {
                 if let Some(w) = self.windows.get_mut(&id) {
                     w.subrole.clone_from(&subrole);
                     w.misses = 0;
+                    w.walked = true;
                 }
                 if what == What::Window {
                     report.woke = self.maybe_wake(pid, found.web_area);
@@ -1261,6 +1270,7 @@ impl Worker {
                 report.outcome = WalkOutcome::Moved;
             }
             (Err(outcome), _) => {
+                report.outcome = outcome;
                 let retries = match what {
                     What::Menu => MENU_RETRIES,
                     What::Window => WINDOW_RETRIES,
@@ -1279,8 +1289,10 @@ impl Worker {
                     // Perhaps its window moved: listed again first.
                     let now = Timestamp::now();
                     self.relist_soon(now);
-                    if what == What::Window {
+                    let walked = self.windows.get(&id).is_some_and(|w| w.walked);
+                    if what == What::Window && walked {
                         self.sched.finished(target, Walked::Moved);
+                        report.outcome = WalkOutcome::Moved;
                     } else {
                         self.sched.finished(target, Walked::Same);
                         self.sched.request(target, now);
@@ -1289,7 +1301,6 @@ impl Worker {
                     self.sched.finished(target, Walked::Failed);
                 }
                 self.after_front_walk(id, why.reason, None);
-                report.outcome = outcome;
             }
             (Ok(_), None) => {}
         }
@@ -1562,6 +1573,7 @@ mod tests {
             found: None,
             frame: None,
             misses: 0,
+            walked: false,
             stopped: false,
         }
     }

@@ -33,6 +33,7 @@ pub struct Policy {
     pub max_backoff: Duration,
     /// After this many walks in a row that followed events and found no
     /// change, the gap doubles for each further one, up to `max_calm_gap`.
+    /// That is also how long a window that keeps moving waits at most.
     pub calm_after: u32,
     pub max_calm_gap: Duration,
     /// The same cap for a window whose fruitless events were all renames
@@ -40,8 +41,8 @@ pub struct Policy {
     /// rarely adds or moves anything that can be clicked, and any other kind
     /// of event brings back the normal pace at once (D-026).
     pub max_rename_gap: Duration,
-    /// Both caps while nobody uses the computer ([`Scheduler::set_idle`]):
-    /// a window that keeps changing on a still screen is walked less (M3
+    /// Both caps on calm windows while nobody uses the computer
+    /// ([`Scheduler::set_idle`]): a window that keeps changing on a still screen is walked less (M3
     /// plan, open question 6). A change found while idle doesn't bring
     /// back the normal pace, so a window that changes once a minute, such
     /// as a list of times shown as minutes ago, isn't walked after each of
@@ -140,7 +141,7 @@ struct Slot {
     pending: Option<Pending>,
     last_start: Option<Timestamp>,
     failures: u32,
-    /// Its window moved during its last walk, so a walk now can be spoiled
+    /// Its last walk ended as [`Walked::Moved`], so one now can be spoiled
     /// too: the next waits until it stands still ([`Scheduler::moved`]).
     moving: bool,
     /// A walk has succeeded.
@@ -166,8 +167,9 @@ pub enum Walked {
     Changed,
     /// It found the same as the walk before.
     Same,
-    /// The window moved meanwhile, so what it found counts for nothing: some
-    /// of it can be from before the move and some from after.
+    /// The window moved meanwhile, or since it was listed, so what it found
+    /// counts for nothing: some of it can be from before the move and some
+    /// from after.
     Moved,
     /// It failed: a timeout, a hung app.
     Failed,
@@ -277,8 +279,8 @@ impl<K: Copy + Eq + Hash + Ord> Scheduler<K> {
         self.want(k, at, Reason::Events, false, RESIZED);
     }
 
-    /// Whether a move spoiled `k`'s last walk, so the next one waits for the
-    /// window to stand still.
+    /// Whether `k`'s last walk ended as [`Walked::Moved`], so the next one
+    /// waits for the window to stand still.
     pub fn is_moving(&self, k: K) -> bool {
         self.slots.get(&k).is_some_and(|s| s.moving)
     }
