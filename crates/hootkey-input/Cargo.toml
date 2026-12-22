@@ -56,5 +56,10 @@ windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# Throwaway: on the main thread, which the test harness doesn't give.
+[[test]]
+name = "probe"
+harness = false
+
 [lints]
 workspace = true
